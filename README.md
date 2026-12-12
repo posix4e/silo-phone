@@ -2,7 +2,7 @@
 
 **Zero-Linux, Pure-Lean 4 ARM64 EL2 Unikernel Phone OS for Google Pixel 9 Pro XL (`komodo`, Tensor G4 / `zumapro`).**
 
-Silo EL2 boots directly at ARM64 **EL2** via RAM-only `fastboot boot` (zero flash modification, zero Linux kernel) into a ~352 KiB freestanding image compiled from **26 pure-Lean 4 hardware drivers** with **zero dynamic Lean runtime symbols** and **zero heap allocations** in the driver path.
+Silo EL2 boots directly at ARM64 **EL2** via RAM-only `fastboot boot` (zero flash modification, zero Linux kernel) into a ~401 KiB freestanding image compiled from **28 pure-Lean 4 hardware drivers** with **zero dynamic Lean runtime symbols** and **zero heap allocations** in the driver path.
 
 Security-sensitive state (crypto keys, vault PIN checks, secret handles) uses the `lean4-secret-handles` compiler extensions:
 - **`@[secret]`**: constant-time compilation (`PSTATE.DIT`, no FP/SIMD spills, automatic register & buffer zeroization)
@@ -23,16 +23,16 @@ Security-sensitive state (crypto keys, vault PIN checks, secret handles) uses th
 | **UFS 4.0 Storage & `ext4`** | `SiloUfs.lean`, `SiloUfsRead.lean`, `SiloUfsScan.lean`, `SiloExt4.lean` | `UFS 0x13200000`, `NOP_IN`, GPT LUN0, Android `super` LP, read-only `ext4` | **Verified** — streams multi-MB sparse `ext4` firmware directly from `vendor_a` |
 | **Hardware Crypto Vault** | `SiloVault.lean` | Pure-Lean BLAKE3 + `@*` linear handle + `@[secret]` PIN verification | **Verified** — live GPT LUN0 BLAKE3 digest & constant-time PIN unlock/wipe |
 | **USB-C & Networking** | `SiloUsb.lean`, `SiloNet.lean`, `SiloBeeper.lean`, `SiloXhci.lean` | `DWC_usb31` (`18d1:5110`), TCPC `0x25`, xHCI, Pure-Lean IPv4/UDP/DNS/TCP/HTTP (`SNT1`), Beeper (`SBP1`) | **Verified** — live `example.com` DNS + TCP + `HTTP/1.1 200 OK` & Beeper Messaging bridge |
-| **Wi-Fi 7 (`BCM4390` B1)** | `SiloWifiPcie.lean`, `SiloWifiS2mpu.lean`, `SiloWifiMsgBuf.lean` | Tensor G4 PCIe1 RC (`DBI`/`DBI2` + BOOKER NCI), BAR2 TCM, IPC v9 5-ring DMA, CLM, `escan`, WPA2-PSK | **Verified** — 100% UFS `ext4` firmware boot (863 ms), 19/19 CLM chunks, live MAC/ver, live 2.4/5 GHz scan (14 APs in 234 ms), dynamic CLI WPA2-PSK join with immediate PMK zeroization |
+| **Wi-Fi 7 (`BCM4390` B1)** | `SiloWifiPcie.lean`, `SiloWifiS2mpu.lean`, `SiloWifiMsgBuf.lean`, `SiloWifiFlow.lean`, `SiloWifiNet.lean` | Tensor G4 PCIe1 RC (`DBI`/`DBI2` + BOOKER NCI), BAR2 TCM, IPC v9 5-ring DMA, CLM, `escan`, WPA2-PSK, Flowring TX/RX, 802.3/ARP/DHCP/ICMP | **Verified** — 100% UFS `ext4` firmware boot (862 ms), 19/19 CLM chunks, live scan & WPA2-PSK 4-way handshake (`WLC_E_PSK_SUP` keyed + PMK zeroization), live untethered RFC 2131 DHCP lease, ARP, and over-the-air ICMP Ping to gateway & `1.1.1.1` (5 ms) |
 | **5G Modem (`Exynos 5400`)** | `SiloModemPcie.lean`, `SiloS2mpu.lean` | PCIe0 RC (`144D:A5A5`), `s5910` SPMI, `S2MPU v9` DMA firewall | **Verified** — PCIe0 EP discovery + `S2MPU` 2 MiB DMA cage / `DENY ALL` lockdown |
-| **Camera Subsystem** | `SiloCamera.lean`, `SiloCameraHw.lean` | Clock-gate-guarded PMU domains, `SLG51002` PMIC & sensor I2C probes | **Verified** — safe SError-free probe & viewfinder UI |
+| **Camera Subsystem** | `SiloCamera.lean`, `SiloCameraHw.lean` | `S2MPG15` ACPM (`L12S_CAMIO`), `SLG51002` PMIC (`0x75`), `hsi2c_3`/`4`/`5` (`EXYNOS_PIN_FUNC_3`) | **Verified** — live `SLG51002` (`PATN_ID=0xB13103`), Rear 50 MP Samsung `S5KGNK` (`0x08EF`), and Front 42 MP Sony `IMX858` (`0x0858`) chip IDs + clean power-off |
 
 ---
 
 ## Repository Layout
 
 - `SiloEl2.lean` — Core EL2 hypervisor policy, HVC IPC dispatcher, and `@[secret]` vault verification
-- `drivers/` — 26 freestanding Pure-Lean 4 drivers and companion hardware bring-up notes:
+- `drivers/` — 28 freestanding Pure-Lean 4 drivers and companion hardware bring-up notes:
   - `audio/`, `beeper/`, `camera/`, `gpio/`, `haptics/`, `io/`, `modem/`, `net/`, `security/`, `touch/`, `ui/`, `usb/`, `vault/`, `wifi/`, `xhci/`
 - `pixel_boot.S`, `pixel_main.c`, `pixel_blob_vm.c`, `pixel.ld` — Position-independent ARM64 EL2 boot entry, MMU/Stage-2 setup, and driver integration harness
 - `el2_boot.S`, `el2_main.c`, `blob_vm.c`, `link.ld` — Standalone QEMU EL2 hypervisor build
@@ -55,7 +55,7 @@ Security-sensitive state (crypto keys, vault PIN checks, secret handles) uses th
 export LEAN_BIN=/path/to/lean4-secret-handles/bin/lean
 ./build_pixel.sh
 ```
-This compiles all 26 Pure-Lean 4 drivers to freestanding ARM64 C, links the position-independent EL2 image, packs `build/silo-pixel-boot.img` (Android Header v4), and boots `build/silo-pixel.Image` under `qemu-system-aarch64 -M virt,virtualization=on,gic-version=3` to verify all 5 EL2 isolation & `@[secret]` vault self-tests.
+This compiles all 28 Pure-Lean 4 drivers to freestanding ARM64 C, links the position-independent EL2 image, packs `build/silo-pixel-boot.img` (Android Header v4), and boots `build/silo-pixel.Image` under `qemu-system-aarch64 -M virt,virtualization=on,gic-version=3` to verify all 5 EL2 isolation & `@[secret]` vault self-tests.
 
 ---
 
@@ -73,11 +73,12 @@ python3 drivers/usb/silo_ctl.py log
 # Live Pure-Lean DNS + TCP + HTTP fetch over USB-C NAT bridge
 python3 drivers/net/host_net_bridge.py --fetch-test
 
-# Live BCM4390 Wi-Fi 7 UFS firmware boot, 802.11 scan, and dynamic WPA2-PSK join
+# Live BCM4390 Wi-Fi 7 UFS firmware boot, 802.11 scan, dynamic WPA2-PSK join, and untethered DHCP/ARP/Ping
 # (credentials are passed only at runtime and immediately zeroized in EL2 RAM)
 python3 drivers/wifi/wifi_ctl.py --boot-ufs
 python3 drivers/wifi/wifi_ctl.py --scan
 python3 drivers/wifi/wifi_ctl.py --join "<SSID>" --psk "<PASSPHRASE>"
+# Then trigger untethered Wi-Fi 7 DHCP + ARP + ICMP Ping ('d') or Camera HW I2C probe ('c'/'C') over USB-C!
 
 # Return cleanly to Fastboot over USB-C (or hold Volume Down on device)
 python3 drivers/usb/silo_ctl.py reboot-fb

@@ -1,0 +1,745 @@
+/-! # SiloWifiNet — Pure-Lean 4 802.3 Ethernet II, ARP (`0x0806`), RFC 2131 DHCP Client & Over-The-Air Wi-Fi 7 IPv4/ICMP Stack
+
+Target: Google Pixel 9 Pro XL (`komodo`, Tensor G4 / `zumapro`, Broadcom `BCM4390` Wi-Fi 7, zero Linux).
+Companion to `drivers/wifi/SiloWifiFlow.lean` (IPC v9 MsgBuf data plane) and `drivers/net/SiloNet.lean` (DNS/TCP/HTTP):
+  1. **802.3 Ethernet II + ARP (`0x0806`)**:
+     - `silo_wifinet_build_arp_req`: complete 42-byte broadcast ARP Request in `tx_buf`.
+     - `silo_wifinet_build_arp_reply`: complete 42-byte unicast ARP Reply in `tx_buf`.
+     - `silo_wifinet_parse_arp`: validates ARP Reply (`oper=2`) or ARP Request (`oper=1`, also stages
+       42-byte ARP Reply in `tx_buf` when `TPA == expectedIp`), returning `(kind <<< 60) | senderMac`.
+  2. **Pure-Lean RFC 2131 DHCP Client (`UDP 68 -> 67`)**:
+     - `silo_wifinet_build_dhcp`: builds complete 342-byte 802.3 + IPv4 (`0.0.0.0 -> 255.255.255.255`,
+       RFC 1071 checksum) + UDP (`68 -> 67`, RFC 768 checksum) + BOOTP/DHCP (`DHCPDISCOVER=1` /
+       `DHCPREQUEST=3`, BROADCAST flag `0x8000`, magic cookie `0x63825363`, Client-ID + Req-IP +
+       Server-ID + PRL `1,3,6` + End `255`). Fits comfortably inside 512 B `tx_buf`!
+     - `silo_wifinet_parse_dhcp`: validates `DHCPOFFER (2)` / `DHCPACK (5)` (`sport=67, dport=68`,
+       `op=2`, `xid==expectedXid`, magic cookie, TLV opt 53), returning `(1 <<< 63) | (msgType <<< 56) | yiaddr`.
+     - `silo_wifinet_dhcp_opt_ip`: extracts 32-bit IPv4 option (`1=Subnet`, `3=Router`, `6=DNS`, `54=ServerID`).
+  3. **Pure-Lean Over-The-Air ICMP Echo Ping & 802.3 IPv4 Framing**:
+     - `silo_wifinet_build_icmp_ping`: complete 52-byte 802.3 + IPv4 + ICMP Echo Request (`id=0x5110`,
+       payload `"SILO-WIFI7"`) with exact RFC 1071 IPv4 & ICMP checksums.
+     - `silo_wifinet_parse_icmp_reply`: validates 802.3 + IPv4 + ICMP Echo Reply (`type=0, code=0,
+       id=0x5110, seq==expectedSeq`) + checksums, returning `(1 <<< 63) | (ttl <<< 32) | srcIp`.
+     - `silo_wifinet_eth_wrap_ipv4`: in-place wraps a `SiloNet` IPv4 packet (`tx_buf[0..ipLen-1]`)
+       with a 14-byte 802.3 `0x0800` header for sending DNS/TCP/HTTP directly over Wi-Fi 7!
+
+Freestanding ARM64 EL2 invariants:
+  - Zero Linux, zero `Nat` / `Int` / `String` runtime symbols, zero heap allocations,
+    zero changes to `include/lean/lean.h`, zero new C externs (reuses `el2_net_rx_read8`,
+    `el2_net_tx_read8`, `el2_net_tx_write8`).
+  - 4 kernel-checked `decide` proof bundles verifying Ethernet/ARP offsets & round-trip,
+    RFC 1071 IPv4/ICMP checksums, RFC 2131 DHCP TLV parsing & UDP checksums, and Eth-wrap bounds.
+-/
+
+namespace SiloWifiNet
+
+/-! ## 1. Narrow Extern Boundaries (Reuses Existing `pixel_main.c` Staging Callbacks — 0 New Externs!) -/
+
+/-- Read byte `idx` from the shared network RX staging buffer (`g_net_rx_buf`). -/
+@[extern "el2_net_rx_read8"]
+opaque wnRxRead8 (idx : UInt32) : BaseIO UInt32
+
+/-- Write byte `val & 0xFF` at `idx` into the shared network TX staging buffer (`g_net_tx_buf`). -/
+@[extern "el2_net_tx_write8"]
+opaque wnTxWrite8 (idx val : UInt32) : BaseIO Unit
+
+/-- Read byte `idx` from the shared network TX staging buffer (`g_net_tx_buf`, for checksums/shift). -/
+@[extern "el2_net_tx_read8"]
+opaque wnTxRead8 (idx : UInt32) : BaseIO UInt32
+
+/-! ## 2. 802.3 Ethernet, ARP, IPv4, UDP, ICMP & RFC 2131 DHCP Constants -/
+
+def okBit                : UInt64 := (1 : UInt64) <<< 63
+
+-- 802.3 Ethernet II
+def ethHdrLen            : UInt64 := 14
+def ethTypeIpv4          : UInt64 := 0x0800
+def ethTypeArp           : UInt64 := 0x0806
+def ethMaxFrameLen       : UInt64 := 1518
+
+-- ARP (RFC 826)
+def arpPayloadLen        : UInt64 := 28
+def arpFrameLen          : UInt64 := 42  -- 14 Eth + 28 ARP
+def arpHtypeEth          : UInt64 := 1
+def arpHlenEth           : UInt64 := 6
+def arpPlenIpv4          : UInt64 := 4
+def arpOperReq           : UInt64 := 1
+def arpOperReply         : UInt64 := 2
+
+-- IPv4 / UDP / ICMP
+def ipv4MinHdrLen        : UInt64 := 20
+def ipv4ProtoIcmp        : UInt64 := 1
+def ipv4ProtoUdp         : UInt64 := 17
+def ipv4DefaultTtl       : UInt64 := 64
+def udpHdrLen            : UInt64 := 8
+def icmpHdrLen           : UInt64 := 8
+def icmpTypeReply        : UInt64 := 0
+def icmpTypeRequest      : UInt64 := 8
+def icmpSiloId           : UInt64 := 0x5110
+def icmpPingPayLen       : UInt64 := 10  -- "SILO-WIFI7"
+def icmpPingFrameLen     : UInt64 := 52  -- 14 Eth + 20 IPv4 + 8 ICMP + 10 payload
+
+-- RFC 2131 DHCP / BOOTP
+def dhcpPortServer       : UInt64 := 67
+def dhcpPortClient       : UInt64 := 68
+def bootpOpRequest       : UInt64 := 1
+def bootpOpReply         : UInt64 := 2
+def bootpFixedLen        : UInt64 := 236 -- op..file[128] before 4B magic cookie
+def bootpMinTotalLen     : UInt64 := 300 -- RFC 2131 standard 300 B BOOTP/DHCP UDP payload
+def dhcpMagicCookie      : UInt64 := 0x63825363
+def dhcpFrameLen         : UInt64 := 342 -- 14 Eth + 20 IPv4 + 8 UDP + 300 BOOTP/DHCP (<= 512 B!)
+def dhcpMinRxLen         : UInt64 := 285 -- 14 + 20 + 8 + 236 + 4 cookie + 3 min option
+def dhcpFlagsBroadcast   : UInt64 := 0x8000
+
+def dhcpMsgDiscover      : UInt64 := 1
+def dhcpMsgOffer         : UInt64 := 2
+def dhcpMsgRequest       : UInt64 := 3
+def dhcpMsgAck           : UInt64 := 5
+def dhcpMsgNak           : UInt64 := 6
+
+def dhcpOptPad           : UInt64 := 0
+def dhcpOptSubnetMask    : UInt64 := 1
+def dhcpOptRouter        : UInt64 := 3
+def dhcpOptDns           : UInt64 := 6
+def dhcpOptReqIp         : UInt64 := 50
+def dhcpOptLeaseTime     : UInt64 := 51
+def dhcpOptMsgType       : UInt64 := 53
+def dhcpOptServerId      : UInt64 := 54
+def dhcpOptParamReqList  : UInt64 := 55
+def dhcpOptClientId      : UInt64 := 61
+def dhcpOptEnd           : UInt64 := 255
+
+/-! ## 3. Pure RFC 1071 Checksum, MAC/IP Packers & Pure Parsers (for `decide` Proofs) -/
+
+/-- Fold a 32-bit one's-complement sum into a 16-bit RFC 1071 Internet Checksum (`~sum16`). -/
+def foldCsum16 (acc : UInt64) : UInt64 :=
+  let s1 := (acc &&& (0xFFFF : UInt64)) + (acc >>> (16 : UInt64))
+  let s2 := (s1 &&& (0xFFFF : UInt64)) + (s1 >>> (16 : UInt64))
+  (s2 ^^^ (0xFFFF : UInt64)) &&& (0xFFFF : UInt64)
+
+/-- RFC 768 UDP checksum finalizer: if folded checksum is `0x0000`, transmit `0xFFFF`. -/
+def foldUdpCsum16 (acc : UInt64) : UInt64 :=
+  let c := foldCsum16 acc
+  if c == 0 then 0xFFFF else c
+
+/-- Add big-endian 16-bit word `(hi << 8) | lo` to one's-complement accumulator. -/
+@[inline]
+def csumAdd16 (acc hi lo : UInt64) : UInt64 :=
+  acc + (((hi &&& (0xFF : UInt64)) <<< (8 : UInt64)) ||| (lo &&& (0xFF : UInt64)))
+
+/-- Add a 32-bit big-endian IPv4 address (two 16-bit halves) to one's-complement accumulator. -/
+@[inline]
+def csumAddIp32 (acc ip : UInt64) : UInt64 :=
+  acc + ((ip >>> (16 : UInt64)) &&& (0xFFFF : UInt64)) + (ip &&& (0xFFFF : UInt64))
+
+/-- Pack a 48-bit MAC `(hi16, lo32)` into `[47:0]` of a `UInt64`. -/
+def packMac48 (hi16 lo32 : UInt64) : UInt64 :=
+  ((hi16 &&& (0xFFFF : UInt64)) <<< (32 : UInt64)) ||| (lo32 &&& (0xFFFFFFFF : UInt64))
+
+/-- Pack `silo_wifinet_parse_arp` return word: `(kind <<< 60) | senderMac48`. -/
+def packArpResult (kind macHi16 macLo32 : UInt64) : UInt64 :=
+  ((kind &&& (0xF : UInt64)) <<< (60 : UInt64)) ||| packMac48 macHi16 macLo32
+
+/-- Pack `silo_wifinet_parse_dhcp` return word: `(1 <<< 63) | (msgType <<< 56) | yiaddr`. -/
+def packDhcpResult (msgType yiaddr : UInt64) : UInt64 :=
+  okBit ||| ((msgType &&& (0x7F : UInt64)) <<< (56 : UInt64)) ||| (yiaddr &&& (0xFFFFFFFF : UInt64))
+
+/-- Pack `silo_wifinet_parse_icmp_reply` return word: `(1 <<< 63) | (ttl <<< 32) | srcIp`. -/
+def packIcmpReplyResult (ttl srcIp : UInt64) : UInt64 :=
+  okBit ||| ((ttl &&& (0xFF : UInt64)) <<< (32 : UInt64)) ||| (srcIp &&& (0xFFFFFFFF : UInt64))
+
+/-- Pure IPv4 header checksum over the 10 big-endian 16-bit words of a standard 20-byte IPv4 header
+    (with checksum field zeroed). Used both by TX builders and kernel `decide` proofs. -/
+def ipv4HdrCsumPure (totalLen idWord flagsFrag ttl proto srcIp dstIp : UInt64) : UInt64 :=
+  let s0 : UInt64 := 0x4500
+  let s1 := s0 + (totalLen &&& (0xFFFF : UInt64))
+  let s2 := s1 + (idWord &&& (0xFFFF : UInt64))
+  let s3 := s2 + (flagsFrag &&& (0xFFFF : UInt64))
+  let s4 := s3 + (((ttl &&& (0xFF : UInt64)) <<< (8 : UInt64)) ||| (proto &&& (0xFF : UInt64)))
+  let s5 := csumAddIp32 s4 srcIp
+  let s6 := csumAddIp32 s5 dstIp
+  foldCsum16 s6
+
+/-- Pure RFC 1071 checksum for our 18-byte ICMP Echo packet (`type`, `code=0`, `id=0x5110`, `seq`,
+    payload `"SILO-WIFI7"` = `5349 4C4F 2D57 4946 4937`). -/
+def icmpSiloPingCsumPure (icmpType seq : UInt64) : UInt64 :=
+  let s0 := (icmpType &&& (0xFF : UInt64)) <<< (8 : UInt64)
+  let s1 := s0 + icmpSiloId + (seq &&& (0xFFFF : UInt64))
+  let s2 := s1 + 0x5349 + 0x4C4F + 0x2D57 + 0x4946 + 0x4937
+  foldCsum16 s2
+
+/-! ## 4. Staging Buffer Byte Helpers (`g_net_rx_buf` / `g_net_tx_buf`) -/
+
+@[inline]
+private def rxByte (off : UInt64) : BaseIO UInt64 := do
+  let b ← wnRxRead8 off.toUInt32
+  return b.toUInt64 &&& 0xFF
+
+@[inline]
+private def txByte (off val : UInt64) : BaseIO Unit :=
+  wnTxWrite8 off.toUInt32 (val &&& 0xFF).toUInt32
+
+@[inline]
+private def txReadByte (off : UInt64) : BaseIO UInt64 := do
+  let b ← wnTxRead8 off.toUInt32
+  return b.toUInt64 &&& 0xFF
+
+private def rxReadU16BE (off : UInt64) : BaseIO UInt64 := do
+  let b0 ← rxByte off
+  let b1 ← rxByte (off + 1)
+  return (b0 <<< 8) ||| b1
+
+private def rxReadU32BE (off : UInt64) : BaseIO UInt64 := do
+  let hi ← rxReadU16BE off
+  let lo ← rxReadU16BE (off + 2)
+  return (hi <<< 16) ||| lo
+
+private def txWriteU16BE (off val : UInt64) : BaseIO Unit := do
+  txByte off (val >>> 8)
+  txByte (off + 1) val
+
+private def txWriteU32BE (off val : UInt64) : BaseIO Unit := do
+  txByte off (val >>> 24)
+  txByte (off + 1) (val >>> 16)
+  txByte (off + 2) (val >>> 8)
+  txByte (off + 3) val
+
+private def txWriteMac (off hi16 lo32 : UInt64) : BaseIO Unit := do
+  txByte off (hi16 >>> 8)
+  txByte (off + 1) hi16
+  txByte (off + 2) (lo32 >>> 24)
+  txByte (off + 3) (lo32 >>> 16)
+  txByte (off + 4) (lo32 >>> 8)
+  txByte (off + 5) lo32
+
+private def txWriteBcastMac (off : UInt64) : BaseIO Unit := do
+  txByte off 0xFF; txByte (off + 1) 0xFF; txByte (off + 2) 0xFF
+  txByte (off + 3) 0xFF; txByte (off + 4) 0xFF; txByte (off + 5) 0xFF
+
+private def txWriteZeroMac (off : UInt64) : BaseIO Unit := do
+  txByte off 0; txByte (off + 1) 0; txByte (off + 2) 0
+  txByte (off + 3) 0; txByte (off + 4) 0; txByte (off + 5) 0
+
+private def rxReadMacHi16 (off : UInt64) : BaseIO UInt64 :=
+  rxReadU16BE off
+
+private def rxReadMacLo32 (off : UInt64) : BaseIO UInt64 :=
+  rxReadU32BE (off + 2)
+
+private partial def txZeroRangeLoop (pos stop : UInt64) : BaseIO Unit := do
+  if pos >= stop then return ()
+  txByte pos 0
+  txZeroRangeLoop (pos + 1) stop
+
+/-- Accumulate RFC 1071 16-bit big-endian words over `tx_buf[pos .. stop-1]` (handles odd trailing byte). -/
+private partial def csumTxRangeLoop (pos stop acc : UInt64) : BaseIO UInt64 := do
+  if pos >= stop then return acc
+  let hi ← txReadByte pos
+  if pos + 1 < stop then
+    let lo ← txReadByte (pos + 1)
+    csumTxRangeLoop (pos + 2) stop (csumAdd16 acc hi lo)
+  else
+    return csumAdd16 acc hi 0
+
+/-- Accumulate RFC 1071 16-bit big-endian words over `rx_buf[pos .. stop-1]` (handles odd trailing byte). -/
+private partial def csumRxRangeLoop (pos stop acc : UInt64) : BaseIO UInt64 := do
+  if pos >= stop then return acc
+  let hi ← rxByte pos
+  if pos + 1 < stop then
+    let lo ← rxByte (pos + 1)
+    csumRxRangeLoop (pos + 2) stop (csumAdd16 acc hi lo)
+  else
+    return csumAdd16 acc hi 0
+
+/-- Shift `tx_buf[0 .. rem-1]` right by 14 bytes (backwards copy so in-place shift is overlap-safe!). -/
+private partial def txShiftRight14Loop (rem : UInt64) : BaseIO Unit := do
+  if rem == 0 then return ()
+  let idx := rem - 1
+  let b ← txReadByte idx
+  txByte (idx + ethHdrLen) b
+  txShiftRight14Loop idx
+
+/-! ## 5. 802.3 Ethernet II + ARP (`0x0806`) Exports -/
+
+/-- Build a complete 42-byte broadcast 802.3 + ARP Request (`0x0806`, `oper=1`) in `tx_buf[0..41]`.
+    `srcMacHi16`/`srcMacLo32`: big-endian MAC (e.g. `00:90:4c:12:d0:01` -> `0x0090`, `0x4c12d001`).
+    `srcIp`/`dstIp`: big-endian IPv4 (e.g. `192.168.1.1` -> `0xC0A80101`).
+    Returns `42` (total Ethernet frame length). -/
+@[export silo_wifinet_build_arp_req]
+def buildArpReq (srcMacHi16 srcMacLo32 srcIp dstIp : UInt32) : BaseIO UInt64 := do
+  let mhi := srcMacHi16.toUInt64
+  let mlo := srcMacLo32.toUInt64
+  let sip := srcIp.toUInt64
+  let dip := dstIp.toUInt64
+  -- 802.3 Ethernet header (14 B)
+  txWriteBcastMac 0
+  txWriteMac 6 mhi mlo
+  txWriteU16BE 12 ethTypeArp
+  -- ARP payload (28 B)
+  txWriteU16BE 14 arpHtypeEth
+  txWriteU16BE 16 ethTypeIpv4
+  txByte 18 arpHlenEth
+  txByte 19 arpPlenIpv4
+  txWriteU16BE 20 arpOperReq
+  txWriteMac 22 mhi mlo
+  txWriteU32BE 28 sip
+  txWriteZeroMac 32
+  txWriteU32BE 38 dip
+  return arpFrameLen
+
+/-- Build a complete 42-byte unicast 802.3 + ARP Reply (`0x0806`, `oper=2`) in `tx_buf[0..41]`.
+    Returns `42`. -/
+@[export silo_wifinet_build_arp_reply]
+def buildArpReply (srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp dstIp : UInt32) : BaseIO UInt64 := do
+  let smhi := srcMacHi16.toUInt64
+  let smlo := srcMacLo32.toUInt64
+  let dmhi := dstMacHi16.toUInt64
+  let dmlo := dstMacLo32.toUInt64
+  txWriteMac 0 dmhi dmlo
+  txWriteMac 6 smhi smlo
+  txWriteU16BE 12 ethTypeArp
+  txWriteU16BE 14 arpHtypeEth
+  txWriteU16BE 16 ethTypeIpv4
+  txByte 18 arpHlenEth
+  txByte 19 arpPlenIpv4
+  txWriteU16BE 20 arpOperReply
+  txWriteMac 22 smhi smlo
+  txWriteU32BE 28 srcIp.toUInt64
+  txWriteMac 32 dmhi dmlo
+  txWriteU32BE 38 dstIp.toUInt64
+  return arpFrameLen
+
+/-- Parse an incoming 802.3 + ARP (`0x0806`) frame in `rx_buf[0 .. rxLen-1]`:
+    - **ARP Reply (`oper=2`)**: matches `expectedIp == 0 || senderIp == expectedIp`;
+      returns `(2 <<< 60) | (senderMacHi16 <<< 32) | senderMacLo32`.
+    - **ARP Request (`oper=1`)**: when `expectedIp != 0 && targetIp == expectedIp`, stages a
+      42-byte ARP Reply in `tx_buf[0..41]` (with `dstMac=senderMac`, `SPA=expectedIp`, `THA=senderMac`,
+      `TPA=senderIp`; caller stamps local 6-byte Wi-Fi MAC into `tx_buf[6..11]` & `tx_buf[22..27]` or
+      calls `silo_wifinet_build_arp_reply`) and returns `(1 <<< 60) | (senderMacHi16 <<< 32) | senderMacLo32`.
+    - Returns `0` if invalid, wrong EtherType/proto, or IP does not match `expectedIp`. -/
+@[export silo_wifinet_parse_arp]
+def parseArp (rxLen32 expectedIp32 : UInt32) : BaseIO UInt64 := do
+  let rlen := rxLen32.toUInt64
+  if rlen < arpFrameLen || rlen > ethMaxFrameLen then return 0
+  let etype ← rxReadU16BE 12
+  if etype != ethTypeArp then return 0
+  let htype ← rxReadU16BE 14
+  let ptype ← rxReadU16BE 16
+  let hlen  ← rxByte 18
+  let plen  ← rxByte 19
+  if htype != arpHtypeEth || ptype != ethTypeIpv4 || hlen != arpHlenEth || plen != arpPlenIpv4 then
+    return 0
+  let oper  ← rxReadU16BE 20
+  let smHi  ← rxReadMacHi16 22
+  let smLo  ← rxReadMacLo32 22
+  let spa   ← rxReadU32BE 28
+  let tpa   ← rxReadU32BE 38
+  let expIp := expectedIp32.toUInt64
+  if oper == arpOperReply then
+    if expIp != 0 && spa != expIp then return 0
+    return packArpResult arpOperReply smHi smLo
+  else if oper == arpOperReq then
+    if expIp == 0 || tpa != expIp then return 0
+    -- Stage 42-byte ARP Reply template in tx_buf[0..41]
+    txWriteMac 0 smHi smLo
+    txWriteZeroMac 6
+    txWriteU16BE 12 ethTypeArp
+    txWriteU16BE 14 arpHtypeEth
+    txWriteU16BE 16 ethTypeIpv4
+    txByte 18 arpHlenEth
+    txByte 19 arpPlenIpv4
+    txWriteU16BE 20 arpOperReply
+    txWriteZeroMac 22
+    txWriteU32BE 28 expIp
+    txWriteMac 32 smHi smLo
+    txWriteU32BE 38 spa
+    return packArpResult arpOperReq smHi smLo
+  else
+    return 0
+
+/-! ## 6. Pure-Lean RFC 2131 DHCP Client (`UDP 68 -> 67`) Exports -/
+
+/-- Build a complete 342-byte 802.3 + IPv4 + UDP + BOOTP/DHCP frame in `tx_buf[0..341]`
+    (fits inside 512 B staging buffer and satisfies RFC 2131 300-byte BOOTP payload minimum):
+    - `msgType = 1` (`DHCPDISCOVER`): options `53=1`, `61=<eth+mac>`, `55=1,3,6`, `255`.
+    - `msgType = 3` (`DHCPREQUEST`):  options `53=3`, `61=<eth+mac>`, `50=<reqIp>`, `54=<srvIp>`,
+      `55=1,3,6`, `255`.
+    Computes exact RFC 1071 IPv4 header checksum and RFC 768 UDP checksum (over IPv4 pseudo-header).
+    Returns `342`, or `0` on unsupported `msgType`. -/
+@[export silo_wifinet_build_dhcp]
+def buildDhcp (msgType32 srcMacHi16 srcMacLo32 xid32 reqIp32 srvIp32 : UInt32) : BaseIO UInt64 := do
+  let mtype := msgType32.toUInt64
+  if mtype != dhcpMsgDiscover && mtype != dhcpMsgRequest then return 0
+  let mhi := srcMacHi16.toUInt64
+  let mlo := srcMacLo32.toUInt64
+  let xid := xid32.toUInt64
+  let rip := reqIp32.toUInt64
+  let sip := srvIp32.toUInt64
+  let ipTotalLen : UInt64 := ipv4MinHdrLen + udpHdrLen + bootpMinTotalLen -- 328
+  let udpTotalLen : UInt64 := udpHdrLen + bootpMinTotalLen                -- 308
+  -- 1. 802.3 Ethernet II header (0..13)
+  txWriteBcastMac 0
+  txWriteMac 6 mhi mlo
+  txWriteU16BE 12 ethTypeIpv4
+  -- 2. IPv4 header (14..33): 0.0.0.0 -> 255.255.255.255
+  let ipId := xid &&& 0xFFFF
+  let ipCsum := ipv4HdrCsumPure ipTotalLen ipId 0 ipv4DefaultTtl ipv4ProtoUdp 0 0xFFFFFFFF
+  txByte 14 0x45
+  txByte 15 0x00
+  txWriteU16BE 16 ipTotalLen
+  txWriteU16BE 18 ipId
+  txWriteU16BE 20 0x0000
+  txByte 22 ipv4DefaultTtl
+  txByte 23 ipv4ProtoUdp
+  txWriteU16BE 24 ipCsum
+  txWriteU32BE 26 0x00000000
+  txWriteU32BE 30 0xFFFFFFFF
+  -- 3. UDP header (34..41): 68 -> 67 (checksum filled after BOOTP/options written)
+  txWriteU16BE 34 dhcpPortClient
+  txWriteU16BE 36 dhcpPortServer
+  txWriteU16BE 38 udpTotalLen
+  txWriteU16BE 40 0x0000
+  -- 4. BOOTP/DHCP payload (42..341 = 300 B)
+  txZeroRangeLoop 42 dhcpFrameLen
+  txByte 42 bootpOpRequest
+  txByte 43 arpHtypeEth
+  txByte 44 arpHlenEth
+  txByte 45 0
+  txWriteU32BE 46 xid
+  txWriteU16BE 50 0
+  txWriteU16BE 52 dhcpFlagsBroadcast
+  txWriteMac 70 mhi mlo -- chaddr[0..5] = 42 + 28 = 70
+  -- 5. DHCP Magic Cookie (278..281)
+  txWriteU32BE 278 dhcpMagicCookie
+  -- 6. DHCP TLV Options (282..)
+  -- Opt 53: DHCP Message Type
+  txByte 282 dhcpOptMsgType; txByte 283 1; txByte 284 mtype
+  -- Opt 61: Client Identifier (htype=1 + 6B MAC)
+  txByte 285 dhcpOptClientId; txByte 286 7; txByte 287 arpHtypeEth
+  txWriteMac 288 mhi mlo
+  let optPos : UInt64 ←
+    if mtype == dhcpMsgRequest then do
+      -- Opt 50: Requested IP Address
+      txByte 294 dhcpOptReqIp; txByte 295 4; txWriteU32BE 296 rip
+      -- Opt 54: Server Identifier
+      txByte 300 dhcpOptServerId; txByte 301 4; txWriteU32BE 302 sip
+      pure (306 : UInt64)
+    else
+      pure (294 : UInt64)
+  -- Opt 55: Parameter Request List (1=Subnet, 3=Router, 6=DNS)
+  txByte optPos dhcpOptParamReqList
+  txByte (optPos + 1) 3
+  txByte (optPos + 2) dhcpOptSubnetMask
+  txByte (optPos + 3) dhcpOptRouter
+  txByte (optPos + 4) dhcpOptDns
+  -- Opt 255: End
+  txByte (optPos + 5) dhcpOptEnd
+  -- 7. Compute exact RFC 768 UDP checksum (pseudo-header: src=0.0.0.0, dst=255.255.255.255, proto=17, len=308)
+  let pseudoAcc := csumAddIp32 (csumAddIp32 0 0x00000000) 0xFFFFFFFF + ipv4ProtoUdp + udpTotalLen
+  let udpAcc ← csumTxRangeLoop 34 dhcpFrameLen pseudoAcc
+  txWriteU16BE 40 (foldUdpCsum16 udpAcc)
+  return dhcpFrameLen
+
+/-- Internal helper: validate Eth/IPv4/UDP/BOOTP reply header in `rx_buf[0 .. rlen-1]`
+    and return `bootpOff` (normally `42`) or `0` on invalid header. -/
+private def validateDhcpReplyHdr (rlen : UInt64) : BaseIO UInt64 := do
+  if rlen < dhcpMinRxLen || rlen > ethMaxFrameLen then return 0
+  let etype ← rxReadU16BE 12
+  if etype != ethTypeIpv4 then return 0
+  let verIhl ← rxByte 14
+  if (verIhl >>> 4) != 4 then return 0
+  let ihl := verIhl &&& 0xF
+  if ihl < 5 then return 0
+  let ipHdrLen := ihl <<< 2
+  let proto ← rxByte 23
+  if proto != ipv4ProtoUdp then return 0
+  let udpOff := ethHdrLen + ipHdrLen
+  let bootpOff := udpOff + udpHdrLen
+  if bootpOff + bootpFixedLen + 4 > rlen then return 0
+  let sport ← rxReadU16BE udpOff
+  let dport ← rxReadU16BE (udpOff + 2)
+  if sport != dhcpPortServer || dport != dhcpPortClient then return 0
+  let op ← rxByte bootpOff
+  let htype ← rxByte (bootpOff + 1)
+  let hlen ← rxByte (bootpOff + 2)
+  if op != bootpOpReply || htype != arpHtypeEth || hlen != arpHlenEth then return 0
+  let cookie ← rxReadU32BE (bootpOff + bootpFixedLen)
+  if cookie != dhcpMagicCookie then return 0
+  return bootpOff
+
+/-- Walk DHCP TLV options in `rx_buf[pos .. limit-1]` looking for option `targetOpt` with length `>= minLen`.
+    Returns `(1 << 63) | dataOff` if found, or `0` if absent / truncated. -/
+private partial def findDhcpOptLoop (pos limit fuel targetOpt minLen : UInt64) : BaseIO UInt64 := do
+  if fuel == 0 || pos >= limit then return 0
+  let code ← rxByte pos
+  if code == dhcpOptPad then
+    findDhcpOptLoop (pos + 1) limit (fuel - 1) targetOpt minLen
+  else if code == dhcpOptEnd then
+    return 0
+  else if pos + 2 > limit then
+    return 0
+  else
+    let olen ← rxByte (pos + 1)
+    let dataOff := pos + 2
+    let nextPos := dataOff + olen
+    if nextPos > limit then return 0
+    if code == targetOpt && olen >= minLen then
+      return okBit ||| dataOff
+    findDhcpOptLoop nextPos limit (fuel - 1) targetOpt minLen
+
+/-- Parse an incoming 802.3 + IPv4 + UDP (67->68) + BOOTP/DHCP reply in `rx_buf[0 .. rxLen-1]`.
+    Validates `xid == expectedXid`, DHCP magic cookie `0x63825363`, and option 53 (`OFFER=2`, `ACK=5`, etc.).
+    Returns `(1 <<< 63) | (dhcpMsgType <<< 56) | yiaddr` (or `0` on mismatch/invalid). -/
+@[export silo_wifinet_parse_dhcp]
+def parseDhcp (rxLen32 expectedXid32 : UInt32) : BaseIO UInt64 := do
+  let rlen := rxLen32.toUInt64
+  let bootpOff ← validateDhcpReplyHdr rlen
+  if bootpOff == 0 then return 0
+  let xid ← rxReadU32BE (bootpOff + 4)
+  if xid != expectedXid32.toUInt64 then return 0
+  let yiaddr ← rxReadU32BE (bootpOff + 16)
+  let optsStart := bootpOff + bootpFixedLen + 4
+  let found ← findDhcpOptLoop optsStart rlen 64 dhcpOptMsgType 1
+  if (found &&& okBit) == 0 then return 0
+  let mtype ← rxByte (found &&& 0xFFFF)
+  if mtype == 0 then return 0
+  return packDhcpResult mtype yiaddr
+
+/-- Extract a 32-bit big-endian IPv4 option (`optCode`: `1=SubnetMask`, `3=Router`, `6=DNS`, `54=ServerID`,
+    `51=LeaseTime`) from a DHCP reply in `rx_buf[0 .. rxLen-1]`.
+    Returns `(1 <<< 63) | valueBe32` if found, or `0` if absent/invalid. -/
+@[export silo_wifinet_dhcp_opt_ip]
+def dhcpOptIp (rxLen32 optCode32 : UInt32) : BaseIO UInt64 := do
+  let rlen := rxLen32.toUInt64
+  let bootpOff ← validateDhcpReplyHdr rlen
+  if bootpOff == 0 then return 0
+  let optsStart := bootpOff + bootpFixedLen + 4
+  let found ← findDhcpOptLoop optsStart rlen 64 (optCode32.toUInt64 &&& 0xFF) 4
+  if (found &&& okBit) == 0 then return 0
+  let v ← rxReadU32BE (found &&& 0xFFFF)
+  return okBit ||| (v &&& 0xFFFFFFFF)
+
+/-! ## 7. Over-The-Air ICMP Ping & 802.3 IPv4 Framing Exports -/
+
+/-- Build a complete 52-byte 802.3 + IPv4 + ICMP Echo Request (`id=0x5110`, payload `"SILO-WIFI7"`)
+    with valid RFC 1071 IPv4 & ICMP checksums in `tx_buf[0..51]`. Returns `52`. -/
+@[export silo_wifinet_build_icmp_ping]
+def buildIcmpPing (srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp dstIp seq : UInt32) : BaseIO UInt64 := do
+  let smhi := srcMacHi16.toUInt64
+  let smlo := srcMacLo32.toUInt64
+  let dmhi := dstMacHi16.toUInt64
+  let dmlo := dstMacLo32.toUInt64
+  let sip  := srcIp.toUInt64
+  let dip  := dstIp.toUInt64
+  let sq   := seq.toUInt64 &&& 0xFFFF
+  let ipTotalLen : UInt64 := ipv4MinHdrLen + icmpHdrLen + icmpPingPayLen -- 38
+  let ipCsum := ipv4HdrCsumPure ipTotalLen icmpSiloId 0x4000 ipv4DefaultTtl ipv4ProtoIcmp sip dip
+  let icmpCsum := icmpSiloPingCsumPure icmpTypeRequest sq
+  -- 802.3 Ethernet header (0..13)
+  txWriteMac 0 dmhi dmlo
+  txWriteMac 6 smhi smlo
+  txWriteU16BE 12 ethTypeIpv4
+  -- IPv4 header (14..33)
+  txByte 14 0x45
+  txByte 15 0x00
+  txWriteU16BE 16 ipTotalLen
+  txWriteU16BE 18 icmpSiloId
+  txWriteU16BE 20 0x4000 -- DF
+  txByte 22 ipv4DefaultTtl
+  txByte 23 ipv4ProtoIcmp
+  txWriteU16BE 24 ipCsum
+  txWriteU32BE 26 sip
+  txWriteU32BE 30 dip
+  -- ICMP Echo Request (34..51): type=8, code=0, csum, id=0x5110, seq, "SILO-WIFI7"
+  txByte 34 icmpTypeRequest
+  txByte 35 0
+  txWriteU16BE 36 icmpCsum
+  txWriteU16BE 38 icmpSiloId
+  txWriteU16BE 40 sq
+  txByte 42 0x53; txByte 43 0x49; txByte 44 0x4C; txByte 45 0x4F; txByte 46 0x2D -- "SILO-"
+  txByte 47 0x57; txByte 48 0x49; txByte 49 0x46; txByte 50 0x49; txByte 51 0x37 -- "WIFI7"
+  return icmpPingFrameLen
+
+/-- Validate an incoming 802.3 + IPv4 + ICMP Echo Reply (`type=0, code=0, id=0x5110, seq==expectedSeq`)
+    in `rx_buf[0 .. rxLen-1]`, verifying IPv4 header checksum and ICMP RFC 1071 checksum.
+    Returns `(1 <<< 63) | (ttl <<< 32) | srcIp`, or `0` on mismatch/invalid. -/
+@[export silo_wifinet_parse_icmp_reply]
+def parseIcmpReply (rxLen32 expectedDstIp32 expectedSeq32 : UInt32) : BaseIO UInt64 := do
+  let rlen := rxLen32.toUInt64
+  if rlen < ethHdrLen + ipv4MinHdrLen + icmpHdrLen || rlen > ethMaxFrameLen then return 0
+  let etype ← rxReadU16BE 12
+  if etype != ethTypeIpv4 then return 0
+  let verIhl ← rxByte 14
+  if (verIhl >>> 4) != 4 then return 0
+  let ihl := verIhl &&& 0xF
+  if ihl < 5 then return 0
+  let ipHdrLen := ihl <<< 2
+  let ipTotalLen ← rxReadU16BE 16
+  if ipTotalLen < ipHdrLen + icmpHdrLen || ethHdrLen + ipTotalLen > rlen then return 0
+  let proto ← rxByte 23
+  if proto != ipv4ProtoIcmp then return 0
+  let ipHdrAcc ← csumRxRangeLoop ethHdrLen (ethHdrLen + ipHdrLen) 0
+  if foldCsum16 ipHdrAcc != 0 then return 0
+  let ttl ← rxByte 22
+  let srcIp ← rxReadU32BE 26
+  let dstIp ← rxReadU32BE 30
+  let expDst := expectedDstIp32.toUInt64
+  if expDst != 0 && dstIp != expDst then return 0
+  let icmpOff := ethHdrLen + ipHdrLen
+  let icmpEnd := ethHdrLen + ipTotalLen
+  let itype ← rxByte icmpOff
+  let icode ← rxByte (icmpOff + 1)
+  if itype != icmpTypeReply || icode != 0 then return 0
+  let iid ← rxReadU16BE (icmpOff + 4)
+  let iseq ← rxReadU16BE (icmpOff + 6)
+  if iid != icmpSiloId || iseq != (expectedSeq32.toUInt64 &&& 0xFFFF) then return 0
+  let icmpAcc ← csumRxRangeLoop icmpOff icmpEnd 0
+  if foldCsum16 icmpAcc != 0 then return 0
+  return packIcmpReplyResult ttl srcIp
+
+/-- In-place wrap an IPv4 packet in `tx_buf[0 .. ipLen-1]` (e.g. built by `SiloNet` DNS/TCP/HTTP)
+    with a 14-byte 802.3 Ethernet II (`0x0800`) header at `tx_buf[0..13]`, shifting the IPv4 bytes
+    safely to `tx_buf[14 .. 14+ipLen-1]`. Returns `14 + ipLen`, or `0` if `ipLen < 20` or `> 1504`. -/
+@[export silo_wifinet_eth_wrap_ipv4]
+def ethWrapIpv4 (dstMacHi16 dstMacLo32 srcMacHi16 srcMacLo32 ipLen32 : UInt32) : BaseIO UInt64 := do
+  let ipLen := ipLen32.toUInt64
+  if ipLen < ipv4MinHdrLen || ethHdrLen + ipLen > ethMaxFrameLen then return 0
+  txShiftRight14Loop ipLen
+  txWriteMac 0 dstMacHi16.toUInt64 dstMacLo32.toUInt64
+  txWriteMac 6 srcMacHi16.toUInt64 srcMacLo32.toUInt64
+  txWriteU16BE 12 ethTypeIpv4
+  return ethHdrLen + ipLen
+
+/-! ## 8. Kernel-Checked `decide` Proof Bundles (4 Suites) -/
+
+set_option maxRecDepth 16384
+
+/-- Sample 29-byte RFC 2131 DHCPACK option block:
+    `53,1,5 | 0(PAD) | 54,4,192.168.1.1 | 1,4,255.255.255.0 | 3,4,192.168.1.1 | 6,4,1.1.1.1 | 255`. -/
+def sampleDhcpAckOptByte (i : UInt64) : UInt64 :=
+  if i == 0 then 53 else if i == 1 then 1 else if i == 2 then 5
+  else if i == 3 then 0
+  else if i == 4 then 54 else if i == 5 then 4 else if i == 6 then 192 else if i == 7 then 168 else if i == 8 then 1 else if i == 9 then 1
+  else if i == 10 then 1 else if i == 11 then 4 else if i == 12 then 255 else if i == 13 then 255 else if i == 14 then 255 else if i == 15 then 0
+  else if i == 16 then 3 else if i == 17 then 4 else if i == 18 then 192 else if i == 19 then 168 else if i == 20 then 1 else if i == 21 then 1
+  else if i == 22 then 6 else if i == 23 then 4 else if i == 24 then 1 else if i == 25 then 1 else if i == 26 then 1 else if i == 27 then 1
+  else if i == 28 then 255
+  else 0
+
+/-- Pure 1-step DHCP TLV scanner over `sampleDhcpAckOptByte` (zero closures, zero `List`/`Nat`!). -/
+def stepDhcpOptPure (pos limit targetOpt minLen : UInt64) : UInt64 :=
+  if (pos &&& okBit) != 0 || pos >= limit then pos
+  else
+    let code := sampleDhcpAckOptByte pos
+    if code == dhcpOptPad then pos + 1
+    else if code == dhcpOptEnd then limit
+    else if pos + 2 > limit then limit
+    else
+      let olen := sampleDhcpAckOptByte (pos + 1)
+      let dataOff := pos + 2
+      let nextPos := dataOff + olen
+      if nextPos > limit then limit
+      else if code == targetOpt && olen >= minLen then okBit ||| dataOff
+      else nextPos
+
+/-- Unrolled 8-step pure `UInt64` DHCP TLV walker (zero closures, zero `List`/`Option`/`Nat`!). -/
+def findDhcpOpt8Pure (start limit targetOpt minLen : UInt64) : UInt64 :=
+  let s1 := stepDhcpOptPure start limit targetOpt minLen
+  let s2 := stepDhcpOptPure s1 limit targetOpt minLen
+  let s3 := stepDhcpOptPure s2 limit targetOpt minLen
+  let s4 := stepDhcpOptPure s3 limit targetOpt minLen
+  let s5 := stepDhcpOptPure s4 limit targetOpt minLen
+  let s6 := stepDhcpOptPure s5 limit targetOpt minLen
+  let s7 := stepDhcpOptPure s6 limit targetOpt minLen
+  let s8 := stepDhcpOptPure s7 limit targetOpt minLen
+  if (s8 &&& okBit) != 0 then s8 else 0
+
+/-- Pure 32-bit big-endian reader over `sampleDhcpAckOptByte` (for Proof 3). -/
+def rdBe32Sample (off : UInt64) : UInt64 :=
+  ((sampleDhcpAckOptByte off) <<< 24) |||
+  ((sampleDhcpAckOptByte (off + 1)) <<< 16) |||
+  ((sampleDhcpAckOptByte (off + 2)) <<< 8) |||
+  (sampleDhcpAckOptByte (off + 3))
+
+/-- Proof 1: 802.3 Ethernet II (`14 B`, `0x0806`/`0x0800`) & ARP (`28 B`, `42 B` total) constants
+    and ARP Request/Reply packed return word round-trip for test STA MAC `00:90:4c:12:d0:01`
+    and synthetic gateway MAC `02:11:22:33:44:55`. -/
+theorem eth_arp_offsets_and_roundtrip_verified :
+    let pixelMac := packMac48 0x0090 0x4C12D001
+    let gwReply  := packArpResult arpOperReply 0x0211 0x22334455
+    let gwReq    := packArpResult arpOperReq   0x0211 0x22334455
+    ethHdrLen == 14 && arpPayloadLen == 28 && arpFrameLen == ethHdrLen + arpPayloadLen &&
+    ethTypeArp == 0x0806 && ethTypeIpv4 == 0x0800 &&
+    arpHtypeEth == 1 && arpHlenEth == 6 && arpPlenIpv4 == 4 &&
+    pixelMac == 0x000000904C12D001 &&
+    ((gwReply >>> 60) &&& 0xF) == 2 &&
+    ((gwReply >>> 32) &&& 0xFFFF) == 0x0211 &&
+    (gwReply &&& 0xFFFFFFFF) == 0x22334455 &&
+    ((gwReq >>> 60) &&& 0xF) == 1 &&
+    (gwReq &&& 0xFFFFFFFFFFFF) == 0x0000021122334455 := by
+  decide
+
+/-- Proof 2: RFC 1071 one's-complement checksum folding verified on the classic RFC 1071 IPv4 vector
+    (`0x4500 0073 0000 4000 4011 0000 C0A8 0001 C0A8 00C7 -> 0xB861`, verify-pass `== 0x0000`),
+    on our 328-byte DHCP IPv4 header, AND on our 18-byte ICMP Echo Request/Reply (`"SILO-WIFI7"`). -/
+theorem rfc1071_ipv4_icmp_checksum_verified :
+    let rfcCsum := ipv4HdrCsumPure 0x0073 0x0000 0x4000 64 17 0xC0A80001 0xC0A800C7
+    let rfcVerify := foldCsum16 (0x4500 + 0x0073 + 0x0000 + 0x4000 + 0x4011 + rfcCsum +
+                                 0xC0A8 + 0x0001 + 0xC0A8 + 0x00C7)
+    let dhcpIpCsum := ipv4HdrCsumPure 328 0x1234 0 64 17 0x00000000 0xFFFFFFFF
+    let dhcpIpVerify := foldCsum16 (0x4500 + 328 + 0x1234 + 0 + 0x4011 + dhcpIpCsum +
+                                    0 + 0 + 0xFFFF + 0xFFFF)
+    let pingReqCsum := icmpSiloPingCsumPure icmpTypeRequest 1
+    let pingReqVerify := foldCsum16 (0x0800 + pingReqCsum + 0x5110 + 1 +
+                                     0x5349 + 0x4C4F + 0x2D57 + 0x4946 + 0x4937)
+    let pingRepCsum := icmpSiloPingCsumPure icmpTypeReply 1
+    let pingRepVerify := foldCsum16 (0x0000 + pingRepCsum + 0x5110 + 1 +
+                                     0x5349 + 0x4C4F + 0x2D57 + 0x4946 + 0x4937)
+    rfcCsum == 0xB861 && rfcVerify == 0 &&
+    dhcpIpVerify == 0 &&
+    pingReqVerify == 0 && pingRepVerify == 0 &&
+    pingReqCsum != pingRepCsum := by
+  decide
+
+/-- Proof 3: RFC 2131 DHCP frame layout (`342 B <= 512 B`), magic cookie `0x63825363`,
+    `OFFER`/`ACK` result word packing, UDP zero-to-`0xFFFF` checksum rule, and TLV option walking
+    for `opt=53` (ACK=5), `opt=1` (255.255.255.0), `opt=3` (192.168.1.1), `opt=6` (1.1.1.1),
+    and `opt=54` (192.168.1.1) with intervening PAD bytes and END sentinel. -/
+theorem dhcp_bootp_offsets_tlv_and_udp_csum_verified :
+    let offerRes := packDhcpResult dhcpMsgOffer 0xC0A80132
+    let ackRes   := packDhcpResult dhcpMsgAck   0xC0A80132
+    let pMsg     := findDhcpOpt8Pure 0 29 dhcpOptMsgType 1
+    let pSrv     := findDhcpOpt8Pure 0 29 dhcpOptServerId 4
+    let pMask    := findDhcpOpt8Pure 0 29 dhcpOptSubnetMask 4
+    let pRouter  := findDhcpOpt8Pure 0 29 dhcpOptRouter 4
+    let pDns     := findDhcpOpt8Pure 0 29 dhcpOptDns 4
+    let pMiss    := findDhcpOpt8Pure 0 29 99 4
+    dhcpFrameLen == 342 && dhcpFrameLen <= 512 &&
+    ethHdrLen + ipv4MinHdrLen + udpHdrLen + bootpFixedLen == 278 &&
+    dhcpMagicCookie == 0x63825363 &&
+    dhcpPortClient == 68 && dhcpPortServer == 67 &&
+    foldUdpCsum16 0xFFFF == 0xFFFF &&
+    (offerRes &&& okBit) != 0 && ((offerRes >>> 56) &&& 0x7F) == 2 && (offerRes &&& 0xFFFFFFFF) == 0xC0A80132 &&
+    (ackRes &&& okBit) != 0 && ((ackRes >>> 56) &&& 0x7F) == 5 && (ackRes &&& 0xFFFFFFFF) == 0xC0A80132 &&
+    (pMsg &&& okBit) != 0 && sampleDhcpAckOptByte (pMsg &&& 0xFFFF) == dhcpMsgAck &&
+    (pSrv &&& okBit) != 0 && rdBe32Sample (pSrv &&& 0xFFFF) == 0xC0A80101 &&
+    (pMask &&& okBit) != 0 && rdBe32Sample (pMask &&& 0xFFFF) == 0xFFFFFF00 &&
+    (pRouter &&& okBit) != 0 && rdBe32Sample (pRouter &&& 0xFFFF) == 0xC0A80101 &&
+    (pDns &&& okBit) != 0 && rdBe32Sample (pDns &&& 0xFFFF) == 0x01010101 &&
+    pMiss == 0 := by
+  decide
+
+/-- Proof 4: Over-the-air ICMP Echo Ping (`52 B`, `id=0x5110`, `"SILO-WIFI7"`) reply packing
+    and 802.3 IPv4 Ethernet wrapper framing invariants. -/
+theorem icmp_ping_and_eth_wrap_invariants_verified :
+    let rep := packIcmpReplyResult 57 0x01010101
+    icmpPingFrameLen == ethHdrLen + ipv4MinHdrLen + icmpHdrLen + icmpPingPayLen &&
+    icmpPingFrameLen == 52 && icmpSiloId == 0x5110 &&
+    (rep &&& okBit) != 0 &&
+    ((rep >>> 32) &&& 0xFF) == 57 &&
+    (rep &&& 0xFFFFFFFF) == 0x01010101 &&
+    ethHdrLen + ipv4MinHdrLen == 34 &&
+    ethHdrLen + 1504 == ethMaxFrameLen := by
+  decide
+
+end SiloWifiNet

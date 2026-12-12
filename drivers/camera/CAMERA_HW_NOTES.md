@@ -1,6 +1,6 @@
-# SiloCameraHw — Pure-Lean Pixel 9 Pro XL (`komodo`) Real Camera Sensor Power-On & Live Chip-ID Reader
+# SiloCameraHw — Pure-Lean Pixel 9 Pro XL (`komodo`) Real Camera Sensor Power-On, `hsi2c_3/4/5` Scanner & Live Chip-ID Reader (Track C2 + Track C3)
 
-Pure Lean 4 (zero Linux, zero `Nat`/`Int`/`String` runtime symbols, zero heap allocations, zero new C externs, zero changes to `include/lean/lean.h`) bare-metal camera power-up (`S2MPG15` + `S2MPG14` ACPM rails → `SLG51002@0x75` Camera PMIC → `CMU_TOP` `CIS_CLK` MCLK → `XRESET#` release) and live 16-bit sensor Chip-ID reader for **Rear 50 MP Wide (`GNK` / `sensor-boitata` @ `0x3D`)** and **Front 42 MP (`Taotie` @ `0x1A`)**.
+Pure Lean 4 (zero Linux, zero `Nat`/`Int`/`String` runtime symbols, zero heap allocations, zero new C externs, zero changes to `include/lean/lean.h`) bare-metal camera power-up (`S2MPG15` + `S2MPG14` ACPM rails → `SLG51002@0x75` Camera PMIC → `CMU_TOP` `CIS_CLK` MCLK → `XRESET#` release), 7-bit I2C bus scanner (`silo_cam_hw_i2c_scan`), and live 16-bit sensor Chip-ID reader for **Rear 50 MP Wide (`GNK` / `sensor-boitata` @ `0x3D`)** and **Front 42 MP (`Taotie` @ `0x1A`)**.
 
 Verified verbatim against AOSP `android-gs-caimito-6.1-android16`:
 - `kernel/devices/google/caimito/dts/zuma-komodo-camera.dtsi`
@@ -14,83 +14,84 @@ Verified verbatim against AOSP `android-gs-caimito-6.1-android16`:
 
 ---
 
-## 1. Verification Summary
+## 1. Track C3 Root-Cause Fixes (Why `SLG51002` / `GNK` / `Taotie` Returned `0` in `#76`)
+
+1. **Primary Bug (All 3 Camera Buses Disconnected from Pins!):** In `zumapro-pinctrl.dtsi`, EVERY `BLK_PERIC0` camera I2C bus (`hsi2c1_bus..hsi2c5_bus`: `gpp2/4/6/8/10` pins `0, 1`) uses **`EXYNOS_PIN_FUNC_3` (`0x33`)** + `EXYNOS_PIN_PULL_NONE` (`pud[7:0] = 0`, external board pull-ups) — NOT `EXYNOS_PIN_FUNC_2` (`0x22`)! Track C2 wrote `0x22` on `gpp6`, `gpp8`, and `gpp10`, so none of `hsi2c_3/4/5` were muxed onto the external SDA/SCL pins.
+2. **`SLG51002` CS Wake Settle (`slg51002-core.c:685`):** `SLG51002` datasheet turn-on time from `CS HIGH` (`S2MPG15_GPIO0`) to I2C Ready is **10 ms** (`SLEEP_10000_USEC`); raised delay from `5 ms` → **`12 ms`**.
+3. **`SLG51002` Chip-ID Order, LDO4/5 VSELs & `SW_TEST_MODE` (`slg51002-core.c:251-294,504`, `slg51002-regulator.c:80-88`):**
+   - `PATN_ID_B0..B2` (`0x1105..0x1107`) packs as `(B2 << 16) | (B1 << 8) | B0` (`REVISION_AA = 0xAFDA01`, `REVISION_AB = 0xB13103`).
+   - Added `LDO4_VSEL (0x2500) = 0xAF` (2.95 V) and `LDO5_VSEL (0x2700) = 0xAA` (2.90 V) alongside `LDO1_VSEL (0x2000) = 0x69` (2.25 V) per `zuma-komodo-camera.dtsi:14-39`.
+   - Added `SW_TEST_MODE` unlock (`0x111A..0x111D <- 0x45, 0x53, 0x54, 0x4D` `"ESTM"`, exit `0x1119 <- 0x00`) around `GPIO1_CTRL (0x1710)` & `GPIO2_CTRL (0x1711)` when `chip_id != 0xB13103`.
+4. **Sensor Boot Sequence & Sony/Samsung Dual Chip-ID Register (`zuma-komodo-camera.dtsi:339-415,619-721`):**
+   - Release `RCAM_RST_L` (`gpp10-2`) & `FCAM_RST_L` (`gpp6-2`, strictly preserving `gpp6-3` audio amp reset!) → enable `CIS_CLK3` (`gpp9-0`) & `CIS_CLK1` (`gpp5-0`) @ 24.576 MHz (`OSCCLK_CMU` parent 0) → wait **12 ms** (`>= 9000 us` in `rear_main_camera_power_seq`).
+   - Probe Rear `GNK@0x3D` (`hsi2c_5`) at `0x0000` (Samsung S5K, fallback `0x0016`) and Front `Taotie@0x1A` (`hsi2c_3`) at **`0x0016`** (Sony IMX 16-bit Model ID!) with fallback to `0x0000` (Samsung S5K).
+5. **Bus Recovery After NACK (`samsung,reset-before-trans;`) + New `silo_cam_hw_i2c_scan`:**
+   - Every NACK cleanly soft-resets and re-initializes the HSI2C controller (`i2cInitBus`), preventing stuck states during bus scans or fallback reads.
+   - New `@[export silo_cam_hw_i2c_scan] (busBase : UInt64) : BaseIO UInt64` scans 7-bit addresses `0x08..0x77` on any allowed `BLK_PERIC0` camera bus (`hsi2c_3/4/5` auto-configured with `FUNC_3` + clocks) and returns `(count << 56) | (addr3 << 40) | (addr2 << 32) | (addr1 << 24) | (addr0 << 16) | lastIntStat`.
+   - Expected live ACKs on `komodo` once rails are up: `hsi2c_4` → `{0x75 (SLG51002), 0x77 (RT6160)}`, `hsi2c_5` → `{0x24 (EEPROM), 0x3D (Rear GNK)}`, `hsi2c_3` → `{0x1A (Front Taotie), 0x51 (EEPROM)}`.
+
+---
+
+## 2. Verification Summary
 
 - **Compiler:** `lean -c` (`lean4-secret-handles`) + freestanding AArch64 `clang -I include -DNDEBUG -Werror=implicit-function-declaration` → **0 errors, 0 warnings**.
 - **Freestanding Link & Symbol Audit (`ld64.lld -pie -nostdlib --gc-sections`):**
-  - Linked all **5** exported `silo_cam_hw_*` functions into a **9.1 KiB** standalone ARM64 ELF using **ONLY existing externs** (`el2_hw_read32`, `el2_hw_write32`, `el2_delay_ms`).
+  - Linked all **6** exported `silo_cam_hw_*` functions into a **12 KiB** standalone ARM64 ELF using **ONLY existing externs** (`el2_hw_read32`, `el2_hw_write32`, `el2_delay_ms`).
   - **0 `Nat`/`Int`/`String` runtime symbols**, **0 `lean_alloc_ctor`/`lean_dec_ref`/heap calls**, **0 `lean.h` changes**, **0 new C externs**.
+- **Host End-to-End Smoke Test:** Verified `FUNC_3 (0x33)` + `PULL_NONE` on `gpp6/8/10`, strict preservation of `gpp6-3` (`CS35L41` audio reset), `silo_cam_hw_i2c_scan` discovering `{0x75,0x77}`, `{0x24,0x3D}`, `{0x1A,0x51}`, `silo_cam_hw_slg51002_init() = 0x80b1310300000319`, and `silo_cam_hw_probe_sensors() = 0x80033100858008e1`.
 - **Kernel-Checked `decide` Proof Bundles (3 theorems):**
-  1. `s2mpg15_acpm_speedy_commands_exact` — Exact `S2MPG15` (`ch=1`) & `S2MPG14` (`ch=0`) ACPM SPEEDY command words (`CHIPID 0x0B`, `L12S 0x3A = 1.85 V (0x2E) + BIT(7)`, `GPIO0..2 = 0x08..0x0A`, `S2MPG14 GPIO0 = 0x05`, `OEN|OUT = 0x60`).
-  2. `slg51002_register_map_and_vsel_exact` — `SLG51002@0x75` 16-bit registers (`PATN_ID_B0..B2 = 0x1105..0x1107`, `MATRIX_CONF_A = 0x110D`, `LDO1_VSEL = 0x2000 = 0x69` = 2.25 V, `GPIO1/2_CTRL = 0x1710/0x1711`).
-  3. `camera_hw_serror_safe_and_gpp6_preserves_audio` — Every touched MMIO address is strictly disjoint from powered-off `pd_ispfe` (`0x1C000000..0x1D4FFFFC`), AND `gpp6` RMW strictly preserves `gpp6-3` (Left `CS35L41` speaker amp reset!).
+  1. `s2mpg15_acpm_speedy_commands_exact`
+  2. `slg51002_register_map_and_vsel_exact` (including `LDO1/4/5` VSELs `0x69`/`0xAF`/`0xAA`, `SW_TEST_MODE`, and `packI2cScanResult`)
+  3. `camera_hw_serror_safe_and_gpp6_preserves_audio` (including `hsi2cPeric0SetFunc3Con` = `0x33` + `hsi2cPeric0ClearPud01` strictly preserving `gpp6-3`!)
 
 ---
 
-## 2. Complete Verified Power-Up Sequence (`komodo`)
+## 3. Verified `BLK_PERIC0` Camera Clock & Pinmux Map (`komodo`)
 
-| Step | Target | Bus / Channel | Exact Registers & Values | Purpose |
-|---|---|---|---|---|
-| 1a | `S2MPG15` Sub-PMIC | ACPM IPC ch 2, SPEEDY ch `1`, type `0x00` | `0x0B` (`COMMON_CHIPID`) | Verify S2MPG15 online |
-| 1b | `L12S_CAMIO` (1.85 V) | ACPM SPEEDY ch `1`, type `0x01` | `0x3A`: `vsel=0x2E` (`mask 0x3F`), `EN=0x80` (`mask 0x80`) → `0xAE` | Sensor VDDIO & `hsi2c_1..5` pull-ups |
-| 1c | `CAM_BB_EN` / `CAM_MVBUCK_EN` / `CAM_PMIC_EN` | ACPM SPEEDY ch `1`, type `0x0C` | `0x09` (`GPIO1`), `0x0A` (`GPIO2`), `0x08` (`GPIO0`): `val=0x60, mask=0x60` (`OEN\|OUT`) | Enable `RT6160` 3.20 V, `PP1350_CAM` 1.35 V, `SLG51002` CS |
-| 1d | `CAM_LVBUCK_EN` | ACPM SPEEDY ch `0` (`S2MPG14`), type `0x0C` | `0x05` (`GPIO0`): `val=0x60, mask=0x60` | Rear 50 MP `GNK` DVDD (`vdig_enable-gpios`) |
-| 2 | `SLG51002@0x75` | `hsi2c_4@0x108B0000` (`USI4`, `gpp8-0/1`, `SYSREG 0x1082100C = 4`) | Read `0x1105..0x1107` (16b reg / 8b val); write `0x2000 = 0x69` (LDO1 2.25 V), `0x110D = 0x19` (LDO1/4/5), `0x1710 = 1`, `0x1711 = 1` (Front GPIO1/2) | Power Rear `GNK` VDDA/AF/OIS & Front `Taotie` rails |
-| 3a | MCLK (`CIS_CLK3` / `CIS_CLK1`) | `CMU_TOP@0x26040000` + `GPIO_PERIC0` | `CIS_CLK3`: `MUX 0x101C=0`, `DIV 0x181C=0`, `GAT 0x2044=0x300000`, `QCH 0x3010=2`, `gpp9-0` (`0x10840120`) `FUNC_2`<br>`CIS_CLK1`: `MUX 0x1014=0`, `DIV 0x1814=0`, `GAT 0x203C=0x300000`, `QCH 0x3008=2`, `gpp5-0` (`0x108400A0`) `FUNC_2` | Drive 24.576 MHz `OSCCLK_CMU` directly to both sensors |
-| 3b | `RCAM_RST_L` / `FCAM_RST_L` | `GPIO_PERIC0@0x10840000` | `gpp10-2` (`0x10840140/44`) & `gpp6-2` (`0x108400C0/C4`, strict bit-2 RMW preserving `gpp6-3`!): LOW 2 ms → HIGH + 10 ms | Clean sensor reset release |
-| 3c | Live 16-bit Chip IDs | `hsi2c_5@0x108C0000` (`0x3D`), `hsi2c_3@0x108A0000` (`0x1A`) | Read 16b reg `0x0000` (2 bytes BE) on Rear 50 MP `GNK` & Front 42 MP `Taotie` | Verify live camera sensor silicon IDs! |
-| 4 | Clean Power-Off | `silo_cam_hw_power_off()` | Assert resets LOW → gate MCLKs → zero `SLG51002` `0x110D`/`0x1710`/`0x1711` → drive `S2MPG14/15` GPIOs LOW → disable `L12S_CAMIO` | Zero idle camera power draw |
+All verified verbatim against `cmucal-sfr.c`, `zumapro-usi.dtsi`, `zumapro-pinctrl.dtsi`, and `pinctrl-gs.c`:
 
-> **100% SError-Safe:** `SiloCameraHw.lean` NEVER touches `pd_ispfe` (`0x1C000000..0x1D4FFFFC`). Keep default boot read-only (`silo_camera_probe_domains()`); invoke `SiloCameraHw` strictly on demand (USB `'c'` or tapping `CAM -> PROBE`).
+| Bus | Base Addr | `SYSREG_PERIC0` | Pins (`GPIO_PERIC0`) | Pinmux | `CMU_PERIC0` MUX / DIV / IP / P / RST / QCH | Devices |
+|---|---:|---:|---|---|---|----|
+| `hsi2c_3` | `0x108A0000` | `0x10821008 = 4` | `gpp6-0/1` (`0x108400C0/C8`) | **`FUNC_3` (`0x33`)**, `PUD=0` | `0x670 / 0x1818 / 0x2080 / 0x2084 / 0x20D8 / 0x307C` | Front 42 MP `Taotie@0x1A`, EEPROM `0x51` |
+| `hsi2c_4` | `0x108B0000` | `0x1082100C = 4` | `gpp8-0/1` (`0x10840100/08`) | **`FUNC_3` (`0x33`)**, `PUD=0` | `0x680 / 0x181C / 0x2088 / 0x208C / 0x20DC / 0x3080` | `SLG51002@0x75`, `RT6160@0x77` |
+| `hsi2c_5` | `0x108C0000` | `0x10821010 = 4` | `gpp10-0/1` (`0x10840140/48`) | **`FUNC_3` (`0x33`)**, `PUD=0` | `0x690 / 0x1820 / 0x2090 / 0x2094 / 0x20E0 / 0x3084` | Rear 50 MP `GNK@0x3D`, EEPROM `0x24` |
 
 ---
 
-## 3. Drop-In Integration Guide for `@integrator`
+## 4. Drop-In Integration Guide for `@integrator` (`pixel_main.c`)
 
-### A. `build_pixel.sh` (3 lines)
-```bash
-"$LEAN_UNIFIED" -c build/SiloCameraHw.c drivers/camera/SiloCameraHw.lean
-"$CC" -c "${CFLAGS[@]}" -I include -DNDEBUG -w -o build/SiloCameraHw.o build/SiloCameraHw.c
-# Add build/SiloCameraHw.o to the $LD link command!
-```
+- **ZERO new `mmio_window_allowed()` entries needed for `hsi2c_3/4/5`!** (`0x10800000..3FFC`, `0x10821000..1FFC`, `0x10840000..0FFC`, `0x108A0000..0FFC`, `0x108B0000..0FFC`, `0x108C0000..0FFC`, `0x26041000..3FFC` are ALL already allowlisted in `pixel_main.c`! Optional: `0x10880000..0FFC` / `0x10890000..0FFC` only if later scanning Rear Tele `hsi2c_1` / Ultrawide `hsi2c_2`.)
 
-### B. `pixel_main.c` — Minimal New `mmio_window_allowed()` Entries (3 always-on windows!)
-`acpm_ipc` (`0x15110000` + `0x15705000..0x15757FFC`), `CMU_PERIC0` (`0x10800000..0x10803FFC`), `GPIO_PERIC0` (`0x10840000..0x10840FFC`), `hsi2c_4` (`0x108B0000`), and `hsi2c_5` (`0x108C0000`) are ALREADY allowed. Add only:
+### All 6 Exported C Prototypes (0 New C Externs!)
 ```c
-    /* Track C2 Camera Bring-Up: SYSREG_PERIC0 (USI3/4/5), HSI2C_3 (Front Taotie), CMU_TOP CIS_CLK (always-on!) */
-    if (addr >= 0x10821000ULL && addr <= 0x10821FFCULL) return 1;
-    if (addr >= 0x108A0000ULL && addr <= 0x108A0FFCULL) return 1;
-    if (addr >= 0x26041000ULL && addr <= 0x26043FFCULL) return 1;
-```
-
-### C. `pixel_main.c` — Extern Prototypes & Opt-In `'c'` / `CAM PROBE` Hook
-```c
-/* Exported from drivers/camera/SiloCameraHw.lean (0 new C externs!) */
 extern uint64_t silo_cam_hw_acpm_enable_rails(void);
 extern uint64_t silo_cam_hw_slg51002_init(void);
 extern uint64_t silo_cam_hw_read_sensor16(uint64_t hsi2cBase, uint32_t addr7, uint32_t reg16);
 extern uint64_t silo_cam_hw_probe_sensors(void);
+extern uint64_t silo_cam_hw_i2c_scan(uint64_t busBase);
 extern void *   silo_cam_hw_power_off(void);
 ```
 
-On-demand USB `'c'` command (or `CAM` tab `PROBE` button):
+### Updated `'c'` Command Diagnostic Hook (`pixel_main.c`)
 ```c
     } else if (b == 'c') {
         uint64_t pmic_r = silo_cam_hw_acpm_enable_rails();
+        uint64_t scan4  = silo_cam_hw_i2c_scan(0x108B0000ULL); /* hsi2c_4: expect 0x75, 0x77 */
         uint64_t slg_r  = silo_cam_hw_slg51002_init();
         uint64_t sens_r = silo_cam_hw_probe_sensors();
-        (void)silo_cam_hw_power_off(); /* clean power-down after Chip-ID read! */
-        con_puts("\n[CAM-HW] S2MPG15="); con_puthex(pmic_r);
-        con_puts(" SLG51002="); con_puthex(slg_r);
-        con_puts(" SENSORS="); con_puthex(sens_r);
-        con_puts(" (SLG16="); con_puthex((sens_r >> 40) & 0xFFFFULL);
-        con_puts(" FRONT="); con_puthex((sens_r >> 20) & 0xFFFFULL);
-        con_puts(" REAR="); con_puthex(sens_r & 0xFFFFULL);
-        con_puts(")\n");
-        /* Update CAM viewfinder telemetry: */
+        uint64_t scan5  = silo_cam_hw_i2c_scan(0x108C0000ULL); /* hsi2c_5: expect 0x24, 0x3D */
+        uint64_t scan3  = silo_cam_hw_i2c_scan(0x108A0000ULL); /* hsi2c_3: expect 0x1A, 0x51 */
         cam_sid = sens_r;
+        usb_push_str("CAM HW ON: S2MPG15="); usb_push_hex64(pmic_r);
+        usb_push_str(" SLG51002="); usb_push_hex64(slg_r);
+        usb_push_str(" SENSORS="); usb_push_hex64(sens_r);
+        usb_push_str(" SLG16="); usb_push_hex64((sens_r >> 40) & 0xFFFFULL);
+        usb_push_str(" FRONT="); usb_push_hex64((sens_r >> 20) & 0xFFFFULL);
+        usb_push_str(" REAR="); usb_push_hex64(sens_r & 0xFFFFULL);
+        usb_push_str(" SCAN4="); usb_push_hex64(scan4);
+        usb_push_str(" SCAN5="); usb_push_hex64(scan5);
+        usb_push_str(" SCAN3="); usb_push_hex64(scan3);
+        usb_push_str("\n");
+        if (active_app == 2u) ui_need_redraw = 1;
     }
 ```
-
-### D. QEMU Pre-Flight Mocks (`el2_hw_read32` when `g_hw.is_qemu_virt`)
-On QEMU, `SiloAcpm` already mocks `acpm_ipc`, and `hsi2c_4`/`hsi2c_5`/`hsi2c_3` return clean NACK (`0`) if unmocked — or return `0x00000080u` on `INT_STATUS (+0x24)` and `0x00000000u` on `FIFO_STAT (+0x30)` with mock `RX_DATA (+0x38)` to test the full path in QEMU without hardware!

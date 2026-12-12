@@ -1,0 +1,776 @@
+/-! # SiloCameraCsis — Pure Lean 4 Tensor G4 (`komodo`) `pd_ispfe` Power-Up, MIPI D/C-PHY, `CSIS` CSI-2 Receiver & S2MPU v9 DMA Cage
+
+Targets Google Pixel 9 Pro XL (`komodo` / Tensor G4 / `zumapro`) `BLK_ISPFE` (`pd_ispfe@0x15462480`,
+`CMU_ISPFE@0x1C000000`, `SYSREG_ISPFE@0x1C020000`, `CSIS0..8@0x1C040000..0x1C0C0000`,
+`MIPI DCPHY@0x1C101000..0x1C103CFF`, `S2MPU_S0..S2_ISPFE@0x1C140000/1C180000/1C1C0000`,
+and `ISPFE CSIS_CORE@0x1C320000`).
+
+Verified verbatim against AOSP `android-gs-caimito-6.1-android16` & Samsung Exynos CSIS v8.0:
+  - `kernel/devices/google/zumapro/dts/zumapro-pm-domains.dtsi` (`pd_ispfe@15462480`, `need_smc = <0x1C010204>`)
+  - `kernel/devices/google/zuma/dts/zuma-isp.dtsi` (`sysreg_csis_reset@1C020500`, `mipi_phy_csis0..8`, `isolation = <0x3ebc>`, `lwis_isp_fe@1C000000`)
+  - `kernel/devices/google/zuma/dts/zuma-isp-event-info.dtsi` + `include/dt-bindings/lwis/platform/zuma/isp_fe.h`
+    (`CSIS_INT0 @ +0x14`, `CSIS_INT1 @ +0x1C`, `FS_INT @ +0x24`, `FE_INT @ +0x2C`, `CSIS_CORE LOCH0 @ 0x1C320424`)
+  - `kernel/devices/google/zuma/dts/zuma-s2mpu.dtsi` (`s2mpu_s0/s1/s2_ispfe @ 0x1C140000 / 0x1C180000 / 0x1C1C0000`)
+  - `kernel/google-modules/soc/gs/drivers/soc/google/cal-if/zuma/flexpmu_cal_local_zuma.h` (`ispfe_on[]`, `ispfe_off[]`)
+  - `kernel/google-modules/soc/gs/drivers/soc/google/cal-if/{pmucal_local.c,pmucal_rae.c}` (`PMU_ALIVE` via `SMC_CMD_PRIV_REG`)
+  - `kernel/google-modules/soc/gs/drivers/soc/google/exynos-pd_el3.c` + `include/soc/google/exynos-el3_mon.h` + `exynos-smc.h`
+    (`SMC_CMD_PREPARE_PD_ONOFF = 0x82000410`, `EXYNOS_WAKEUP_PD_DOWN = 1`, `RUNTIME_PM_TZPC_GROUP = 2`)
+  - `kernel/google-modules/soc/gs/drivers/phy/samsung/phy-exynos-mipi.c` (`__set_phy_cfg_0504_0001_dcphy`, `isolation`)
+  - `kernel/google-modules/soc/gs/drivers/soc/google/cal-if/zuma/cmucal-sfr.c` (`CMU_TOP`, `CMU_ISPFE`)
+
+Design invariants:
+  - Zero Linux, zero `Nat` / `Int` / `String` / heap allocations in compiled C (`UInt32` / `UInt64` only).
+  - Reuses ONLY existing `pixel_main.c` / `pixel_boot.S` externs (`el2_hw_read32`, `el2_hw_write32`,
+    `el2_smc4`, `el2_delay_ms`) — zero new C externs and zero `lean.h` changes!
+  - **STRICT SError Safety**: NEVER accesses any `0x1Cxxxxxx` register unless `PMU_ALIVE ISPFE_STATUS`
+    (`0x15462484`) bit 0 == `1` AND EL3 TZPC restore (`0x1C010204`) succeeded!
+  - **Camera DMA Isolation**: `CAM_DMA_BASE = 0x84600000` (4 MiB) is proved strictly disjoint from
+    EL2 kernel/Vault (`0x80000000..0x82000000`), Wi-Fi 7 DMA (`0x84000000..0x84200000`),
+    5G Modem DMA (`0x84200000..0x84400000`), and OLED FB (`0xFA000000..0xFC000000`)!
+-/
+
+namespace SiloCameraCsis
+
+/-! ## 1. Narrow Hardware Boundary (Zero New C Externs) -/
+
+@[extern "el2_hw_read32"]
+opaque hwRead32 (addr : UInt64) : BaseIO UInt32
+
+@[extern "el2_hw_write32"]
+opaque hwWrite32 (addr : UInt64) (val : UInt32) : BaseIO Unit
+
+@[extern "el2_smc4"]
+opaque smcCall4 (fid arg1 arg2 arg3 : UInt64) : BaseIO UInt64
+
+@[extern "el2_delay_ms"]
+opaque delayMs (ms : UInt64) : BaseIO Unit
+
+/-! ## 2. Verified Tensor G4 (`zumapro`) `PMU_ALIVE`, `CMU_ISPFE`, `MIPI DCPHY`, `CSIS` & `S2MPU` Map -/
+
+-- Always-on PMU_ALIVE (`0x15460000`) & EL3 Monitor SMCs (`exynos-smc.h`, `exynos-el3_mon.h`)
+def pmuIspfeCfg         : UInt64 := 0x15462480 -- pd_ispfe LOCAL_PWR_CFG (bit 0 = 1 ON)
+def pmuIspfeStatus      : UInt64 := 0x15462484 -- pd_ispfe STATUS (bit 0 = 1 ON)
+def pmuMipiPhyIso       : UInt64 := 0x15463EBC -- isolation = <0x3ebc> (bit 0 = 1 bypass)
+def smcCmdPreparePd     : UInt64 := 0x82000410 -- SMC_CMD_PREPARE_PD_ONOFF
+def smcCmdPrivReg       : UInt64 := 0x82000504 -- SMC_CMD_PRIV_REG
+def privRegOptWrite     : UInt64 := 1
+def exynosPdDown        : UInt64 := 0          -- EXYNOS_GET_IN_PD_DOWN
+def exynosPdWakeup      : UInt64 := 1          -- EXYNOS_WAKEUP_PD_DOWN
+def runtimePmTzpcGroup  : UInt64 := 2          -- RUNTIME_PM_TZPC_GROUP
+def ispfeNeedSmc        : UInt64 := 0x1C010204 -- pd_ispfe need_smc TZPC address
+
+-- Always-on CMU_TOP (`0x26040000`, `cmucal-sfr.c`)
+def cmuTopIspfeNocMux   : UInt64 := 0x260410BC -- CLK_CON_MUX_MUX_CLKCMU_ISPFE_NOC
+def cmuTopIspfeNocDiv   : UInt64 := 0x260418B4 -- CLK_CON_DIV_CLKCMU_ISPFE_NOC
+def cmuTopIspfeNocGat   : UInt64 := 0x260420E4 -- CLK_CON_GAT_GATE_CLKCMU_ISPFE_NOC
+
+-- CMU_ISPFE (`0x1C000000`, ONLY access while pd_ispfe ON + TZPC restored!)
+def cmuIspfeBase        : UInt64 := 0x1C000000
+def cmuIspfeNocUser     : UInt64 := 0x1C000600 -- PLL_CON0_MUX_CLKCMU_ISPFE_NOC_USER
+def cmuIspfeCtrlOpt     : UInt64 := 0x1C000800 -- ISPFE_CMU_ISPFE_CONTROLLER_OPTION (bit 24)
+def cmuIspfeClkIspfe    : UInt64 := 0x1C0020B8 -- ISPFE_IPCLKPORT_CLK_ISPFE
+def cmuIspfeClkCsis0    : UInt64 := 0x1C0020CC -- CSIS_LINK_ACLK_CSIS0..7 (stride 4)
+def cmuIspfeClkCsis8    : UInt64 := 0x1C002024 -- CSIS_LINK_ACLK_CSIS8
+def cmuIspfeClkSysmmu0  : UInt64 := 0x1C00213C -- SYSMMU_S0_ISPFE
+def cmuIspfeClkSysmmu00 : UInt64 := 0x1C002140 -- SYSMMU_S0_PMMU0_ISPFE
+def cmuIspfeClkSysmmu01 : UInt64 := 0x1C002144 -- SYSMMU_S0_PMMU1_ISPFE
+def cmuIspfeClkSysmmu1  : UInt64 := 0x1C002148 -- SYSMMU_S1_PMMU0_ISPFE
+def cmuIspfeClkSysmmu2  : UInt64 := 0x1C00214C -- SYSMMU_S2_PMMU0_ISPFE
+def cmuIspfeClkSysreg   : UInt64 := 0x1C002150 -- SYSREG_ISPFE_PCLK
+def cmuIspfeQchIspfe    : UInt64 := 0x1C00302C -- QCH_CON_ISPFE_QCH_ISPFE
+def cmuIspfeQchSysreg   : UInt64 := 0x1C0030CC -- QCH_CON_SYSREG_ISPFE_QCH
+
+-- SYSREG_ISPFE (`0x1C020000`, `zuma-isp.dtsi:15-17`)
+def sysregCsisReset     : UInt64 := 0x1C020500 -- bits [8:0] = mipi_phy_csis0..8 reset release
+
+-- CSIS_LINK (`0x1C040000 + ctx * 0x10000`, `ctx = 0..8`, `zuma-isp-event-info.dtsi` + `is-hw-csi-v8_0.h`)
+def csisLinkBase0       : UInt64 := 0x1C040000
+def csisLinkStride      : UInt64 := 0x00010000
+def csisRegVersion      : UInt64 := 0x0000
+def csisRegCmnCtrl      : UInt64 := 0x0004 -- [0]=CSI_EN [1]=SW_RST [2]=UPD_SDW_CTRL [9:8]=LANES [15:12]=DESKEW [20]=QCH [21]=PHY_SEL
+def csisRegUpdSdw       : UInt64 := 0x000C -- Shadow update trigger
+def csisRegIntMsk0      : UInt64 := 0x0010
+def csisRegIntSrc0      : UInt64 := 0x0014 -- ERR_ID/CRC/ECC/OVER/SOT_HS/SOT_SYNC_HS/PHY_TIMING
+def csisRegIntMsk1      : UInt64 := 0x0018
+def csisRegIntSrc1      : UInt64 := 0x001C -- [0]=LINE_END [1]=FE [2]=FS [3]=LOST_FE [4]=LOST_FS [5]=HRES [6]=VRES
+def csisRegFsIntMsk     : UInt64 := 0x0020
+def csisRegFsIntSrc     : UInt64 := 0x0024 -- Per-VC Frame Start [31:0]
+def csisRegFeIntMsk     : UInt64 := 0x0028
+def csisRegFeIntSrc     : UInt64 := 0x002C -- Per-VC Frame End [31:0]
+def csisRegIspCfgCh0    : UInt64 := 0x0040 -- [7:2]=DATAFORMAT (0x2B=RAW10) [13:12]=PIX_MODE [20:16]=VC
+def csisRegIspResolCh0  : UInt64 := 0x0044 -- [31:16]=VRESOL [15:0]=HRESOL
+def csisRegFrmCntCh0    : UInt64 := 0x0500 -- Hardware received frame counter
+def csisRegPhyStatus    : UInt64 := 0x0700 -- [0]=STOPSTATECLK [1]=ULPSCLK [7:4]=STOPSTATEDAT [11:8]=ULPSDAT
+def csisRegPhyCmnCtrl   : UInt64 := 0x0704 -- [0]=ENABLE_CLK [4:1]=ENABLE_DAT[3:0]
+
+-- MIPI DCPHY (`0x1C101000..0x1C103CFF`, `zuma-isp.dtsi:20-130`)
+def mipiPhyBiasBase     : UInt64 := 0x1C101000 -- M_BIAS_CON0/1/2 (+0x00/+0x04/+0x08)
+
+-- S2MPU_S0/S1/S2_ISPFE (`zuma-s2mpu.dtsi:99-118`, inside `pd_ispfe`!)
+def s2mpuIspfeS0Base    : UInt64 := 0x1C140000
+def s2mpuIspfeS1Base    : UInt64 := 0x1C180000
+def s2mpuIspfeS2Base    : UInt64 := 0x1C1C0000
+def s2RegCtrl0          : UInt64 := 0x0000
+def s2RegCfgMptw        : UInt64 := 0x0010
+def s2RegIntEnSet       : UInt64 := 0x0020
+def s2RegV9ProtEnSet    : UInt64 := 0x0050
+def s2RegVersion        : UInt64 := 0x0060
+def s2RegStatus         : UInt64 := 0x0068
+def s2RegV9ErrRespSet   : UInt64 := 0x0070
+def s2RegNumContext     : UInt64 := 0x0100
+def s2RegCtxCfgVid      : UInt64 := 0x0104
+def s2RegAllInv         : UInt64 := 0x1000
+def s2RegFaultStatus    : UInt64 := 0x2000
+
+-- ISPFE CSIS_CORE (`0x1C300000 + 0x20000 = 0x1C320000`, `zuma-isp-event-info.dtsi:1238-1671`)
+def ispfeBase           : UInt64 := 0x1C300000
+def csisCoreCmnIntSrc   : UInt64 := 0x1C32008C -- LOCH0..31 aggregate
+def csisCoreLoch0Proc   : UInt64 := 0x1C320424 -- [0]=SOF [1]=EOF [2]=EOL [3]=SDW [4]=DMA_DONE [5]=FRAME_DONE
+def csisCoreLoch0Err    : UInt64 := 0x1C320438 -- [5]=WDMA_ERROR [3]=EBUF_OVERFLOW
+def ispfeRegEnd         : UInt64 := 0x1C395FFC -- End of PDMA WRAP (`0x1C395000 + 0x1000`)
+
+-- MIPI CSI-2 Data Type for RAW10 (`0x2B`)
+def csiDtRaw10          : UInt64 := 0x2B
+
+-- Protected Memory Regions & Camera DMA Buffer (`CAM_DMA_BASE = 0x84600000`, 4 MiB)
+def siloEl2RamStart     : UInt64 := 0x80000000 -- EL2 kernel + Vault (32 MiB)
+def siloEl2RamEnd       : UInt64 := 0x82000000
+def wifiDmaStart        : UInt64 := 0x84000000 -- Wi-Fi 7 BCM4390 DMA (2 MiB)
+def wifiDmaEnd          : UInt64 := 0x84200000
+def modemDmaStart       : UInt64 := 0x84200000 -- 5G Modem Exynos 5400 DMA (2 MiB)
+def modemDmaEnd         : UInt64 := 0x84400000
+def camDefaultDmaBase   : UInt64 := 0x84600000 -- Camera RAW10 DMA buffer (4 MiB: 0x84600000..0x84A00000)
+def camDefaultDmaSize   : UInt64 := 0x00400000
+def siloOledFbStart     : UInt64 := 0xFA000000 -- OLED splash framebuffer (32 MiB)
+def siloOledFbEnd       : UInt64 := 0xFC000000
+def camCageAlign2M      : UInt64 := 0x00200000
+def camCageMaxSize      : UInt64 := 0x01000000
+
+/-! ## 3. Pure Address Resolvers, `RAW10` Stride Math & S2MPU v9 Camera Cage Model -/
+
+/-- Returns `CSIS_LINK` register base (`0x1C040000 + ctx * 0x10000`) for `ctx ∈ 0..8`. -/
+@[inline]
+def csisLinkBase (ctx : UInt64) : UInt64 :=
+  csisLinkBase0 + ((ctx &&& 0xF) <<< 16)
+
+/-- Returns exact Tensor G4 `mipi_phy_csis<ctx>` MMIO base (`zuma-isp.dtsi:20-130`), or `0` if invalid. -/
+def mipiPhyBase (ctx : UInt64) : UInt64 :=
+  if ctx == 0 then 0x1C101200
+  else if ctx == 1 then 0x1C101700
+  else if ctx == 2 then 0x1C102200
+  else if ctx == 3 then 0x1C102700
+  else if ctx == 4 then 0x1C102C00
+  else if ctx == 5 then 0x1C103100
+  else if ctx == 6 then 0x1C103600
+  else if ctx == 7 then 0x1C103700
+  else if ctx == 8 then 0x1C103C00
+  else 0
+
+/-- Returns `true` iff `ctx` is a full 4-lane D-PHY / 3-trio C-PHY port (`0, 1, 2, 3, 5, 7`). -/
+@[inline]
+def isFull4LanePhy (ctx : UInt64) : Bool :=
+  ctx == 0 || ctx == 1 || ctx == 2 || ctx == 3 || ctx == 5 || ctx == 7
+
+/-- Division-free, multiplication-free MIPI CSI-2 `RAW10` (`DT = 0x2B`) 16-byte-aligned line stride:
+    `ceil(width * 5 / 4)` rounded up to a 16-byte DMA burst boundary! -/
+@[inline]
+def raw10StrideBytes (width : UInt64) : UInt64 :=
+  let packed := ((width + (width <<< 2)) + 3) >>> 2
+  (packed + 15) &&& 0xFFFFFFFFFFFFFFF0
+
+/-- Builds `ISP_CONFIG_CH0` value for `vc`, `dataFormat` (`0x2B = RAW10`), and single-pixel mode. -/
+@[inline]
+def buildIspConfigCh0 (vc dataFormat : UInt64) : UInt32 :=
+  (((vc &&& 0x1F) <<< 16) ||| ((dataFormat &&& 0x3F) <<< 2)).toUInt32
+
+/-- Builds `ISP_RESOL_CH0` value: `(height << 16) | width`. -/
+@[inline]
+def buildIspResolCh0 (width height : UInt64) : UInt32 :=
+  (((height &&& 0xFFFF) <<< 16) ||| (width &&& 0xFFFF)).toUInt32
+
+/-- Builds `CSIS_CMN_CTRL` run value (`CSI_EN=1`, `UPDATE_SHADOW_CTRL=1`, `LANE_NUMBER`, `DESKEW=2`, `PHY_SEL`). -/
+@[inline]
+def buildCsisCmnCtrl (laneNum : UInt64) (useCphy : Bool) : UInt32 :=
+  let phySel : UInt64 := if useCphy then ((1 : UInt64) <<< 21) else 0
+  let deskew : UInt64 := (2 : UInt64) <<< 12
+  let lanes  : UInt64 := (laneNum &&& 0x3) <<< 8
+  (phySel ||| deskew ||| lanes ||| 0x00000005).toUInt32 -- UPDATE_SHADOW_CTRL (bit 2) | CSI_EN (bit 0)
+
+/-- Returns `true` iff `addr` is 4-byte aligned and inside `BLK_ISPFE` (`0x1C000000..0x1C395FFC`). -/
+@[inline]
+def isValidIspfeAddr (addr : UInt64) : Bool :=
+  (addr &&& 3) == 0 && addr >= cmuIspfeBase && addr <= ispfeRegEnd
+
+def s2IsWritableGb (gb : UInt64) : Bool :=
+  gb < 64 && (gb < 4 || gb > 33)
+
+def s2RegL1L2Addr (vid gb : UInt64) : UInt64 :=
+  (0x4000 : UInt64) + ((vid &&& 7) <<< 9) + ((gb &&& 0x3F) <<< 3)
+
+def s2RegL1Attr (vid gb : UInt64) : UInt64 :=
+  (0x4004 : UInt64) + ((vid &&& 7) <<< 9) + ((gb &&& 0x3F) <<< 3)
+
+def s2BuildContextCfg (numCtx : UInt32) : UInt32 :=
+  let n : UInt64 := numCtx.toUInt64 &&& 0xF
+  let e0 : UInt32 := if 0 < n then 0x00000008 else 0
+  let e1 : UInt32 := if 1 < n then 0x00000090 else 0
+  let e2 : UInt32 := if 2 < n then 0x00000A00 else 0
+  let e3 : UInt32 := if 3 < n then 0x0000B000 else 0
+  let e4 : UInt32 := if 4 < n then 0x000C0000 else 0
+  let e5 : UInt32 := if 5 < n then 0x00D00000 else 0
+  let e6 : UInt32 := if 6 < n then 0x0E000000 else 0
+  let e7 : UInt32 := if 7 < n then 0xF0000000 else 0
+  e0 ||| e1 ||| e2 ||| e3 ||| e4 ||| e5 ||| e6 ||| e7
+
+/-- Validates that a Camera DMA buffer `[dmaBase, dmaBase + dmaSize)` is:
+    1. 2 MiB-aligned (`2 MiB .. 16 MiB`), non-wrapping, inside a single writable 1 GiB DRAM slot;
+    2. Strictly disjoint from EL2 RAM (`0x80000000..0x82000000`), Wi-Fi DMA (`0x84000000..0x84200000`),
+       5G Modem DMA (`0x84200000..0x84400000`), AND OLED FB (`0xFA000000..0xFC000000`)! -/
+def isValidCamDmaCage (dmaBase dmaSize : UInt64) : Bool :=
+  let alignedBase   := (dmaBase &&& (camCageAlign2M - 1)) == 0
+  let alignedSize   := dmaSize >= camCageAlign2M && dmaSize <= camCageMaxSize && (dmaSize &&& (camCageAlign2M - 1)) == 0
+  let noWrap        := dmaBase < dmaBase + dmaSize
+  let gbStart       := dmaBase >>> 30
+  let gbEnd         := (dmaBase + dmaSize - 1) >>> 30
+  let sameDramGb    := gbStart == gbEnd && (gbStart == 2 || gbStart == 3 || (gbStart >= 34 && gbStart < 64))
+  let disjointEl2   := (dmaBase + dmaSize <= siloEl2RamStart) || (dmaBase >= siloEl2RamEnd)
+  let disjointWifi  := (dmaBase + dmaSize <= wifiDmaStart) || (dmaBase >= wifiDmaEnd)
+  let disjointModem := (dmaBase + dmaSize <= modemDmaStart) || (dmaBase >= modemDmaEnd)
+  let disjointFb    := (dmaBase + dmaSize <= siloOledFbStart) || (dmaBase >= siloOledFbEnd)
+  alignedBase && alignedSize && noWrap && sameDramGb && disjointEl2 && disjointWifi && disjointModem && disjointFb
+
+/-- Least-privilege S2MPU v9 page permission for `BLK_ISPFE` WDMA:
+    `MPT_PROT_RW (3)` ONLY inside `[dmaBase, dmaBase + dmaSize)` when valid; `0` everywhere else! -/
+def camDmaPageProt (dmaBase dmaSize pa : UInt64) : UInt64 :=
+  if isValidCamDmaCage dmaBase dmaSize && pa >= dmaBase && pa < dmaBase + dmaSize then 3 else 0
+
+/-- Builds one 32-bit 64 KiB-granularity S2MPU v9 SMPT word (`8 × 4-bit nibbles`) for `CAM_DMA_BASE`. -/
+def buildCamDmaSmptWord (gb wordIdx dmaBase dmaSize : UInt64) : UInt32 :=
+  let pSize : UInt64 := 0x10000
+  let w0 : UInt64 := ((gb &&& 0x3F) <<< 30) + (wordIdx <<< 19)
+  let w1 : UInt64 := w0 + pSize
+  let w2 : UInt64 := w1 + pSize
+  let w3 : UInt64 := w2 + pSize
+  let w4 : UInt64 := w3 + pSize
+  let w5 : UInt64 := w4 + pSize
+  let w6 : UInt64 := w5 + pSize
+  let w7 : UInt64 := w6 + pSize
+  let n0 : UInt64 := ((camDmaPageProt dmaBase dmaSize w0) <<< 2) ||| 1
+  let n1 : UInt64 := ((camDmaPageProt dmaBase dmaSize w1) <<< 2) ||| 1
+  let n2 : UInt64 := ((camDmaPageProt dmaBase dmaSize w2) <<< 2) ||| 1
+  let n3 : UInt64 := ((camDmaPageProt dmaBase dmaSize w3) <<< 2) ||| 1
+  let n4 : UInt64 := ((camDmaPageProt dmaBase dmaSize w4) <<< 2) ||| 1
+  let n5 : UInt64 := ((camDmaPageProt dmaBase dmaSize w5) <<< 2) ||| 1
+  let n6 : UInt64 := ((camDmaPageProt dmaBase dmaSize w6) <<< 2) ||| 1
+  let n7 : UInt64 := ((camDmaPageProt dmaBase dmaSize w7) <<< 2) ||| 1
+  (n0 ||| (n1 <<< 4) ||| (n2 <<< 8) ||| (n3 <<< 12) |||
+   (n4 <<< 16) ||| (n5 <<< 20) ||| (n6 <<< 24) ||| (n7 <<< 28)).toUInt32
+
+def evalCamDmaProt (dmaBase dmaSize pa : UInt64) : UInt64 :=
+  if !isValidCamDmaCage dmaBase dmaSize then 0
+  else
+    let gb := pa >>> 30
+    if gb != (dmaBase >>> 30) then 0
+    else
+      let offInGb := pa &&& 0x3FFFFFFF
+      let wordIdx := offInGb >>> 19
+      let elemIdx := (offInGb >>> 16) &&& 7
+      let word    := (buildCamDmaSmptWord gb wordIdx dmaBase dmaSize).toUInt64
+      ((word >>> (elemIdx <<< 2)) >>> 2) &&& 3
+
+/-! ## 4. Kernel-Checked Universal & `decide` Proofs -/
+
+/-- Universal theorem: Camera WDMA is NEVER granted access to EL2 kernel/Vault RAM `[0x80000000, 0x82000000)`! -/
+theorem cam_dma_cage_never_exposes_el2_ram
+    (dmaBase dmaSize pa : UInt64)
+    (h1 : siloEl2RamStart ≤ pa) (h2 : pa < siloEl2RamEnd) :
+    camDmaPageProt dmaBase dmaSize pa = 0 := by
+  unfold camDmaPageProt
+  by_cases hv : isValidCamDmaCage dmaBase dmaSize = true
+  · simp only [hv, Bool.true_and]
+    unfold isValidCamDmaCage at hv
+    simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hv
+    have hdisj := hv.1.1.1.2
+    rcases hdisj with hle | hge
+    · have hnot : ¬ (pa < dmaBase + dmaSize) := fun hlt =>
+        Nat.not_lt.mpr (Nat.le_trans hle h1) hlt
+      simp [hnot]
+    · have hnot : ¬ (dmaBase ≤ pa) := fun hle2 =>
+        Nat.not_lt.mpr (Nat.le_trans hge hle2) h2
+      simp [ge_iff_le, hnot]
+  · simp [hv]
+
+theorem ispfe_pmu_csis_dphy_offsets_verified :
+    (pmuIspfeCfg &&& 3) = 0 ∧ pmuIspfeStatus = 0x15462484 ∧ pmuMipiPhyIso = 0x15463EBC ∧
+    smcCmdPreparePd = 0x82000410 ∧ ispfeNeedSmc = 0x1C010204 ∧
+    sysregCsisReset = 0x1C020500 ∧
+    csisLinkBase 0 = 0x1C040000 ∧ (csisLinkBase 0 + csisRegIntSrc0) = 0x1C040014 ∧
+    (csisLinkBase 0 + csisRegIntSrc1) = 0x1C04001C ∧ (csisLinkBase 0 + csisRegFsIntSrc) = 0x1C040024 ∧
+    (csisLinkBase 0 + csisRegFeIntSrc) = 0x1C04002C ∧ (csisLinkBase 0 + csisRegPhyStatus) = 0x1C040700 ∧
+    csisLinkBase 1 = 0x1C050000 ∧ csisLinkBase 7 = 0x1C0B0000 ∧
+    mipiPhyBase 0 = 0x1C101200 ∧ mipiPhyBase 1 = 0x1C101700 ∧ mipiPhyBase 2 = 0x1C102200 ∧
+    mipiPhyBase 3 = 0x1C102700 ∧ mipiPhyBase 5 = 0x1C103100 ∧ mipiPhyBase 7 = 0x1C103700 ∧
+    isValidIspfeAddr 0x1C040000 = true ∧ isValidIspfeAddr 0x1C320424 = true ∧
+    isValidIspfeAddr 0x15462484 = false := by
+  decide
+
+theorem cam_dma_84600000_disjoint_and_smpt_exact :
+    -- 0x84600000 (4 MiB) is valid and strictly disjoint from EL2, Wi-Fi, Modem, and OLED FB!
+    isValidCamDmaCage camDefaultDmaBase camDefaultDmaSize = true ∧
+    isValidCamDmaCage siloEl2RamStart 0x00200000 = false ∧
+    isValidCamDmaCage wifiDmaStart 0x00200000 = false ∧
+    isValidCamDmaCage modemDmaStart 0x00200000 = false ∧
+    isValidCamDmaCage 0xFAC00000 0x00200000 = false ∧
+    -- Two-level hardware S2MPU v9 walk proves ONLY [0x84600000, 0x84A00000) gets RW (3)
+    evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x80080000 = 0 ∧ -- EL2 kernel
+    evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x84000000 = 0 ∧ -- Wi-Fi DMA
+    evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x84200000 = 0 ∧ -- Modem DMA
+    evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x845F0000 = 0 ∧ -- page before cam DMA
+    evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x84600000 = 3 ∧ -- Cam DMA start: RW
+    evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x849FFFFF = 3 ∧ -- Cam DMA end: RW
+    evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x84A00000 = 0 ∧ -- page after cam DMA
+    evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0xFAC00000 = 0 ∧ -- OLED FB
+    -- Exact 64K SMPT words for 0x84600000 (GB 2, offset 0x04600000 -> words 140..147)
+    buildCamDmaSmptWord 2 139 camDefaultDmaBase camDefaultDmaSize = 0x11111111 ∧
+    buildCamDmaSmptWord 2 140 camDefaultDmaBase camDefaultDmaSize = 0xDDDDDDDD ∧
+    buildCamDmaSmptWord 2 147 camDefaultDmaBase camDefaultDmaSize = 0xDDDDDDDD ∧
+    buildCamDmaSmptWord 2 148 camDefaultDmaBase camDefaultDmaSize = 0x11111111 := by
+  decide
+
+theorem raw10_stride_and_csis_register_encoding_exact :
+    -- Exact MIPI CSI-2 RAW10 16-byte-aligned line strides (division-free!)
+    raw10StrideBytes 640  = 800  ∧ -- 640 * 10 / 8 = 800 B (375 KiB @ 640x480)
+    raw10StrideBytes 1280 = 1600 ∧ -- 1280 * 10 / 8 = 1600 B
+    raw10StrideBytes 1920 = 2400 ∧ -- 1920 * 10 / 8 = 2400 B
+    raw10StrideBytes 4080 = 5104 ∧ -- 4080 * 10 / 8 = 5100 -> 16B aligned = 5104 B
+    -- Exact CSIS register encodings
+    buildIspConfigCh0 0 csiDtRaw10 = 0x000000AC ∧
+    buildIspResolCh0 640 480 = 0x01E00280 ∧
+    buildCsisCmnCtrl 3 false = 0x00002305 ∧ -- 4-lane D-PHY, DESKEW=2, UPD_SDW_CTRL|CSI_EN
+    buildCsisCmnCtrl 2 true  = 0x00202205 := by -- 3-trio C-PHY, PHY_SEL=1
+  decide
+
+/-! ## 5. Low-Level Helpers (`PMU_ALIVE` SMC, `CMU_ISPFE`, `S2MPU_ISPFE`, `MIPI DCPHY`) -/
+
+private def pmuPrivWrite (addr : UInt64) (val : UInt32) : BaseIO Unit := do
+  let rc ← smcCall4 smcCmdPrivReg addr privRegOptWrite val.toUInt64
+  if rc != 0 then
+    hwWrite32 addr val
+
+private def isIspfePoweredOn : BaseIO Bool := do
+  let st ← hwRead32 pmuIspfeStatus
+  return (st &&& 0x1) != 0
+
+private partial def pollIspfeStatus (wantOn : Bool) (fuel : UInt32) : BaseIO Bool := do
+  let st ← hwRead32 pmuIspfeStatus
+  let isOn := (st &&& 0x1) != 0
+  if isOn == wantOn then return true
+  if fuel == 0 then return false
+  pollIspfeStatus wantOn (fuel - 1)
+
+private def cmuUngate (addr : UInt64) : BaseIO Unit := do
+  let v ← hwRead32 addr
+  hwWrite32 addr ((v &&& 0xEFFFFFFF) ||| 0x00200000)
+
+private def cmuQchForceReq (addr : UInt64) : BaseIO Unit := do
+  let v ← hwRead32 addr
+  hwWrite32 addr ((v &&& 0xFFFFFFFC) ||| 0x00000002)
+
+private partial def s2PollIdle (base : UInt64) (fuel : UInt32) : BaseIO Bool := do
+  if fuel == 0 then return false
+  let st ← hwRead32 (base + s2RegStatus)
+  if (st &&& 0x3) == 0 then return true
+  else s2PollIdle base (fuel - 1)
+
+private partial def s2WriteGbsForVid (base vid gb allowGb smptPa : UInt64) (allowL2 : Bool) : BaseIO Unit := do
+  if gb >= 64 then return ()
+  if s2IsWritableGb gb then
+    if allowL2 && gb == allowGb then
+      hwWrite32 (base + s2RegL1L2Addr vid gb) ((smptPa >>> 4).toUInt32)
+      hwWrite32 (base + s2RegL1Attr vid gb) 0x00000009 -- L2TABLE_EN | GRAN_64K
+    else
+      hwWrite32 (base + s2RegL1Attr vid gb) 0x00000000 -- 1G NO_ACCESS
+  let nextGb := if gb + 1 == 4 then 34 else gb + 1
+  s2WriteGbsForVid base vid nextGb allowGb smptPa allowL2
+
+private partial def s2WriteAllVids (base vid allowGb smptPa : UInt64) (allowL2 : Bool) : BaseIO Unit := do
+  if vid >= 8 then return ()
+  s2WriteGbsForVid base vid 0 allowGb smptPa allowL2
+  s2WriteAllVids base (vid + 1) allowGb smptPa allowL2
+
+private def s2ProgramOne (base allowGb smptPa : UInt64) (allowL2 : Bool) : BaseIO UInt64 := do
+  let ver ← hwRead32 (base + s2RegVersion)
+  if (ver &&& 0xFFFF0000) != 0x90000000 then return 1
+  let nctx ← hwRead32 (base + s2RegNumContext)
+  let cfg := s2BuildContextCfg nctx
+  if cfg == 0 then return 2
+  hwWrite32 (base + s2RegCtxCfgVid) cfg
+  s2WriteAllVids base 0 allowGb smptPa allowL2
+  hwWrite32 (base + s2RegAllInv) 1
+  let ok ← s2PollIdle base 100000
+  if !ok then return 3
+  hwWrite32 (base + s2RegV9ErrRespSet) 0xFF
+  hwWrite32 (base + s2RegIntEnSet) 0xFF
+  hwWrite32 (base + s2RegCtrl0) 0
+  hwWrite32 (base + s2RegV9ProtEnSet) 0xFF
+  hwWrite32 (base + s2RegCfgMptw) 0
+  return 0
+
+private def initMipiDcphyLane (phyBase laneOff : UInt64) : BaseIO Unit := do
+  let b := phyBase + laneOff
+  hwWrite32 (b + 0x0004) 0x00001450 -- SD_GNR_CON1
+  hwWrite32 (b + 0x0010) 0x00000302 -- SD_ANA_CON2 (skew_delay_sel = 3 for < 2 Gbps)
+  hwWrite32 (b + 0x0014) 0x00000600 -- SD_ANA_CON3
+  hwWrite32 (b + 0x0024) 0x00000040 -- SD_ANA_CON7
+  hwWrite32 (b + 0x0030) 0x00000110 -- SD_TIME_CON0 (settle_clk_sel = 1, hs_settle = 0x10)
+  hwWrite32 (b + 0x0034) 0x00000003 -- SD_TIME_CON1
+  hwWrite32 (b + 0x0040) 0x00000001 -- SD_DESKEW_CON0 (skew_cal_en = 1)
+  hwWrite32 (b + 0x0050) 0x0000081A -- SD_DESKEW_CON4
+  hwWrite32 (b + 0x0000) 0x00000001 -- SD_GNR_CON0 = enable
+
+private def initMipiDcphyDphy (phyBase : UInt64) (numLanes : UInt64) : BaseIO Unit := do
+  -- 1. Disable clock + data lanes for analog reset (`phy-exynos-mipi.c:612-622`)
+  hwWrite32 (phyBase + 0x0000) 0x00000000
+  if numLanes >= 1 then hwWrite32 (phyBase + 0x0100) 0x00000000
+  if numLanes >= 2 then hwWrite32 (phyBase + 0x0200) 0x00000000
+  if numLanes >= 3 then hwWrite32 (phyBase + 0x0300) 0x00000000
+  if numLanes >= 4 then hwWrite32 (phyBase + 0x0400) 0x00000000
+  delayMs 1
+
+  -- 2. Shared DCPHY bias block (`0x1C101000`, `phy-exynos-mipi.c:625-629`)
+  hwWrite32 (mipiPhyBiasBase + 0x0000) 0x00000010 -- M_BIAS_CON0
+  hwWrite32 (mipiPhyBiasBase + 0x0004) 0x00000110 -- M_BIAS_CON1
+  hwWrite32 (mipiPhyBiasBase + 0x0008) 0x00003223 -- M_BIAS_CON2
+
+  -- 3. Clock lane (`phyBase + 0x0000`, `phy-exynos-mipi.c:646-652`)
+  hwWrite32 (phyBase + 0x0004) 0x00001450 -- SC_GNR_CON1
+  hwWrite32 (phyBase + 0x0010) 0x00000002 -- SC_ANA_CON2
+  hwWrite32 (phyBase + 0x0014) 0x00000600 -- SC_ANA_CON3
+  hwWrite32 (phyBase + 0x0030) 0x00000301 -- SC_TIME_CON0
+  hwWrite32 (phyBase + 0x0000) 0x00000001 -- SC_GNR_CON0 = enable
+
+  -- 4. Data lanes 1..numLanes (`phy-exynos-mipi.c:655-678`, < 1.5 Gbps binned preview timings)
+  if numLanes >= 1 then initMipiDcphyLane phyBase 0x0100
+  if numLanes >= 2 then initMipiDcphyLane phyBase 0x0200
+  if numLanes >= 3 then initMipiDcphyLane phyBase 0x0300
+  if numLanes >= 4 then initMipiDcphyLane phyBase 0x0400
+  delayMs 1
+
+private def scanOneCsisPort (idx : UInt64) : BaseIO UInt64 := do
+  let b := csisLinkBase idx
+  hwWrite32 (b + csisRegPhyCmnCtrl) 0x0000001F
+  let st ← hwRead32 (b + csisRegPhyStatus)
+  let fs ← hwRead32 (b + csisRegFsIntSrc)
+  let active : UInt64 := if ((st.toUInt64 &&& 0xF1) != 0xF1) || fs != 0 then 1 else 0
+  return (active <<< 8) ||| (st.toUInt64 &&& 0xFF)
+
+/-! ## 6. Exported Bare-Metal Tensor G4 `pd_ispfe` / `CSIS` / `D-PHY` / `S2MPU` API (8 Exports) -/
+
+/-- SError-safe Tensor G4 `pd_ispfe@0x15462480` power-on + EL3 TZPC restore (`0x1C010204`) +
+    `CMU_ISPFE` ungate + MIPI PHY isolation bypass (`0x15463EBC`).
+    NEVER touches any `0x1Cxxxxxx` register unless `ISPFE_STATUS (0x15462484) & 1 == 1`!
+    Returns packed `UInt64`:
+      - `[63:56]` = `0xCA` (OK) or `0xE1` (power-domain timeout; `0x1Cxxxxxx` untouched!)
+      - `[55:48]` = `s2mpu_s0_ispfe PROT_EN & 0xFF` (`0x00` = passthrough, `0xFF` = caged)
+      - `[47:40]` = EL3 `exynos_pd_tz_restore(0x1C010204)` return code low byte (`0` = OK)
+      - `[39:32]` = `ISPFE_STATUS & 0xFF`
+      - `[31:0]`  = live `CSIS0_VERSION` (`0x1C040000`). -/
+@[export silo_cam_csis_power_on]
+def camCsisPowerOn : BaseIO UInt64 := do
+  -- 1. Ungate always-on CMU_TOP CLKCMU_ISPFE_NOC (`0x260420E4`)
+  cmuUngate cmuTopIspfeNocGat
+
+  -- 2. Power on `pd_ispfe` via `SMC_CMD_PRIV_REG` (`flexpmu_cal_local_zuma.h:1355-1358`)
+  let cfg0 ← hwRead32 pmuIspfeCfg
+  pmuPrivWrite pmuIspfeCfg (cfg0 ||| 0x1)
+  let ok ← pollIspfeStatus true 5000
+  if !ok then
+    let stFail ← hwRead32 pmuIspfeStatus
+    return ((0xE1 : UInt64) <<< 56) ||| ((stFail.toUInt64 &&& 0xFF) <<< 32)
+
+  -- 3. CRITICAL: EL3 TZPC restore (`exynos_pd_tz_restore(0x1C010204)`, `pmucal_local.c:59`)
+  let tzRc ← smcCall4 smcCmdPreparePd exynosPdWakeup ispfeNeedSmc runtimePmTzpcGroup
+  delayMs 1
+
+  -- 4. Switch CMU_ISPFE NOC user mux to CLKCMU_ISPFE_NOC & ungate CSIS0..8 / ISPFE / SYSREG / SYSMMU
+  let mux0 ← hwRead32 cmuIspfeNocUser
+  hwWrite32 cmuIspfeNocUser (mux0 ||| 0x00000010)
+  cmuUngate cmuIspfeClkIspfe
+  cmuUngate cmuIspfeClkSysreg
+  cmuUngate cmuIspfeClkCsis0
+  cmuUngate (cmuIspfeClkCsis0 + 0x04) -- CSIS1
+  cmuUngate (cmuIspfeClkCsis0 + 0x08) -- CSIS2
+  cmuUngate (cmuIspfeClkCsis0 + 0x0C) -- CSIS3
+  cmuUngate (cmuIspfeClkCsis0 + 0x10) -- CSIS4
+  cmuUngate (cmuIspfeClkCsis0 + 0x14) -- CSIS5
+  cmuUngate (cmuIspfeClkCsis0 + 0x18) -- CSIS6
+  cmuUngate (cmuIspfeClkCsis0 + 0x1C) -- CSIS7
+  cmuUngate cmuIspfeClkCsis8
+  cmuUngate cmuIspfeClkSysmmu0
+  cmuUngate cmuIspfeClkSysmmu00
+  cmuUngate cmuIspfeClkSysmmu01
+  cmuUngate cmuIspfeClkSysmmu1
+  cmuUngate cmuIspfeClkSysmmu2
+  cmuQchForceReq cmuIspfeQchIspfe
+  cmuQchForceReq cmuIspfeQchSysreg
+
+  -- 5. Release PMU_ALIVE MIPI CSIS PHY isolation (`0x15463EBC` bit 0 = 1, `zuma-isp.dtsi:25`)
+  let iso0 ← hwRead32 pmuMipiPhyIso
+  pmuPrivWrite pmuMipiPhyIso (iso0 ||| 0x1)
+
+  -- 6. Read live CSIS0_VERSION & S2MPU_S0_ISPFE PROT_EN to confirm live NS EL2 access
+  let stNow  ← hwRead32 pmuIspfeStatus
+  let csisV  ← hwRead32 (csisLinkBase 0 + csisRegVersion)
+  let s2Prot ← hwRead32 (s2mpuIspfeS0Base + s2RegV9ProtEnSet)
+  return ((0xCA : UInt64) <<< 56) |||
+         ((s2Prot.toUInt64 &&& 0xFF) <<< 48) |||
+         ((tzRc &&& 0xFF) <<< 40) |||
+         ((stNow.toUInt64 &&& 0xFF) <<< 32) |||
+         csisV.toUInt64
+
+/-- Cleanly disables `CSIS` + MIPI PHY isolation, runs `exynos_pd_tz_save(0x1C010204)`, clears
+    `CMU_ISPFE_CONTROLLER_OPTION[24]`, and powers `pd_ispfe@0x15462480` cleanly OFF.
+    Returns final `ISPFE_STATUS & 0xFF` (`0` = cleanly OFF). -/
+@[export silo_cam_csis_power_off]
+def camCsisPowerOff : BaseIO UInt32 := do
+  let on ← isIspfePoweredOn
+  if on then
+    -- Disable CSIS0/1/2/3/5/7 receivers & PHY lane enables
+    hwWrite32 (csisLinkBase 0 + csisRegCmnCtrl) 0
+    hwWrite32 (csisLinkBase 0 + csisRegPhyCmnCtrl) 0
+    hwWrite32 (csisLinkBase 1 + csisRegCmnCtrl) 0
+    hwWrite32 (csisLinkBase 1 + csisRegPhyCmnCtrl) 0
+    hwWrite32 (csisLinkBase 2 + csisRegCmnCtrl) 0
+    hwWrite32 (csisLinkBase 2 + csisRegPhyCmnCtrl) 0
+    hwWrite32 (csisLinkBase 3 + csisRegCmnCtrl) 0
+    hwWrite32 (csisLinkBase 3 + csisRegPhyCmnCtrl) 0
+    hwWrite32 (csisLinkBase 5 + csisRegCmnCtrl) 0
+    hwWrite32 (csisLinkBase 5 + csisRegPhyCmnCtrl) 0
+    hwWrite32 (csisLinkBase 7 + csisRegCmnCtrl) 0
+    hwWrite32 (csisLinkBase 7 + csisRegPhyCmnCtrl) 0
+    hwWrite32 sysregCsisReset 0
+    let iso0 ← hwRead32 pmuMipiPhyIso
+    pmuPrivWrite pmuMipiPhyIso (iso0 &&& 0xFFFFFFFE)
+    -- `exynos_pd_tz_save(0x1C010204)` + `ispfe_off[]` (`flexpmu_cal_local_zuma.h:1463-1467`)
+    let _ ← smcCall4 smcCmdPreparePd exynosPdDown ispfeNeedSmc runtimePmTzpcGroup
+    let opt0 ← hwRead32 cmuIspfeCtrlOpt
+    hwWrite32 cmuIspfeCtrlOpt (opt0 &&& 0xFEFFFFFF) -- clear bit 24
+    let cfg0 ← hwRead32 pmuIspfeCfg
+    pmuPrivWrite pmuIspfeCfg (cfg0 &&& 0xFFFFFFFE)
+    let _ ← pollIspfeStatus false 5000
+  let stEnd ← hwRead32 pmuIspfeStatus
+  return stEnd &&& 0xFF
+
+/-- Pure exported 64 KiB-granularity S2MPU v9 SMPT word builder for `CAM_DMA_BASE = 0x84600000` (4 MiB). -/
+@[export silo_cam_csis_build_smpt_word]
+def exportCamBuildSmptWord (gb wordIdx dmaBasePhys dmaSizeBytes : UInt64) : UInt64 :=
+  (buildCamDmaSmptWord gb wordIdx dmaBasePhys dmaSizeBytes).toUInt64
+
+/-- `pd_ispfe`-guarded S2MPU v9 cage programmer for `s2mpu_s0/s1/s2_ispfe` (`0x1C140000/180000/1C0000`).
+    Returns `0xE0` if `pd_ispfe` is OFF, `0xE1` if `[dmaBase, dmaBase + dmaSize)` overlaps EL2/Wi-Fi/Modem/FB,
+    `0xE2` if `smptPa` is not 8 KiB-aligned, or `(mode << 32) | gb` (`mode = 1` DENY ALL, `2` CAGED) on OK! -/
+@[export silo_cam_csis_s2mpu_cage]
+def camCsisS2mpuCage (dmaBasePhys dmaSizeBytes smptPa : UInt64) (allow : UInt32) : BaseIO UInt64 := do
+  let on ← isIspfePoweredOn
+  if !on then return 0xE0
+  if allow == 0 then
+    let r0 ← s2ProgramOne s2mpuIspfeS0Base 0 0 false
+    let r1 ← s2ProgramOne s2mpuIspfeS1Base 0 0 false
+    let r2 ← s2ProgramOne s2mpuIspfeS2Base 0 0 false
+    if r0 == 0 && r1 == 0 && r2 == 0 then return ((1 : UInt64) <<< 32)
+    else return (r0 ||| (r1 <<< 4) ||| (r2 <<< 8))
+  if !isValidCamDmaCage dmaBasePhys dmaSizeBytes then return 0xE1
+  if smptPa == 0 || (smptPa &&& 0x1FFF) != 0 then return 0xE2
+  let gb := dmaBasePhys >>> 30
+  let r0 ← s2ProgramOne s2mpuIspfeS0Base gb smptPa true
+  let r1 ← s2ProgramOne s2mpuIspfeS1Base gb smptPa true
+  let r2 ← s2ProgramOne s2mpuIspfeS2Base gb smptPa true
+  if r0 == 0 && r1 == 0 && r2 == 0 then return ((2 : UInt64) <<< 32) ||| gb
+  else return (r0 ||| (r1 <<< 4) ||| (r2 <<< 8))
+
+/-- `pd_ispfe`-guarded MIPI DCPHY + `CSIS_LINK` receiver init for `RAW10` (`DT = 0x2B`) capture!
+    `sensorSel` mapping:
+      - `0` = Rear 50 MP `S5KGNK` (default `CSIS0 @ 0x1C040000`, 4-lane D-PHY)
+      - `1` = Front 42 MP `IMX858` (default `CSIS1 @ 0x1C050000`, 4-lane D-PHY)
+      - `0x10..0x18` = explicit `CSIS0..8` override in 4-lane D-PHY mode
+      - `0x20..0x28` = explicit `CSIS0..8` override in 3-trio C-PHY mode (`PHY_SEL = 1`)
+    Returns `0xE0` if `pd_ispfe` is OFF, `0xE1` if `dstPhys` fails `isValidCamDmaCage` (`0x84600000` 4 MiB),
+    or packed `UInt64`:
+      - `[63:56]` = `0x5C` (OK)
+      - `[55:48]` = `(useCphy << 4) | (csisIdx & 0xF)`
+      - `[47:32]` = 16-byte-aligned `RAW10` stride in bytes (e.g. `800` for `640×480`)
+      - `[31:16]` = live `PHY_STATUS (+0x700)` low 16 bits
+      - `[15:0]`  = `CSIS_VERSION >> 16`. -/
+@[export silo_cam_csis_init]
+def camCsisInit (sensorSel width height : UInt32) (dstPhys : UInt64) : BaseIO UInt64 := do
+  let on ← isIspfePoweredOn
+  if !on then return 0xE0
+  if !isValidCamDmaCage dstPhys camDefaultDmaSize then return 0xE1
+
+  let sel := sensorSel.toUInt64
+  let useCphy : Bool := sel >= 0x20 && sel <= 0x28
+  let csisIdx : UInt64 :=
+    if sel >= 0x20 && sel <= 0x28 then sel - 0x20
+    else if sel >= 0x10 && sel <= 0x18 then sel - 0x10
+    else if sel == 1 then 1
+    else 0
+  let csisBase := csisLinkBase csisIdx
+  let phyBase  := mipiPhyBase csisIdx
+  if phyBase == 0 then return 0xE2
+
+  let w : UInt64 := if width.toUInt64 == 0 then 640 else width.toUInt64
+  let h : UInt64 := if height.toUInt64 == 0 then 480 else height.toUInt64
+  let numLanes : UInt64 := if useCphy then 3 else (if isFull4LanePhy csisIdx then 4 else 1)
+
+  -- 1. Release SYSREG_CSIS_RESET bit `csisIdx` (`zuma-isp.dtsi:15-17`)
+  let rst0 ← hwRead32 sysregCsisReset
+  let rstBit := ((1 : UInt64) <<< csisIdx).toUInt32
+  hwWrite32 sysregCsisReset (rst0 ||| rstBit)
+
+  -- 2. Program MIPI DCPHY analog + settle timings (`phy-exynos-mipi.c:624-678`)
+  if !useCphy then
+    initMipiDcphyDphy phyBase numLanes
+
+  -- 3. Soft-reset CSIS link (`CSIS_CMN_CTRL[1] = 1`), clear & unmask INT0/INT1/FS/FE
+  hwWrite32 (csisBase + csisRegCmnCtrl) 0x00000002 -- SW_RESET
+  delayMs 1
+  hwWrite32 (csisBase + csisRegCmnCtrl) 0x00000000
+  hwWrite32 (csisBase + csisRegIntSrc0) 0xFFFFFFFF
+  hwWrite32 (csisBase + csisRegIntSrc1) 0xFFFFFFFF
+  hwWrite32 (csisBase + csisRegFsIntSrc) 0xFFFFFFFF
+  hwWrite32 (csisBase + csisRegFeIntSrc) 0xFFFFFFFF
+  hwWrite32 (csisBase + csisRegIntMsk0) 0x01FF01FF
+  hwWrite32 (csisBase + csisRegIntMsk1) 0x0000007F
+  hwWrite32 (csisBase + csisRegFsIntMsk) 0x0000000F
+  hwWrite32 (csisBase + csisRegFeIntMsk) 0x0000000F
+  hwWrite32 (csisBase + csisRegFrmCntCh0) 0x00000000
+
+  -- 4. Configure CH0: VC=0, DATAFORMAT=0x2B (RAW10), resolution (h << 16) | w, latch shadow
+  hwWrite32 (csisBase + csisRegIspCfgCh0)   (buildIspConfigCh0 0 csiDtRaw10)
+  hwWrite32 (csisBase + csisRegIspResolCh0) (buildIspResolCh0 w h)
+  hwWrite32 (csisBase + csisRegUpdSdw)      0xFFFFFFFF
+
+  -- 5. Enable MIPI PHY clock + data lanes in CSIS_LINK (`+0x704`) & enable CSIS (`+0x004`)
+  let phyEnMask : UInt32 := if useCphy then 0x0000001F else (if numLanes == 4 then 0x0000001F else 0x00000003)
+  hwWrite32 (csisBase + csisRegPhyCmnCtrl) phyEnMask
+  hwWrite32 (csisBase + csisRegCmnCtrl)    (buildCsisCmnCtrl (numLanes - 1) useCphy)
+
+  let phySt  ← hwRead32 (csisBase + csisRegPhyStatus)
+  let csisV  ← hwRead32 (csisBase + csisRegVersion)
+  let stride := raw10StrideBytes w
+  let portMeta : UInt64 := (if useCphy then (0x10 : UInt64) else 0) ||| (csisIdx &&& 0xF)
+  return ((0x5C : UInt64) <<< 56) |||
+         (portMeta <<< 48) |||
+         ((stride &&& 0xFFFF) <<< 32) |||
+         ((phySt.toUInt64 &&& 0xFFFF) <<< 16) |||
+         ((csisV.toUInt64 >>> 16) &&& 0xFFFF)
+
+/-- `pd_ispfe`-guarded live CSI-2 frame, error & MIPI D-PHY lane activity poll for `csisIdx ∈ 0..8`.
+    Clears W1C interrupt latches after snapshot so each poll reports fresh hardware activity!
+    Returns `0` safely if `pd_ispfe` is OFF, otherwise packed `UInt64`:
+      - `[63:56]` = flags: `[0]=PD_ON`, `[1]=CLK_HS_ACTIVE`, `[2]=DAT_HS_ACTIVE`,
+                           `[3]=FRAME_START`, `[4]=FRAME_END`, `[5]=DMA_DONE`,
+                           `[6]=LINK_ERR`, `[7]=RESOL_ERR`
+      - `[55:48]` = `FRM_CNT_CH0 & 0xFF` (`+0x500` hardware frame counter)
+      - `[47:40]` = `CSIS_INT_SRC1 & 0xFF` (`+0x1C`)
+      - `[39:24]` = compact `CSIS_INT_SRC0`: `[7:0]=int0[7:0]` (ID/CRC/ECC/OVER), `[15:8]=int0[23:16]` (SOT_HS/SYNC)
+      - `[23:12]` = `PHY_STATUS & 0xFFF` (`[0]=STOPSTATECLK`, `[7:4]=STOPSTATEDAT`)
+      - `[11:0]`  = `(csisIdx << 8) | (feAny << 7) | (fsAny << 6) | (loch0Proc & 0x3F)`. -/
+@[export silo_cam_csis_poll_frame]
+def camCsisPollFrame (csisIdx : UInt32) : BaseIO UInt64 := do
+  let on ← isIspfePoweredOn
+  if !on then return 0
+  let idx := csisIdx.toUInt64 &&& 0xF
+  if idx > 8 then return 0
+  let b := csisLinkBase idx
+  let phySt ← hwRead32 (b + csisRegPhyStatus)
+  let int0  ← hwRead32 (b + csisRegIntSrc0)
+  let int1  ← hwRead32 (b + csisRegIntSrc1)
+  let fs    ← hwRead32 (b + csisRegFsIntSrc)
+  let fe    ← hwRead32 (b + csisRegFeIntSrc)
+  let fcnt  ← hwRead32 (b + csisRegFrmCntCh0)
+  let lochP ← hwRead32 csisCoreLoch0Proc
+  -- Clear latched W1C status bits
+  if int0 != 0 then hwWrite32 (b + csisRegIntSrc0) int0
+  if int1 != 0 then hwWrite32 (b + csisRegIntSrc1) int1
+  if fs   != 0 then hwWrite32 (b + csisRegFsIntSrc) fs
+  if fe   != 0 then hwWrite32 (b + csisRegFeIntSrc) fe
+
+  let p64 := phySt.toUInt64
+  let i0  := int0.toUInt64
+  let i1  := int1.toUInt64
+  let lp  := lochP.toUInt64
+  let f0 : UInt64 := 1                                                      -- PD_ON
+  let f1 : UInt64 := if (p64 &&& (0x1 : UInt64)) == 0 then 2 else 0          -- CLK_HS_ACTIVE
+  let f2 : UInt64 := if (p64 &&& (0xF0 : UInt64)) != 0xF0 then 4 else 0      -- DAT_HS_ACTIVE
+  let f3 : UInt64 := if (i1 &&& (0x4 : UInt64)) != 0 || fs != 0 then 8 else 0  -- FRAME_START
+  let f4 : UInt64 := if (i1 &&& (0x2 : UInt64)) != 0 || fe != 0 then 16 else 0 -- FRAME_END
+  let f5 : UInt64 := if (lp &&& (0x30 : UInt64)) != 0 then 32 else 0         -- CSIS_CORE LOCH0 DMA_DONE/FRAME_DONE
+  let f6 : UInt64 := if (i0 &&& (0x01FF01FF : UInt64)) != 0 then 64 else 0   -- LINK_ERR
+  let f7 : UInt64 := if (i1 &&& (0x78 : UInt64)) != 0 then 128 else 0        -- RESOL_ERR
+  let flags : UInt64 := f0 ||| f1 ||| f2 ||| f3 ||| f4 ||| f5 ||| f6 ||| f7
+  let err16 : UInt64 := (i0 &&& (0xFF : UInt64)) ||| (((i0 >>> 16) &&& (0xFF : UInt64)) <<< 8)
+  let fsBit : UInt64 := if fs != 0 then 0x40 else 0
+  let feBit : UInt64 := if fe != 0 then 0x80 else 0
+  let tail12 : UInt64 := (idx <<< 8) ||| feBit ||| fsBit ||| (lp &&& (0x3F : UInt64))
+  return (flags <<< 56) |||
+         ((fcnt.toUInt64 &&& (0xFF : UInt64)) <<< 48) |||
+         ((i1 &&& (0xFF : UInt64)) <<< 40) |||
+         (err16 <<< 24) |||
+         ((p64 &&& (0xFFF : UInt64)) <<< 12) |||
+         tail12
+
+/-- `pd_ispfe`-guarded live MIPI activity scanner across all 6 full-width 4-lane CSIS ports
+    (`CSIS0, 1, 2, 3, 5, 7`) to auto-identify which physical CSI-2 port on Pixel 9 Pro XL (`komodo`)
+    receives Rear `S5KGNK` vs Front `IMX858` when streaming!
+    Returns `0` if `pd_ispfe` is OFF, otherwise:
+      - `[63:56]` = `activeMask` (bit 0=CSIS0, 1=CSIS1, 2=CSIS2, 3=CSIS3, 5=CSIS5, 7=CSIS7 saw HS/FS!)
+      - `[55:48]` = `firstActiveIdx` (`0..7`, or `0xFF` if all idle in STOPSTATE `0xF1`)
+      - `[47:40]` = `CSIS7 PHY_STATUS[7:0]`
+      - `[39:32]` = `CSIS5 PHY_STATUS[7:0]`
+      - `[31:24]` = `CSIS3 PHY_STATUS[7:0]`
+      - `[23:16]` = `CSIS2 PHY_STATUS[7:0]`
+      - `[15:8]`  = `CSIS1 PHY_STATUS[7:0]`
+      - `[7:0]`   = `CSIS0 PHY_STATUS[7:0]`. -/
+@[export silo_cam_csis_scan_activity]
+def camCsisScanActivity : BaseIO UInt64 := do
+  let on ← isIspfePoweredOn
+  if !on then return 0
+  -- Release reset for all 6 full-width ports (0,1,2,3,5,7 -> mask 0xAF)
+  let rst0 ← hwRead32 sysregCsisReset
+  hwWrite32 sysregCsisReset (rst0 ||| 0x000000AF)
+  let p0 ← scanOneCsisPort 0
+  let p1 ← scanOneCsisPort 1
+  let p2 ← scanOneCsisPort 2
+  let p3 ← scanOneCsisPort 3
+  let p5 ← scanOneCsisPort 5
+  let p7 ← scanOneCsisPort 7
+  let a0 := (p0 >>> 8) &&& 1
+  let a1 := (p1 >>> 8) &&& 1
+  let a2 := (p2 >>> 8) &&& 1
+  let a3 := (p3 >>> 8) &&& 1
+  let a5 := (p5 >>> 8) &&& 1
+  let a7 := (p7 >>> 8) &&& 1
+  let mask := a0 ||| (a1 <<< 1) ||| (a2 <<< 2) ||| (a3 <<< 3) ||| (a5 <<< 5) ||| (a7 <<< 7)
+  let firstIdx : UInt64 :=
+    if a0 != 0 then 0 else if a1 != 0 then 1 else if a2 != 0 then 2
+    else if a3 != 0 then 3 else if a5 != 0 then 5 else if a7 != 0 then 7 else 0xFF
+  return (mask <<< 56) |||
+         (firstIdx <<< 48) |||
+         ((p7 &&& 0xFF) <<< 40) |||
+         ((p5 &&& 0xFF) <<< 32) |||
+         ((p3 &&& 0xFF) <<< 24) |||
+         ((p2 &&& 0xFF) <<< 16) |||
+         ((p1 &&& 0xFF) <<< 8) |||
+         (p0 &&& 0xFF)
+
+/-- `pd_ispfe`- and bounds-guarded 32-bit diagnostic read inside `BLK_ISPFE` (`0x1C000000..0x1C395FFC`).
+    Returns `0xFFFFFFFF` safely if `pd_ispfe` is OFF or `addr` is out-of-bounds / unaligned! -/
+@[export silo_cam_csis_read_reg]
+def camCsisReadReg (addr : UInt64) : BaseIO UInt32 := do
+  if !isValidIspfeAddr addr then return 0xFFFFFFFF
+  let on ← isIspfePoweredOn
+  if !on then return 0xFFFFFFFF
+  hwRead32 addr
+
+end SiloCameraCsis

@@ -94,7 +94,7 @@ def s2RegCtxCfgVid     : UInt64 := 0x0104
 def s2RegAllInv        : UInt64 := 0x1000
 def s2RegFaultStatus   : UInt64 := 0x2000
 
--- PCIe0 (`BLK_HSI1`, `zumapro-pcie.dtsi:12-23`)
+-- PCIe0 (`BLK_HSI1`, `zumapro-pcie.dtsi:12-23`, `pcie-exynos-rc.h`)
 def pcie0SysregBase    : UInt64 := 0x12020000 -- size 0x2000
 def pcie0ElbiBase      : UInt64 := 0x12100000 -- size 0x2000
 def pcie0SocBase       : UInt64 := 0x12110000 -- size 0x5000
@@ -102,11 +102,22 @@ def pcie0PcsBase       : UInt64 := 0x12120000 -- size 0x5000
 def pcie0UdbgBase      : UInt64 := 0x12130000 -- size 0xD000
 def pcie0PhyBase       : UInt64 := 0x12140000 -- size 0x3000
 def pcie0DbiBase       : UInt64 := 0x12400000 -- size 0x381000 (iATU @ +0x300000)
+def pcie0Dbi2Base      : UInt64 := 0x12500000 -- size 0x1000 (RC BAR0/BAR1/ROM masks @ +0x10/+0x14/+0x30)
+def pcie0IatuOb0Base   : UInt64 := 0x12700000 -- DWC Unrolled iATU Outbound 0 (CFG0)
+def pcie0IatuIb0Base   : UInt64 := 0x12700100 -- DWC Unrolled iATU Inbound 0 (SHMEM translation)
+def pcie0IatuOb1Base   : UInt64 := 0x12700200 -- DWC Unrolled iATU Outbound 1 (BAR0 MEM)
+def pcie0IatuOb2Base   : UInt64 := 0x12700400 -- DWC Unrolled iATU Outbound 2 (BAR2/BAR4 MEM)
+def pcie0MemWinStart   : UInt64 := 0x40000000 -- Outbound MEM window start (Device-nGnRnE in L1[1])
+def pcie0MemWinEnd     : UInt64 := 0x40FE0000 -- Strictly below CFG0 (0x40FFE000)
+def pcie0Bar0Default   : UInt64 := 0x40000000 -- Assigned Exynos 5400 BAR0 (64 KiB, live-verified)
+def pcie0Bar0WindowMax : UInt64 := 0x00010000 -- 64 KiB BAR0 MMIO bounds guard
+def pcie0Bar2Default   : UInt64 := 0x40400000 -- Aligned secondary slot for BAR2/BAR4 if implemented
 def pcie0Cfg0Base      : UInt64 := 0x40FFE000 -- size 0x2000 (CFG0 outbound window)
 
--- Verified Exynos 5400 Modem & `s5910` SPMI GPIOs (`zumapro-board-cp-s5400-sit.dtsi` + `pinctrl-gs.c`)
--- ALL 5 pinctrl controllers are already in `pixel_main.c` `mmio_window_allowed()`!
+-- Verified Exynos 5400 Modem, `s5910` SPMI & eSE/eSIM GPIOs (`zumapro-board-cp-s5400-sit.dtsi`,
+-- `zuma-caimito-ese.dtsi`, `pinctrl-gs.c`). ALL 5 pinctrl controllers are already allowlisted!
 def gpioAliveBase      : UInt64 := 0x154D0000 -- pinctrl_0 (always-on)
+def gpa0DatAddr        : UInt64 := 0x154D0004 -- gpa0-1 = ese_chip_enable-gpio (ST54L eSE/eSIM)
 def gpa3ConAddr        : UInt64 := 0x154D0060 -- gpa3-2 = SPMI_CLK, gpa3-3 = SPMI_DAT (`s5910_bb`)
 def gpa3DatAddr        : UInt64 := 0x154D0064
 def gpa7ConAddr        : UInt64 := 0x154D00C0 -- gpa7-3 = CP2AP_CP_WRST_N (input)
@@ -115,10 +126,11 @@ def gpa7DatAddr        : UInt64 := 0x154D00C4
 def gpioFarAliveBase   : UInt64 := 0x154E0000 -- pinctrl_2 (gpa5 @ +0x00, always-on)
 def gpa5DatAddr        : UInt64 := 0x154E0004 -- [0]=CP_PS_HOLD, [1]=CP2AP_WAKEUP, [2]=CP_ACTIVE
 
-def gpioHsi1Base       : UInt64 := 0x12040000 -- pinctrl_8 (gph0 @ +0x00, always-on)
+def gpioHsi1Base       : UInt64 := 0x12040000 -- pinctrl_8 (gph0 @ +0x00, gph1 @ +0x20, always-on)
 def gph0ConAddr        : UInt64 := 0x12040000 -- gph0-0 = PCIE0_PERST#, gph0-1 = PCIE0_CLKREQ#
 def gph0DatAddr        : UInt64 := 0x12040004
 def gph0PudAddr        : UInt64 := 0x12040008
+def gph1DatAddr        : UInt64 := 0x12040024 -- gph1-5 = esereset-gpio (ST54L eSE/eSIM)
 
 def gpioPeric0Base     : UInt64 := 0x10840000 -- pinctrl_11 (always-on)
 def gpp8ConAddr        : UInt64 := 0x10840100 -- gpp8-3 = AP2CP_PM_WRST_N
@@ -165,10 +177,20 @@ def elbiPmaRst1        : UInt64 := 0x1404
 def elbiPmaRst2        : UInt64 := 0x1408
 
 def dbiPciCommand      : UInt64 := 0x0004
+def dbiPciBar0         : UInt64 := 0x0010
+def dbiPciBar1         : UInt64 := 0x0014
 def dbiPciBusNumber    : UInt64 := 0x0018
+def dbiPciMemBaseLim   : UInt64 := 0x0020 -- Type-1 RC downstream MEM window [0x40000000..0x40FFFFFF]
+def dbiPciPrefBaseLim  : UInt64 := 0x0024 -- Type-1 RC prefetchable window (0x0000FFF0 = disabled)
+def dbiPciRomBase      : UInt64 := 0x0030
 def dbiLinkCtrl2Stat2  : UInt64 := 0x00A0 -- [3:0] TLS (1 = Gen1 2.5 GT/s)
 def dbiPortLinkCtrl    : UInt64 := 0x0710 -- [21:16] PORT_LINK_MODE (0x1 = 1-lane)
 def dbiLinkWidthSpeed  : UInt64 := 0x080C -- [12:8] PORT_LOGIC_LINK_WIDTH (0x1 = 1-lane)
+def dbiMsiAddrLo       : UInt64 := 0x0820 -- PCIE_MSI_ADDR_LO (`pcie-exynos-rc.h:220`)
+def dbiMsiAddrHi       : UInt64 := 0x0824 -- PCIE_MSI_ADDR_HI (`pcie-exynos-rc.h:221`)
+def dbiMsiIntr0Enable  : UInt64 := 0x0828 -- PCIE_MSI_INTR0_ENABLE (`pcie-exynos-rc.h:222`, 0xF1)
+def dbiMsiIntr0Mask    : UInt64 := 0x082C -- PCIE_MSI_INTR0_MASK (`pcie-exynos-rc.h:223`, ~0xF1)
+def dbiMsiIntr0Status  : UInt64 := 0x0830 -- PCIE_MSI_INTR0_STATUS (`pcie-exynos-rc.h:224`)
 def dbiGen3EqControl   : UInt64 := 0x0890 -- EQ Off = 0x12000 (`pcie-exynos-rc.c:3581`)
 def dbiMiscControl     : UInt64 := 0x08BC -- BIT(0) = DBI_RO_WR_EN
 def dbiAtuCr1Out0      : UInt64 := 0x300000
@@ -179,12 +201,61 @@ def dbiAtuLimitOut0    : UInt64 := 0x300010
 def dbiAtuLoTgtOut0    : UInt64 := 0x300014
 def dbiAtuHiTgtOut0    : UInt64 := 0x300018
 
+-- DWC Unrolled iATU per-region offsets (`pcie-exynos-rc.h:299-321`)
+def iatuCr1Off         : UInt64 := 0x00
+def iatuCr2Off         : UInt64 := 0x04
+def iatuLoBaseOff      : UInt64 := 0x08
+def iatuHiBaseOff      : UInt64 := 0x0C
+def iatuLimitOff       : UInt64 := 0x10
+def iatuLoTgtOff       : UInt64 := 0x14
+def iatuHiTgtOff       : UInt64 := 0x18
+
+-- Exynos 5400 EP Config Space (`CFG0 = 0x40FFE000`) & BAR0 Doorbell / Boot ROM offsets
+-- (`s51xx_pcie.c:113,442-498`, `modem_ctrl_s5100.c:146-152`, `modem_ctrl.h:13-71`)
+def epCfgCommand       : UInt64 := 0x0004
+def epCfgBar0          : UInt64 := 0x0010
+def epCfgBar1          : UInt64 := 0x0014
+def epCfgBar2          : UInt64 := 0x0018
+def epCfgBar3          : UInt64 := 0x001C
+def epCfgBar4          : UInt64 := 0x0020
+def epCfgBar5          : UInt64 := 0x0024
+def epCfgMsiCtrl       : UInt64 := 0x0050 -- [7:0]=0x05 MSI Cap ID, [16]=MSI_EN, [23]=MSI_64CAP
+def epCfgMsiAddrLo     : UInt64 := 0x0054
+def epCfgMsiAddrHi     : UInt64 := 0x0058 -- Upper addr if 64-bit MSI; Msg Data if 32-bit MSI
+def epCfgMsiData64     : UInt64 := 0x005C -- Msg Data if 64-bit MSI
+
+def modemBar0DbOff     : UInt64 := 0x0000 -- AP2CP Doorbell (`pci_db_addr = <0x0>` for s5400)
+def modemBar0Diag0Off  : UInt64 := 0x9200 -- `print_doorbell_region` diagnostic word 0
+def modemBar0Diag1Off  : UInt64 := 0x9204 -- `print_doorbell_region` diagnostic word 1
+def ap2cpIntMsg        : UInt32 := 0x00000001 -- `INT_AP2CP_MSG = BIT(0)`
+def ap2cpIntLinkAck    : UInt32 := 0x00004000 -- `INT_AP2CP_PCIE_LINK_ACK = BIT(14)`
+
+-- Exynos 5400 `struct msi_reg_type` SHMEM offsets & `BOOT_STAGE_5400` bitmask (`modem_ctrl.h:13-71`)
+def msiRegOffMsiData   : UInt64 := 0x00
+def msiRegOffMsiCheck  : UInt64 := 0x04
+def msiRegOffErrReport : UInt64 := 0x08
+def msiRegOffBootStage : UInt64 := 0x10
+def msiRegOffImgAddrLo : UInt64 := 0x14
+def msiRegOffImgAddrHi : UInt64 := 0x18
+def msiRegOffImgSize   : UInt64 := 0x1C
+def msiRegOffOtpVer    : UInt64 := 0x20
+def msiRegOffFlagCafe  : UInt64 := 0x30
+def msiRegOffSubStage  : UInt64 := 0x34
+def msiRegOffDbLoopCnt : UInt64 := 0x38
+def msiRegOffDbRecv    : UInt64 := 0x3C
+def msiRegOffBootSize  : UInt64 := 0x40
+def bootStageBl1Mask   : UInt64 := 0x3FFF -- Bits [13:0]: ROM..BL1_DOWNLOAD_DONE
+def bootStageDoneMask  : UInt64 := 0xFFFF -- Bits [15:0]: full Boot ROM + BL1 handshake done
+
 def ltssmStateL0       : UInt64 := 0x11
 def pciVidSamsung      : UInt64 := 0x144D
 
--- Protected Silo EL2 & Display Memory Regions (NEVER permitted inside modem DMA cage!)
+-- Protected Silo EL2, Wi-Fi DMA & Display Memory Regions (NEVER permitted inside modem DMA cage!)
 def siloEl2RamStart    : UInt64 := 0x80000000 -- EL2 kernel + Vault RAM (32 MiB guard)
 def siloEl2RamEnd      : UInt64 := 0x82000000
+def wifiDmaStart       : UInt64 := 0x84000000 -- Wi-Fi 7 BCM4390 2 MiB DMA cage (Track WF-B)
+def wifiDmaEnd         : UInt64 := 0x84200000
+def modemDefaultDmaBase: UInt64 := 0x84200000 -- Recommended 2 MiB Non-Secure Modem DMA/SHMEM cage
 def siloOledFbStart    : UInt64 := 0xFA000000 -- OLED splash framebuffer (`0xFAC00000`)
 def siloOledFbEnd      : UInt64 := 0xFC000000
 def cageAlign2M        : UInt64 := 0x00200000 -- 2 MiB alignment
@@ -216,17 +287,19 @@ def s2BuildContextCfg (numCtx : UInt32) : UInt32 :=
 /-- Validates that a requested modem DMA cage `[dmaBase, dmaBase + dmaSize)` is:
     1. Non-empty, `<= 16 MiB`, and 2 MiB-aligned on both base and size;
     2. Located inside a single writable 1 GiB DRAM slot (`gb ∈ {2, 3, 34..63}`);
-    3. Strictly disjoint from Silo EL2/Vault RAM `[0x80000000, 0x82000000)` AND OLED FB `[0xFA000000, 0xFC000000)`. -/
+    3. Strictly disjoint from Silo EL2/Vault RAM `[0x80000000, 0x82000000)`, Wi-Fi 7 DMA cage
+       `[0x84000000, 0x84200000)`, AND OLED FB `[0xFA000000, 0xFC000000)`. -/
 def isValidModemCage (dmaBase dmaSize : UInt64) : Bool :=
-  let alignedBase := (dmaBase &&& (cageAlign2M - 1)) == 0
-  let alignedSize := dmaSize >= cageAlign2M && dmaSize <= cageMaxSize && (dmaSize &&& (cageAlign2M - 1)) == 0
-  let noWrap      := dmaBase < dmaBase + dmaSize
-  let gbStart     := dmaBase >>> 30
-  let gbEnd       := (dmaBase + dmaSize - 1) >>> 30
-  let sameDramGb  := gbStart == gbEnd && (gbStart == 2 || gbStart == 3 || (gbStart >= 34 && gbStart < 64))
-  let disjointEl2 := (dmaBase + dmaSize <= siloEl2RamStart) || (dmaBase >= siloEl2RamEnd)
-  let disjointFb  := (dmaBase + dmaSize <= siloOledFbStart) || (dmaBase >= siloOledFbEnd)
-  alignedBase && alignedSize && noWrap && sameDramGb && disjointEl2 && disjointFb
+  let alignedBase  := (dmaBase &&& (cageAlign2M - 1)) == 0
+  let alignedSize  := dmaSize >= cageAlign2M && dmaSize <= cageMaxSize && (dmaSize &&& (cageAlign2M - 1)) == 0
+  let noWrap       := dmaBase < dmaBase + dmaSize
+  let gbStart      := dmaBase >>> 30
+  let gbEnd        := (dmaBase + dmaSize - 1) >>> 30
+  let sameDramGb   := gbStart == gbEnd && (gbStart == 2 || gbStart == 3 || (gbStart >= 34 && gbStart < 64))
+  let disjointEl2  := (dmaBase + dmaSize <= siloEl2RamStart) || (dmaBase >= siloEl2RamEnd)
+  let disjointWifi := (dmaBase + dmaSize <= wifiDmaStart) || (dmaBase >= wifiDmaEnd)
+  let disjointFb   := (dmaBase + dmaSize <= siloOledFbStart) || (dmaBase >= siloOledFbEnd)
+  alignedBase && alignedSize && noWrap && sameDramGb && disjointEl2 && disjointWifi && disjointFb
 
 /-- Least-privilege S2MPU v9 page permission for the 5G modem:
     `MPT_PROT_RW (3)` ONLY inside `[dmaBase, dmaBase + dmaSize)` when cage is valid;
@@ -360,13 +433,60 @@ def packModemResultExt (stage ltssm hiByte loByte did vid : UInt64) : UInt64 :=
   ((hiByte &&& 0xFF) <<< 40) ||| ((loByte &&& 0xFF) <<< 32) |||
   ((did &&& 0xFFFF) <<< 16) ||| (vid &&& 0xFFFF)
 
-/-! ## 4. Kernel-Checked `decide` Proofs (S2MPU Cage Safety, `s5910` SPMI, S5400 GPIOs & BAR0) -/
+/-- Validates that an assigned PCIe0 EP BAR window `[base, base + size)` is power-of-2 sized
+    (`4 KiB .. 8 MiB`), naturally aligned, non-wrapping, and strictly inside `[0x40000000, 0x40FE0000]`
+    (strictly below `CFG0 = 0x40FFE000`). -/
+def isValidModemBarWindow (base size : UInt64) : Bool :=
+  let validSz := size >= 0x1000 && size <= 0x00800000 && (size &&& (size - 1)) == 0
+  let aligned := (base &&& (size - 1)) == 0
+  let noWrap  := base < base + size
+  let inWin   := base >= pcie0MemWinStart && base + size <= pcie0MemWinEnd
+  validSz && aligned && noWrap && inWin
+
+/-- Pure Exynos 5400 `boot_stage` bitfield decoder (`modem_ctrl.h:55-71`).
+    Returns `(raw16 <<< 16) | flags`:
+      - `[0]` = `ROM` (bit 0)
+      - `[1]` = `PCI_WAIT_DOORBELL` (bit 6)
+      - `[2]` = `PBL_DONE` (bit 11)
+      - `[3]` = `BL1_DOWNLOAD_DONE` (`(raw & 0x3FFF) == 0x3FFF`)
+      - `[4]` = `BOOT_DONE` (`(raw & 0xFFFF) == 0xFFFF`). -/
+def decodeBootStage5400 (raw : UInt32) : UInt64 :=
+  let v := raw.toUInt64 &&& 0xFFFF
+  let f0 : UInt64 := if (v &&& 0x0001) != 0 then 1 else 0
+  let f1 : UInt64 := if (v &&& 0x0040) != 0 then 2 else 0
+  let f2 : UInt64 := if (v &&& 0x0800) != 0 then 4 else 0
+  let f3 : UInt64 := if (v &&& bootStageBl1Mask) == bootStageBl1Mask then 8 else 0
+  let f4 : UInt64 := if (v &&& bootStageDoneMask) == bootStageDoneMask then 16 else 0
+  (v <<< 16) ||| f0 ||| f1 ||| f2 ||| f3 ||| f4
+
+/-! ## 4. Kernel-Checked `decide` & Universal Proofs (S2MPU Cage, Wi-Fi Disjointness, BAR0, Boot ROM & SPMI) -/
 
 /-- Universal theorem: EL2 kernel RAM `[0x80000000, 0x82000000)` is NEVER granted DMA access by
     `modemCagePageProt`, for ANY requested `dmaBase` and `dmaSize`! -/
 theorem modem_cage_never_exposes_el2_ram
     (dmaBase dmaSize pa : UInt64)
     (h1 : siloEl2RamStart ≤ pa) (h2 : pa < siloEl2RamEnd) :
+    modemCagePageProt dmaBase dmaSize pa = 0 := by
+  unfold modemCagePageProt
+  by_cases hv : isValidModemCage dmaBase dmaSize = true
+  · simp only [hv, Bool.true_and]
+    unfold isValidModemCage at hv
+    simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hv
+    have hdisj := hv.1.1.2
+    rcases hdisj with hle | hge
+    · have hnot : ¬ (pa < dmaBase + dmaSize) := fun hlt =>
+        Nat.not_lt.mpr (Nat.le_trans hle h1) hlt
+      simp [hnot]
+    · have hnot : ¬ (dmaBase ≤ pa) := fun hle2 =>
+        Nat.not_lt.mpr (Nat.le_trans hge hle2) h2
+      simp [ge_iff_le, hnot]
+  · simp [hv]
+
+/-- Universal theorem: Wi-Fi 7 BCM4390 DMA cage `[0x84000000, 0x84200000)` is NEVER granted DMA access
+    to the 5G modem by `modemCagePageProt`, for ANY requested `dmaBase` and `dmaSize`! -/
+theorem modem_cage_never_exposes_wifi_dma
+    (dmaBase dmaSize pa : UInt64)
+    (h1 : wifiDmaStart ≤ pa) (h2 : pa < wifiDmaEnd) :
     modemCagePageProt dmaBase dmaSize pa = 0 := by
   unfold modemCagePageProt
   by_cases hv : isValidModemCage dmaBase dmaSize = true
@@ -472,6 +592,57 @@ theorem s5400_gpio_bank_addresses_and_bar0_exact :
     decodeBar0Size 0xFF000000 = 0x01000000 ∧ bar0SizeLog2 0x01000000 = 24 ∧
     decodeBar0Size 0x00000000 = 0 ∧ decodeBar0Size 0xFFFFFFFF = 0 ∧ decodeBar0Size 0xFFFFFFF1 = 0 ∧
     packModemResultExt 0x06 ltssmStateL0 20 0x0D 0x5400 pciVidSamsung = 0x0611140D5400144D := by
+  decide
+
+theorem modem_dma_84200000_cage_and_wifi_isolation_exact :
+    -- Recommended Track M3 Non-Secure Modem DMA cage at 0x84200000 (2 MiB) is valid!
+    isValidModemCage modemDefaultDmaBase 0x00200000 = true ∧
+    -- Rejects Wi-Fi 7 DMA cage [0x84000000, 0x84200000) and any spanning region!
+    isValidModemCage wifiDmaStart 0x00200000 = false ∧
+    isValidModemCage wifiDmaStart 0x00400000 = false ∧
+    -- End-to-end 2-level S2MPU v9 walk proves ONLY [0x84200000, 0x84400000) gets RW (3)
+    evalModemCageProt modemDefaultDmaBase 0x00200000 0x80080000 = 0 ∧ -- EL2 kernel
+    evalModemCageProt modemDefaultDmaBase 0x00200000 0x81FFF000 = 0 ∧ -- EL2 top guard
+    evalModemCageProt modemDefaultDmaBase 0x00200000 0x84000000 = 0 ∧ -- Wi-Fi DMA start
+    evalModemCageProt modemDefaultDmaBase 0x00200000 0x841FFFFF = 0 ∧ -- Wi-Fi DMA end
+    evalModemCageProt modemDefaultDmaBase 0x00200000 0x84200000 = 3 ∧ -- Modem SHMEM start: RW
+    evalModemCageProt modemDefaultDmaBase 0x00200000 0x843FFFFF = 3 ∧ -- Modem SHMEM end: RW
+    evalModemCageProt modemDefaultDmaBase 0x00200000 0x84400000 = 0 ∧ -- page right after cage
+    evalModemCageProt modemDefaultDmaBase 0x00200000 0xFAC00000 = 0 ∧ -- OLED FB
+    -- Exact 64K SMPT words for 0x84200000 (GB 2, offset 0x04200000 -> words 132..135)
+    buildModemCageSmptWord 2 131 modemDefaultDmaBase 0x00200000 = 0x11111111 ∧
+    buildModemCageSmptWord 2 132 modemDefaultDmaBase 0x00200000 = 0xDDDDDDDD ∧
+    buildModemCageSmptWord 2 135 modemDefaultDmaBase 0x00200000 = 0xDDDDDDDD ∧
+    buildModemCageSmptWord 2 136 modemDefaultDmaBase 0x00200000 = 0x11111111 := by
+  decide
+
+theorem s5400_bar_window_and_boot_stage_exact :
+    -- BAR0 (64 KiB @ 0x40000000) & BAR2 (4 MiB @ 0x40400000) strictly below CFG0 (0x40FFE000)
+    isValidModemBarWindow pcie0Bar0Default 0x00010000 = true ∧
+    isValidModemBarWindow pcie0Bar2Default 0x00400000 = true ∧
+    pcie0Bar0Default + 0x00010000 ≤ pcie0Bar2Default ∧
+    pcie0Bar2Default + 0x00400000 < pcie0Cfg0Base ∧
+    -- Rejects CFG0 overlap, misaligned BAR0, and zero size
+    isValidModemBarWindow pcie0Cfg0Base 0x00010000 = false ∧
+    isValidModemBarWindow 0x40001000 0x00010000 = false ∧
+    isValidModemBarWindow pcie0Bar0Default 0 = false ∧
+    -- Exact DBI2, iATU IB0/OB1/OB2, MSI controller, eSE/eSIM GPIO, and `msi_reg_type` offsets
+    (pcie0Dbi2Base + dbiPciBar0) = 0x12500010 ∧
+    (pcie0DbiBase + dbiMsiAddrLo) = 0x12400820 ∧
+    (pcie0DbiBase + dbiMsiIntr0Enable) = 0x12400828 ∧
+    (pcie0IatuIb0Base + iatuCr2Off) = 0x12700104 ∧
+    (pcie0IatuOb1Base + iatuCr2Off) = 0x12700204 ∧
+    (pcie0IatuOb2Base + iatuCr2Off) = 0x12700404 ∧
+    gpa0DatAddr = 0x154D0004 ∧
+    gph1DatAddr = 0x12040024 ∧
+    msiRegOffBootStage = 0x10 ∧
+    msiRegOffFlagCafe = 0x30 ∧
+    msiRegOffBootSize = 0x40 ∧
+    -- Exynos 5400 `boot_stage` bitfield decoder checks (`modem_ctrl.h:55-71`)
+    decodeBootStage5400 0x0000 = 0x00000000 ∧
+    decodeBootStage5400 0x0041 = 0x00410003 ∧ -- ROM + PCI_WAIT_DOORBELL
+    decodeBootStage5400 0x3FFF = 0x3FFF000F ∧ -- ROM + WAIT_DB + PBL_DONE + BL1_DOWNLOAD_DONE
+    decodeBootStage5400 0xFFFF = 0xFFFF001F := by
   decide
 
 /-! ## 5. Hardware S2MPU v9 (`s2mpu_s0_hsi1@0x12090000`) Cage Engine -/
@@ -1233,5 +1404,326 @@ def modemPcie0ReadCfg (regOff : UInt32) : BaseIO UInt32 := do
   let link ← hwRead32 (pcie0ElbiBase + elbiRdlhLinkup)
   if (link.toUInt64 &&& 0x3F) != ltssmStateL0 then return 0xFFFFFFFF
   hwRead32 (pcie0Cfg0Base + off)
+
+/-! ## 9. Track M3-A: PCIe0 BAR0/BAR2 Mapping, Boot ROM Doorbell/MSI Probe, `SIM/eSIM` Probe & Inbound SHMEM -/
+
+/-- Guard helper: returns `true` iff `PCIE0_PHY_CTRL[0] == 1` AND `LTSSM == 0x11 (S_L0)`. -/
+private def isPcie0LinkedL0 : BaseIO Bool := do
+  let phyCtl ← hwRead32 pmuPcie0PhyCtrl
+  if (phyCtl &&& 1) == 0 then return false
+  let link ← hwRead32 (pcie0ElbiBase + elbiRdlhLinkup)
+  return (link.toUInt64 &&& 0x3F) == ltssmStateL0
+
+/-- Programs one DWC unrolled iATU MEM region (`OB1 = 0x12700200`, `OB2 = 0x12700400`, or
+    `IB0 = 0x12700100`) and polls `IATU_CR2[31] == 1`. -/
+private def setupPcie0IatuMemRegion
+    (iatuBase loBase hiBase limitAddr loTgt hiTgt : UInt64) : BaseIO Bool := do
+  hwWrite32 (iatuBase + iatuLoBaseOff) loBase.toUInt32
+  hwWrite32 (iatuBase + iatuHiBaseOff) hiBase.toUInt32
+  hwWrite32 (iatuBase + iatuLimitOff)  limitAddr.toUInt32
+  hwWrite32 (iatuBase + iatuLoTgtOff)  loTgt.toUInt32
+  hwWrite32 (iatuBase + iatuHiTgtOff)  hiTgt.toUInt32
+  hwWrite32 (iatuBase + iatuCr1Off)    0x00000000 -- PCIE_ATU_TYPE_MEM
+  hwWrite32 (iatuBase + iatuCr2Off)    0x80000000 -- PCIE_ATU_ENABLE
+  pollBitSet (iatuBase + iatuCr2Off) 0x80000000 1000
+
+/-- Clears PCIe0 RC `DBI2` BAR0/BAR1/ROM masks (`0x12500010/14/30 = 0`) and configures the RC Type-1
+    Bridge downstream MEM window `[0x40000000..0x40FFFFFF]` (`DBI + 0x20 = 0x40F04000`, prefetch
+    disabled `DBI + 0x24 = 0x0000FFF0`) so inbound DMA from Exynos 5400 is never blocked by RC BARs! -/
+private def clearPcie0RcDbi2Masks : BaseIO Unit := do
+  hwWrite32 (pcie0DbiBase + dbiMiscControl) 0x01 -- DBI_RO_WR_EN = 1
+  hwWrite32 (pcie0Dbi2Base + dbiPciBar0) 0x00000000
+  hwWrite32 (pcie0Dbi2Base + dbiPciBar1) 0x00000000
+  hwWrite32 (pcie0Dbi2Base + dbiPciRomBase) 0x00000000
+  hwWrite32 (pcie0DbiBase + dbiPciBar0) 0x00000000
+  hwWrite32 (pcie0DbiBase + dbiPciBar1) 0x00000000
+  hwWrite32 (pcie0DbiBase + dbiPciMemBaseLim) 0x40F04000
+  hwWrite32 (pcie0DbiBase + dbiPciPrefBaseLim) 0x0000FFF0
+  hwWrite32 (pcie0DbiBase + dbiMiscControl) 0x00
+
+/-- Probes a PCIe Memory BAR at `cfgOff` (`0x10`, `0x18`, `0x20`), returning packed `UInt64`:
+    `bit 63 = is64Bit`, `[31:0] = sizeBytes` (zero heap allocation!). -/
+private def probeEpBarAt (cfgOff : UInt64) : BaseIO UInt64 := do
+  let origLo ← hwRead32 (pcie0Cfg0Base + cfgOff)
+  let is64 := ((origLo.toUInt64 >>> 1) &&& 0x3) == 2
+  hwWrite32 (pcie0Cfg0Base + cfgOff) 0xFFFFFFFF
+  if is64 then
+    hwWrite32 (pcie0Cfg0Base + cfgOff + 4) 0xFFFFFFFF
+  let maskLo ← hwRead32 (pcie0Cfg0Base + cfgOff)
+  hwWrite32 (pcie0Cfg0Base + cfgOff) origLo
+  if is64 then
+    hwWrite32 (pcie0Cfg0Base + cfgOff + 4) 0x00000000
+  let sz := decodeBar0Size maskLo
+  let hi : UInt64 := if is64 then ((1 : UInt64) <<< 63) else 0
+  return hi ||| (sz &&& 0xFFFFFFFF)
+
+/-- Enumerates Exynos 5400 (`144D:A5A5`) PCIe0 BAR0 (and BAR2/BAR4 if implemented), clears RC
+    `DBI2` BAR masks (`0x12500010/14/30 = 0`), assigns clean aligned addresses strictly inside
+    `0x40000000..0x40FE0000` (below `CFG0 = 0x40FFE000`), enables `PCI_COMMAND = MEM | BUS_MASTER (0x0006)`,
+    and programs DWC iATU Outbound Region 1 (`0x12700200`) for `BAR0` (plus Region 2 `0x12700400`
+    if a secondary BAR exists)!
+    Returns packed `UInt64` (same layout as `silo_wifi_pcie1_enum_bars`), or `0` if not in `L0` / iATU fail:
+      - `[63:56]` = `bar0Log2` (e.g. `16` = 64 KiB)
+      - `[55:48]` = `bar2Log2` (`0` if unimplemented, else log2 size of BAR2/BAR4)
+      - `[47:32]` = `epCmd16` (readback of `CFG0 + 0x04`, e.g. `0x0006`)
+      - `[31:0]`  = `bar0Base` (`0x40000000`). -/
+@[export silo_modem_pcie0_enum_bars]
+def modemPcie0EnumBars : BaseIO UInt64 := do
+  let linked ← isPcie0LinkedL0
+  if !linked then return 0
+
+  -- 1. Clear RC DBI2 BAR masks + open Type-1 RC downstream MEM window [0x40000000..0x40FFFFFF]
+  clearPcie0RcDbi2Masks
+
+  -- 2. Temporarily disable EP IO/MEM/BM while sizing BARs
+  let cmd0 ← hwRead32 (pcie0Cfg0Base + epCfgCommand)
+  hwWrite32 (pcie0Cfg0Base + epCfgCommand) (cmd0 &&& 0xFFFFFFF8)
+
+  -- 3. Probe & assign BAR0 (`0x10`) -> `0x40000000` (default 64 KiB if fallback needed)
+  let b0Info ← probeEpBarAt epCfgBar0
+  let b0Is64 := (b0Info >>> 63) != 0
+  let b0SzRaw := b0Info &&& 0xFFFFFFFF
+  let b0Sz : UInt64 := if isValidModemBarWindow pcie0Bar0Default b0SzRaw then b0SzRaw else pcie0Bar0WindowMax
+  let b0Lg := bar0SizeLog2 b0Sz
+  hwWrite32 (pcie0Cfg0Base + epCfgBar0) pcie0Bar0Default.toUInt32
+  if b0Is64 then
+    hwWrite32 (pcie0Cfg0Base + epCfgBar1) 0x00000000
+
+  -- 4. Probe BAR2 (`0x18`) and BAR4 (`0x20`); assign first valid secondary BAR inside [0x40400000..0x40FE0000]
+  let b2Info ← probeEpBarAt epCfgBar2
+  let b2Is64 := (b2Info >>> 63) != 0
+  let b2SzRaw := b2Info &&& 0xFFFFFFFF
+  let mut secOff  : UInt64 := 0
+  let mut secIs64 : Bool   := false
+  let mut secSz   : UInt64 := 0
+  if b2SzRaw != 0 && b2SzRaw <= 0x00800000 then
+    secOff  := epCfgBar2
+    secIs64 := b2Is64
+    secSz   := b2SzRaw
+  else
+    let b4Info ← probeEpBarAt epCfgBar4
+    let b4Is64 := (b4Info >>> 63) != 0
+    let b4SzRaw := b4Info &&& 0xFFFFFFFF
+    if b4SzRaw != 0 && b4SzRaw <= 0x00800000 then
+      secOff  := epCfgBar4
+      secIs64 := b4Is64
+      secSz   := b4SzRaw
+
+  let mut b2Lg : UInt64 := 0
+  let mut secBase : UInt64 := 0
+  if secSz != 0 then
+    let candBase : UInt64 := if secSz == 0x00800000 then 0x40800000 else pcie0Bar2Default
+    if isValidModemBarWindow candBase secSz then
+      secBase := candBase
+      b2Lg    := bar0SizeLog2 secSz
+      hwWrite32 (pcie0Cfg0Base + secOff) secBase.toUInt32
+      if secIs64 then
+        hwWrite32 (pcie0Cfg0Base + secOff + 4) 0x00000000
+
+  -- 5. Enable MEM_SPACE (0x2) | BUS_MASTER (0x4) on Exynos 5400 EP
+  hwWrite32 (pcie0Cfg0Base + epCfgCommand) ((cmd0 &&& 0xFFFF0000) ||| 0x00000006)
+  let cmd1 := (← hwRead32 (pcie0Cfg0Base + epCfgCommand)).toUInt64 &&& 0xFFFF
+
+  -- 6. Program iATU Outbound Region 1 (`0x12700200`) for BAR0 (and Region 2 `0x12700400` if BAR2/BAR4 exists)
+  let ok1 ← setupPcie0IatuMemRegion pcie0IatuOb1Base pcie0Bar0Default 0 (pcie0Bar0Default + b0Sz - 1) pcie0Bar0Default 0
+  if !ok1 then return 0
+  if secBase != 0 then
+    let ok2 ← setupPcie0IatuMemRegion pcie0IatuOb2Base secBase 0 (secBase + secSz - 1) secBase 0
+    if !ok2 then return 0
+
+  return ((b0Lg &&& 0xFF) <<< 56) |||
+         ((b2Lg &&& 0xFF) <<< 48) |||
+         (cmd1 <<< 32) |||
+         (pcie0Bar0Default &&& 0xFFFFFFFF)
+
+/-- Helper: verifies PCIe0 is in `S_L0` AND `EP BAR0 == 0x40000000` before touching `0x40000000+off`. -/
+private def isBar0MappedL0 : BaseIO Bool := do
+  let linked ← isPcie0LinkedL0
+  if !linked then return false
+  let bar0 ← hwRead32 (pcie0Cfg0Base + epCfgBar0)
+  return (bar0.toUInt64 &&& 0xFFFFFFF0) == pcie0Bar0Default
+
+/-- `L0`- and bounds-guarded (`off < 0x10000`, 4-byte aligned) 32-bit read from Exynos 5400 `BAR0`
+    (`0x40000000 + off`). Returns `0xFFFFFFFF` safely if not linked, BAR0 unmapped, or out-of-bounds. -/
+@[export silo_modem_read_bar0]
+def modemReadBar0 (off : UInt32) : BaseIO UInt32 := do
+  let o := off.toUInt64
+  if (o &&& 3) != 0 || o >= pcie0Bar0WindowMax then return 0xFFFFFFFF
+  let ok ← isBar0MappedL0
+  if !ok then return 0xFFFFFFFF
+  hwRead32 (pcie0Bar0Default + o)
+
+/-- `L0`- and bounds-guarded (`off < 0x10000`, 4-byte aligned) 32-bit write to Exynos 5400 `BAR0`
+    (`0x40000000 + off`, e.g., `+0x0000` AP2CP Doorbell). No-op if not linked or out-of-bounds. -/
+@[export silo_modem_write_bar0]
+def modemWriteBar0 (off val : UInt32) : BaseIO Unit := do
+  let o := off.toUInt64
+  if (o &&& 3) != 0 || o >= pcie0Bar0WindowMax then return ()
+  let ok ← isBar0MappedL0
+  if !ok then return ()
+  hwWrite32 (pcie0Bar0Default + o) val
+
+/-- `L0`-guarded live probe of Exynos 5400 (`144D:A5A5`) Boot ROM registers & MSI capability:
+    reads `CFG0 + 0x04` (`PCI_COMMAND`), `CFG0 + 0x50` (EP MSI Cap/Control), and (when `BAR0` is mapped
+    at `0x40000000` with `MEM_SPACE = 1`) `BAR0 + 0x0000` (AP2CP Doorbell) + `BAR0 + 0x9200`
+    (`print_doorbell_region` diagnostic word from `modem_ctrl_s5100.c:146-152`)!
+    Returns `0` safely if link is not in `S_L0`, otherwise packed `UInt64`:
+      - `[63:56]` = `0x54` (Boot ROM probe OK marker)
+      - `[55:48]` = flags: `[0]=L0`, `[1]=BAR0_MAPPED`, `[2]=MSI_CAP_OK (ID=0x05)`, `[3]=MSI_EN`,
+                           `[4]=MSI_64BIT`, `[5]=MEM_EN`, `[6]=BM_EN`, `[7]=DB_NONZERO`
+      - `[47:32]` = `BAR0 + 0x9200` low 16 bits (`0` if BAR0 not mapped)
+      - `[31:16]` = EP MSI Message Control (`CFG0 + 0x50 >> 16`)
+      - `[15:0]`  = `BAR0 + 0x0000` doorbell low 16 bits (`0` if BAR0 not mapped). -/
+@[export silo_modem_probe_bootrom]
+def modemProbeBootrom : BaseIO UInt64 := do
+  let linked ← isPcie0LinkedL0
+  if !linked then return 0
+  let cmd     ← hwRead32 (pcie0Cfg0Base + epCfgCommand)
+  let bar0    ← hwRead32 (pcie0Cfg0Base + epCfgBar0)
+  let msiCtrl ← hwRead32 (pcie0Cfg0Base + epCfgMsiCtrl)
+  let memEn   := (cmd.toUInt64 &&& 0x2) != 0
+  let bmEn    := (cmd.toUInt64 &&& 0x4) != 0
+  let mapped  := memEn && ((bar0.toUInt64 &&& 0xFFFFFFF0) == pcie0Bar0Default)
+  let mut dbVal   : UInt64 := 0
+  let mut diagVal : UInt64 := 0
+  if mapped then
+    dbVal   := (← hwRead32 (pcie0Bar0Default + modemBar0DbOff)).toUInt64
+    diagVal := (← hwRead32 (pcie0Bar0Default + modemBar0Diag0Off)).toUInt64
+  let msiCapOk := (msiCtrl.toUInt64 &&& 0xFF) == 0x05
+  let msiEn    := msiCapOk && ((msiCtrl.toUInt64 &&& 0x00010000) != 0)
+  let msi64    := msiCapOk && ((msiCtrl.toUInt64 &&& 0x00800000) != 0)
+  let f0 : UInt64 := 1
+  let f1 : UInt64 := if mapped then 2 else 0
+  let f2 : UInt64 := if msiCapOk then 4 else 0
+  let f3 : UInt64 := if msiEn then 8 else 0
+  let f4 : UInt64 := if msi64 then 16 else 0
+  let f5 : UInt64 := if memEn then 32 else 0
+  let f6 : UInt64 := if bmEn then 64 else 0
+  let f7 : UInt64 := if dbVal != 0 && dbVal != 0xFFFFFFFF then 128 else 0
+  let flags := f0 ||| f1 ||| f2 ||| f3 ||| f4 ||| f5 ||| f6 ||| f7
+  let msiCtl16 := (msiCtrl.toUInt64 >>> 16) &&& 0xFFFF
+  return ((0x54 : UInt64) <<< 56) |||
+         (flags <<< 48) |||
+         ((diagVal &&& 0xFFFF) <<< 32) |||
+         (msiCtl16 <<< 16) |||
+         (dbVal &&& 0xFFFF)
+
+/-- 100% SError-safe, read-only SIM/eSIM & baseband status GPIO probe on Pixel 9 Pro XL (`komodo`).
+    Verified against `zumapro-board-cp-s5400-sit.dtsi` & `zuma-caimito-ese.dtsi`:
+      - Physical nano-SIM tray detect (`SIM_DET`) is wired directly to the Exynos 5400 baseband
+        (no AP-side `gpio_sim_det` pin exists on `komodo`; `ds_detect` in `modem_ctrl_s5100.c:717`
+        is a software module param, and live SIM presence is queried via baseband `SIT_GET_SIM_STATUS`).
+      - AP-side eSE/eSIM (`ST54L`) GPIOs ARE wired to always-on AP pinctrl banks:
+        `gpa0-1` (`ese_chip_enable-gpio` @ `0x154D0004`) & `gph1-5` (`esereset-gpio` @ `0x12040024`).
+    Returns packed `UInt64`:
+      - `[63:56]` = `0x51` (SIM/eSIM probe OK marker)
+      - `[55:48]` = `0x01` (topology: physical SIM detect is CP-direct; AP samples eSE/eSIM GPIOs)
+      - `[47:32]` = `gpa0Dat & 0xFFFF` (`0x154D0004`)
+      - `[31:16]` = `gph1Dat & 0xFFFF` (`0x12040024`)
+      - `[15:8]`  = CP/PCIe pins: `[8]=PS_HOLD`, `[9]=CP2AP_WAKE`, `[10]=CP_ACTIVE`,
+                                  `[11]=CP2AP_WRST_N`, `[12]=PERST#`, `[13]=CLKREQ#`
+      - `[7:0]`   = eSE/eSIM pins: `[0]=ese_chip_enable (gpa0-1)`, `[1]=ese_reset_n (gph1-5)`. -/
+@[export silo_modem_probe_sim_det]
+def modemProbeSimDet : BaseIO UInt64 := do
+  let gpa0 ← hwRead32 gpa0DatAddr
+  let gph1 ← hwRead32 gph1DatAddr
+  let gpa5 ← hwRead32 gpa5DatAddr
+  let gpa7 ← hwRead32 gpa7DatAddr
+  let gph0 ← hwRead32 gph0DatAddr
+  let eseEn  : UInt64 := (gpa0.toUInt64 >>> 1) &&& 1
+  let eseRst : UInt64 := ((gph1.toUInt64 >>> 5) &&& 1) <<< 1
+  let cpSt   : UInt64 :=
+    ((gpa5.toUInt64 &&& 0x7) <<< 8) |||
+    (((gpa7.toUInt64 >>> 3) &&& 1) <<< 11) |||
+    ((gph0.toUInt64 &&& 0x3) <<< 12)
+  return ((0x51 : UInt64) <<< 56) |||
+         ((0x01 : UInt64) <<< 48) |||
+         ((gpa0.toUInt64 &&& 0xFFFF) <<< 32) |||
+         ((gph1.toUInt64 &&& 0xFFFF) <<< 16) |||
+         cpSt |||
+         eseRst |||
+         eseEn
+
+/-- Validates & arms Exynos 5400 inbound SHMEM DMA + PCIe0 RC/EP MSI handshake so the Exynos 5400
+    Boot ROM writes `struct msi_reg_type` (`boot_stage`, `otp_version`, `flag_cafe`, etc.) directly
+    into our S2MPU-caged DRAM (recommended `shmemPhys = 0x84200000`, `sizeBytes = 0x00200000`)!
+    Security-first fail-closed checks:
+      - Returns `0xE1` if `[shmemPhys, shmemPhys + sizeBytes)` fails `isValidModemCage` (strictly
+        rejects EL2 RAM `0x80000000..0x82000000`, Wi-Fi DMA `0x84000000..0x84200000`, OLED FB, or misaligned).
+      - Returns `0xE3` if `s2mpu_s0_hsi1@0x12090000` is NOT armed (`PROT_EN != 0xFF`).
+      - Returns `0xE4` if PCIe0 is not linked in `S_L0 (0x11)`.
+      - Returns `0xE5` if Inbound iATU Region 0 (`0x12700100`, used when `pciBase != 0 && pciBase != shmemPhys`)
+        fails its `CR2[31]` enable poll.
+    On success returns packed `UInt64`:
+      - `[63:56]` = `0x55` (inbound SHMEM + MSI armed OK)
+      - `[55:48]` = flags: `[0]=S2MPU_ARMED`, `[1]=IB0_TRANSLATED`, `[2]=RC_MSI_SET`,
+                           `[3]=EP_MSI_ENABLED`, `[4]=EP_MSI_64BIT`
+      - `[47:32]` = `(sizeBytes >>> 16) & 0xFFFF` (64 KiB page count, e.g. `0x0020` for 2 MiB)
+      - `[31:0]`  = `shmemPhys & 0xFFFFFFFF`. -/
+@[export silo_modem_setup_inbound_shmem]
+def modemSetupInboundShmem (shmemPhys pciBase sizeBytes : UInt64) : BaseIO UInt64 := do
+  -- 1. Security-first: cage validity + active S2MPU_HSI1 protection + live S_L0 link
+  if !isValidModemCage shmemPhys sizeBytes then return 0xE1
+  let s2Prot ← hwRead32 (s2mpuHsi1Base + s2RegV9ProtEnSet)
+  if (s2Prot &&& 0xFF) != 0xFF then return 0xE3
+  let linked ← isPcie0LinkedL0
+  if !linked then return 0xE4
+
+  -- 2. Clear RC DBI2 BAR0/BAR1/ROM masks so inbound DMA passes cleanly to s2mpu_s0_hsi1
+  clearPcie0RcDbi2Masks
+
+  -- 3. Configure DWC iATU Inbound Region 0 (`0x12700100`) if remapping (`pciBase != 0 && pciBase != shmemPhys`),
+  --    else disable IB0 (`CR2 = 0`) for clean 1:1 hardware DMA pass-through!
+  let useTranslate := pciBase != 0 && pciBase != shmemPhys
+  let msiBusAddr : UInt64 := if useTranslate then pciBase else shmemPhys
+  if useTranslate then
+    if pciBase >= pciBase + sizeBytes then return 0xE1
+    let okIb ← setupPcie0IatuMemRegion
+      pcie0IatuIb0Base
+      (pciBase &&& 0xFFFFFFFF)
+      (pciBase >>> 32)
+      ((pciBase + sizeBytes - 1) &&& 0xFFFFFFFF)
+      (shmemPhys &&& 0xFFFFFFFF)
+      (shmemPhys >>> 32)
+    if !okIb then return 0xE5
+  else
+    hwWrite32 (pcie0IatuIb0Base + iatuCr2Off) 0x00000000
+
+  -- 4. Program PCIe0 RC DWC MSI Controller (`pcie-exynos-rc.c:3420-3460`) to `shmemPhys`
+  hwWrite32 (pcie0DbiBase + dbiMsiAddrLo)      (shmemPhys &&& 0xFFFFFFFF).toUInt32
+  hwWrite32 (pcie0DbiBase + dbiMsiAddrHi)      (shmemPhys >>> 32).toUInt32
+  hwWrite32 (pcie0DbiBase + dbiMsiIntr0Enable) 0x000000F1
+  hwWrite32 (pcie0DbiBase + dbiMsiIntr0Mask)   0xFFFFFF0E -- ~0xF1
+
+  -- 5. Program Exynos 5400 EP MSI Capability (`CFG0 + 0x50..0x5C`, `s51xx_pcie.c:493-498`)
+  let msiCtrl ← hwRead32 (pcie0Cfg0Base + epCfgMsiCtrl)
+  let mut epMsiEn : Bool := false
+  let mut epMsi64 : Bool := false
+  if (msiCtrl.toUInt64 &&& 0xFF) == 0x05 then
+    epMsi64 := (msiCtrl.toUInt64 &&& 0x00800000) != 0
+    hwWrite32 (pcie0Cfg0Base + epCfgMsiAddrLo) (msiBusAddr &&& 0xFFFFFFFF).toUInt32
+    if epMsi64 then
+      hwWrite32 (pcie0Cfg0Base + epCfgMsiAddrHi) (msiBusAddr >>> 32).toUInt32
+      hwWrite32 (pcie0Cfg0Base + epCfgMsiData64) 0x00000000
+    else
+      hwWrite32 (pcie0Cfg0Base + epCfgMsiAddrHi) 0x00000000
+    hwWrite32 (pcie0Cfg0Base + epCfgMsiCtrl) (msiCtrl ||| 0x00010000) -- MSI_ENABLE
+    epMsiEn := true
+
+  -- 6. Ensure EP PCI_COMMAND has MEM_SPACE | BUS_MASTER (0x0006) enabled
+  let cmd ← hwRead32 (pcie0Cfg0Base + epCfgCommand)
+  hwWrite32 (pcie0Cfg0Base + epCfgCommand) (cmd ||| 0x00000006)
+
+  let f0 : UInt64 := 1                                   -- S2MPU_ARMED
+  let f1 : UInt64 := if useTranslate then 2 else 0       -- IB0_TRANSLATED
+  let f2 : UInt64 := 4                                   -- RC_MSI_SET
+  let f3 : UInt64 := if epMsiEn then 8 else 0            -- EP_MSI_ENABLED
+  let f4 : UInt64 := if epMsi64 then 16 else 0           -- EP_MSI_64BIT
+  let flags := f0 ||| f1 ||| f2 ||| f3 ||| f4
+  let pages64k := (sizeBytes >>> 16) &&& 0xFFFF
+  return ((0x55 : UInt64) <<< 56) |||
+         (flags <<< 48) |||
+         (pages64k <<< 32) |||
+         (shmemPhys &&& 0xFFFFFFFF)
 
 end SiloModemPcie

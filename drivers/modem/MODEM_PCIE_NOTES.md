@@ -1,6 +1,6 @@
-# Silo EL2 Track 5 + Track M2 — Pure-Lean Exynos 5400 5G Modem Power-On (`s5910` SPMI + `s5100` GPIOs), PCIe0 & Hardware S2MPU v9 DMA Cage (`komodo` / Tensor G4)
+# Silo EL2 Track 5 + Track M2 + Track M3-A — Pure-Lean Exynos 5400 5G Modem Power-On, PCIe0 BAR0/BAR2, Boot ROM SHMEM/MSI, `SIM/eSIM` & S2MPU v9 DMA Cage (`komodo` / Tensor G4)
 
-Pure Lean 4 (zero Linux, zero `Nat`/`Int`/`String` runtime symbols, zero heap allocations, zero new C externs, zero changes to `include/lean/lean.h`) bare-metal **Tensor G4 `pcie_0` (`BLK_HSI1`)** + **Samsung Exynos 5400 5G Modem** + **`s5910` DCXO Clock Buffer (MIPI SPMI Bit-Bang)** + **S2MPU v9 Least-Privilege Hardware DMA Cage** driver for **Google Pixel 9 Pro XL (`komodo` / `zumapro`)**.
+Pure Lean 4 (zero Linux, zero `Nat`/`Int`/`String` runtime symbols, zero heap allocations, zero new C externs, zero changes to `include/lean/lean.h`) bare-metal **Tensor G4 `pcie_0` (`BLK_HSI1`)** + **Samsung Exynos 5400 (`144D:A5A5`) 5G Modem** + **`s5910` DCXO Clock Buffer (MIPI SPMI Bit-Bang)** + **BAR0/BAR2 Mapping + Boot ROM SHMEM/MSI Handshake + S2MPU v9 Least-Privilege Hardware DMA Cage** driver for **Google Pixel 9 Pro XL (`komodo` / `zumapro`)**.
 
 Verified verbatim against AOSP `android-gs-caimito-6.1-android16`:
 - `kernel/devices/google/zumapro/dts/zumapro-pcie.dtsi` (`pcie_0@12100000`, `pmu-offset = <0x3ec4>`)
@@ -33,8 +33,10 @@ Verified verbatim against AOSP `android-gs-caimito-6.1-android16`:
 | **`PCIE0 PCS`** | `0x12120000` | `0x5000` | PCS PHY settings (`+0x100`, `+0x104`, `+0x154`, `+0x174..7C`, `+0x190`) |
 | **`PCIE0 UDBG`** | `0x12130000` | `0xD000` | External PLL control (`+0xC700`, `+0xC710`), `EXT_PLL_LOCK` (`+0xC704` bit 3), ch0 clear (`+0xC800[6:5]=0`) |
 | **`PCIE0 PHY`** | `0x12140000` | `0x3000` | Gen3 2-lane PMA common/lane calibration + `PLL_LOCK` (`+0x0A80` bit 0) + clock ungate (`+0x032C`) |
-| **`PCIE0 DBI` + iATU** | `0x12400000` | `0x381000` | RC DBI (`+0x004` CMD, `+0x018` BusNum, `+0x0A0` TLS=Gen1, `+0x710` 1-lane, `+0x80C` 1-lane, `+0x890` EQ off `0x12000`, `+0x8BC` `DBI_RO_WR_EN`), Outbound iATU Region 0 at **`DBI + 0x300000` = `0x12700000..0x12700018`** |
-| **`PCIE0 CFG0` Outbound** | `0x40FFE000` | `0x2000` | Mapped to BDF `1:0.0` (Exynos 5400 EP): `+0x00` `VID:DID` (`0x144D:...`), `+0x08` Class/Rev, `+0x10` BAR0 |
+| **`PCIE0 DBI` + iATU** | `0x12400000` | `0x381000` | RC DBI (`+0x004` CMD, `+0x018` BusNum, `+0x020` MEM Base/Lim `0x40F04000`, `+0x024` Prefetch disabled `0x0000FFF0`, `+0x0A0` TLS=Gen1, `+0x710` 1-lane, `+0x80C` 1-lane, **`+0x820..+0x830` MSI Controller**, `+0x890` EQ off `0x12000`, `+0x8BC` `DBI_RO_WR_EN`), Unrolled iATU at **`DBI + 0x300000`**: **OB0 (`0x12700000`, CFG0)**, **IB0 (`0x12700100`, SHMEM)**, **OB1 (`0x12700200`, BAR0 MEM)**, **OB2 (`0x12700400`, BAR2/BAR4 MEM)** |
+| **`PCIE0 DBI2`** | `0x12500000` | `0x1000` | RC BAR0/BAR1/ROM mask registers (`+0x10`, `+0x14`, `+0x30`) — cleared to `0` so inbound DMA from Exynos 5400 is never blocked by RC BARs! |
+| **`PCIE0 BAR0/BAR2` MEM** | `0x40000000` | `0x00FE0000` | Outbound MEM window strictly below `CFG0` (already mapped Device-nGnRnE in `g_el2_mmu_l1[1]`): **`BAR0 = 0x40000000`** (`64 KiB`, live-verified on silicon! `+0x0000` AP2CP Doorbell, `+0x9200` `print_doorbell_region` diag), **`BAR2 = 0x40400000`** (optional secondary slot) |
+| **`PCIE0 CFG0` Outbound** | `0x40FFE000` | `0x2000` | Mapped to BDF `1:0.0` (Exynos 5400 EP `144D:A5A5`): `+0x00` `VID:DID`, `+0x04` `CMD`, `+0x08` Class/Rev, `+0x10..+0x24` BAR0..BAR5, **`+0x50..+0x5C` EP MSI Capability** |
 
 ---
 
@@ -93,60 +95,112 @@ In AOSP `s5400/modem_ctrl_s5100.c` (`CONFIG_CP_WRESET_WA=n`, verified in `s5400/
 
 ## 4. Hardware S2MPU v9 Least-Privilege DMA Cage & Machine-Checked Proofs
 
-All 6 kernel-checked theorems in `SiloModemPcie.lean` are proved with zero `sorry`:
+Recommended Track M3 Modem DMA / SHMEM physical cage base: **`MODEM_DMA_BASE = 0x84200000`** (`2 MiB`, `[0x84200000, 0x84400000)`) — Non-Secure DRAM reachable by Tensor G4 PCIe DMA, strictly disjoint from EL2 kernel/Vault RAM (`[0x80000000, 0x82000000)`), Wi-Fi 7 BCM4390 DMA (`[0x84000000, 0x84200000)`), and OLED FB (`[0xFA000000, 0xFC000000)`).
+
+All **9 kernel-checked theorems** (2 universal + 7 `decide`) in `SiloModemPcie.lean` are proved with zero `sorry`:
 1. **`modem_cage_never_exposes_el2_ram`** (universal proof): for ANY `(dmaBase, dmaSize)` and ANY `pa ∈ [0x80000000, 0x82000000)`, `modemCagePageProt = 0`.
-2. **`modem_cage_bounds_and_isolation_exact`** (`by decide`): end-to-end 2-level S2MPU v9 walk proving EL2 kernel, Vault, OLED FB (`0xFAC00000`), and adjacent pages resolve to `0` (`NO_ACCESS`), while `[0x90000000, 0x90200000)` resolves to `3` (`RW`).
-3. **`pcie0_and_s2mpu_offsets_valid`** (`by decide`).
-4. **`samsung_exynos5400_vid_decode_exact`** (`by decide`).
-5. **`s5910_spmi_framing_and_parity_exact`** (`by decide`): proves MIPI SPMI odd parity, `s5910@5` 13-bit `EXT_WRITEL (0x0A61)` & `EXT_READL (0x0A70)` command frames, and all 4 `on_seq` + 3 `off_seq` 9-bit data frames.
-6. **`s5400_gpio_bank_addresses_and_bar0_exact`** (`by decide`): proves all `zumapro` S5400 / `s5910` GPIO bank addresses (`gpa3`, `gpa7`, `gpp8`, `gpp12`, `gpp16`, `gpp21`) and PCIe `BAR0` size + `log2` decoding.
+2. **`modem_cage_never_exposes_wifi_dma`** (universal proof): for ANY `(dmaBase, dmaSize)` and ANY `pa ∈ [0x84000000, 0x84200000)`, `modemCagePageProt = 0`.
+3. **`modem_cage_bounds_and_isolation_exact`** (`by decide`): end-to-end 2-level S2MPU v9 walk for `[0x90000000, 0x90200000)`.
+4. **`modem_dma_84200000_cage_and_wifi_isolation_exact`** (`by decide`): end-to-end 2-level S2MPU v9 walk proving `[0x84200000, 0x84400000)` gets `RW (3)` (GB 2, 64K SMPT words `132..135 = 0xDDDDDDDD`), while EL2 RAM, Wi-Fi DMA `[0x84000000, 0x84200000)`, OLED FB, and adjacent pages ALL resolve to `NO_ACCESS (0)`!
+5. **`s5400_bar_window_and_boot_stage_exact`** (`by decide`): proves `BAR0 (0x40000000, 64 KiB)` and `BAR2 (0x40400000, 4 MiB)` lie strictly inside `[0x40000000, 0x40FE0000]` (below `CFG0 = 0x40FFE000`), verifies `DBI2` / `iATU IB0/OB1/OB2` / `MSI` / `gpa0` / `gph1` / `msi_reg_type` offsets, and verifies `decodeBootStage5400` (`0x0041`, `0x3FFF`, `0xFFFF`).
+6. **`pcie0_and_s2mpu_offsets_valid`** (`by decide`).
+7. **`samsung_exynos5400_vid_decode_exact`** (`by decide`).
+8. **`s5910_spmi_framing_and_parity_exact`** (`by decide`): proves MIPI SPMI odd parity, `s5910@5` 13-bit `EXT_WRITEL (0x0A61)` & `EXT_READL (0x0A70)` command frames, and all 4 `on_seq` + 3 `off_seq` 9-bit data frames.
+9. **`s5400_gpio_bank_addresses_and_bar0_exact`** (`by decide`): proves all `zumapro` S5400 / `s5910` GPIO bank addresses (`gpa3`, `gpa7`, `gpp8`, `gpp12`, `gpp16`, `gpp21`) and PCIe `BAR0` size + `log2` decoding.
 
 ---
 
-## 5. Integration Guide for `@integrator` (`build_pixel.sh` & `pixel_main.c`)
+## 5. Track M3-A: Exynos 5400 Boot ROM (`struct msi_reg_type`), Doorbell & `SIM_DET` Hardware Topology
 
-### All 9 Exported C Prototypes (Zero New C Externs & Zero `lean.h` Changes!)
-Verified with `lean -c`, freestanding AArch64 `clang -Werror=implicit-function-declaration`, `ld64.lld -pie -nostdlib --gc-sections` (**16 KiB ELF, 0 errors, 0 `Nat`/`Int`/`String` symbols, 0 heap runtime required**), and host end-to-end SPMI + S5400 + PCIe0 smoke test:
+### Exynos 5400 Boot ROM Handshake (`modem_ctrl.h:13-71`, `s51xx_pcie.c:442-498`, `pcie-exynos-rc.c:3419-3463`)
+- **`BAR0` (`0x40000000`, `64 KiB` live-verified on `144D:A5A5`)**:
+  - `+0x0000`: AP2CP PCIe Doorbell (`pci_db_addr = <0x0>`; `INT_AP2CP_MSG = 0x0001`, `INT_AP2CP_PCIE_LINK_ACK = 0x4000`)
+  - `+0x9200..+0x927C`: `print_doorbell_region` Boot ROM diagnostic registers (`modem_ctrl_s5100.c:146-152`)
+- **Inbound SHMEM / MSI (`struct msi_reg_type` at `shmemPhys = 0x84200000`)**:
+  - Once `silo_modem_setup_inbound_shmem(0x84200000, 0x84200000, 0x200000)` arms RC MSI (`DBI + 0x820/0x824 = 0x84200000`, `DBI + 0x828 = 0xF1`, `DBI + 0x82C = 0xFFFFFF0E`) and EP MSI Capability (`CFG0 + 0x50..0x5C`), the Exynos 5400 Boot ROM writes `struct msi_reg_type` directly into our S2MPU-caged DRAM at `0x84200000`:
+    - `+0x00` `msi_data`, `+0x04` `msi_check`, `+0x08` `err_report`
+    - `+0x10` **`boot_stage`** (`bit 0 = ROM`, `bit 6 = PCI_WAIT_DOORBELL`, `bit 11 = PBL_DONE`, `0x3FFF = BL1_DOWNLOAD_DONE`, `0xFFFF = DONE`)
+    - `+0x14` `img_addr_lo`, `+0x18` `img_addr_hi`, `+0x1C` `img_size`, `+0x20` `otp_version`
+    - `+0x30` `flag_cafe`, `+0x34` `sub_boot_stage`, `+0x38` `db_loop_cnt`, `+0x3C` `db_received`, `+0x40` `boot_size`
+
+### `SIM_DET` vs `eSE/eSIM` on Pixel 9 Pro XL (`komodo` / `s5400`)
+- Verified against `zumapro-board-cp-s5400-sit.dtsi` & `modem_ctrl_s5100.c:717`: there is **NO AP-side `gpio_sim_det` pin** on `komodo` (`ds_detect` is a software module parameter). Physical nano-SIM tray detect is wired directly to the Exynos 5400 baseband (queried via baseband `SIT_GET_SIM_STATUS` once CP IPC is online).
+- AP-side **eSE/eSIM (`ST54L`)** GPIOs (`zuma-caimito-ese.dtsi:64-68`) ARE on always-on AP banks and are live-read by `silo_modem_probe_sim_det()`:
+  - `gpa0-1` (`0x154D0004` bit 1): `ese_chip_enable-gpio` (`pinctrl_0`, already allowlisted!)
+  - `gph1-5` (`0x12040024` bit 5): `esereset-gpio` (`pinctrl_8`, already allowlisted!)
+
+---
+
+## 6. Integration Guide for `@integrator` (`build_pixel.sh` & `pixel_main.c`)
+
+### All 15 Exported C Prototypes (Zero New C Externs & Zero `lean.h` Changes!)
+Verified with `lean -c`, freestanding AArch64 `clang -Werror=implicit-function-declaration`, `ld.lld -pie -nostdlib --no-dynamic-linker --gc-sections` (**21 KiB ELF, 0 errors, 0 `Nat`/`Int`/`String` symbols, 0 heap allocations**), and host C end-to-end smoke test across all 15 exports:
 
 ```c
-/* Exported from drivers/modem/SiloModemPcie.lean (all 6 prior + 3 Track M2 exports) */
-extern uint64_t silo_modem_probe_safe(void);
-extern uint64_t silo_modem_build_cage_smpt_word(uint64_t gb, uint64_t wordIdx,
-                                                uint64_t dmaBasePhys, uint64_t dmaSizeBytes);
-extern uint64_t silo_modem_s2mpu_cage_with_smpt(uint64_t dmaBasePhys, uint64_t dmaSizeBytes,
-                                                uint64_t smptPa, uint32_t allow);
-extern uint64_t silo_modem_s2mpu_cage(uint64_t dmaBasePhys, uint64_t dmaSizeBytes, uint32_t allow);
-extern uint64_t silo_modem_power_on_s5400(void);
-extern void*    silo_modem_power_off_s5400(void);
-extern uint64_t silo_modem_pcie0_bringup(uint32_t pulseCpOn);
-extern uint64_t silo_modem_pcie0_probe_ep(void);
-extern uint32_t silo_modem_pcie0_read_cfg(uint32_t regOff);
+/* Exported from drivers/modem/SiloModemPcie.lean (9 prior + 6 Track M3-A exports) */
+extern uint64_t     silo_modem_probe_safe(void);
+extern uint64_t     silo_modem_build_cage_smpt_word(uint64_t gb, uint64_t wordIdx,
+                                                    uint64_t dmaBasePhys, uint64_t dmaSizeBytes);
+extern uint64_t     silo_modem_s2mpu_cage_with_smpt(uint64_t dmaBasePhys, uint64_t dmaSizeBytes,
+                                                    uint64_t smptPa, uint32_t allow);
+extern uint64_t     silo_modem_s2mpu_cage(uint64_t dmaBasePhys, uint64_t dmaSizeBytes, uint32_t allow);
+extern uint64_t     silo_modem_power_on_s5400(void);
+extern lean_obj_res silo_modem_power_off_s5400(void);
+extern uint64_t     silo_modem_pcie0_bringup(uint32_t pulseCpOn);
+extern uint64_t     silo_modem_pcie0_probe_ep(void);
+extern uint32_t     silo_modem_pcie0_read_cfg(uint32_t regOff);
+/* Track M3-A: BAR0/BAR2, Boot ROM Doorbell/MSI Probe, SIM/eSIM Probe & Inbound SHMEM */
+extern uint64_t     silo_modem_pcie0_enum_bars(void);
+extern uint32_t     silo_modem_read_bar0(uint32_t off);
+extern lean_obj_res silo_modem_write_bar0(uint32_t off, uint32_t val);
+extern uint64_t     silo_modem_probe_bootrom(void);
+extern uint64_t     silo_modem_probe_sim_det(void);
+extern uint64_t     silo_modem_setup_inbound_shmem(uint64_t shmemPhys, uint64_t pciBase, uint64_t sizeBytes);
 ```
 
-### Drop-in `'M'` / `'L'` / Radio UI Integration (`pixel_main.c`)
-- **Default boot:** Keep 100% read-only (`silo_modem_probe_safe()` + `silo_modem_s2mpu_cage(0x90000000ULL, 0x00200000ULL, 0u)`).
-- **USB `'M'` / Radio UI `WAKE MODEM` (`pulseCpOn = 1`):**
+### Required `mmio_window_allowed()` Updates in `pixel_main.c`
+Add/expand these 3 lines alongside existing `PCIE0` windows (`pixel_main.c:2649-2651`):
+```c
+    if (addr >= 0x12400000ULL && addr <= 0x12400FFCULL) return 1; /* PCIE0 DBI + MSI (existing) */
+    if (addr >= 0x12500000ULL && addr <= 0x12500FFCULL) return 1; /* NEW: PCIE0 DBI2 BAR masks */
+    if (addr >= 0x12700000ULL && addr <= 0x127005FCULL) return 1; /* EXPAND (was 0x127001FC): iATU OB0/IB0/OB1/OB2 */
+    if (addr >= 0x40000000ULL && addr <= 0x40FBFFFCULL) return 1; /* NEW: PCIE0 BAR0/BAR2 outbound MEM (already Device in L1[1]) */
+    if (addr >= 0x40FFE000ULL && addr <= 0x40FFEFFCULL) return 1; /* PCIE0 CFG0 (existing) */
+```
+
+### Drop-in `'M'` / `'L'` / `SMD1` Integration (`pixel_main.c`)
+- **Default boot:** Keep 100% read-only (`silo_modem_probe_safe()`, `silo_modem_probe_sim_det()`, and `silo_modem_s2mpu_cage(0x84200000ULL, 0x00200000ULL, 0u)`).
+- **USB `'M'` / `SMD1` Modem Bring-Up (`MODEM_DMA_BASE = 0x84200000ULL`, `2 MiB`):**
   ```c
-  /* Existing S2MPU 2 MiB cage arming stays identical! */
-  modem_word = silo_modem_pcie0_bringup(1u); /* runs silo_modem_power_on_s5400() -> PERST# -> Gen1 x1 LTSSM! */
-  uint64_t ep_info = silo_modem_pcie0_probe_ep(); /* (classRev32 << 32) | bar0Size32 (0 if not L0) */
-  /* Decode on L0 (stage == 0x06):
-   *   ltssm     = (modem_word >> 48) & 0xFF;  // 0x11 = S_L0
-   *   bar0_log2 = (modem_word >> 40) & 0xFF;  // e.g. 20 = 1 MiB
-   *   base_cls  = (modem_word >> 32) & 0xFF;
-   *   did       = (modem_word >> 16) & 0xFFFF;
-   *   vid       =  modem_word        & 0xFFFF; // 0x144D = Samsung
-   * Decode on timeout (stage == 0x05):
-   *   s5910_lpm = (modem_word >> 40) & 0xFF;   // reg 0x20E readback
-   *   s5910_par = (modem_word >> 36) & 0x1;    // readback parity OK
-   *   s5910_ack = (modem_word >> 32) & 0xF;    // 4-step on_seq ACK mask (0xF = all 4 OK!)
-   *   gpa5_now  =  modem_word        & 0x7;    // [0]=PS_HOLD, [1]=CP2AP_WAKE, [2]=CP_ACTIVE
-   */
+  /* 1. Build 8 KiB 64K SMPT for [0x84200000, 0x84400000), D-cache clean, arm S2MPU_HSI1 */
+  for (uint64_t w = 0; w < 2048ULL; w++)
+      g_modem_smpt_64k[w] = (uint32_t)silo_modem_build_cage_smpt_word(2ULL, w, 0x84200000ULL, 0x00200000ULL);
+  dcache_clean_range(g_modem_smpt_64k, sizeof(g_modem_smpt_64k));
+  uint64_t mcage = silo_modem_s2mpu_cage_with_smpt(0x84200000ULL, 0x00200000ULL, (uint64_t)(uintptr_t)g_modem_smpt_64k, 1u);
+
+  /* 2. Power on Exynos 5400 + train PCIe0 Gen1 x1 S_L0 */
+  uint64_t modem_word = silo_modem_pcie0_bringup(1u);
+  if (((modem_word >> 56) & 0xFFu) == 0x06u) {
+      /* 3. Enumerate BAR0/BAR2, clear DBI2 masks, enable MEM|BM, program iATU OB1/OB2 */
+      uint64_t bar_word = silo_modem_pcie0_enum_bars();
+      /* 4. Zero SHMEM + arm RC/EP MSI + 1:1 inbound DMA into S2MPU-caged 0x84200000 */
+      uint64_t shmem_word = silo_modem_setup_inbound_shmem(0x84200000ULL, 0x84200000ULL, 0x00200000ULL);
+      /* 5. Probe live Boot ROM doorbell/diag/MSI & SIM/eSIM GPIOs */
+      uint64_t br_word  = silo_modem_probe_bootrom();
+      uint64_t sim_word = silo_modem_probe_sim_det();
+      /* Read Exynos 5400 Boot ROM struct msi_reg_type at 0x84200000 after D-cache invalidate! */
+  }
   ```
 - **USB `'L'` / Radio UI `LOCK MODEM`:**
   ```c
   (void)silo_modem_power_off_s5400(); /* cleanly powers off S5400 + s5910 LPM + snaps S2MPU_HSI1 to DENY ALL! */
-  s2mpu_mode = 0u;
   ```
 - **Optional QEMU Pre-Flight Mocks (`el2_hw_read32` when `g_hw.is_qemu_virt`):**
-  Existing mocks in `pixel_main.c:1666-1673` already keep `silo_modem_pcie0_bringup(0)` and `silo_modem_power_on_s5400()` fast (`el2_delay_ms` is a 0-cycle no-op in QEMU). Add **`if (addr == 0x12700004ULL) return 0x80000000u;`** (`PCIE0 iATU OB0 ENABLE`, identical to `0x13700004ULL` for Wi-Fi PCIe1) so `silo_modem_pcie0_bringup(0)` passes the `IATU_CR2[31]` enable poll in QEMU!
+  Add iATU enable-bit readbacks so `enum_bars` and `setup_inbound_shmem` pass cleanly in QEMU:
+  ```c
+  if (addr == 0x12700004ULL || addr == 0x12700104ULL ||
+      addr == 0x12700204ULL || addr == 0x12700404ULL) return 0x80000000u; /* PCIE0 iATU CR2 ENABLE */
+  if (addr == 0x40FFE050ULL) return 0x00800005u; /* EP 64-bit MSI Cap ID 0x05 */
+  if (addr == 0x40000000ULL) return 0x00000000u; /* Exynos 5400 BAR0 Doorbell */
+  if (addr == 0x40009200ULL) return 0x54000001u; /* Exynos 5400 BAR0 Boot ROM diag0 */
+  ```

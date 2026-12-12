@@ -103,8 +103,11 @@ def csisRegFrmCntCh0    : UInt64 := 0x0500 -- Hardware received frame counter
 def csisRegPhyStatus    : UInt64 := 0x0700 -- [0]=STOPSTATECLK [1]=ULPSCLK [7:4]=STOPSTATEDAT [11:8]=ULPSDAT
 def csisRegPhyCmnCtrl   : UInt64 := 0x0704 -- [0]=ENABLE_CLK [4:1]=ENABLE_DAT[3:0]
 
--- MIPI DCPHY (`0x1C101000..0x1C103CFF`, `zuma-isp.dtsi:20-130`)
-def mipiPhyBiasBase     : UInt64 := 0x1C101000 -- M_BIAS_CON0/1/2 (+0x00/+0x04/+0x08)
+-- MIPI DCPHY (`0x1C101000..0x1C103CFF`, `zuma-isp.dtsi:20-130`, Exynos v8.0/v8.1 DCPHY)
+def mipiPhyBiasGrp0     : UInt64 := 0x1C101000 -- Group 0 (CSIS0, CSIS1) M_BIAS_CON0..4 + M_PLL_CON5..9
+def mipiPhyBiasGrp1     : UInt64 := 0x1C102000 -- Group 1 (CSIS2, CSIS3, CSIS4)
+def mipiPhyBiasGrp2     : UInt64 := 0x1C103000 -- Group 2 (CSIS5, CSIS6, CSIS7, CSIS8)
+def mipiPhyBiasBase     : UInt64 := 0x1C101000 -- Alias for Group 0 bias base
 
 -- S2MPU_S0/S1/S2_ISPFE (`zuma-s2mpu.dtsi:99-118`, inside `pd_ispfe`!)
 def s2mpuIspfeS0Base    : UInt64 := 0x1C140000
@@ -124,9 +127,21 @@ def s2RegFaultStatus    : UInt64 := 0x2000
 
 -- ISPFE CSIS_CORE (`0x1C300000 + 0x20000 = 0x1C320000`, `zuma-isp-event-info.dtsi:1238-1671`)
 def ispfeBase           : UInt64 := 0x1C300000
-def csisCoreCmnIntSrc   : UInt64 := 0x1C32008C -- LOCH0..31 aggregate
-def csisCoreLoch0Proc   : UInt64 := 0x1C320424 -- [0]=SOF [1]=EOF [2]=EOL [3]=SDW [4]=DMA_DONE [5]=FRAME_DONE
-def csisCoreLoch0Err    : UInt64 := 0x1C320438 -- [5]=WDMA_ERROR [3]=EBUF_OVERFLOW
+def csisCoreBase        : UInt64 := 0x1C320000
+def csisCoreCmnIntSrc   : UInt64 := 0x1C32008C -- LOCH0..31 aggregate IRQ status
+def csisCoreCmnIntMsk   : UInt64 := 0x1C320094 -- LOCH0..31 aggregate IRQ mask
+def csisCoreEbufIntSrc  : UInt64 := 0x1C320110 -- EBUF_FULL IRQ status
+def csisCoreEbufIntMsk  : UInt64 := 0x1C32011C -- EBUF_FULL IRQ mask
+def csisCoreLoch0Base   : UInt64 := 0x1C320400 -- LOCH0..6 base (stride 0x400)
+def csisCoreLochStride  : UInt64 := 0x00000400
+def csisCoreOffAbortSrc : UInt64 := 0x0004     -- IMG_ABORT_DONE src (+0x10 mask)
+def csisCoreOffAbortMsk : UInt64 := 0x0010
+def csisCoreOffProcSrc  : UInt64 := 0x0024     -- IMG_PROC src ([0]=SOF [1]=EOF [2]=EOL [3]=SDW [4]=DMA_DONE [5]=FRAME_DONE)
+def csisCoreOffProcMsk  : UInt64 := 0x0030
+def csisCoreOffErrSrc   : UInt64 := 0x0038     -- IMG_ERR src ([3]=EBUF_OVF [5]=WDMA_ERR [12]=WDMA_CSR_CHECK_FAIL)
+def csisCoreOffErrMsk   : UInt64 := 0x0044
+def csisCoreLoch0Proc   : UInt64 := 0x1C320424
+def csisCoreLoch0Err    : UInt64 := 0x1C320438
 def ispfeRegEnd         : UInt64 := 0x1C395FFC -- End of PDMA WRAP (`0x1C395000 + 0x1000`)
 
 -- MIPI CSI-2 Data Type for RAW10 (`0x2B`)
@@ -165,6 +180,20 @@ def mipiPhyBase (ctx : UInt64) : UInt64 :=
   else if ctx == 7 then 0x1C103700
   else if ctx == 8 then 0x1C103C00
   else 0
+
+/-- Returns the shared analog BIAS/PLL MMIO base for `mipi_phy_csis<ctx>` (`zuma-isp.dtsi:20-130`):
+    Group 0 (`csis0..1`) -> `0x1C101000`, Group 1 (`csis2..4`) -> `0x1C102000`, Group 2 (`csis5..8`) -> `0x1C103000`. -/
+def mipiPhyBiasBaseFor (ctx : UInt64) : UInt64 :=
+  if ctx <= 1 then mipiPhyBiasGrp0
+  else if ctx <= 4 then mipiPhyBiasGrp1
+  else if ctx <= 8 then mipiPhyBiasGrp2
+  else 0
+
+/-- Returns `CSIS_CORE` `LOCH<ch>` MMIO base (`0x1C320400 + ch * 0x400`, `ch ∈ 0..6`). -/
+@[inline]
+def csisCoreLochBase (ch : UInt64) : UInt64 :=
+  let clamped := if ch <= 6 then ch else 0
+  csisCoreLoch0Base + (clamped <<< 10)
 
 /-- Returns `true` iff `ctx` is a full 4-lane D-PHY / 3-trio C-PHY port (`0, 1, 2, 3, 5, 7`). -/
 @[inline]
@@ -350,6 +379,23 @@ theorem raw10_stride_and_csis_register_encoding_exact :
     buildCsisCmnCtrl 2 true  = 0x00202205 := by -- 3-trio C-PHY, PHY_SEL=1
   decide
 
+theorem csis_v8_dcphy_and_wdma_loch_verified :
+    -- Per-group DCPHY BIAS/PLL bases cover all 9 ports (`zuma-isp.dtsi:20-130`)
+    mipiPhyBiasBaseFor 0 = 0x1C101000 ∧ mipiPhyBiasBaseFor 1 = 0x1C101000 ∧
+    mipiPhyBiasBaseFor 2 = 0x1C102000 ∧ mipiPhyBiasBaseFor 3 = 0x1C102000 ∧
+    mipiPhyBiasBaseFor 4 = 0x1C102000 ∧ mipiPhyBiasBaseFor 5 = 0x1C103000 ∧
+    mipiPhyBiasBaseFor 7 = 0x1C103000 ∧ mipiPhyBiasBaseFor 8 = 0x1C103000 ∧
+    -- Exact `ISPFE CSIS_CORE` `LOCH0..6` WDMA IRQ bases (`zuma-isp-event-info.dtsi:1238-1671`)
+    csisCoreLochBase 0 = 0x1C320400 ∧
+    (csisCoreLochBase 0 + csisCoreOffProcSrc) = 0x1C320424 ∧
+    (csisCoreLochBase 0 + csisCoreOffErrSrc)  = 0x1C320438 ∧
+    csisCoreLochBase 1 = 0x1C320800 ∧
+    (csisCoreLochBase 1 + csisCoreOffProcSrc) = 0x1C320824 ∧
+    (csisCoreLochBase 6 + csisCoreOffProcSrc) = 0x1C321C24 ∧
+    csisCoreCmnIntSrc = 0x1C32008C ∧ csisCoreEbufIntSrc = 0x1C320110 ∧
+    isValidIspfeAddr (csisCoreLochBase 6 + csisCoreOffErrSrc) = true := by
+  decide
+
 /-! ## 5. Low-Level Helpers (`PMU_ALIVE` SMC, `CMU_ISPFE`, `S2MPU_ISPFE`, `MIPI DCPHY`) -/
 
 private def pmuPrivWrite (addr : UInt64) (val : UInt32) : BaseIO Unit := do
@@ -416,52 +462,101 @@ private def s2ProgramOne (base allowGb smptPa : UInt64) (allowL2 : Bool) : BaseI
   hwWrite32 (base + s2RegCfgMptw) 0
   return 0
 
-private def initMipiDcphyLane (phyBase laneOff : UInt64) : BaseIO Unit := do
+/-- Programs shared Exynos v8.0/v8.1 DCPHY BIAS + PLL registers (`phy-exynos-mipi.c:599-688`)
+    for the port's own bias group (`0x1C101000`, `0x1C102000`, or `0x1C103000`). -/
+private def initMipiDcphyBiasV8 (biasBase : UInt64) (useCphy : Bool) : BaseIO Unit := do
+  hwWrite32 (biasBase + 0x0000) 0x00000010 -- M_BIAS_CON0
+  hwWrite32 (biasBase + 0x0004) 0x00000110 -- M_BIAS_CON1
+  hwWrite32 (biasBase + 0x0008) 0x00003223 -- M_BIAS_CON2
+  hwWrite32 (biasBase + 0x0010) (if useCphy then 0x00000240 else 0x00000200) -- M_BIAS_CON4
+  hwWrite32 (biasBase + 0x0114) 0x00000500 -- M_PLL_CON5
+  hwWrite32 (biasBase + 0x0118) (if useCphy then 0x00000010 else 0x00000000) -- M_PLL_CON6
+  hwWrite32 (biasBase + 0x011C) 0x00003D40 -- M_PLL_CON7
+  hwWrite32 (biasBase + 0x0120) 0x00001E00 -- M_PLL_CON8
+  hwWrite32 (biasBase + 0x0124) 0x00001300 -- M_PLL_CON9
+
+/-- Exact Exynos CSIS v8.0/v8.1 (`0x08010000`) D-PHY data lane init (`__set_phy_cfg_0800_0000_dphy`). -/
+private def initMipiDcphyDphyLaneV8 (phyBase laneOff : UInt64) (isCombo : Bool) : BaseIO Unit := do
   let b := phyBase + laneOff
-  hwWrite32 (b + 0x0004) 0x00001450 -- SD_GNR_CON1
-  hwWrite32 (b + 0x0010) 0x00000302 -- SD_ANA_CON2 (skew_delay_sel = 3 for < 2 Gbps)
-  hwWrite32 (b + 0x0014) 0x00000600 -- SD_ANA_CON3
-  hwWrite32 (b + 0x0024) 0x00000040 -- SD_ANA_CON7
+  hwWrite32 (b + 0x0004) 0x00003D40 -- SD_GNR_CON1
+  hwWrite32 (b + 0x0008) 0x00000004 -- SD_ANA_CON0
+  hwWrite32 (b + 0x000C) 0x0000A0F0 -- SD_ANA_CON1
+  hwWrite32 (b + 0x0010) 0x00000302 -- SD_ANA_CON2 (skew_delay_sel = 3 for <= 2 Gbps)
+  hwWrite32 (b + 0x0014) 0x00008600 -- SD_ANA_CON3 (bit 15 required on v8.x!)
+  hwWrite32 (b + 0x0018) (if isCombo then 0x00004000 else 0x00002000) -- SD_ANA_CON4
   hwWrite32 (b + 0x0030) 0x00000110 -- SD_TIME_CON0 (settle_clk_sel = 1, hs_settle = 0x10)
   hwWrite32 (b + 0x0034) 0x00000003 -- SD_TIME_CON1
   hwWrite32 (b + 0x0040) 0x00000001 -- SD_DESKEW_CON0 (skew_cal_en = 1)
   hwWrite32 (b + 0x0050) 0x0000081A -- SD_DESKEW_CON4
-  hwWrite32 (b + 0x0000) 0x00000001 -- SD_GNR_CON0 = enable
+  hwWrite32 (b + 0x0000) 0x00000001 -- SD_GNR_CON0 = enable (must be LAST)
 
-private def initMipiDcphyDphy (phyBase : UInt64) (numLanes : UInt64) : BaseIO Unit := do
-  -- 1. Disable clock + data lanes for analog reset (`phy-exynos-mipi.c:612-622`)
-  hwWrite32 (phyBase + 0x0000) 0x00000000
+/-- Exact Exynos CSIS v8.0/v8.1 (`0x08010000`) C-PHY trio lane init (`__set_phy_cfg_0800_0000_cphy`). -/
+private def initMipiDcphyCphyLaneV8 (phyBase laneOff : UInt64) : BaseIO Unit := do
+  let b := phyBase + laneOff
+  hwWrite32 (b + 0x0004) 0x00003D40 -- SD_GNR_CON1
+  hwWrite32 (b + 0x0008) 0x00000031 -- SD_ANA_CON0
+  hwWrite32 (b + 0x000C) 0x0000B349 -- SD_ANA_CON1
+  hwWrite32 (b + 0x0010) 0x00000005 -- SD_ANA_CON2
+  hwWrite32 (b + 0x0014) 0x00008600 -- SD_ANA_CON3
+  hwWrite32 (b + 0x0018) 0x00004040 -- SD_ANA_CON4
+  hwWrite32 (b + 0x001C) 0x00002200 -- SD_ANA_CON5
+  hwWrite32 (b + 0x0020) 0x00000E08 -- SD_ANA_CON6
+  hwWrite32 (b + 0x0024) 0x00000040 -- SD_ANA_CON7
+  hwWrite32 (b + 0x0030) 0x00000110 -- SD_TIME_CON0 (settle_clk_sel = 1, hs_settle = 0x10)
+  hwWrite32 (b + 0x0034) 0x00000034 -- SD_TIME_CON1
+  hwWrite32 (b + 0x005C) 0x00001000 -- SD_CRC_DLY_CON0
+  hwWrite32 (b + 0x0064) 0x00001501 -- SD_CRC_CON1
+  hwWrite32 (b + 0x0068) 0x00000023 -- SD_CRC_CON2
+  hwWrite32 (b + 0x009C) 0x00000080 -- SD_CRC_DLY_CON3
+  hwWrite32 (b + 0x0000) 0x00000001 -- SD_GNR_CON0 = enable (must be LAST)
+
+private def initMipiDcphyV8 (csisIdx phyBase numLanes : UInt64) (useCphy : Bool) : BaseIO Unit := do
+  -- 1. Disable clock + data lanes for analog reset
+  if !useCphy then hwWrite32 (phyBase + 0x0000) 0x00000000
   if numLanes >= 1 then hwWrite32 (phyBase + 0x0100) 0x00000000
   if numLanes >= 2 then hwWrite32 (phyBase + 0x0200) 0x00000000
   if numLanes >= 3 then hwWrite32 (phyBase + 0x0300) 0x00000000
   if numLanes >= 4 then hwWrite32 (phyBase + 0x0400) 0x00000000
   delayMs 1
 
-  -- 2. Shared DCPHY bias block (`0x1C101000`, `phy-exynos-mipi.c:625-629`)
-  hwWrite32 (mipiPhyBiasBase + 0x0000) 0x00000010 -- M_BIAS_CON0
-  hwWrite32 (mipiPhyBiasBase + 0x0004) 0x00000110 -- M_BIAS_CON1
-  hwWrite32 (mipiPhyBiasBase + 0x0008) 0x00003223 -- M_BIAS_CON2
+  -- 2. Group-local BIAS/PLL (`0x1C101000` / `0x1C102000` / `0x1C103000`)
+  let biasBase := mipiPhyBiasBaseFor csisIdx
+  if biasBase != 0 then
+    initMipiDcphyBiasV8 biasBase useCphy
 
-  -- 3. Clock lane (`phyBase + 0x0000`, `phy-exynos-mipi.c:646-652`)
-  hwWrite32 (phyBase + 0x0004) 0x00001450 -- SC_GNR_CON1
-  hwWrite32 (phyBase + 0x0010) 0x00000002 -- SC_ANA_CON2
-  hwWrite32 (phyBase + 0x0014) 0x00000600 -- SC_ANA_CON3
-  hwWrite32 (phyBase + 0x0030) 0x00000301 -- SC_TIME_CON0
-  hwWrite32 (phyBase + 0x0000) 0x00000001 -- SC_GNR_CON0 = enable
-
-  -- 4. Data lanes 1..numLanes (`phy-exynos-mipi.c:655-678`, < 1.5 Gbps binned preview timings)
-  if numLanes >= 1 then initMipiDcphyLane phyBase 0x0100
-  if numLanes >= 2 then initMipiDcphyLane phyBase 0x0200
-  if numLanes >= 3 then initMipiDcphyLane phyBase 0x0300
-  if numLanes >= 4 then initMipiDcphyLane phyBase 0x0400
+  -- 3. Configure Clock + Data lanes (D-PHY) or 3 Trios (C-PHY) per Exynos v8.0/v8.1 spec
+  if !useCphy then
+    hwWrite32 (phyBase + 0x0004) 0x00003D40 -- SC_GNR_CON1
+    hwWrite32 (phyBase + 0x0008) 0x00000004 -- SC_ANA_CON0
+    hwWrite32 (phyBase + 0x000C) 0x0000A0F0 -- SC_ANA_CON1
+    hwWrite32 (phyBase + 0x0010) 0x00000002 -- SC_ANA_CON2
+    hwWrite32 (phyBase + 0x0014) 0x00008600 -- SC_ANA_CON3
+    hwWrite32 (phyBase + 0x0018) 0x00004000 -- SC_ANA_CON4
+    hwWrite32 (phyBase + 0x0030) 0x00000309 -- SC_TIME_CON0
+    hwWrite32 (phyBase + 0x0040) 0x00000001 -- SC_DATA_CON0
+    hwWrite32 (phyBase + 0x0000) 0x00000001 -- SC_GNR_CON0 = enable
+    if numLanes >= 1 then initMipiDcphyDphyLaneV8 phyBase 0x0100 true
+    if numLanes >= 2 then initMipiDcphyDphyLaneV8 phyBase 0x0200 true
+    if numLanes >= 3 then initMipiDcphyDphyLaneV8 phyBase 0x0300 true
+    if numLanes >= 4 then initMipiDcphyDphyLaneV8 phyBase 0x0400 false
+  else
+    if numLanes >= 1 then initMipiDcphyCphyLaneV8 phyBase 0x0100
+    if numLanes >= 2 then initMipiDcphyCphyLaneV8 phyBase 0x0200
+    if numLanes >= 3 then initMipiDcphyCphyLaneV8 phyBase 0x0300
   delayMs 1
 
 private def scanOneCsisPort (idx : UInt64) : BaseIO UInt64 := do
   let b := csisLinkBase idx
   hwWrite32 (b + csisRegPhyCmnCtrl) 0x0000001F
-  let st ← hwRead32 (b + csisRegPhyStatus)
-  let fs ← hwRead32 (b + csisRegFsIntSrc)
-  let active : UInt64 := if ((st.toUInt64 &&& 0xF1) != 0xF1) || fs != 0 then 1 else 0
+  let st   ← hwRead32 (b + csisRegPhyStatus)
+  let int0 ← hwRead32 (b + csisRegIntSrc0)
+  let int1 ← hwRead32 (b + csisRegIntSrc1)
+  let fs   ← hwRead32 (b + csisRegFsIntSrc)
+  let fe   ← hwRead32 (b + csisRegFeIntSrc)
+  let fcnt ← hwRead32 (b + csisRegFrmCntCh0)
+  let active : UInt64 :=
+    if ((st.toUInt64 &&& 0xF1) != 0xF1) || fs != 0 || fe != 0 || int1 != 0 || int0 != 0 || fcnt != 0 then 1
+    else 0
   return (active <<< 8) ||| (st.toUInt64 &&& 0xFF)
 
 /-! ## 6. Exported Bare-Metal Tensor G4 `pd_ispfe` / `CSIS` / `D-PHY` / `S2MPU` API (8 Exports) -/
@@ -627,9 +722,8 @@ def camCsisInit (sensorSel width height : UInt32) (dstPhys : UInt64) : BaseIO UI
   let rstBit := ((1 : UInt64) <<< csisIdx).toUInt32
   hwWrite32 sysregCsisReset (rst0 ||| rstBit)
 
-  -- 2. Program MIPI DCPHY analog + settle timings (`phy-exynos-mipi.c:624-678`)
-  if !useCphy then
-    initMipiDcphyDphy phyBase numLanes
+  -- 2. Program Exynos CSIS v8.0/v8.1 MIPI DCPHY (D-PHY 4-lane OR C-PHY 3-trio + group-local bias!)
+  initMipiDcphyV8 csisIdx phyBase numLanes useCphy
 
   -- 3. Soft-reset CSIS link (`CSIS_CMN_CTRL[1] = 1`), clear & unmask INT0/INT1/FS/FE
   hwWrite32 (csisBase + csisRegCmnCtrl) 0x00000002 -- SW_RESET
@@ -772,5 +866,102 @@ def camCsisReadReg (addr : UInt64) : BaseIO UInt32 := do
   let on ← isIspfePoweredOn
   if !on then return 0xFFFFFFFF
   hwRead32 addr
+
+/-- `pd_ispfe`- and cage-guarded Tensor G4 `ISPFE CSIS_CORE` (`0x1C320000`, `LOCH0..6`) WDMA monitor &
+    event-arming hook for `CAM_DMA_BASE = 0x84600000` (4 MiB).
+    Strictly verifies `pd_ispfe` ON (`0xE0`), `isValidCamDmaCage dstPhys 0x00400000` (`0xE1`), and `csisIdx <= 8` (`0xE2`).
+    Clears & unmasks verbatim AOSP `CSIS_CORE_CMN_CTL` (`0x1C32008C`/`0x94`), `EBUF_CTL` (`0x1C320110`/`0x11C`),
+    and `LOCH[ch]` `IMG_ABORT`/`IMG_PROC`/`IMG_ERR` (`0x1C320400 + ch * 0x400`) and snapshots `CSIS_CORE`
+    header + `S2MPU_S0_ISPFE PROT_EN`!
+    Returns packed `UInt64`:
+      - `[63:56]` = `0x5D` (armed OK)
+      - `[55:48]` = `((s2ProtNonZero << 4) | (loch & 0xF))`
+      - `[47:32]` = 16-byte-aligned `RAW10` line stride in bytes (e.g. `800` for `640×480`)
+      - `[31:16]` = `CSIS_CORE + 0x0000` low 16 bits
+      - `[15:0]`  = `((lochErr & 0xFF) << 8) | (lochProc & 0xFF)`. -/
+@[export silo_cam_csis_wdma_arm]
+def camCsisWdmaArm (csisIdx width height : UInt32) (dstPhys : UInt64) : BaseIO UInt64 := do
+  let on ← isIspfePoweredOn
+  if !on then return 0xE0
+  if !isValidCamDmaCage dstPhys camDefaultDmaSize then return 0xE1
+  let idx := csisIdx.toUInt64
+  if idx > 8 then return 0xE2
+
+  let loch : UInt64 := if idx <= 6 then idx else 0
+  let lochBase := csisCoreLochBase loch
+  let w : UInt64 := if width.toUInt64 == 0 then 640 else width.toUInt64
+  let _h : UInt64 := if height.toUInt64 == 0 then 480 else height.toUInt64
+
+  -- Clear & unmask verbatim AOSP `CSIS_CORE` CMN / EBUF / LOCH IMG_ABORT / IMG_PROC / IMG_ERR latches
+  hwWrite32 csisCoreCmnIntSrc  0xFFFFFFFF
+  hwWrite32 csisCoreCmnIntMsk  0xFFFFFFFF
+  hwWrite32 csisCoreEbufIntSrc 0xFFFFFFFF
+  hwWrite32 csisCoreEbufIntMsk 0x00000001
+  hwWrite32 (lochBase + csisCoreOffAbortSrc) 0xFFFFFFFF
+  hwWrite32 (lochBase + csisCoreOffAbortMsk) 0x00000007
+  hwWrite32 (lochBase + csisCoreOffProcSrc)  0xFFFFFFFF
+  hwWrite32 (lochBase + csisCoreOffProcMsk)  0x0000003F -- SOF|EOF|EOL|SDW|DMA_DONE|FRAME_DONE
+  hwWrite32 (lochBase + csisCoreOffErrSrc)   0xFFFFFFFF
+  hwWrite32 (lochBase + csisCoreOffErrMsk)   0x00003FFF -- LOST_VSYNC..WDMA_ERROR..WDMA_CSR_CHECK_FAIL
+
+  let coreHdr  ← hwRead32 csisCoreBase
+  let lochProc ← hwRead32 (lochBase + csisCoreOffProcSrc)
+  let lochErr  ← hwRead32 (lochBase + csisCoreOffErrSrc)
+  let s2Prot   ← hwRead32 (s2mpuIspfeS0Base + s2RegV9ProtEnSet)
+  let stride   := raw10StrideBytes w
+  let s2Bit    : UInt64 := if (s2Prot &&& 0xFF) != 0 then 0x10 else 0
+  return ((0x5D : UInt64) <<< 56) |||
+         ((s2Bit ||| (loch &&& 0xF)) <<< 48) |||
+         ((stride &&& (0xFFFF : UInt64)) <<< 32) |||
+         ((coreHdr.toUInt64 &&& (0xFFFF : UInt64)) <<< 16) |||
+         (((lochErr.toUInt64 &&& (0xFF : UInt64)) <<< 8) ||| (lochProc.toUInt64 &&& (0xFF : UInt64)))
+
+/-- `pd_ispfe`-guarded live `CSIS_CORE` (`LOCH0..6`) WDMA & `S2MPU_ISPFE` fault status snapshot.
+    Returns `0` safely if `pd_ispfe` is OFF or `csisIdx > 8`, otherwise packed `UInt64`:
+      - `[63:56]` = flags: `[0]=PD_ON`, `[1]=LOCH_SOF`, `[2]=LOCH_EOF`, `[3]=LOCH_DMA_DONE`,
+                           `[4]=LOCH_FRAME_DONE`, `[5]=EBUF_FULL`, `[6]=WDMA_ERR`, `[7]=S2MPU_FAULT`
+      - `[55:48]` = `CSIS[csisIdx] FRM_CNT_CH0 & 0xFF`
+      - `[47:32]` = `LOCH[ch] IMG_ERR & 0xFFFF`
+      - `[31:24]` = `s2mpu_s0_ispfe FAULT_STATUS & 0xFF`
+      - `[23:16]` = `LOCH[ch] IMG_PROC & 0xFF`
+      - `[15:0]`  = `CSIS_CORE_CMN_CTL (0x1C32008C) & 0xFFFF`. -/
+@[export silo_cam_csis_wdma_status]
+def camCsisWdmaStatus (csisIdx : UInt32) : BaseIO UInt64 := do
+  let on ← isIspfePoweredOn
+  if !on then return 0
+  let idx := csisIdx.toUInt64
+  if idx > 8 then return 0
+
+  let loch : UInt64 := if idx <= 6 then idx else 0
+  let lochBase := csisCoreLochBase loch
+  let cmnSrc   ← hwRead32 csisCoreCmnIntSrc
+  let ebufSrc  ← hwRead32 csisCoreEbufIntSrc
+  let lochProc ← hwRead32 (lochBase + csisCoreOffProcSrc)
+  let lochErr  ← hwRead32 (lochBase + csisCoreOffErrSrc)
+  let fcnt     ← hwRead32 (csisLinkBase idx + csisRegFrmCntCh0)
+  let s2Flt    ← hwRead32 (s2mpuIspfeS0Base + s2RegFaultStatus)
+
+  if lochProc != 0 then hwWrite32 (lochBase + csisCoreOffProcSrc) lochProc
+  if lochErr  != 0 then hwWrite32 (lochBase + csisCoreOffErrSrc)  lochErr
+
+  let lp := lochProc.toUInt64
+  let le := lochErr.toUInt64
+  let eb := ebufSrc.toUInt64
+  let sf := s2Flt.toUInt64
+  let f0 : UInt64 := 1
+  let f1 : UInt64 := if (lp &&& (0x01 : UInt64)) != 0 then 2 else 0   -- SOF
+  let f2 : UInt64 := if (lp &&& (0x02 : UInt64)) != 0 then 4 else 0   -- EOF
+  let f3 : UInt64 := if (lp &&& (0x10 : UInt64)) != 0 then 8 else 0   -- DMA_DONE
+  let f4 : UInt64 := if (lp &&& (0x20 : UInt64)) != 0 then 16 else 0  -- FRAME_DONE
+  let f5 : UInt64 := if (eb &&& (0x01 : UInt64)) != 0 then 32 else 0  -- EBUF_FULL
+  let f6 : UInt64 := if (le &&& (0x3FFF : UInt64)) != 0 then 64 else 0 -- WDMA/IMG_ERR
+  let f7 : UInt64 := if (sf &&& (0xFF : UInt64)) != 0 then 128 else 0  -- S2MPU_FAULT
+  let flags : UInt64 := f0 ||| f1 ||| f2 ||| f3 ||| f4 ||| f5 ||| f6 ||| f7
+  return (flags <<< 56) |||
+         ((fcnt.toUInt64 &&& (0xFF : UInt64)) <<< 48) |||
+         ((le &&& (0xFFFF : UInt64)) <<< 32) |||
+         ((sf &&& (0xFF : UInt64)) <<< 24) |||
+         ((lp &&& (0xFF : UInt64)) <<< 16) |||
+         (cmnSrc.toUInt64 &&& (0xFFFF : UInt64))
 
 end SiloCameraCsis

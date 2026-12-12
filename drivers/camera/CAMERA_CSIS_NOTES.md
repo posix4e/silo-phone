@@ -1,6 +1,6 @@
-# SiloCameraCsis — Pure-Lean Tensor G4 (`komodo`) `pd_ispfe`, MIPI D/C-PHY, `CSIS` CSI-2 Receiver & S2MPU v9 Camera DMA Cage (Track CAM-A)
+# SiloCameraCsis — Pure-Lean Tensor G4 (`komodo`) `pd_ispfe`, Exynos v8.1 MIPI D/C-PHY, `CSIS` CSI-2 Receiver & `ISPFE CSIS_CORE` WDMA Cage (Track CAM-A + Track LP-3)
 
-Pure Lean 4 (zero Linux, zero ISP firmware blobs, zero `Nat`/`Int`/`String` runtime symbols, zero heap allocations, zero new C externs, zero changes to `include/lean/lean.h`) bare-metal **Tensor G4 `pd_ispfe` power-domain bring-up**, **EL3 TZPC restore**, **MIPI DCPHY**, **Exynos CSIS v8.0 CSI-2 receiver**, and **S2MPU v9 Camera DMA cage (`CAM_DMA_BASE = 0x84600000`, 4 MiB)** driver for **Google Pixel 9 Pro XL (`komodo` / `zumapro`)**.
+Pure Lean 4 (zero Linux, zero ISP firmware blobs, zero `Nat`/`Int`/`String` runtime symbols, zero heap allocations, zero new C externs, zero changes to `include/lean/lean.h`) bare-metal **Tensor G4 `pd_ispfe` power-domain bring-up**, **EL3 TZPC restore**, **Exynos CSIS v8.0/v8.1 (`0x08010000`) MIPI DCPHY (both 4-lane D-PHY & 3-trio C-PHY + per-group analog bias/PLL)**, **CSIS CSI-2 receiver**, **`ISPFE CSIS_CORE LOCH0..6` WDMA monitor**, and **S2MPU v9 Camera DMA cage (`CAM_DMA_BASE = 0x84600000`, 4 MiB)** driver for **Google Pixel 9 Pro XL (`komodo` / `zumapro`)**.
 
 Verified verbatim against AOSP `android-gs-caimito-6.1-android16` and Samsung Exynos CSIS v8.0:
 - `kernel/devices/google/zumapro/dts/zumapro-pm-domains.dtsi` (`pd_ispfe@15462480`, `need_smc = <0x1C010204>`)
@@ -29,9 +29,14 @@ Verified verbatim against AOSP `android-gs-caimito-6.1-android16` and Samsung Ex
 | **`CMU_ISPFE`** | `0x1C000000` | `0x4000` | `pd_ispfe`: `+0x0600` NOC_USER, `+0x0800` CTRL_OPT (clear bit 24 on off), `+0x20B8` ISPFE, `+0x20CC..+0x20E8` CSIS0..7, `+0x2024` CSIS8, `+0x213C..+0x214C` SYSMMU, `+0x2150` SYSREG |
 | **`SYSREG_CSIS_RESET`** | `0x1C020500` | 8 B | `pd_ispfe`: bits `[8:0]` release `mipi_phy_csis0..8` reset |
 | **`CSIS0..CSIS8` Links** | `0x1C040000 + ctx*0x10000` | `0x90000` | `pd_ispfe`: `+0x00` VERSION, `+0x04` CMN_CTRL, `+0x0C` UPD_SDW, `+0x10/+0x14` INT0, `+0x18/+0x1C` INT1, `+0x20/+0x24` FS_INT, `+0x28/+0x2C` FE_INT, `+0x40` ISP_CONFIG_CH0 (`RAW10=0x2B`), `+0x44` ISP_RESOL_CH0, `+0x500` FRM_CNT_CH0, `+0x700` PHY_STATUS, `+0x704` PHY_CMN_CTRL |
-| **`MIPI DCPHY` Bias & Lanes** | `0x1C101000` | `0x3000` | `pd_ispfe`: `0x1C101000` `M_BIAS_CON0..2`; 4-lane D/C-PHY ports at `csis0=0x1C101200`, `csis1=0x1C101700`, `csis2=0x1C102200`, `csis3=0x1C102700`, `csis5=0x1C103100`, `csis7=0x1C103700` |
+| **`MIPI DCPHY` Bias & Lanes** | `0x1C101000` | `0x3000` | `pd_ispfe`: 3 group-local BIAS/PLL blocks (`0x1C101000` for `csis0..1`, `0x1C102000` for `csis2..4`, `0x1C103000` for `csis5..8`: `M_BIAS_CON0..4` + `M_PLL_CON5..9`); 6 full 4-lane D-PHY / 3-trio C-PHY ports (`csis0=0x1C101200`, `csis1=0x1C101700`, `csis2=0x1C102200`, `csis3=0x1C102700`, `csis5=0x1C103100`, `csis7=0x1C103700`) initialized with exact Exynos v8.0/v8.1 (`0x08010000`) `__set_phy_cfg_0800_0000_dphy` & `_cphy` timings (`SC/SD_GNR_CON1=0x3D40`, `ANA_CON1=0xA0F0/0xB349`, `ANA_CON3=0x8600`) |
 | **`S2MPU_S0/S1/S2_ISPFE`** | `0x1C14/18/1C0000` | 3 × 64 KiB | `pd_ispfe`: Stage-2 DMA firewalls (`0x1C140000` already allowlisted; add `0x1C180000`, `0x1C1C0000`) |
-| **`ISPFE CSIS_CORE`** | `0x1C320000` | `0x3000` | `pd_ispfe`: `0x1C32008C` CMN_CTL, `0x1C320424` LOCH0_IMG_PROC (`[0]=SOF [1]=EOF [4]=DMA_DONE [5]=FRAME_DONE`), `0x1C320438` LOCH0_IMG_ERR |
+| **`ISPFE CSIS_CORE`** | `0x1C320000` | `0x3000` | `pd_ispfe`: `0x1C32008C`/`0x94` CMN_CTL, `0x1C320110`/`0x11C` EBUF_CTL, `0x1C320400 + ch*0x400` (`LOCH0..6`): `+0x04/+0x10` ABORT, `+0x24/+0x30` IMG_PROC (`[0]=SOF [1]=EOF [4]=DMA_DONE [5]=FRAME_DONE`), `+0x38/+0x44` IMG_ERR (`[3]=EBUF_OVF [5]=WDMA_ERR [12]=WDMA_CSR_CHECK_FAIL`) |
+
+### Track LP-3 Architecture Note (`komodo` Physical Ports & `ISPFE CSIS_CORE`)
+- **`komodo` Sensor-to-CSIS Wiring (`zuma-komodo-camera.dtsi` + `zuma-isp.dtsi`):** `zuma-komodo-camera.dtsi` lists the 4 sensors on `hsi2c_1/2/3/5` without static `phy-id` properties (Google's userspace camera HAL binds logical sensors to `csis0..8` at runtime). `SiloCameraCsis.lean` supports BOTH default `sensorSel=0/1` AND explicit `0x10..0x18` (4-lane D-PHY `CSIS0..8`) / `0x20..0x28` (3-trio C-PHY `CSIS0..8`), and `silo_cam_csis_scan_activity()` probes all 6 full-width ports (`0,1,2,3,5,7`) simultaneously for `PHY_STATUS` HS activity, `FS_INT`, `FE_INT`, `INT_SRC0/1`, and `FRM_CNT_CH0`!
+- **Exynos v8.1 DCPHY Fix:** Live silicon reported `CSIS0_VERSION = 0x08010000` (v8.1). Upgrading from v5.4 to exact Exynos v8.0/v8.1 DCPHY sequences adds `M_BIAS_CON4`, `M_PLL_CON5..9`, `SC/SD_GNR_CON1 = 0x3D40`, `SC/SD_ANA_CON1 = 0xA0F0`, `SC/SD_ANA_CON3 = 0x8600` (bit 15), per-group bias selection (`0x1C101000`/`2000`/`3000`), and full 3-trio C-PHY support!
+- **`ISPFE CSIS_CORE` (`0x1C320000`) WDMA:** Unlike Samsung Exynos's open-source `CSIS_DMAX`, Tensor G4's `ISPFE CSIS_CORE` non-IRQ WDMA descriptor registers are proprietary to Google's userspace HAL on `vendor_a`. `silo_cam_csis_wdma_arm()` / `silo_cam_csis_wdma_status()` safely validate `CAM_DMA_BASE = 0x84600000`, arm all verbatim AOSP `CSIS_CORE` `CMN`/`EBUF`/`LOCH0..6` `IMG_PROC` + `IMG_ERR` monitors, read `0x1C320000` + `S2MPU_ISPFE` fault status cleanly (zero unverified CSR writes!), and pair with `silo_cam_csis_read_reg()` for live inspection once MIPI HS packets arrive.
 
 **STRICT SError Safety Invariant:** Every function in `SiloCameraCsis.lean` checks `PMU_ALIVE ISPFE_STATUS (0x15462484) & 1 != 0` BEFORE touching any `0x1Cxxxxxx` address, and `silo_cam_csis_power_on()` executes `exynos_pd_tz_restore(0x1C010204)` immediately after `ISPFE_STATUS` reports ON so `D_TZPC_ISPFE` allows Non-Secure EL2 access.
 
@@ -45,21 +50,22 @@ Verified verbatim against AOSP `android-gs-caimito-6.1-android16` and Samsung Ex
 - **5G Modem Exynos 5400 DMA:** `[0x84200000, 0x84400000)`
 - **OLED Splash Framebuffer:** `[0xFA000000, 0xFC000000)`
 
-All **4 kernel-checked theorems** (1 universal + 3 `decide`) pass with zero `sorry`:
+All **5 kernel-checked theorems** (1 universal + 4 `decide`) pass with zero `sorry`:
 1. **`cam_dma_cage_never_exposes_el2_ram`** (universal proof): for ANY `(dmaBase, dmaSize)` and ANY `pa ∈ [0x80000000, 0x82000000)`, `camDmaPageProt = 0`.
 2. **`ispfe_pmu_csis_dphy_offsets_verified`** (`by decide`): verifies `PMU_ALIVE`, `SMC_CMD_PREPARE_PD_ONOFF`, `0x1C010204`, `SYSREG_CSIS_RESET`, `CSIS0..7`, `MIPI DCPHY`, and `isValidIspfeAddr`.
 3. **`cam_dma_84600000_disjoint_and_smpt_exact`** (`by decide`): proves `[0x84600000, 0x84A00000)` gets `RW (3)` (GB 2, 64K SMPT words `140..147 = 0xDDDDDDDD`), while EL2, Wi-Fi, Modem, OLED FB, and adjacent pages ALL resolve to `NO_ACCESS (0)`.
 4. **`raw10_stride_and_csis_register_encoding_exact`** (`by decide`): verifies division-free 16-byte-aligned `RAW10` strides (`640 -> 800 B`, `1280 -> 1600 B`, `1920 -> 2400 B`, `4080 -> 5104 B`) and `ISP_CONFIG_CH0`/`ISP_RESOL_CH0`/`CSIS_CMN_CTRL` bitfields.
+5. **`csis_v8_dcphy_and_wdma_loch_verified`** (`by decide`): verifies all 3 per-group DCPHY BIAS/PLL bases (`0x1C101000`/`2000`/`3000` for ports `0..8`) and exact `CSIS_CORE LOCH0..6` `IMG_PROC`/`IMG_ERR`/`CMN`/`EBUF` offsets!
 
 ---
 
 ## 3. Integration Guide for `@integrator` (`build_pixel.sh` & `pixel_main.c`)
 
-### All 8 Exported C Prototypes (Zero New C Externs & Zero `lean.h` Changes!)
-Verified with `lean -c`, freestanding AArch64 `clang -Werror=implicit-function-declaration`, `ld.lld -pie -nostdlib --no-dynamic-linker --gc-sections` (**10 KiB ARM64 PIE ELF, 0 errors, 0 `Nat`/`Int`/`String`/`alloc` symbols**), and live-asserted host C smoke test:
+### All 10 Exported C Prototypes (Zero New C Externs, Zero `lean.h` Changes & Zero New `mmio_window_allowed()` Ranges Beyond Wave 9!)
+Verified with `lean -c`, freestanding AArch64 `clang -Werror=implicit-function-declaration`, `ld.lld -pie -nostdlib --no-dynamic-linker --gc-sections` (**13 KiB ARM64 PIE ELF, 0 errors, 0 `Nat`/`Int`/`String`/`alloc` symbols**), and live-asserted host C smoke test:
 
 ```c
-/* Exported from drivers/camera/SiloCameraCsis.lean */
+/* Exported from drivers/camera/SiloCameraCsis.lean (8 prior + 2 Track LP-3 exports) */
 extern uint64_t silo_cam_csis_power_on(void);
 extern uint32_t silo_cam_csis_power_off(void);
 extern uint64_t silo_cam_csis_build_smpt_word(uint64_t gb, uint64_t wordIdx,
@@ -71,6 +77,10 @@ extern uint64_t silo_cam_csis_init(uint32_t sensorSel, uint32_t width, uint32_t 
 extern uint64_t silo_cam_csis_poll_frame(uint32_t csisIdx);
 extern uint64_t silo_cam_csis_scan_activity(void);
 extern uint32_t silo_cam_csis_read_reg(uint64_t addr);
+/* Track LP-3: ISPFE CSIS_CORE LOCH0..6 WDMA Arm & Status */
+extern uint64_t silo_cam_csis_wdma_arm(uint32_t csisIdx, uint32_t width, uint32_t height,
+                                       uint64_t dstPhys);
+extern uint64_t silo_cam_csis_wdma_status(uint32_t csisIdx);
 ```
 
 ### Required `mmio_window_allowed()` Additions (`pixel_main.c`)

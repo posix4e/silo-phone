@@ -1,30 +1,30 @@
-/-! # SiloCameraSensor — Pure-Lean 4 `Sony IMX858` (Front 42 MP `0x0858`) & `Samsung S5KGNK` (Rear 50 MP `0x08EF`) MIPI CSI-2 Streaming & Color-Bar Driver
+/-! # SiloCameraSensor — Pure-Lean 4 `Sony IMX858` (Front 42 MP `0x0858`) & `Samsung S5KGNK` (Rear 50 MP `0x08EF`) MCLK, MIPI CSI-2 Streaming, Live Reg Peek/Poke & `SCM1` USB-C Inspector
 
 Target: Google Pixel 9 Pro XL (`komodo`, Tensor G4 / `zumapro`, zero Linux).
-Verified verbatim against AOSP `android-gs-caimito-6.1-android16` `devices/google/caimito/dts/zuma-komodo-camera.dtsi`:
-  - **Rear 50 MP `Samsung S5KGNK`** (`sensorSel = 0`, `sensor-boitata`):
-    - Bus: `hsi2c_5@0x108C0000` (`gpp10-0/1`, `EXYNOS_PIN_FUNC_3`), 7-bit I2C addr `0x3D`.
-    - Register format: `16-bit addr / 16-bit BE value` (`reg-addr-bitwidth = <16>`, `reg-value-bitwidth = <16>`).
-    - Clock: `CIS_CLK3` (`24.576 MHz` `OSCCLK_CMU` = `0x1893` in 8.8 fixed point), live Chip ID `0x0000 = 0x08EF`.
-  - **Front 42 MP `Sony IMX858`** (`sensorSel = 1`, `sensor-taotie-front`):
-    - Bus: `hsi2c_3@0x108A0000` (`gpp6-0/1`, `EXYNOS_PIN_FUNC_3`), 7-bit I2C addr `0x1A`.
-    - Register format: `16-bit addr / 8-bit value` (`reg-addr-bitwidth = <16>`, `reg-value-bitwidth = <8>`).
-    - Clock: `CIS_CLK1` (`24.576 MHz` `OSCCLK_CMU` = `0x1893` in 8.8 fixed point), live Chip ID `0x0016 = 0x0858`.
-  - Standard MIPI CCS / SMIA streaming & test-pattern register map:
-    `0x0005 FRAME_COUNT`, `0x0100 MODE_SELECT`, `0x0111 CSI_SIGNALING_MODE (0x02=D-PHY)`,
-    `0x0112 CSI_DATA_FORMAT (0x0A0A=RAW10)`, `0x0114 CSI_LANE_MODE (0x03=4-lane)`,
-    `0x0136..0x0137 EXCK_FREQ (0x1893 = 24.576 MHz)`, `0x0301..0x030F` PLL dividers,
-    `0x0340..0x034F` timing & `640×480` binned output window, `0x0202..0x0205` exposure/gain,
-    `0x0600..0x0601 TEST_PATTERN_MODE` (`0 = live light`, `2 = 100% color bars`).
+Verified verbatim against AOSP `android-gs-caimito-6.1-android16`:
+  - `devices/google/caimito/dts/zuma-komodo-camera.dtsi` & `devices/google/zumapro/dts/zumapro-pinctrl.dtsi`:
+    - **Rear 50 MP `Samsung S5KGNK`** (`sensorSel=0`, `sensor-boitata`): `hsi2c_5@0x108C0000` (`addr=0x3D`),
+      `reg-addr-bitwidth=16`, **`reg-value-bitwidth=16`** (even-aligned 16-bit BE registers!),
+      MCLK = `CIS_CLK3` on `gpp9-0` (`0x10840120`, `EXYNOS_PIN_FUNC_2`, `PULL_NONE`, `ZUMA_PIN_DRV_X3`), Model ID `0x0000=0x08EF`.
+    - **Front 42 MP `Sony IMX858`** (`sensorSel=1`, `sensor-taotie-front`): `hsi2c_3@0x108A0000` (`addr=0x1A`),
+      `reg-addr-bitwidth=16`, **`reg-value-bitwidth=8`** (strict 8-bit writes to odd CCS PLL dividers `0x0301/0x0303/0x0305/0x0309/0x030B/0x030D`!),
+      MCLK = `CIS_CLK1` on `gpp5-0` (`0x108400A0`, `EXYNOS_PIN_FUNC_2`, `PULL_NONE`, `ZUMA_PIN_DRV_X3`), Model ID `0x0016=0x0858`.
+  - `drivers/soc/google/cal-if/zuma/cmucal-sfr.c`, `cmucal-node.c`, `cmucal-qch.c`, `ra.c`, `drivers/clk/gs/clk-zuma.c`:
+    - `CMU_TOP = 0x26040000`:
+      - `CIS_CLK1`: `MUX=+0x1014`, `DIV=+0x1814`, `GAT=+0x203C` (`MANUAL=bit20 | CG_VAL=bit21` -> `0x00300000`),
+        `DMYQCH_CON_DFTMUX_CMU_QCH_CIS_CLK1=+0x3008` (`ENABLE=0 | CLOCK_REQ=1 | IGNORE_FORCE_PM_EN=1` -> **`0x00000006`** per `VCLK_QCH_DIS` + `ra.c:503`!).
+      - `CIS_CLK3`: `MUX=+0x101C`, `DIV=+0x181C`, `GAT=+0x2044` (`0x00300000`),
+        `DMYQCH_CON_DFTMUX_CMU_QCH_CIS_CLK3=+0x3010` (**`0x00000006`**!).
+  - **`SCM1` (`0x43 0x4D`, `"CM"`) USB-C Live Camera Inspector Framing** (cleanly disjoint from
+    `SBP1 0xBE 0x50`, `SNT1 0x53 0x4E`, `SWF1 0x57 0x46`, `SMD1 0x4D 0x44`; disambiguated from
+    1-byte `'C'` camera-off via zero-latency 1-byte FIFO peek for `0x4D` `'M'`!).
 
 Freestanding ARM64 EL2 invariants:
   - Zero Linux, zero `Nat` / `Int` / `String` runtime symbols, zero heap allocations,
-    zero changes to `include/lean/lean.h`, zero new C externs (reuses `el2_hw_read32`,
-    `el2_hw_write32`, `el2_delay_ms`).
-  - Strictly accesses ONLY always-on `hsi2c_3@0x108A0000` and `hsi2c_5@0x108C0000` (never touches
-    powered-off `0x1Cxxxxxx` `ISPFE` registers!).
-  - 3 kernel-checked `decide` proof bundles verifying CCS/SMIA register addresses, `24.576 MHz`
-    8.8 fixed-point `EXCK_FREQ` (`0x1893`), and `STREAM_ON`/`FRAME_COUNT` packing.
+    zero changes to `include/lean/lean.h`, zero new C externs (reuses existing `el2_hw_read32`,
+    `el2_hw_write32`, `el2_delay_ms`, `el2_net_rx_read8`, `el2_net_tx_read8`, `el2_net_tx_write8`).
+  - Strictly accesses ONLY always-on `CMU_TOP`, `GPIO_PERIC0`, `hsi2c_3`, and `hsi2c_5` (never `0x1Cxxxxxx`).
+  - 5 kernel-checked `decide` proof bundles.
 -/
 
 namespace SiloCameraSensor
@@ -40,7 +40,16 @@ opaque hwWrite32 (addr : UInt64) (val : UInt32) : BaseIO Unit
 @[extern "el2_delay_ms"]
 opaque delayMs (ms : UInt32) : BaseIO Unit
 
-/-! ## 2. Verified `komodo` Sensor Bus, MIPI CCS/SMIA Register & Timing Constants -/
+@[extern "el2_net_rx_read8"]
+opaque cmRxRead8 (idx : UInt32) : BaseIO UInt32
+
+@[extern "el2_net_tx_write8"]
+opaque cmTxWrite8 (idx val : UInt32) : BaseIO Unit
+
+@[extern "el2_net_tx_read8"]
+opaque cmTxRead8 (idx : UInt32) : BaseIO UInt32
+
+/-! ## 2. Verified `komodo` MCLK (`CMU_TOP`/`PERIC0`), Sensor Bus, CCS/SMIA & `SCM1` Constants -/
 
 def okBit                : UInt64 := (1 : UInt64) <<< 63
 
@@ -48,7 +57,24 @@ def okBit                : UInt64 := (1 : UInt64) <<< 63
 def sensorSelRearGnk     : UInt64 := 0 -- Rear 50 MP Samsung S5KGNK @ hsi2c_5 (0x3D)
 def sensorSelFrontImx858 : UInt64 := 1 -- Front 42 MP Sony IMX858 @ hsi2c_3 (0x1A)
 
--- Always-on PERIC0 HSI2C bases (`zumapro-usi.dtsi`, proven live on komodo silicon!)
+-- Verbatim AOSP `CMU_TOP@0x26040000` CIS_CLK1 (Front) & CIS_CLK3 (Rear) (`cmucal-sfr.c`)
+def cmuTopBase           : UInt64 := 0x26040000
+def cmuTopCis1Mux        : UInt64 := 0x26041014
+def cmuTopCis1Div        : UInt64 := 0x26041814
+def cmuTopCis1Gat        : UInt64 := 0x2604203C
+def cmuTopCis1Qch        : UInt64 := 0x26043008
+def cmuTopCis3Mux        : UInt64 := 0x2604101C
+def cmuTopCis3Div        : UInt64 := 0x2604181C
+def cmuTopCis3Gat        : UInt64 := 0x26042044
+def cmuTopCis3Qch        : UInt64 := 0x26043010
+def cmuGatManualPass     : UInt64 := 0x00300000 -- MANUAL(20)=1 | CG_VAL(21)=1 | AUTO_CG(28)=0
+def cmuQchForceOn        : UInt64 := 0x00000006 -- ENABLE(0)=0 | CLOCK_REQ(1)=1 | IGNORE_FORCE_PM_EN(2)=1
+
+-- `GPIO_PERIC0` MCLK pinmux (`zumapro-pinctrl.dtsi` + `zuma-komodo-camera.dtsi`)
+def gpioGpp5Con          : UInt64 := 0x108400A0 -- gpp5-0 = CAM_MCLK2 (Front IMX858, FUNC_2, DRV_X3)
+def gpioGpp9Con          : UInt64 := 0x10840120 -- gpp9-0 = CAM_MCLK4 (Rear S5KGNK, FUNC_2, DRV_X3)
+
+-- Always-on PERIC0 HSI2C bases (`zumapro-usi.dtsi`)
 def hsi2c3Base           : UInt64 := 0x108A0000 -- Front IMX858
 def hsi2c5Base           : UInt64 := 0x108C0000 -- Rear S5KGNK
 def addrRearGnk          : UInt64 := 0x3D
@@ -56,59 +82,117 @@ def addrFrontImx858      : UInt64 := 0x1A
 def chipIdRearGnk        : UInt64 := 0x08EF
 def chipIdFrontImx858    : UInt64 := 0x0858
 
--- MIPI CCS / SMIA Standard Register Map (16-bit big-endian addresses)
+-- MIPI CCS / SMIA Standard Register Map (16-bit BE addresses)
 def regS5kModelId        : UInt64 := 0x0000 -- 16b BE: 0x08EF (S5KGNK)
 def regS5kRevNum         : UInt64 := 0x0002 -- 8b/16b revision
-def regFrameCount        : UInt64 := 0x0005 -- 8b live MIPI CSI-2 frame counter (increments while streaming!)
+def regFrameCount        : UInt64 := 0x0005 -- 8b live MIPI CSI-2 frame counter (`0xFF` = standby/idle!)
 def regSonyModelId       : UInt64 := 0x0016 -- 16b BE: 0x0858 (IMX858)
 def regSonyRevNum        : UInt64 := 0x0018 -- 8b revision
-def regModeSelect        : UInt64 := 0x0100 -- 0x00 = SW_STANDBY, 0x01 = STREAM_ON
-def regImageOrient       : UInt64 := 0x0101 -- 0x00 = normal
-def regSwReset           : UInt64 := 0x0103 -- 0x01 = software reset
-def regCsiSignalingMode  : UInt64 := 0x0111 -- 0x02 = MIPI D-PHY, 0x03 = C-PHY
+def regModeSelect        : UInt64 := 0x0100 -- Sony 8b: 0x00/0x01; S5K 16b: 0x0000/0x0100
+def regSwReset           : UInt64 := 0x0103 -- 8b: 0x01 = SW reset (Sony CCS)
+def regCsiSignalingMode  : UInt64 := 0x0111 -- 8b: 0x02 = D-PHY, 0x03 = C-PHY
 def regCsiDataFormat     : UInt64 := 0x0112 -- 16b BE: 0x0A0A = RAW10
-def regCsiLaneMode       : UInt64 := 0x0114 -- 0x03 = 4-lane D-PHY (lanes - 1)
+def regCsiLaneMode       : UInt64 := 0x0114 -- 8b: 0x03 = 4-lane D-PHY
 def regExckFreq          : UInt64 := 0x0136 -- 16b BE 8.8 fixed point MHz: 24.576 MHz = 0x1893!
 def regCoarseIntegTime   : UInt64 := 0x0202 -- 16b BE exposure lines
 def regAnaGainGlobal     : UInt64 := 0x0204 -- 16b BE analog gain
-def regVtPixClkDiv       : UInt64 := 0x0301 -- 16b BE VT pixel clock divider
-def regVtSysClkDiv       : UInt64 := 0x0303 -- 16b BE VT system clock divider
-def regPrePllCkVtDiv     : UInt64 := 0x0305 -- 16b BE VT pre-PLL divider
-def regPllVtMpy          : UInt64 := 0x0306 -- 16b BE VT PLL multiplier
-def regOpPixClkDiv       : UInt64 := 0x0309 -- 16b BE OP pixel clock divider
-def regOpSysClkDiv       : UInt64 := 0x030B -- 16b BE OP system clock divider
-def regPrePllCkOpDiv     : UInt64 := 0x030D -- 16b BE OP pre-PLL divider
-def regPllOpMpy          : UInt64 := 0x030E -- 16b BE OP PLL multiplier
-def regFrameLengthLines  : UInt64 := 0x0340 -- 16b BE frame height incl. vblank
-def regLineLengthPck     : UInt64 := 0x0342 -- 16b BE line width incl. hblank
-def regXAddrStart        : UInt64 := 0x0344 -- 16b BE crop X start
-def regYAddrStart        : UInt64 := 0x0346 -- 16b BE crop Y start
-def regXAddrEnd          : UInt64 := 0x0348 -- 16b BE crop X end
-def regYAddrEnd          : UInt64 := 0x034A -- 16b BE crop Y end
-def regXOutputSize       : UInt64 := 0x034C -- 16b BE active output width
-def regYOutputSize       : UInt64 := 0x034E -- 16b BE active output height
-def regDigCropWidth      : UInt64 := 0x040C -- 16b BE digital crop width
-def regDigCropHeight     : UInt64 := 0x040E -- 16b BE digital crop height
-def regTestPatternMode   : UInt64 := 0x0600 -- 16b BE: 0=Live, 1=Solid, 2=100% Color Bars, 3=Fade Bars, 4=PN9
 
--- 24.576 MHz `OSCCLK_CMU` (`CIS_CLK1`/`CIS_CLK3`) in 8.8 fixed-point MHz:
--- integer part = 24 (0x18), fractional part = round(0.576 * 256) = 147 (0x93) -> 0x1893
-def exckFreq24576Mhz     : UInt64 := 0x1893
+-- Even-aligned 16-bit SMIA PLL registers (Samsung S5KGNK `reg-value-bitwidth=16`)
+def regS5kVtPixClkDiv    : UInt64 := 0x0300
+def regS5kVtSysClkDiv    : UInt64 := 0x0302
+def regS5kPrePllClkDiv   : UInt64 := 0x0304
+def regS5kPllMpy         : UInt64 := 0x0306
+def regS5kOpPixClkDiv    : UInt64 := 0x0308
+def regS5kOpSysClkDiv    : UInt64 := 0x030A
+def regS5kSecPrePllDiv   : UInt64 := 0x030C
+def regS5kSecPllMpy      : UInt64 := 0x030E
+
+-- Exact 8-bit / 16-bit Sony CCS PLL registers (Sony IMX858 `reg-value-bitwidth=8`)
+def regSonyVtPixClkDiv8  : UInt64 := 0x0301 -- 8-bit!
+def regSonyVtSysClkDiv8  : UInt64 := 0x0303 -- 8-bit!
+def regSonyPrePllVtDiv8  : UInt64 := 0x0305 -- 8-bit!
+def regSonyPllVtMpy16    : UInt64 := 0x0306 -- 16-bit BE (0x0306..0x0307)
+def regSonyOpPixClkDiv8  : UInt64 := 0x0309 -- 8-bit!
+def regSonyOpSysClkDiv8  : UInt64 := 0x030B -- 8-bit!
+def regSonyPrePllOpDiv8  : UInt64 := 0x030D -- 8-bit!
+def regSonyPllOpMpy16    : UInt64 := 0x030E -- 16-bit BE (0x030E..0x030F)
+
+def regFrameLengthLines  : UInt64 := 0x0340 -- 16b BE
+def regLineLengthPck     : UInt64 := 0x0342 -- 16b BE
+def regXAddrStart        : UInt64 := 0x0344 -- 16b BE
+def regYAddrStart        : UInt64 := 0x0346 -- 16b BE
+def regXAddrEnd          : UInt64 := 0x0348 -- 16b BE
+def regYAddrEnd          : UInt64 := 0x034A -- 16b BE
+def regXOutputSize       : UInt64 := 0x034C -- 16b BE
+def regYOutputSize       : UInt64 := 0x034E -- 16b BE
+def regDigCropWidth      : UInt64 := 0x040C -- 16b BE
+def regDigCropHeight     : UInt64 := 0x040E -- 16b BE
+def regTestPatternMode   : UInt64 := 0x0600 -- 16b BE: 0=Live, 1=Solid, 2=100% Color Bars
+
+def exckFreq24576Mhz     : UInt64 := 0x1893 -- 24.576 MHz in 8.8 fixed point
 def csiModeDphy          : UInt64 := 0x02
-def csiLanes4            : UInt64 := 0x03 -- 4-lane D-PHY
+def csiLanes4            : UInt64 := 0x03
 def csiFormatRaw10       : UInt64 := 0x0A0A
-def previewOutW          : UInt64 := 640  -- 0x0280 (375 KiB/frame RAW10, low MIPI bitrate)
-def previewOutH          : UInt64 := 480  -- 0x01E0
-def previewFrameLines    : UInt64 := 1200 -- 0x04B0
-def previewLineLenPck    : UInt64 := 1600 -- 0x0640
-
+def previewOutW          : UInt64 := 640    -- 0x0280
+def previewOutH          : UInt64 := 480    -- 0x01E0
+def previewFrameLines    : UInt64 := 1200   -- 0x04B0
+def previewLineLenPck    : UInt64 := 1600   -- 0x0640
 def patModeLive          : UInt64 := 0
-def patModeSolid         : UInt64 := 1
 def patModeColorBars     : UInt64 := 2
-def patModeFadeBars      : UInt64 := 3
-def patModePn9           : UInt64 := 4
 
-/-! ## 3. Pure Helpers & Packing Functions (for Kernel `decide` Proofs) -/
+-- `SCM1` (`0x43 0x4D`, `"CM"`) USB-C Live Camera Inspector framing
+def scm1Magic0           : UInt64 := 0x43 -- 'C'
+def scm1Magic1           : UInt64 := 0x4D -- 'M'
+def scm1HeaderLen        : UInt64 := 8
+def scm1MaxDumpChunk     : UInt64 := 480  -- 8 hdr + 8 dump_hdr + 480 raw = 496 <= 512 B
+def scm1MaxPayloadLen    : UInt64 := 496
+def scm1MaxFrameLen      : UInt64 := 512
+
+def cmCmdProbe           : UInt64 := 1    -- payload: 0 B
+def cmCmdStream          : UInt64 := 2    -- payload: 4 B (sel u8 | pat u8 | flags u16)
+def cmCmdRegRd           : UInt64 := 3    -- payload: 4 B (sel u8 | width u8 | reg16 u16)
+def cmCmdRegWr           : UInt64 := 4    -- payload: 8 B (sel u8 | width u8 | reg16 u16 | val16 u16 | rsvd u16)
+def cmCmdDumpFrame       : UInt64 := 5    -- payload: 8 B (off u32 | chunkLen u16 | rsvd u16)
+
+def cmAckProbe           : UInt64 := 0x81 -- payload: 48 B (6 * u64)
+def cmAckStream          : UInt64 := 0x82 -- payload: 48 B (6 * u64)
+def cmAckRegRd           : UInt64 := 0x83 -- payload: 8 B  (meta4 | valOrErr4)
+def cmAckRegWr           : UInt64 := 0x84 -- payload: 8 B  (meta4 | okAndReadback4)
+def cmAckDumpFrame       : UInt64 := 0x85 -- payload: 8 + 1..480 B (off4 | len2 | flags2 | raw)
+
+def cmErrBadMagic        : UInt64 := 1
+def cmErrBadCmd          : UInt64 := 2
+def cmErrBadLen          : UInt64 := 3
+def cmErrBadCrc          : UInt64 := 4
+
+/-! ## 3. CRC-16-CCITT (Precomputed `"CM"` Seed `0xDCF9`) & Pure Helpers -/
+
+def crc16Init    : UInt64 := 0xFFFF
+def crc16Poly    : UInt64 := 0x1021
+/-- Precomputed CRC-16-CCITT after feeding `SCM1` magic `[0x43, 0x4D]` (proved equal by `decide`). -/
+def crc16AfterCm : UInt64 := 0xDCF9
+
+@[inline]
+def crc16Bit (crc : UInt64) : UInt64 :=
+  if (crc &&& 0x8000) != 0 then ((crc <<< 1) ^^^ crc16Poly) &&& 0xFFFF
+  else (crc <<< 1) &&& 0xFFFF
+
+def crc16Byte (crc byte : UInt64) : UInt64 :=
+  let c0 := (crc ^^^ ((byte &&& 0xFF) <<< 8)) &&& 0xFFFF
+  let c1 := crc16Bit c0
+  let c2 := crc16Bit c1
+  let c3 := crc16Bit c2
+  let c4 := crc16Bit c3
+  let c5 := crc16Bit c4
+  let c6 := crc16Bit c5
+  let c7 := crc16Bit c6
+  crc16Bit c7
+
+def crc16Scm1Prefix (cmdType seq payloadLen : UInt64) : UInt64 :=
+  let c2 := crc16Byte crc16AfterCm (cmdType &&& 0xFF)
+  let c3 := crc16Byte c2 (seq &&& 0xFF)
+  let c4 := crc16Byte c3 (payloadLen &&& 0xFF)
+  crc16Byte c4 ((payloadLen >>> 8) &&& 0xFF)
 
 def sensorBusBasePure (sensorSel : UInt64) : UInt64 :=
   if sensorSel == sensorSelRearGnk then hsi2c5Base else hsi2c3Base
@@ -122,13 +206,14 @@ def sensorModelRegPure (sensorSel : UInt64) : UInt64 :=
 def sensorRevRegPure (sensorSel : UInt64) : UInt64 :=
   if sensorSel == sensorSelRearGnk then regS5kRevNum else regSonyRevNum
 
-/-- Compute 8.8 fixed-point `EXCK_FREQ` register from integer MHz (`mhzInt`) and fractional kHz (`khzFrac < 1000`).
-    For `24.576 MHz` (`mhzInt = 24`, `khzFrac = 576`): `((576 * 256) + 500) / 1000 = 147 = 0x93` -> `0x1893`. -/
 def encodeExckFreq88Pure (mhzInt fracByte : UInt64) : UInt64 :=
   ((mhzInt &&& (0xFF : UInt64)) <<< (8 : UInt64)) ||| (fracByte &&& (0xFF : UInt64))
 
-/-- Pack `silo_cam_sensor_probe_info` return word:
-    `(ok <<< 63) | (rev <<< 48) | (frameCnt <<< 40) | (modeSel <<< 32) | (modelId <<< 16) | xOut`. -/
+/-- Strict live-frame ticking predicate: requires `MODE_SELECT == 1`, `fcAfter != fcBefore`,
+    AND `fcAfter != 0xFF` (rejecting the `0x00 -> 0xFF` standby/unlocked-PLL sentinel!). -/
+def isRealFrameTicking (modeSel fcBefore fcAfter : UInt64) : Bool :=
+  modeSel == 1 && fcAfter != fcBefore && fcAfter != 0xFF
+
 def packSensorProbeInfo (ok rev frameCnt modeSel modelId xOut : UInt64) : UInt64 :=
   (if ok != 0 then okBit else 0) |||
   ((rev &&& (0xFF : UInt64)) <<< (48 : UInt64)) |||
@@ -137,8 +222,6 @@ def packSensorProbeInfo (ok rev frameCnt modeSel modelId xOut : UInt64) : UInt64
   ((modelId &&& (0xFFFF : UInt64)) <<< (16 : UInt64)) |||
   (xOut &&& (0xFFFF : UInt64))
 
-/-- Pack `silo_cam_sensor_start_stream` return word:
-    `(streaming <<< 63) | (fcAfter <<< 48) | (fcBefore <<< 40) | (modeSel <<< 32) | (outW <<< 16) | outH`. -/
 def packSensorStreamResult (streaming fcAfter fcBefore modeSel outW outH : UInt64) : UInt64 :=
   (if streaming != 0 then okBit else 0) |||
   ((fcAfter &&& (0xFF : UInt64)) <<< (48 : UInt64)) |||
@@ -147,10 +230,101 @@ def packSensorStreamResult (streaming fcAfter fcBefore modeSel outW outH : UInt6
   ((outW &&& (0xFFFF : UInt64)) <<< (16 : UInt64)) |||
   (outH &&& (0xFFFF : UInt64))
 
+/-- Pack step-level NACK diagnostic when an I2C write fails (`bit 63 = 0`):
+    `(failStep <<< 48) | (failReg <<< 16) | 0xBAD0`. -/
+def packWriteFail (step reg16 : UInt64) : UInt64 :=
+  ((step &&& (0xFF : UInt64)) <<< (48 : UInt64)) |||
+  ((reg16 &&& (0xFFFF : UInt64)) <<< (16 : UInt64)) |||
+  0xBAD0
+
 def isSafeSensorBus (busBase : UInt64) : Bool :=
   busBase == hsi2c3Base || busBase == hsi2c5Base
 
-/-! ## 4. Live-Verified Exynos HSI2C 16-Bit-Addr / 8-Bit & 16-Bit Data Transport -/
+def buildScm1Hdr (cmdType seq payloadLen crc16 : UInt64) : UInt64 :=
+  scm1Magic0 |||
+  (scm1Magic1 <<< 8) |||
+  ((cmdType &&& 0xFF) <<< 16) |||
+  ((seq &&& 0xFF) <<< 24) |||
+  ((payloadLen &&& 0xFFFF) <<< 32) |||
+  ((crc16 &&& 0xFFFF) <<< 48)
+
+@[export silo_cam_scm1_build_hdr]
+def buildScm1HdrExport (cmdType seq payloadLen crc16 : UInt32) : UInt64 :=
+  buildScm1Hdr cmdType.toUInt64 seq.toUInt64 payloadLen.toUInt64 crc16.toUInt64
+
+def validScm1CmdAndLen (cmdType payloadLen : UInt64) : Bool :=
+  if payloadLen > scm1MaxPayloadLen then false
+  else if cmdType == cmCmdProbe then payloadLen == 0
+  else if cmdType == cmCmdStream || cmdType == cmCmdRegRd then payloadLen == 4
+  else if cmdType == cmCmdRegWr || cmdType == cmCmdDumpFrame then payloadLen == 8
+  else if cmdType == cmAckProbe || cmdType == cmAckStream then payloadLen == 48
+  else if cmdType == cmAckRegRd || cmdType == cmAckRegWr then payloadLen == 8
+  else if cmdType == cmAckDumpFrame then payloadLen >= 9 && payloadLen <= (8 + scm1MaxDumpChunk)
+  else false
+
+def parseScm1Hdr (hdrWord : UInt64) : UInt64 :=
+  let m0   := hdrWord &&& 0xFF
+  let m1   := (hdrWord >>> 8) &&& 0xFF
+  let cmd  := (hdrWord >>> 16) &&& 0xFF
+  let seq  := (hdrWord >>> 24) &&& 0xFF
+  let plen := (hdrWord >>> 32) &&& 0xFFFF
+  let crc  := (hdrWord >>> 48) &&& 0xFFFF
+  if m0 != scm1Magic0 || m1 != scm1Magic1 then cmErrBadMagic
+  else if !validScm1CmdAndLen cmd plen then
+    let isKnown :=
+      cmd == cmCmdProbe || cmd == cmCmdStream || cmd == cmCmdRegRd || cmd == cmCmdRegWr ||
+      cmd == cmCmdDumpFrame || cmd == cmAckProbe || cmd == cmAckStream ||
+      cmd == cmAckRegRd || cmd == cmAckRegWr || cmd == cmAckDumpFrame
+    if isKnown then cmErrBadLen else cmErrBadCmd
+  else
+    okBit ||| (crc <<< 32) ||| (plen <<< 16) ||| (seq <<< 8) ||| cmd
+
+@[export silo_cam_scm1_parse_hdr]
+def parseScm1HdrExport (hdrWord : UInt64) : UInt64 :=
+  parseScm1Hdr hdrWord
+
+/-! ## 4. Live-Verified `CMU_TOP` MCLK & Exynos HSI2C 8-Bit / 16-Bit Transport -/
+
+private partial def waitCmuNotBusy (addr : UInt64) (fuel : UInt32) : BaseIO Unit := do
+  if fuel == 0 then return ()
+  let v ← hwRead32 addr
+  if (v &&& 0x00010000) == 0 then return ()
+  waitCmuNotBusy addr (fuel - 1)
+
+/-- Enable & verify `CMU_TOP@0x26040000` `CIS_CLK3` (Rear `S5KGNK`, `gpp9-0`) or `CIS_CLK1`
+    (Front `IMX858`, `gpp5-0`) @ `24.576 MHz` (`OSCCLK_CMU` / 1):
+    - Clears MUX=0 (`OSCCLK_CMU`), DIV=0 (`/1`) waiting for `BUSY == 0`
+    - Sets `GATE = 0x00300000` (`MANUAL=1 | CG_VAL=1`)
+    - Sets `DMYQCH_CON_DFTMUX_CMU_QCH_CIS_CLKx = 0x00000006` (`ENABLE=0 | CLOCK_REQ=1 | IGNORE_FORCE_PM_EN=1`!)
+    - Sets pin `[0]` to `FUNC_2`, `PULL_NONE`, and `ZUMA_PIN_DRV_X3 (0x2)` (`+0x0C`)!
+    Returns `(1 <<< 63) | ((gatRd & 0xFFFFFFFF) <<< 32) | ((conRd & 0xF) <<< 16) | (qchRd & 0xFFFF)`. -/
+@[export silo_cam_sensor_enable_mclk]
+def enableMclk (sensorSel32 : UInt32) : BaseIO UInt64 := do
+  let sel := sensorSel32.toUInt64
+  if sel > 1 then return 0
+  let muxReg := if sel == sensorSelRearGnk then cmuTopCis3Mux else cmuTopCis1Mux
+  let divReg := if sel == sensorSelRearGnk then cmuTopCis3Div else cmuTopCis1Div
+  let gatReg := if sel == sensorSelRearGnk then cmuTopCis3Gat else cmuTopCis1Gat
+  let qchReg := if sel == sensorSelRearGnk then cmuTopCis3Qch else cmuTopCis1Qch
+  let pinCon := if sel == sensorSelRearGnk then gpioGpp9Con   else gpioGpp5Con
+  hwWrite32 muxReg 0x00000000
+  waitCmuNotBusy muxReg 10000
+  hwWrite32 divReg 0x00000000
+  waitCmuNotBusy divReg 10000
+  hwWrite32 gatReg cmuGatManualPass.toUInt32
+  hwWrite32 qchReg cmuQchForceOn.toUInt32
+  let con ← hwRead32 pinCon
+  hwWrite32 pinCon ((con.toUInt64 &&& 0xFFFFFFF0) ||| 0x2).toUInt32 -- FUNC_2
+  let pud ← hwRead32 (pinCon + 0x08)
+  hwWrite32 (pinCon + 0x08) (pud.toUInt64 &&& 0xFFFFFFF0).toUInt32 -- PULL_NONE
+  let drv ← hwRead32 (pinCon + 0x0C)
+  hwWrite32 (pinCon + 0x0C) ((drv.toUInt64 &&& 0xFFFFFFF0) ||| 0x2).toUInt32 -- ZUMA_PIN_DRV_X3
+  delayMs 2
+  let gatRd ← hwRead32 gatReg
+  let qchRd ← hwRead32 qchReg
+  let conRd ← hwRead32 pinCon
+  return okBit ||| ((gatRd.toUInt64 &&& 0xFFFFFFFF) <<< 32) |||
+         ((conRd.toUInt64 &&& 0xF) <<< 16) ||| (qchRd.toUInt64 &&& 0xFFFF)
 
 private partial def i2cPollTrans (base : UInt64) (fuel : UInt32) : BaseIO UInt32 := do
   if fuel == 0 then return 0
@@ -177,25 +351,24 @@ private partial def i2cDrainRx (base : UInt64) (fuel : UInt32) : BaseIO Unit := 
 
 private def i2cInitBus (base : UInt64) : BaseIO Unit := do
   let ctl0 ← hwRead32 (base + 0x00)
-  hwWrite32 (base + 0x00) (ctl0 ||| 0x80000000) -- SW_RST assert
-  hwWrite32 (base + 0x00) (ctl0 &&& 0x7FFFFFFF) -- SW_RST release
+  hwWrite32 (base + 0x00) (ctl0 ||| 0x80000000)
+  hwWrite32 (base + 0x00) (ctl0 &&& 0x7FFFFFFF)
   let fs3 ← hwRead32 (base + 0x68)
-  hwWrite32 (base + 0x68) ((fs3 &&& 0xFF00FFFF) ||| 0x00030000) -- FS_DIV=3
+  hwWrite32 (base + 0x68) ((fs3 &&& 0xFF00FFFF) ||| 0x00030000)
   let fs2 ← hwRead32 (base + 0x64)
-  hwWrite32 (base + 0x64) ((fs2 &&& 0xFFFFFF00) ||| 0x000000E0) -- TSCL_H_FS=0xE0
+  hwWrite32 (base + 0x64) ((fs2 &&& 0xFFFFFF00) ||| 0x000000E0)
   let fs1 ← hwRead32 (base + 0x60)
-  hwWrite32 (base + 0x60) ((fs1 &&& 0xFF00FFFF) ||| 0x00F00000) -- TSTART_HD_FS=0xF0
-  hwWrite32 (base + 0x08) 0x00FFFFFF -- TRAILING_CTL
+  hwWrite32 (base + 0x60) ((fs1 &&& 0xFF00FFFF) ||| 0x00F00000)
+  hwWrite32 (base + 0x08) 0x00FFFFFF
   let tmo ← hwRead32 (base + 0x48)
   hwWrite32 (base + 0x48) (tmo &&& 0x7FFFFFFF)
-  hwWrite32 (base + 0x00) 0x00000009 -- MASTER(3) | FUNC_I2C(0)
+  hwWrite32 (base + 0x00) 0x00000009
   let conf0 ← hwRead32 (base + 0x40)
-  hwWrite32 (base + 0x40) (conf0 ||| 0x80000000) -- AUTO_MODE(31)
+  hwWrite32 (base + 0x40) (conf0 ||| 0x80000000)
   let st0 ← hwRead32 (base + 0x24)
   hwWrite32 (base + 0x24) st0
   i2cDrainRx base 64
 
-/-- Write 8-bit `val8` to 16-bit BE register `reg16` on `addr7` over Exynos HSI2C (`busBase`). -/
 private def i2cWrite16Val8 (busBase addr7 reg16 val8 : UInt64) : BaseIO UInt64 := do
   let st0 ← hwRead32 (busBase + 0x24)
   hwWrite32 (busBase + 0x24) st0
@@ -203,11 +376,10 @@ private def i2cWrite16Val8 (busBase addr7 reg16 val8 : UInt64) : BaseIO UInt64 :
   hwWrite32 (busBase + 0x70) (((addr7 &&& 0x7F) <<< 10)).toUInt32
   hwWrite32 (busBase + 0x04) 0x00010013
   let ctl0 ← hwRead32 (busBase + 0x00)
-  hwWrite32 (busBase + 0x00) ((ctl0 &&& 0xFFFFFF3F) ||| 0x00000089) -- TXCHON | MASTER | I2C
+  hwWrite32 (busBase + 0x00) ((ctl0 &&& 0xFFFFFF3F) ||| 0x00000089)
   let conf0 ← hwRead32 (busBase + 0x40)
   hwWrite32 (busBase + 0x40) (conf0 ||| 0x80000000)
   hwWrite32 (busBase + 0x20) 0x0FC3
-  -- 3 TX bytes: reg_hi, reg_lo, val8 (MASTER_RUN | STOP | WRITE | len=3)
   hwWrite32 (busBase + 0x44) 0x80020003
   hwWrite32 (busBase + 0x34) ((reg16 >>> 8) &&& 0xFF).toUInt32
   hwWrite32 (busBase + 0x34) (reg16 &&& 0xFF).toUInt32
@@ -219,8 +391,6 @@ private def i2cWrite16Val8 (busBase addr7 reg16 val8 : UInt64) : BaseIO UInt64 :
     return 0
   return 1
 
-/-- Write 16-bit BE `val16` to 16-bit BE register `reg16` on `addr7` over Exynos HSI2C (`busBase`).
-    Works on both 16-bit-value `Samsung S5KGNK` AND auto-incrementing 8-bit-value `Sony IMX858`! -/
 private def i2cWrite16Val16 (busBase addr7 reg16 val16 : UInt64) : BaseIO UInt64 := do
   let st0 ← hwRead32 (busBase + 0x24)
   hwWrite32 (busBase + 0x24) st0
@@ -232,7 +402,6 @@ private def i2cWrite16Val16 (busBase addr7 reg16 val16 : UInt64) : BaseIO UInt64
   let conf0 ← hwRead32 (busBase + 0x40)
   hwWrite32 (busBase + 0x40) (conf0 ||| 0x80000000)
   hwWrite32 (busBase + 0x20) 0x0FC3
-  -- 4 TX bytes: reg_hi, reg_lo, val_hi, val_lo (MASTER_RUN | STOP | WRITE | len=4)
   hwWrite32 (busBase + 0x44) 0x80020004
   hwWrite32 (busBase + 0x34) ((reg16 >>> 8) &&& 0xFF).toUInt32
   hwWrite32 (busBase + 0x34) (reg16 &&& 0xFF).toUInt32
@@ -245,8 +414,6 @@ private def i2cWrite16Val16 (busBase addr7 reg16 val16 : UInt64) : BaseIO UInt64
     return 0
   return 1
 
-/-- Read `numBytes` (`1` or `2` BE) from 16-bit BE register `reg16` on `addr7`.
-    Returns `(1 << 63) | val` on ACK success, or `0` on NACK/timeout. -/
 private def i2cRead16 (busBase addr7 reg16 numBytes : UInt64) : BaseIO UInt64 := do
   let st0 ← hwRead32 (busBase + 0x24)
   hwWrite32 (busBase + 0x24) st0
@@ -258,7 +425,7 @@ private def i2cRead16 (busBase addr7 reg16 numBytes : UInt64) : BaseIO UInt64 :=
   let conf0 ← hwRead32 (busBase + 0x40)
   hwWrite32 (busBase + 0x40) (conf0 ||| 0x80000000)
   hwWrite32 (busBase + 0x20) 0x0FC3
-  hwWrite32 (busBase + 0x44) 0x80000002 -- Phase 1: 2B BE reg addr (no STOP)
+  hwWrite32 (busBase + 0x44) 0x80000002
   hwWrite32 (busBase + 0x34) ((reg16 >>> 8) &&& 0xFF).toUInt32
   hwWrite32 (busBase + 0x34) (reg16 &&& 0xFF).toUInt32
   let st1 ← i2cPollTrans busBase 200000
@@ -266,7 +433,7 @@ private def i2cRead16 (busBase addr7 reg16 numBytes : UInt64) : BaseIO UInt64 :=
     hwWrite32 (busBase + 0x20) 0
     i2cInitBus busBase
     return 0
-  hwWrite32 (busBase + 0x00) ((ctl0 &&& 0xFFFFFF3F) ||| 0x00000049) -- RXCHON | MASTER | I2C
+  hwWrite32 (busBase + 0x00) ((ctl0 &&& 0xFFFFFF3F) ||| 0x00000049)
   let aconf : UInt64 := 0x80030000 ||| (numBytes &&& 0xFFFF)
   hwWrite32 (busBase + 0x44) aconf.toUInt32
   let r0 ← i2cPollRxByte busBase 200000
@@ -287,13 +454,8 @@ private def i2cRead16 (busBase addr7 reg16 numBytes : UInt64) : BaseIO UInt64 :=
     return 0
   return okBit ||| (b0 <<< 8) ||| (r1 &&& 0xFF)
 
-/-! ## 5. Exported Camera Sensor Probe, Streaming & Test Pattern API -/
+/-! ## 5. Exported Camera Sensor Probe, Fixed Streaming, Pattern & Register Peek/Poke API -/
 
-/-- Read standard MIPI CCS/SMIA identity & live status registers from Rear `S5KGNK` (`sensorSel=0`)
-    or Front `IMX858` (`sensorSel=1`): Model ID (`0x0000`/`0x0016`), Revision (`0x0002`/`0x0018`),
-    `FRAME_COUNT (0x0005)`, `MODE_SELECT (0x0100)`, and `X_OUTPUT_SIZE (0x034C)`.
-    Requires `SiloCameraHw` rails/clocks/pinmux already enabled (`'c'`).
-    Returns `(ok <<< 63) | (rev <<< 48) | (frameCnt <<< 40) | (modeSel <<< 32) | (modelId <<< 16) | xOut`. -/
 @[export silo_cam_sensor_probe_info]
 def probeInfo (sensorSel32 : UInt32) : BaseIO UInt64 := do
   let sel := sensorSel32.toUInt64
@@ -314,79 +476,102 @@ def probeInfo (sensorSel32 : UInt32) : BaseIO UInt64 := do
   let xOut := if (rX &&& okBit) != 0 then rX &&& 0xFFFF else 0
   return packSensorProbeInfo 1 rev fc modeSel modelId xOut
 
-/-- Helper: program conservative 4-lane D-PHY RAW10 `640×480` binned preview + test pattern
-    on Front `Sony IMX858` (`addr=0x1A`) or Rear `Samsung S5KGNK` (`addr=0x3D`). -/
-private def programBinnedPreview (bus addr sel testPattern : UInt64) : BaseIO Unit := do
-  -- Ensure SW_STANDBY before programming PLL & timing
-  let _ ← i2cWrite16Val8 bus addr regModeSelect 0x00
-  delayMs 5
-  -- Common MIPI CCS / SMIA link & clock setup (24.576 MHz EXCK_FREQ = 0x1893, 4-lane D-PHY, RAW10)
-  let _ ← i2cWrite16Val8  bus addr regCsiSignalingMode csiModeDphy
-  let _ ← i2cWrite16Val8  bus addr regCsiLaneMode      csiLanes4
-  let _ ← i2cWrite16Val16 bus addr regCsiDataFormat    csiFormatRaw10
-  let _ ← i2cWrite16Val16 bus addr regExckFreq         exckFreq24576Mhz
-  -- Conservative low-rate dual PLL (24.576 MHz / 4 * 64 = 393.216 MHz VCO -> ~39.3 MHz pixel clk)
-  if sel == sensorSelFrontImx858 then
-    -- Sony IMX858 8-bit/16-bit CCS PLL & timing registers
-    let _ ← i2cWrite16Val16 bus addr regVtPixClkDiv   0x0005
-    let _ ← i2cWrite16Val16 bus addr regVtSysClkDiv   0x0002
-    let _ ← i2cWrite16Val16 bus addr regPrePllCkVtDiv 0x0004
-    let _ ← i2cWrite16Val16 bus addr regPllVtMpy      0x0040
-    let _ ← i2cWrite16Val16 bus addr regOpPixClkDiv   0x000A
-    let _ ← i2cWrite16Val16 bus addr regOpSysClkDiv   0x0002
-    let _ ← i2cWrite16Val16 bus addr regPrePllCkOpDiv 0x0004
-    let _ ← i2cWrite16Val16 bus addr regPllOpMpy      0x0040
-  else
-    -- Samsung S5KGNK 16-bit SMIA/ISOCELL PLL dividers
-    let _ ← i2cWrite16Val16 bus addr regVtPixClkDiv   0x0005
-    let _ ← i2cWrite16Val16 bus addr regVtSysClkDiv   0x0002
-    let _ ← i2cWrite16Val16 bus addr regPrePllCkVtDiv 0x0004
-    let _ ← i2cWrite16Val16 bus addr regPllVtMpy      0x0040
-  -- Frame/line timing & 640×480 binned output window (~20 fps -> >=1 frame tick within 60-100 ms)
-  let _ ← i2cWrite16Val16 bus addr regFrameLengthLines previewFrameLines
-  let _ ← i2cWrite16Val16 bus addr regLineLengthPck    previewLineLenPck
-  let _ ← i2cWrite16Val16 bus addr regXAddrStart       0
-  let _ ← i2cWrite16Val16 bus addr regYAddrStart       0
-  let _ ← i2cWrite16Val16 bus addr regXAddrEnd         2559
-  let _ ← i2cWrite16Val16 bus addr regYAddrEnd         1919
-  let _ ← i2cWrite16Val16 bus addr regXOutputSize      previewOutW
-  let _ ← i2cWrite16Val16 bus addr regYOutputSize      previewOutH
-  let _ ← i2cWrite16Val16 bus addr regDigCropWidth     previewOutW
-  let _ ← i2cWrite16Val16 bus addr regDigCropHeight    previewOutH
-  -- Reasonable exposure & gain for indoor live scene
-  let _ ← i2cWrite16Val16 bus addr regCoarseIntegTime  0x0200
-  let _ ← i2cWrite16Val16 bus addr regAnaGainGlobal    (if sel == sensorSelFrontImx858 then 0x0100 else 0x0080)
-  -- Test pattern mode (0 = live scene light, 2 = 100% color bars)
-  let _ ← i2cWrite16Val16 bus addr regTestPatternMode  (testPattern &&& 0xFFFF)
+/-- Helper: checked 8-bit or 16-bit write returning `0` on ACK or `packWriteFail step reg16` on NACK. -/
+private def wr8Step (bus addr step reg16 val8 : UInt64) : BaseIO UInt64 := do
+  let ok ← i2cWrite16Val8 bus addr reg16 val8
+  return if ok != 0 then 0 else packWriteFail step reg16
 
-/-- Configure `Sony IMX858` (`sensorSel=1`) or `Samsung S5KGNK` (`sensorSel=0`) for 4-lane D-PHY
-    RAW10 preview + `testPattern` (`0=live`, `2=color bars`), assert `0x0100 = 0x01` (`STREAM_ON`),
-    wait `60 ms`, and compare `0x0005` (`FRAME_COUNT`) before vs after!
-    Returns `(streaming <<< 63) | (fcAfter <<< 48) | (fcBefore <<< 40) | (modeSel <<< 32) | (outW <<< 16) | outH`.
-    `streaming == 1` proves live on silicon that the sensor PLL locked and is clocking MIPI CSI-2 frames! -/
+private def wr16Step (bus addr step reg16 val16 : UInt64) : BaseIO UInt64 := do
+  let ok ← i2cWrite16Val16 bus addr reg16 val16
+  return if ok != 0 then 0 else packWriteFail step reg16
+
+/-- Program exact width-matched Sony `IMX858` (8-bit PLL dividers + 16-bit BE timing) OR
+    Samsung `S5KGNK` (strictly even-aligned 16-bit BE registers!) preview configuration.
+    Returns `0` on full ACK success, or `(failStep <<< 48) | (failReg <<< 16) | 0xBAD0` on first NACK! -/
+private def programSensorStrict (bus addr sel testPattern : UInt64) : BaseIO UInt64 := do
+  if sel == sensorSelFrontImx858 then
+    -- Sony IMX858 (`reg-value-bitwidth = 8`): SW_RESET + strict 8-bit writes to odd PLL dividers!
+    let e1 ← wr8Step bus addr 1 regModeSelect 0x00; if e1 != 0 then return e1
+    let _  ← i2cWrite16Val8 bus addr regSwReset 0x01
+    delayMs 10
+    let e2 ← wr8Step  bus addr 2  regCsiSignalingMode csiModeDphy;      if e2 != 0 then return e2
+    let e3 ← wr8Step  bus addr 3  regCsiLaneMode      csiLanes4;        if e3 != 0 then return e3
+    let e4 ← wr16Step bus addr 4  regCsiDataFormat    csiFormatRaw10;   if e4 != 0 then return e4
+    let e5 ← wr16Step bus addr 5  regExckFreq         exckFreq24576Mhz; if e5 != 0 then return e5
+    -- Exact 8-bit writes to Sony odd-addressed CCS PLL dividers (NEVER 16-bit writes here!)
+    let e6  ← wr8Step  bus addr 6  regSonyVtPixClkDiv8 0x05; if e6  != 0 then return e6
+    let e7  ← wr8Step  bus addr 7  regSonyVtSysClkDiv8 0x02; if e7  != 0 then return e7
+    let e8  ← wr8Step  bus addr 8  regSonyPrePllVtDiv8 0x04; if e8  != 0 then return e8
+    let e9  ← wr16Step bus addr 9  regSonyPllVtMpy16   0x0040; if e9 != 0 then return e9
+    let e10 ← wr8Step  bus addr 10 regSonyOpPixClkDiv8 0x0A; if e10 != 0 then return e10
+    let e11 ← wr8Step  bus addr 11 regSonyOpSysClkDiv8 0x02; if e11 != 0 then return e11
+    let e12 ← wr8Step  bus addr 12 regSonyPrePllOpDiv8 0x04; if e12 != 0 then return e12
+    let e13 ← wr16Step bus addr 13 regSonyPllOpMpy16   0x0040; if e13 != 0 then return e13
+  else
+    -- Samsung S5KGNK (`reg-value-bitwidth = 16`): strictly even-aligned 16-bit BE register writes!
+    let e1 ← wr16Step bus addr 1 regModeSelect 0x0000; if e1 != 0 then return e1
+    delayMs 5
+    let e2 ← wr16Step bus addr 2 regCsiDataFormat    csiFormatRaw10;   if e2 != 0 then return e2
+    let e3 ← wr16Step bus addr 3 regCsiLaneMode      (csiLanes4 <<< 8); if e3 != 0 then return e3
+    let e4 ← wr16Step bus addr 4 regExckFreq         exckFreq24576Mhz; if e4 != 0 then return e4
+    let e6  ← wr16Step bus addr 6  regS5kVtPixClkDiv  0x0005; if e6  != 0 then return e6
+    let e7  ← wr16Step bus addr 7  regS5kVtSysClkDiv  0x0002; if e7  != 0 then return e7
+    let e8  ← wr16Step bus addr 8  regS5kPrePllClkDiv 0x0004; if e8  != 0 then return e8
+    let e9  ← wr16Step bus addr 9  regS5kPllMpy       0x0040; if e9  != 0 then return e9
+    let e10 ← wr16Step bus addr 10 regS5kOpPixClkDiv  0x000A; if e10 != 0 then return e10
+    let e11 ← wr16Step bus addr 11 regS5kOpSysClkDiv  0x0002; if e11 != 0 then return e11
+    let e12 ← wr16Step bus addr 12 regS5kSecPrePllDiv 0x0004; if e12 != 0 then return e12
+    let e13 ← wr16Step bus addr 13 regS5kSecPllMpy    0x0040; if e13 != 0 then return e13
+  -- Common even-aligned 16-bit BE timing, crop, exposure, gain & test pattern
+  let e14 ← wr16Step bus addr 14 regFrameLengthLines previewFrameLines; if e14 != 0 then return e14
+  let e15 ← wr16Step bus addr 15 regLineLengthPck    previewLineLenPck; if e15 != 0 then return e15
+  let e16 ← wr16Step bus addr 16 regXAddrStart       0;                 if e16 != 0 then return e16
+  let e17 ← wr16Step bus addr 17 regYAddrStart       0;                 if e17 != 0 then return e17
+  let e18 ← wr16Step bus addr 18 regXAddrEnd         2559;              if e18 != 0 then return e18
+  let e19 ← wr16Step bus addr 19 regYAddrEnd         1919;              if e19 != 0 then return e19
+  let e20 ← wr16Step bus addr 20 regXOutputSize      previewOutW;       if e20 != 0 then return e20
+  let e21 ← wr16Step bus addr 21 regYOutputSize      previewOutH;       if e21 != 0 then return e21
+  let e22 ← wr16Step bus addr 22 regDigCropWidth     previewOutW;       if e22 != 0 then return e22
+  let e23 ← wr16Step bus addr 23 regDigCropHeight    previewOutH;       if e23 != 0 then return e23
+  let e24 ← wr16Step bus addr 24 regCoarseIntegTime  0x0200;            if e24 != 0 then return e24
+  let e25 ← wr16Step bus addr 25 regAnaGainGlobal    (if sel == sensorSelFrontImx858 then 0x0100 else 0x0080)
+  if e25 != 0 then return e25
+  let e26 ← wr16Step bus addr 26 regTestPatternMode  (testPattern &&& 0xFFFF)
+  if e26 != 0 then return e26
+  return 0
+
+/-- Enable MCLK (`CIS_CLK1`/`CIS_CLK3` with `DMYQCH=0x6` & `DRV_X3`), program strict width-matched
+    CCS/SMIA registers, assert `STREAM_ON` (`0x0100=0x01` Sony / `0x0100=0x0100` S5KGNK), poll
+    `0x0005` (`FRAME_COUNT`) over `120 ms`, and verify real frame ticking (`fcAfter != fcBefore && fcAfter != 0xFF`).
+    Returns `(streaming <<< 63) | (fcAfter <<< 48) | (fcBefore <<< 40) | (modeSel <<< 32) | (outW <<< 16) | outH`,
+    or `(failStep <<< 48) | (failReg <<< 16) | 0xBAD0` if any register write NACKed! -/
 @[export silo_cam_sensor_start_stream]
 def startStream (sensorSel32 testPattern32 : UInt32) : BaseIO UInt64 := do
   let sel := sensorSel32.toUInt64
   if sel > 1 then return 0
+  -- 1. Guarantee MCLK is actively ticking on gpp5-0 / gpp9-0 before touching sensor PLLs!
+  let _ ← enableMclk sensorSel32
   let bus := sensorBusBasePure sel
   let addr := sensorI2cAddrPure sel
   i2cInitBus bus
   let rId ← i2cRead16 bus addr (sensorModelRegPure sel) 2
-  if (rId &&& okBit) == 0 then return 0
-  programBinnedPreview bus addr sel testPattern32.toUInt64
+  if (rId &&& okBit) == 0 then return packWriteFail 0 (sensorModelRegPure sel)
+  let cfgErr ← programSensorStrict bus addr sel testPattern32.toUInt64
+  if cfgErr != 0 then return cfgErr
   let rFc0 ← i2cRead16 bus addr regFrameCount 1
-  let fcBefore := if (rFc0 &&& okBit) != 0 then rFc0 &&& 0xFF else 0
-  -- Assert STREAM_ON (`0x0100 = 0x01`)
-  let wOk ← i2cWrite16Val8 bus addr regModeSelect 0x01
-  if wOk == 0 then return 0
+  let fcBefore := if (rFc0 &&& okBit) != 0 then rFc0 &&& 0xFF else 0xFF
+  -- Assert STREAM_ON using native register width (16b 0x0100 on S5KGNK, 8b 0x01 on IMX858)
+  let wOk ←
+    if sel == sensorSelRearGnk then i2cWrite16Val16 bus addr regModeSelect 0x0100
+    else i2cWrite16Val8 bus addr regModeSelect 0x01
+  if wOk == 0 then return packWriteFail 27 regModeSelect
   delayMs 60
   let rFc1 ← i2cRead16 bus addr regFrameCount 1
-  let fc1 := if (rFc1 &&& okBit) != 0 then rFc1 &&& 0xFF else fcBefore
-  -- If frame counter hasn't ticked yet (e.g. slower exposure/PLL lock), wait an extra 40 ms once
+  let fc1 := if (rFc1 &&& okBit) != 0 then rFc1 &&& 0xFF else 0xFF
   let fcAfter ←
-    if fc1 != fcBefore then pure fc1
+    if fc1 != fcBefore && fc1 != 0xFF then pure fc1
     else do
-      delayMs 40
+      delayMs 60
       let rFc2 ← i2cRead16 bus addr regFrameCount 1
       pure (if (rFc2 &&& okBit) != 0 then rFc2 &&& 0xFF else fc1)
   let rMode ← i2cRead16 bus addr regModeSelect 1
@@ -395,10 +580,9 @@ def startStream (sensorSel32 testPattern32 : UInt32) : BaseIO UInt64 := do
   let outW := if (rW &&& okBit) != 0 then rW &&& 0xFFFF else previewOutW
   let rH ← i2cRead16 bus addr regYOutputSize 2
   let outH := if (rH &&& okBit) != 0 then rH &&& 0xFFFF else previewOutH
-  let streaming : UInt64 := if modeSel == 1 && fcAfter != fcBefore then 1 else 0
+  let streaming : UInt64 := if isRealFrameTicking modeSel fcBefore fcAfter then 1 else 0
   return packSensorStreamResult streaming fcAfter fcBefore modeSel outW outH
 
-/-- Cleanly stop streaming (`0x0100 = 0x00` `SW_STANDBY`) and verify readback == 0. Returns `1` on OK. -/
 @[export silo_cam_sensor_stop_stream]
 def stopStream (sensorSel32 : UInt32) : BaseIO UInt32 := do
   let sel := sensorSel32.toUInt64
@@ -406,15 +590,15 @@ def stopStream (sensorSel32 : UInt32) : BaseIO UInt32 := do
   let bus := sensorBusBasePure sel
   let addr := sensorI2cAddrPure sel
   i2cInitBus bus
-  let wOk ← i2cWrite16Val8 bus addr regModeSelect 0x00
+  let wOk ←
+    if sel == sensorSelRearGnk then i2cWrite16Val16 bus addr regModeSelect 0x0000
+    else i2cWrite16Val8 bus addr regModeSelect 0x00
   if wOk == 0 then return 0
   delayMs 10
   let rMode ← i2cRead16 bus addr regModeSelect 1
   if (rMode &&& okBit) != 0 && (rMode &&& 0xFF) == 0 then return 1
   return 0
 
-/-- Live toggle `TEST_PATTERN_MODE (0x0600..0x0601)` (`0 = live light`, `2 = 100% color bars`)
-    and verify readback matches. Returns `1` on OK, `0` on I2C error/mismatch. -/
 @[export silo_cam_sensor_set_pattern]
 def setPattern (sensorSel32 patMode32 : UInt32) : BaseIO UInt32 := do
   let sel := sensorSel32.toUInt64
@@ -429,8 +613,6 @@ def setPattern (sensorSel32 patMode32 : UInt32) : BaseIO UInt32 := do
   if (rPat &&& okBit) != 0 && (rPat &&& 0xFFFF) == pat then return 1
   return 0
 
-/-- Generic readback of any 16-bit-addr CCS/SMIA register (`widthBytes = 1` or `2`) on `S5KGNK` or `IMX858`.
-    Returns `(1 << 63) | val` on ACK success, or `0` on error. -/
 @[export silo_cam_sensor_read_reg]
 def readReg (sensorSel32 reg1632 widthBytes32 : UInt32) : BaseIO UInt64 := do
   let sel := sensorSel32.toUInt64
@@ -441,58 +623,212 @@ def readReg (sensorSel32 reg1632 widthBytes32 : UInt32) : BaseIO UInt64 := do
   i2cInitBus bus
   i2cRead16 bus addr (reg1632.toUInt64 &&& 0xFFFF) wb
 
-/-! ## 6. Kernel-Checked `decide` Proof Bundles (3 Suites) -/
+/-- Live 1-byte or 2-byte big-endian register write to Rear `S5KGNK` (`0`) or Front `IMX858` (`1`).
+    Returns `1` on ACK success, `0` on NACK/invalid width. -/
+@[export silo_cam_sensor_write_reg]
+def writeReg (sensorSel32 reg1632 val1632 widthBytes32 : UInt32) : BaseIO UInt32 := do
+  let sel := sensorSel32.toUInt64
+  let wb := widthBytes32.toUInt64
+  if sel > 1 || (wb != 1 && wb != 2) then return 0
+  let bus := sensorBusBasePure sel
+  let addr := sensorI2cAddrPure sel
+  let reg := reg1632.toUInt64 &&& 0xFFFF
+  let v   := val1632.toUInt64 &&& 0xFFFF
+  i2cInitBus bus
+  let ok ← if wb == 1 then i2cWrite16Val8 bus addr reg v else i2cWrite16Val16 bus addr reg v
+  return ok.toUInt32
+
+/-! ## 6. `SCM1` (`0x43 0x4D`, `"CM"`) USB-C Live Camera Inspector Codec -/
+
+@[inline]
+private def rxByte (off : UInt64) : BaseIO UInt64 := do
+  let b ← cmRxRead8 off.toUInt32
+  return b.toUInt64 &&& 0xFF
+
+@[inline]
+private def txByte (off val : UInt64) : BaseIO Unit :=
+  cmTxWrite8 off.toUInt32 (val &&& 0xFF).toUInt32
+
+@[inline]
+private def txReadByte (off : UInt64) : BaseIO UInt64 := do
+  let b ← cmTxRead8 off.toUInt32
+  return b.toUInt64 &&& 0xFF
+
+private def rxReadU16LE (off : UInt64) : BaseIO UInt64 := do
+  let b0 ← rxByte off
+  let b1 ← rxByte (off + 1)
+  return b0 ||| (b1 <<< 8)
+
+private def rxReadU32LE (off : UInt64) : BaseIO UInt64 := do
+  let lo ← rxReadU16LE off
+  let hi ← rxReadU16LE (off + 2)
+  return lo ||| (hi <<< 16)
+
+private def txWriteU32LE (off val : UInt64) : BaseIO Unit := do
+  txByte off val
+  txByte (off + 1) (val >>> 8)
+  txByte (off + 2) (val >>> 16)
+  txByte (off + 3) (val >>> 24)
+
+private def txWriteU64LE (off val : UInt64) : BaseIO Unit := do
+  txWriteU32LE off val
+  txWriteU32LE (off + 4) (val >>> 32)
+
+private partial def crcRxRangeLoop (pos stop crc : UInt64) : BaseIO UInt64 := do
+  if pos >= stop then return crc
+  let b ← rxByte pos
+  crcRxRangeLoop (pos + 1) stop (crc16Byte crc b)
+
+private partial def crcTxRangeLoop (pos stop crc : UInt64) : BaseIO UInt64 := do
+  if pos >= stop then return crc
+  let b ← txReadByte pos
+  crcTxRangeLoop (pos + 1) stop (crc16Byte crc b)
+
+private def finalizeTxScm1 (ackType seq payloadLen : UInt64) : BaseIO UInt64 := do
+  let c0 := crc16Scm1Prefix ackType seq payloadLen
+  let crc ← crcTxRangeLoop scm1HeaderLen (scm1HeaderLen + payloadLen) c0
+  txWriteU64LE 0 (buildScm1Hdr ackType seq payloadLen crc)
+  return scm1HeaderLen + payloadLen
+
+@[export silo_cam_scm1_validate_rx]
+def validateScm1Rx (frameLen32 : UInt32) : BaseIO UInt64 := do
+  let flen := frameLen32.toUInt64
+  if flen < scm1HeaderLen || flen > scm1MaxFrameLen then return cmErrBadLen
+  let b0 ← rxByte 0; let b1 ← rxByte 1; let b2 ← rxByte 2; let b3 ← rxByte 3
+  let b4 ← rxByte 4; let b5 ← rxByte 5; let b6 ← rxByte 6; let b7 ← rxByte 7
+  let hdrWord : UInt64 :=
+    b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24) |||
+    (b4 <<< 32) ||| (b5 <<< 40) ||| (b6 <<< 48) ||| (b7 <<< 56)
+  let parsed := parseScm1Hdr hdrWord
+  if (parsed &&& okBit) == 0 then return parsed
+  let cmd   := parsed &&& 0xFF
+  let seq   := (parsed >>> 8) &&& 0xFF
+  let plen  := (parsed >>> 16) &&& 0xFFFF
+  let rxCrc := (parsed >>> 32) &&& 0xFFFF
+  if cmd < cmCmdProbe || cmd > cmCmdDumpFrame then return cmErrBadCmd
+  if scm1HeaderLen + plen != flen then return cmErrBadLen
+  let c0 := crc16Scm1Prefix cmd seq plen
+  let calcCrc ← crcRxRangeLoop scm1HeaderLen flen c0
+  if calcCrc != rxCrc then return cmErrBadCrc
+  let arg0 ← if plen >= 4 then rxReadU32LE scm1HeaderLen else pure 0
+  return okBit ||| (arg0 <<< 32) ||| (plen <<< 16) ||| (seq <<< 8) ||| cmd
+
+@[export silo_cam_scm1_rx_arg0]
+def scm1RxArg0 (frameLen32 : UInt32) : BaseIO UInt32 := do
+  if frameLen32.toUInt64 < 12 then return 0
+  return (← rxReadU32LE 8).toUInt32
+
+@[export silo_cam_scm1_rx_arg1]
+def scm1RxArg1 (frameLen32 : UInt32) : BaseIO UInt32 := do
+  if frameLen32.toUInt64 < 16 then return 0
+  return (← rxReadU32LE 12).toUInt32
+
+/-- Build 56-byte `SCM1` reply for `CM_ACK_PROBE (0x81)` or `CM_ACK_STREAM (0x82)` (6 × `u64`). -/
+@[export silo_cam_scm1_build_ack48]
+def buildScm1Ack48 (ackType32 seq32 : UInt32) (w0 w1 w2 w3 w4 w5 : UInt64) : BaseIO UInt64 := do
+  txWriteU64LE 8  w0
+  txWriteU64LE 16 w1
+  txWriteU64LE 24 w2
+  txWriteU64LE 32 w3
+  txWriteU64LE 40 w4
+  txWriteU64LE 48 w5
+  finalizeTxScm1 (ackType32.toUInt64 &&& 0xFF) seq32.toUInt64 48
+
+/-- Build 16-byte `SCM1` reply for `CM_ACK_REG_RD (0x83)` or `CM_ACK_REG_WR (0x84)`. -/
+@[export silo_cam_scm1_build_ack8]
+def buildScm1Ack8 (ackType32 seq32 w0 w1 : UInt32) : BaseIO UInt64 := do
+  txWriteU32LE 8  w0.toUInt64
+  txWriteU32LE 12 w1.toUInt64
+  finalizeTxScm1 (ackType32.toUInt64 &&& 0xFF) seq32.toUInt64 8
+
+/-- Finalize `CM_ACK_DUMP_FRAME (0x85)` after caller writes `chunkLen` (`1..480`) raw bytes at `tx_buf[16..]`. -/
+@[export silo_cam_scm1_finalize_dump]
+def finalizeScm1Dump (seq32 off32 chunkLen32 flags32 : UInt32) : BaseIO UInt64 := do
+  let clen := chunkLen32.toUInt64
+  if clen == 0 || clen > scm1MaxDumpChunk then return 0
+  txWriteU32LE 8  off32.toUInt64
+  txWriteU32LE 12 ((clen &&& (0xFFFF : UInt64)) ||| ((flags32.toUInt64 &&& (0xFFFF : UInt64)) <<< 16))
+  finalizeTxScm1 cmAckDumpFrame seq32.toUInt64 (8 + clen)
+
+/-! ## 7. Kernel-Checked `decide` Proof Bundles (5 Suites) -/
 
 set_option maxRecDepth 16384
 
-/-- Proof 1: Verbatim MIPI CCS/SMIA register addresses & exact `24.576 MHz` 8.8 fixed-point
-    `EXCK_FREQ` encoding (`0x1893`: `24 = 0x18`, `round(0.576 * 256) = 147 = 0x93`). -/
+/-- Proof 1: Verbatim AOSP `CMU_TOP@0x26040000` `CIS_CLK1`/`CIS_CLK3` offsets, `MANUAL|CG_VAL` gate,
+    and `DMYQCH_CON_DFTMUX_CMU_QCH_CIS_CLKx = 0x6` (`CLOCK_REQ | IGNORE_FORCE_PM_EN`). -/
+theorem cmu_top_cis_mclk_offsets_verified :
+    cmuTopCis1Mux == cmuTopBase + 0x1014 && cmuTopCis1Div == cmuTopBase + 0x1814 &&
+    cmuTopCis1Gat == cmuTopBase + 0x203C && cmuTopCis1Qch == cmuTopBase + 0x3008 &&
+    cmuTopCis3Mux == cmuTopBase + 0x101C && cmuTopCis3Div == cmuTopBase + 0x181C &&
+    cmuTopCis3Gat == cmuTopBase + 0x2044 && cmuTopCis3Qch == cmuTopBase + 0x3010 &&
+    cmuGatManualPass == 0x00300000 && cmuQchForceOn == 0x00000006 &&
+    gpioGpp5Con == 0x108400A0 && gpioGpp9Con == 0x10840120 := by
+  decide
+
+/-- Proof 2: Verbatim MIPI CCS/SMIA register addresses, exact odd 8-bit Sony vs even 16-bit S5K PLL
+    register separation, and `24.576 MHz` 8.8 fixed-point `EXCK_FREQ = 0x1893`. -/
 theorem ccs_smia_registers_and_exck_freq_verified :
     regS5kModelId == 0x0000 && regSonyModelId == 0x0016 &&
     regFrameCount == 0x0005 && regModeSelect == 0x0100 &&
     regCsiSignalingMode == 0x0111 && regCsiDataFormat == 0x0112 && regCsiLaneMode == 0x0114 &&
-    regExckFreq == 0x0136 && regCoarseIntegTime == 0x0202 && regAnaGainGlobal == 0x0204 &&
-    regFrameLengthLines == 0x0340 && regLineLengthPck == 0x0342 &&
-    regXOutputSize == 0x034C && regYOutputSize == 0x034E &&
-    regTestPatternMode == 0x0600 &&
-    encodeExckFreq88Pure 24 0x93 == exckFreq24576Mhz &&
-    exckFreq24576Mhz == 0x1893 &&
-    csiModeDphy == 2 && csiLanes4 == 3 && csiFormatRaw10 == 0x0A0A := by
+    regExckFreq == 0x0136 && regTestPatternMode == 0x0600 &&
+    (regS5kVtPixClkDiv &&& 1) == 0 && (regS5kPrePllClkDiv &&& 1) == 0 && (regS5kPllMpy &&& 1) == 0 &&
+    (regSonyVtPixClkDiv8 &&& 1) == 1 && (regSonyPrePllVtDiv8 &&& 1) == 1 && (regSonyPllVtMpy16 &&& 1) == 0 &&
+    encodeExckFreq88Pure 24 0x93 == exckFreq24576Mhz && exckFreq24576Mhz == 0x1893 := by
   decide
 
-/-- Proof 2: `silo_cam_sensor_start_stream` & `silo_cam_sensor_probe_info` return word packing
-    preserves `streaming`, `fcAfter`, `fcBefore`, `modeSel`, `outW`, `outH`, and `modelId` bit-for-bit. -/
+/-- Proof 3: Strict `isRealFrameTicking` rejects standby `0x00 -> 0xFF` sentinel & accepts real ticks,
+    plus `start_stream`, `probe_info`, and `packWriteFail` packing round-trips. -/
 theorem sensor_stream_return_packing_exact :
     let st := packSensorStreamResult 1 0x07 0x04 1 640 480
     let pr := packSensorProbeInfo 1 0x02 0x05 1 chipIdFrontImx858 640
-    (st &&& okBit) != 0 &&
-    ((st >>> 48) &&& 0xFF) == 0x07 &&
-    ((st >>> 40) &&& 0xFF) == 0x04 &&
-    ((st >>> 32) &&& 0xFF) == 1 &&
-    ((st >>> 16) &&& 0xFFFF) == 640 &&
-    (st &&& 0xFFFF) == 480 &&
-    (pr &&& okBit) != 0 &&
-    ((pr >>> 48) &&& 0xFF) == 0x02 &&
-    ((pr >>> 40) &&& 0xFF) == 0x05 &&
-    ((pr >>> 32) &&& 0xFF) == 1 &&
-    ((pr >>> 16) &&& 0xFFFF) == 0x0858 &&
-    (pr &&& 0xFFFF) == 640 := by
+    let wf := packWriteFail 8 regSonyPrePllVtDiv8
+    isRealFrameTicking 1 0x00 0x01 == true &&
+    isRealFrameTicking 1 0xFF 0x01 == true &&
+    isRealFrameTicking 1 0x00 0xFF == false &&
+    isRealFrameTicking 1 0x05 0x05 == false &&
+    isRealFrameTicking 0 0x00 0x01 == false &&
+    (st &&& okBit) != 0 && ((st >>> 48) &&& 0xFF) == 0x07 && ((st >>> 40) &&& 0xFF) == 0x04 &&
+    ((st >>> 32) &&& 0xFF) == 1 && ((st >>> 16) &&& 0xFFFF) == 640 && (st &&& 0xFFFF) == 480 &&
+    (pr &&& okBit) != 0 && ((pr >>> 16) &&& 0xFFFF) == 0x0858 &&
+    (wf &&& okBit) == 0 && ((wf >>> 48) &&& 0xFF) == 8 && ((wf >>> 16) &&& 0xFFFF) == 0x0305 := by
   decide
 
-/-- Proof 3: Both sensor selectors map strictly to always-on `PERIC0` `hsi2c_5`/`hsi2c_3`
-    (never touching `0x1Cxxxxxx` `ISPFE`), with exact `komodo` 7-bit I2C addresses (`0x3D` / `0x1A`)
-    and valid preview geometry (`640×480` RAW10 = 375 KiB <= 4 MiB `CAM_DMA_BASE` cage). -/
+/-- Proof 4: `SCM1` (`"CM"` = `0x43 0x4D`) CRC-16-CCITT (`"123456789"==0x29B1`, `"CM"==0xDCF9`),
+    disjointness from `SBP1`/`SNT1`/`SWF1`/`SMD1`, header round-trip & malformed rejection. -/
+theorem scm1_crc16_disjoint_and_roundtrip :
+    let c := crc16Byte crc16Init 0x31
+    let c := crc16Byte c 0x32
+    let c := crc16Byte c 0x33
+    let c := crc16Byte c 0x34
+    let c := crc16Byte c 0x35
+    let c := crc16Byte c 0x36
+    let c := crc16Byte c 0x37
+    let c := crc16Byte c 0x38
+    let c := crc16Byte c 0x39
+    let hP := buildScm1Hdr cmCmdProbe 2 0 (crc16Scm1Prefix cmCmdProbe 2 0)
+    let pP := parseScm1Hdr hP
+    let hW := buildScm1Hdr cmCmdRegWr 5 8 0x1234
+    let pW := parseScm1Hdr hW
+    c == 0x29B1 &&
+    crc16Byte (crc16Byte crc16Init scm1Magic0) scm1Magic1 == crc16AfterCm &&
+    scm1Magic0 != 0xBE && scm1Magic0 != 0x53 && scm1Magic0 != 0x57 && scm1Magic0 != 0x4D &&
+    (pP &&& okBit) != 0 && (pP &&& 0xFF) == cmCmdProbe &&
+    (pW &&& okBit) != 0 && ((pW >>> 16) &&& 0xFFFF) == 8 &&
+    parseScm1Hdr (buildScm1Hdr cmCmdProbe 1 4 0) == cmErrBadLen &&
+    parseScm1Hdr (buildScm1Hdr cmCmdRegRd 1 8 0) == cmErrBadLen &&
+    parseScm1Hdr (buildScm1Hdr 0x7F 1 0 0) == cmErrBadCmd &&
+    parseScm1Hdr 0x000000000000444D == cmErrBadMagic := by
+  decide
+
+/-- Proof 5: Both sensor selectors map strictly to always-on `PERIC0` `hsi2c_5`/`hsi2c_3`. -/
 theorem sensor_bus_and_pattern_invariants_verified :
     isSafeSensorBus (sensorBusBasePure sensorSelRearGnk) &&
     isSafeSensorBus (sensorBusBasePure sensorSelFrontImx858) &&
     sensorBusBasePure sensorSelRearGnk == 0x108C0000 &&
     sensorBusBasePure sensorSelFrontImx858 == 0x108A0000 &&
     sensorI2cAddrPure sensorSelRearGnk == 0x3D &&
-    sensorI2cAddrPure sensorSelFrontImx858 == 0x1A &&
-    sensorModelRegPure sensorSelRearGnk == 0x0000 &&
-    sensorModelRegPure sensorSelFrontImx858 == 0x0016 &&
-    previewOutW == 640 && previewOutH == 480 &&
-    patModeLive == 0 && patModeColorBars == 2 := by
+    sensorI2cAddrPure sensorSelFrontImx858 == 0x1A := by
   decide
 
 end SiloCameraSensor

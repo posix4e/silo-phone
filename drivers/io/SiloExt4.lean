@@ -92,6 +92,17 @@ abbrev dirTagCaimito       : UInt64 := 11 -- "caimito"
 abbrev dirTagKomodo        : UInt64 := 12 -- "komodo"
 abbrev dirTagLib           : UInt64 := 13 -- "lib"
 abbrev dirTagModules       : UInt64 := 14 -- "modules"
+-- Track LP-1 camera sensor table browser tags (15..24)
+abbrev dirTagCamera        : UInt64 := 15 -- "camera"
+abbrev dirTagLib64         : UInt64 := 16 -- "lib64"
+abbrev dirTagBin           : UInt64 := 17 -- "bin"
+abbrev dirTagSensors       : UInt64 := 18 -- "sensors"
+abbrev dirTagTuning        : UInt64 := 19 -- "tuning"
+abbrev dirTagBoitata       : UInt64 := 20 -- "boitata"
+abbrev dirTagTaotie        : UInt64 := 21 -- "taotie"
+abbrev dirTagGnk           : UInt64 := 22 -- "gnk"
+abbrev dirTagImx858        : UInt64 := 23 -- "imx858"
+abbrev dirTagHw            : UInt64 := 24 -- "hw"
 
 /-! ## 3. Pure Spec Functions (Shared Between Runtime Scanners & Kernel `decide` Proofs) -/
 
@@ -258,6 +269,26 @@ def matchDirTagWords (tag nameLen w0 w1 w2 w3 w4 : UInt64) : Bool :=
     nameLen == 3 && (w0 &&& 0x00FFFFFF) == 0x0062696c
   else if tag == dirTagModules then
     nameLen == 7 && w0 == 0x75646f6d && (w1 &&& 0x00FFFFFF) == 0x0073656c
+  else if tag == dirTagCamera then
+    nameLen == 6 && w0 == 0x656d6163 && (w1 &&& 0x0000FFFF) == 0x00006172
+  else if tag == dirTagLib64 then
+    nameLen == 5 && w0 == 0x3662696c && (w1 &&& 0x000000FF) == 0x00000034
+  else if tag == dirTagBin then
+    nameLen == 3 && (w0 &&& 0x00FFFFFF) == 0x006e6962
+  else if tag == dirTagSensors then
+    nameLen == 7 && w0 == 0x736e6573 && (w1 &&& 0x00FFFFFF) == 0x0073726f
+  else if tag == dirTagTuning then
+    nameLen == 6 && w0 == 0x696e7574 && (w1 &&& 0x0000FFFF) == 0x0000676e
+  else if tag == dirTagBoitata then
+    nameLen == 7 && w0 == 0x74696f62 && (w1 &&& 0x00FFFFFF) == 0x00617461
+  else if tag == dirTagTaotie then
+    nameLen == 6 && w0 == 0x746f6174 && (w1 &&& 0x0000FFFF) == 0x00006569
+  else if tag == dirTagGnk then
+    nameLen == 3 && (w0 &&& 0x00FFFFFF) == 0x006b6e67
+  else if tag == dirTagImx858 then
+    nameLen == 6 && w0 == 0x38786d69 && (w1 &&& 0x0000FFFF) == 0x00003835
+  else if tag == dirTagHw then
+    nameLen == 2 && (w0 &&& 0x0000FFFF) == 0x00007768
   else
     false
 
@@ -279,6 +310,40 @@ def packDirPrefixResult (nameLen nameByteOff inodeNum : UInt64) : UInt64 :=
   ((nameLen &&& 0x7F) <<< 56) |||
   ((nameByteOff &&& 0xFFFF) <<< 40) |||
   (inodeNum &&& 0xFFFFFFFF)
+
+/-- Packs the `entryIdx`-th valid directory entry result for `silo_ext4_dir_entry_at`:
+    `(1 <<< 63) | ((fileType & 0x7F) <<< 56) | ((nameLen & 0xFF) <<< 48) | ((nameByteOff & 0xFFFF) <<< 32) | inodeNum`. -/
+@[inline]
+def packDirEntryAt (fileType nameLen nameByteOff inodeNum : UInt64) : UInt64 :=
+  ((1 : UInt64) <<< 63) |||
+  ((fileType &&& 0x7F) <<< 56) |||
+  ((nameLen &&& 0xFF) <<< 48) |||
+  ((nameByteOff &&& 0xFFFF) <<< 32) |||
+  (inodeNum &&& 0xFFFFFFFF)
+
+/-- Checks 4 byte-aligned positions (`b = 0..3`) inside a 64-bit sliding window `(cur | nxt << 32)`
+    starting at word byte offset `basePos = w <<< 2` for 4-byte LE pattern `pat4`, honoring
+    `pos >= startOff` and `pos + 4 <= 4096`. Returns `(1 <<< 63) | pos` on first hit, else `0`. -/
+def matchWindow4 (cur nxt pat4 basePos startOff : UInt64) : UInt64 :=
+  let m32 : UInt64 := 0xFFFFFFFF
+  let win : UInt64 := (cur &&& m32) ||| ((nxt &&& m32) <<< 32)
+  let p0 := basePos
+  if p0 >= startOff && p0 + 4 <= ext4BlockSize && (win &&& m32) == pat4 then
+    ((1 : UInt64) <<< 63) ||| p0
+  else
+    let p1 := basePos + 1
+    if p1 >= startOff && p1 + 4 <= ext4BlockSize && ((win >>> 8) &&& m32) == pat4 then
+      ((1 : UInt64) <<< 63) ||| p1
+    else
+      let p2 := basePos + 2
+      if p2 >= startOff && p2 + 4 <= ext4BlockSize && ((win >>> 16) &&& m32) == pat4 then
+        ((1 : UInt64) <<< 63) ||| p2
+      else
+        let p3 := basePos + 3
+        if p3 >= startOff && p3 + 4 <= ext4BlockSize && ((win >>> 24) &&& m32) == pat4 then
+          ((1 : UInt64) <<< 63) ||| p3
+        else
+          0
 
 /-! ## 4. Exported Read-Only `ext4` DMA Parsers (Zero Heap Allocs, Zero New C Externs) -/
 
@@ -447,6 +512,50 @@ private partial def dirScanPrefixLoop (dmaOff pfx4 remSkip pos fuel : UInt64) : 
 def dirFindPrefix (dmaOff : UInt64) (pfx4 skipMatches : UInt32) : BaseIO UInt64 :=
   dirScanPrefixLoop dmaOff pfx4.toUInt64 skipMatches.toUInt64 0 512
 
+private partial def dirEntryAtLoop (dmaOff remIdx pos fuel : UInt64) : BaseIO UInt64 := do
+  if fuel == 0 || pos + 8 > ext4BlockSize || (pos &&& 3) != 0 then return 0
+  let ino32  ← dmaRead32 (dmaOff + pos + 0)
+  let meta32 ← dmaRead32 (dmaOff + pos + 4)
+  let recLen   := meta32.toUInt64 &&& 0xFFFF
+  let nameLen  := (meta32.toUInt64 >>> 16) &&& 0xFF
+  let fileType := (meta32.toUInt64 >>> 24) &&& 0xFF
+  if recLen < 8 || (recLen &&& 3) != 0 || pos + recLen > ext4BlockSize then return 0
+  let ino := ino32.toUInt64
+  if ino != 0 && nameLen > 0 && pos + 8 + nameLen <= ext4BlockSize then
+    if remIdx == 0 then
+      return packDirEntryAt fileType nameLen (pos + 8) ino
+    else
+      return ← dirEntryAtLoop dmaOff (remIdx - 1) (pos + recLen) (fuel - 1)
+  dirEntryAtLoop dmaOff remIdx (pos + recLen) (fuel - 1)
+
+/-- Returns the `entryIdx`-th valid non-deleted `ext4_dir_entry_2` in a 4 KiB directory block at
+    `g_ufs_dma_buf[dmaOff ..]` as:
+    `(1 <<< 63) | ((fileType & 0x7F) <<< 56) | ((nameLen & 0xFF) <<< 48) | ((nameByteOff & 0xFFFF) <<< 32) | inodeNum`,
+    or `0` when past the last valid entry. -/
+@[export silo_ext4_dir_entry_at]
+def dirEntryAt (dmaOff : UInt64) (entryIdx : UInt32) : BaseIO UInt64 :=
+  dirEntryAtLoop dmaOff entryIdx.toUInt64 0 512
+
+private partial def findBytes4Loop (dmaOff pat4 startOff w cur : UInt64) : BaseIO UInt64 := do
+  if w >= 1024 then return 0
+  let nxt ← if w + 1 < 1024 then dmaRead32 (dmaOff + ((w + 1) <<< 2)) else pure 0
+  let hit := matchWindow4 cur nxt.toUInt64 pat4 (w <<< 2) startOff
+  if hit != 0 then return hit
+  findBytes4Loop dmaOff pat4 startOff (w + 1) nxt.toUInt64
+
+/-- Zero-allocation byte-aligned 4-byte LE pattern scanner over a 4 KiB DMA block at
+    `g_ufs_dma_buf[dmaOff .. dmaOff + 4095]`, starting at byte offset `startOff` (`0..4092`).
+    Finds patterns at ANY byte alignment (`+0/+1/+2/+3`, e.g., Samsung `0x6028`/`0x6F12` or Sony
+    `0x0100`/`0x034C` register tables inside vendor camera blobs!).
+    Returns `(1 <<< 63) | matchByteOffset`, or `0` if not found. -/
+@[export silo_ext4_find_bytes4]
+def findBytes4 (dmaOff : UInt64) (pat4 startOff : UInt32) : BaseIO UInt64 := do
+  let s64 := startOff.toUInt64
+  if s64 + 4 > ext4BlockSize then return 0
+  let w0 := s64 >>> 2
+  let cur ← dmaRead32 (dmaOff + (w0 <<< 2))
+  findBytes4Loop dmaOff pat4.toUInt64 s64 w0 cur.toUInt64
+
 /-! ## 5. Kernel-Checked `decide` Proof Bundles -/
 
 /-- Superblock validation & packing (both 32-byte and 64-byte group descriptors) + invalid rejection. -/
@@ -538,5 +647,33 @@ theorem ext4_dir_entry_and_prefix_proofs :
     matchDirPrefixWord 0x625f7766 18 0x625f7766 = true ∧
     matchDirPrefixWord 0x625f7766 3  0x625f7766 = false ∧
     matchDirPrefixWord 0          1  0x0000002e = true := by decide
+
+/-- Track LP-1 proofs: camera directory tags `15..24`, `silo_ext4_dir_entry_at` bit-packing,
+    and byte-aligned `silo_ext4_find_bytes4` sliding 64-bit window matching. -/
+theorem ext4_camera_tags_dir_at_and_find_bytes4_proofs :
+    -- Camera directory tags 15..24 (with non-zero stale padding bytes beyond name_len!)
+    matchDirTagWords dirTagCamera  6 0x656d6163 0xBEEF6172 0 0 0 = true ∧
+    matchDirTagWords dirTagLib64   5 0x3662696c 0xDEADBE34 0 0 0 = true ∧
+    matchDirTagWords dirTagBin     3 0xCC6e6962 0 0 0 0 = true ∧
+    matchDirTagWords dirTagSensors 7 0x736e6573 0xFF73726f 0 0 0 = true ∧
+    matchDirTagWords dirTagTuning  6 0x696e7574 0xAAAA676e 0 0 0 = true ∧
+    matchDirTagWords dirTagBoitata 7 0x74696f62 0xBB617461 0 0 0 = true ∧
+    matchDirTagWords dirTagTaotie  6 0x746f6174 0xCCCC6569 0 0 0 = true ∧
+    matchDirTagWords dirTagGnk     3 0xDD6b6e67 0 0 0 0 = true ∧
+    matchDirTagWords dirTagImx858  6 0x38786d69 0xEEEE3835 0 0 0 = true ∧
+    matchDirTagWords dirTagHw      2 0xFFFF7768 0 0 0 0 = true ∧
+    matchDirTagWords dirTagHw      3 0x00317768 0 0 0 0 = false ∧
+    -- `packDirEntryAt`: fileType=2 (DIR), nameLen=6 ("camera"), nameByteOff=0x28, ino=420
+    packDirEntryAt 2 6 0x28 420 =
+      (((1 : UInt64) <<< 63) ||| ((2 : UInt64) <<< 56) ||| ((6 : UInt64) <<< 48) |||
+       ((0x28 : UInt64) <<< 32) ||| 420) ∧
+    -- `matchWindow4`: aligned (+0), unaligned (+1/+2/+3) across word boundary, and startOff skip
+    matchWindow4 0x6F126028 0x00000000 0x6F126028 0x100 0x100 = (((1 : UInt64) <<< 63) ||| 0x100) ∧
+    matchWindow4 0x126028AA 0x0000006F 0x6F126028 0x100 0x100 = (((1 : UInt64) <<< 63) ||| 0x101) ∧
+    matchWindow4 0x6028AAAA 0x00006F12 0x6F126028 0x100 0x100 = (((1 : UInt64) <<< 63) ||| 0x102) ∧
+    matchWindow4 0x28AAAAAA 0x006F1260 0x6F126028 0x100 0x100 = (((1 : UInt64) <<< 63) ||| 0x103) ∧
+    matchWindow4 0x6F126028 0x00000000 0x6F126028 0x100 0x101 = 0 ∧
+    matchWindow4 0x034C0100 0x00000000 0x034C0100 4092  4092  = (((1 : UInt64) <<< 63) ||| 4092) ∧
+    matchWindow4 0x00000000 0x034C0100 0x034C0100 4092  4093  = 0 := by decide
 
 end SiloExt4

@@ -1,0 +1,524 @@
+#!/usr/bin/env python3
+"""Silo EL2 Live Camera Inspector & RAW10 Frame Dumper (`SCM1` over USB-C 18d1:5110).
+
+Zero pip dependencies — uses macOS libusb-1.0 via ctypes (`EP1 OUT 0x01`, `EP1 IN 0x81`).
+Speaks the `SCM1` (`0x43 0x4D`, "CM") binary protocol implemented in `drivers/camera/SiloCameraSensor.lean`,
+cleanly disjoint from `SBP1` (`0xBE 0x50`), `SNT1` (`0x53 0x4E`), `SWF1` (`0x57 0x46`), and `SMD1` (`0x4D 0x44`).
+
+Usage:
+  python3 cam_ctl.py --self-test
+  python3 cam_ctl.py --probe
+  python3 cam_ctl.py --stream rear [--colorbar]
+  python3 cam_ctl.py --stream front [--colorbar]
+  python3 cam_ctl.py --reg-rd rear 0x0000 2
+  python3 cam_ctl.py --reg-wr front 0x0600 0x0002 2
+  python3 cam_ctl.py --dump-frame out.raw [--size 384000]
+"""
+import argparse
+import ctypes
+import os
+import struct
+import sys
+import time
+
+# Silo EL2 High-Speed USB-C Bulk Gadget (SiloUsb.lean)
+VID = 0x18D1
+PID = 0x5110
+EP_OUT = 0x01
+EP_IN = 0x81
+
+# SCM1 Framing Constants (must match drivers/camera/SiloCameraSensor.lean bit-for-bit)
+SCM1_MAGIC = b"CM"          # 0x43, 0x4D
+SCM1_HEADER_LEN = 8
+SCM1_MAX_DUMP_CHUNK = 480
+SCM1_MAX_PAYLOAD = 496
+SCM1_MAX_FRAME = 512
+
+CM_CMD_PROBE = 1
+CM_CMD_STREAM = 2
+CM_CMD_REG_RD = 3
+CM_CMD_REG_WR = 4
+CM_CMD_DUMP_FRAME = 5
+
+CM_ACK_PROBE = 0x81
+CM_ACK_STREAM = 0x82
+CM_ACK_REG_RD = 0x83
+CM_ACK_REG_WR = 0x84
+CM_ACK_DUMP_FRAME = 0x85
+
+DEFAULT_RAW10_BYTES = 640 * 5 // 4 * 480  # 384,000 B (640x480 RAW10)
+
+
+# ============================================================================
+# CRC-16-CCITT & SCM1 Codec (Bit-Identical to SiloCameraSensor.lean)
+# ============================================================================
+
+def crc16_ccitt(data: bytes, init: int = 0xFFFF) -> int:
+    crc = init & 0xFFFF
+    for b in data:
+        crc = (crc ^ ((b & 0xFF) << 8)) & 0xFFFF
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return crc
+
+
+def encode_scm1(cmd_type: int, seq: int, payload: bytes = b"") -> bytes:
+    if len(payload) > SCM1_MAX_PAYLOAD:
+        raise ValueError(f"SCM1 payload {len(payload)} exceeds max {SCM1_MAX_PAYLOAD}")
+    prefix = struct.pack("<2sBBH", SCM1_MAGIC, cmd_type & 0xFF, seq & 0xFF, len(payload))
+    crc = crc16_ccitt(prefix + payload)
+    return prefix + struct.pack("<H", crc) + payload
+
+
+def decode_scm1(frame: bytes):
+    if len(frame) < SCM1_HEADER_LEN or len(frame) > SCM1_MAX_FRAME:
+        raise ValueError(f"Invalid SCM1 length {len(frame)}")
+    magic, cmd, seq, plen, rx_crc = struct.unpack("<2sBBHH", frame[:SCM1_HEADER_LEN])
+    if magic != SCM1_MAGIC:
+        raise ValueError(f"Bad SCM1 magic {magic!r}")
+    if SCM1_HEADER_LEN + plen != len(frame):
+        raise ValueError(f"SCM1 len mismatch: hdr={plen} actual={len(frame) - SCM1_HEADER_LEN}")
+    calc = crc16_ccitt(frame[:6] + frame[SCM1_HEADER_LEN:])
+    if calc != rx_crc:
+        raise ValueError(f"SCM1 CRC-16 mismatch: rx=0x{rx_crc:04x} calc=0x{calc:04x}")
+    return cmd, seq, frame[SCM1_HEADER_LEN:]
+
+
+def extract_scm1_from_stream(buf: bytearray):
+    valid_cmds = {
+        CM_CMD_PROBE, CM_CMD_STREAM, CM_CMD_REG_RD, CM_CMD_REG_WR, CM_CMD_DUMP_FRAME,
+        CM_ACK_PROBE, CM_ACK_STREAM, CM_ACK_REG_RD, CM_ACK_REG_WR, CM_ACK_DUMP_FRAME,
+    }
+    while True:
+        idx = buf.find(SCM1_MAGIC)
+        if idx < 0:
+            if len(buf) > 0 and buf[-1] == SCM1_MAGIC[0]:
+                del buf[:-1]
+            else:
+                buf.clear()
+            return None
+        if idx > 0:
+            del buf[:idx]
+        if len(buf) < SCM1_HEADER_LEN:
+            return None
+        _, cmd, seq, plen, rx_crc = struct.unpack("<2sBBHH", buf[:SCM1_HEADER_LEN])
+        if cmd not in valid_cmds or plen > SCM1_MAX_PAYLOAD:
+            del buf[:1]
+            continue
+        need = SCM1_HEADER_LEN + plen
+        if len(buf) < need:
+            return None
+        cand = bytes(buf[:need])
+        if crc16_ccitt(cand[:6] + cand[SCM1_HEADER_LEN:]) != rx_crc:
+            del buf[:1]
+            continue
+        del buf[:need]
+        return cmd, seq, cand[SCM1_HEADER_LEN:]
+
+
+# ============================================================================
+# Decoders & Formatting Helpers
+# ============================================================================
+
+def sensor_sel_id(name: str) -> int:
+    s = name.strip().lower()
+    if s in ("rear", "0", "gnk", "s5kgnk"):
+        return 0
+    if s in ("front", "1", "imx858", "taotie"):
+        return 1
+    raise ValueError(f"Unknown sensor {name!r} (use 'rear' or 'front')")
+
+
+def decode_sensor_probe_word(w: int) -> dict:
+    return {
+        "ok": bool(w >> 63),
+        "rev": (w >> 48) & 0xFF,
+        "frame_count": (w >> 40) & 0xFF,
+        "mode_select": (w >> 32) & 0xFF,
+        "model_id": (w >> 16) & 0xFFFF,
+        "x_out": w & 0xFFFF,
+    }
+
+
+def decode_stream_word(w: int) -> dict:
+    streaming = bool(w >> 63)
+    if not streaming and (w & 0xFFFF) == 0xBAD0:
+        return {
+            "streaming": False,
+            "write_fail": True,
+            "fail_step": (w >> 48) & 0xFF,
+            "fail_reg": (w >> 16) & 0xFFFF,
+            "raw": w,
+        }
+    return {
+        "streaming": streaming,
+        "write_fail": False,
+        "fc_after": (w >> 48) & 0xFF,
+        "fc_before": (w >> 40) & 0xFF,
+        "mode_select": (w >> 32) & 0xFF,
+        "out_w": (w >> 16) & 0xFFFF,
+        "out_h": w & 0xFFFF,
+        "raw": w,
+    }
+
+
+def decode_csis_activity(w: int) -> dict:
+    ports = (0, 1, 2, 3, 5, 7)
+    phy = {p: (w >> (i * 8)) & 0xFF for i, p in enumerate(ports)}
+    return {
+        "active_port": (w >> 56) & 0xFF,
+        "active_mask": (w >> 48) & 0xFF,
+        "phy_status": phy,
+    }
+
+
+def decode_ack_probe(payload: bytes) -> dict:
+    if len(payload) != 48:
+        raise ValueError(f"Expected 48-byte CM_ACK_PROBE payload, got {len(payload)}")
+    rails, slg, pd_ispfe, rear_w, front_w, csis_act = struct.unpack("<6Q", payload)
+    return {
+        "rails": rails,
+        "slg": slg,
+        "pd_ispfe": pd_ispfe,
+        "rear": decode_sensor_probe_word(rear_w),
+        "front": decode_sensor_probe_word(front_w),
+        "csis_act": decode_csis_activity(csis_act),
+    }
+
+
+def decode_ack_stream(payload: bytes) -> dict:
+    if len(payload) != 48:
+        raise ValueError(f"Expected 48-byte CM_ACK_STREAM payload, got {len(payload)}")
+    mclk, stream_w, csis_init, csis_poll, csis_act, wdma_bytes = struct.unpack("<6Q", payload)
+    return {
+        "mclk": mclk,
+        "stream": decode_stream_word(stream_w),
+        "csis_init": csis_init,
+        "csis_poll": csis_poll,
+        "csis_act": decode_csis_activity(csis_act),
+        "wdma_bytes": wdma_bytes,
+    }
+
+
+def print_probe(info: dict, rtt_ms: float) -> None:
+    r, f, a = info["rear"], info["front"], info["csis_act"]
+    phy_str = " ".join(f"p{k}=0x{v:02x}" for k, v in a["phy_status"].items())
+    print(f"=== Silo Camera Live Hardware Probe (SCM1 RTT={rtt_ms:.2f} ms) ===")
+    print(f"  S2MPG15 Rails     : 0x{info['rails']:016x}")
+    print(f"  SLG51002 PMIC     : 0x{info['slg']:016x}")
+    print(f"  pd_ispfe / CSIS0  : 0x{info['pd_ispfe']:016x}")
+    print(f"  Rear S5KGNK       : ok={int(r['ok'])} model=0x{r['model_id']:04x} rev=0x{r['rev']:02x} "
+          f"mode={r['mode_select']} fc=0x{r['frame_count']:02x} xOut={r['x_out']}")
+    print(f"  Front IMX858      : ok={int(f['ok'])} model=0x{f['model_id']:04x} rev=0x{f['rev']:02x} "
+          f"mode={f['mode_select']} fc=0x{f['frame_count']:02x} xOut={f['x_out']}")
+    print(f"  CSIS 6-Port PHY   : active=0x{a['active_port']:02x} [{phy_str}]")
+
+
+def print_stream(info: dict, label: str, rtt_ms: float) -> None:
+    st = info["stream"]
+    a = info["csis_act"]
+    phy_str = " ".join(f"p{k}=0x{v:02x}" for k, v in a["phy_status"].items())
+    print(f"=== Silo Camera Live Stream [{label}] (SCM1 RTT={rtt_ms:.1f} ms) ===")
+    print(f"  MCLK (CMU_TOP)    : 0x{info['mclk']:016x} (gat=0x{(info['mclk']>>32)&0xFFFFFFFF:08x} "
+          f"func={(info['mclk']>>16)&0xF} qch=0x{info['mclk']&0xFFFF:04x})")
+    if st["write_fail"]:
+        print(f"  Sensor Stream     : WRITE NACK at step={st['fail_step']} reg=0x{st['fail_reg']:04x} (raw=0x{st['raw']:016x})")
+    else:
+        print(f"  Sensor Stream     : streaming={int(st['streaming'])} mode={st['mode_select']} "
+              f"FC: 0x{st['fc_before']:02x} -> 0x{st['fc_after']:02x}  {st['out_w']}x{st['out_h']} RAW10")
+    print(f"  CSIS Init / Poll  : init=0x{info['csis_init']:016x}  poll=0x{info['csis_poll']:016x}")
+    print(f"  CSIS 6-Port PHY   : active=0x{a['active_port']:02x} [{phy_str}]")
+    print(f"  WDMA Captured     : {info['wdma_bytes']} non-zero bytes @ 0x84600000")
+
+
+# ============================================================================
+# macOS libusb-1.0 Transport (Zero Pip Deps)
+# ============================================================================
+
+class SiloUsbCamLink:
+    def __init__(self, vid: int = VID, pid: int = PID):
+        self.vid = vid
+        self.pid = pid
+        self.lib = self._load_libusb()
+        self.ctx = ctypes.c_void_p()
+        self.handle = None
+        self.rx_stream = bytearray()
+
+    @staticmethod
+    def _load_libusb():
+        for path in ("/opt/homebrew/lib/libusb-1.0.dylib", "/usr/local/lib/libusb-1.0.dylib",
+                     "libusb-1.0.dylib", "libusb-1.0.so.0"):
+            if os.path.sep in path and not os.path.exists(path):
+                continue
+            try:
+                lib = ctypes.CDLL(path)
+                lib.libusb_init.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+                lib.libusb_exit.argtypes = [ctypes.c_void_p]
+                lib.libusb_open_device_with_vid_pid.restype = ctypes.c_void_p
+                lib.libusb_open_device_with_vid_pid.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16]
+                lib.libusb_claim_interface.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                lib.libusb_release_interface.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                lib.libusb_close.argtypes = [ctypes.c_void_p]
+                lib.libusb_bulk_transfer.argtypes = [
+                    ctypes.c_void_p, ctypes.c_ubyte, ctypes.c_void_p, ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_int), ctypes.c_uint,
+                ]
+                return lib
+            except OSError:
+                continue
+        raise RuntimeError("Could not load libusb-1.0 (install via `brew install libusb`)")
+
+    def open(self, timeout_s: float = 10.0) -> None:
+        if self.lib.libusb_init(ctypes.byref(self.ctx)) != 0:
+            raise RuntimeError("libusb_init failed")
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout_s:
+            h = self.lib.libusb_open_device_with_vid_pid(self.ctx, self.vid, self.pid)
+            if h:
+                if self.lib.libusb_claim_interface(h, 0) == 0:
+                    self.handle = h
+                    self._drain_rx()
+                    return
+                self.lib.libusb_close(h)
+            time.sleep(0.2)
+        self.lib.libusb_exit(self.ctx)
+        self.ctx = ctypes.c_void_p()
+        raise RuntimeError(f"Silo EL2 USB gadget {self.vid:04x}:{self.pid:04x} not found")
+
+    def close(self) -> None:
+        if self.handle:
+            self.lib.libusb_release_interface(self.handle, 0)
+            self.lib.libusb_close(self.handle)
+            self.handle = None
+        if self.ctx:
+            self.lib.libusb_exit(self.ctx)
+            self.ctx = ctypes.c_void_p()
+
+    def _drain_rx(self) -> None:
+        buf = (ctypes.c_ubyte * 512)()
+        for _ in range(32):
+            got = ctypes.c_int(0)
+            rc = self.lib.libusb_bulk_transfer(self.handle, EP_IN, buf, 512, ctypes.byref(got), 20)
+            if rc != 0 or got.value == 0:
+                break
+        self.rx_stream.clear()
+
+    def send_bytes(self, data: bytes, timeout_ms: int = 1000) -> None:
+        tx = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+        sent = ctypes.c_int(0)
+        rc = self.lib.libusb_bulk_transfer(self.handle, EP_OUT, tx, len(data), ctypes.byref(sent), timeout_ms)
+        if rc != 0 or sent.value != len(data):
+            raise RuntimeError(f"USB Bulk OUT failed: rc={rc}, sent={sent.value}/{len(data)}")
+
+    def recv_scm1(self, timeout_s: float = 5.0):
+        buf = (ctypes.c_ubyte * 512)()
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            res = extract_scm1_from_stream(self.rx_stream)
+            if res is not None:
+                return res
+            rem_ms = max(20, int((deadline - time.monotonic()) * 1000))
+            got = ctypes.c_int(0)
+            rc = self.lib.libusb_bulk_transfer(self.handle, EP_IN, buf, 512, ctypes.byref(got), min(rem_ms, 200))
+            if rc == 0 and got.value > 0:
+                self.rx_stream.extend(bytes(buf[:got.value]))
+            elif rc not in (0, -7):
+                raise RuntimeError(f"USB Bulk IN failed: rc={rc}")
+        raise TimeoutError(f"No valid SCM1 reply received within {timeout_s:.2f}s")
+
+    def exchange_scm1(self, cmd_type: int, seq: int, payload: bytes = b"", timeout_s: float = 5.0):
+        frame = encode_scm1(cmd_type, seq, payload)
+        t0 = time.perf_counter()
+        self.send_bytes(frame)
+        rcmd, rseq, rpay = self.recv_scm1(timeout_s=timeout_s)
+        return rcmd, rseq, rpay, (time.perf_counter() - t0) * 1000.0
+
+
+# ============================================================================
+# CLI Operations & Self-Test
+# ============================================================================
+
+def run_self_test() -> int:
+    tests = []
+
+    # 1. CRC-16-CCITT & SCM1 magic disjointness
+    assert crc16_ccitt(b"123456789") == 0x29B1
+    assert crc16_ccitt(SCM1_MAGIC) == 0xDCF9
+    assert SCM1_MAGIC not in (b"SN", b"WF", b"MD", b"\xbe\x50")
+    tests.append("SCM1 CRC-16-CCITT ('123456789'==0x29B1, 'CM'==0xDCF9) & disjointness")
+
+    # 2. SCM1 encode/decode + noisy stream resync + CRC rejection
+    req = encode_scm1(CM_CMD_REG_WR, 12, struct.pack("<BBHHH", 1, 2, 0x0600, 0x0002, 0))
+    assert decode_scm1(req) == (CM_CMD_REG_WR, 12, struct.pack("<BBHHH", 1, 2, 0x0600, 0x0002, 0))
+    noisy = bytearray(b"CAM LOG CM_NOISE \x4d\x44\x01\x00" + req + b"OK")
+    assert extract_scm1_from_stream(noisy) == (CM_CMD_REG_WR, 12, struct.pack("<BBHHH", 1, 2, 0x0600, 0x0002, 0))
+    assert bytes(noisy) == b"OK"
+    bad = bytearray(req); bad[-1] ^= 0xFF
+    try:
+        decode_scm1(bytes(bad))
+        raise AssertionError("Should reject bad CRC")
+    except ValueError:
+        pass
+    tests.append("SCM1 framing encode/decode, stream resync & CRC rejection")
+
+    # 3. CM_ACK_PROBE & CM_ACK_STREAM decode (incl. write-fail diagnostic)
+    probe_pay = struct.pack(
+        "<6Q",
+        0x80100000AE00001F, 0x80B1310300000319, 0xCA00000108010000,
+        0x80A1000008EF3FE0, 0x8010FF0008582000, 0x0000F1F1F1F1F1F1,
+    )
+    pi = decode_ack_probe(probe_pay)
+    assert pi["rear"]["model_id"] == 0x08EF and pi["front"]["model_id"] == 0x0858
+    stream_ok = decode_ack_stream(struct.pack(
+        "<6Q", 0x8030000000020006, 0x80030001028001E0, 0x5C01032000F10801,
+        0x01000000000F1100, 0x0102F1F1F1F100F1, 384000,
+    ))
+    assert stream_ok["stream"]["streaming"] and stream_ok["stream"]["fc_after"] == 3 and stream_ok["wdma_bytes"] == 384000
+    stream_fail = decode_stream_word((8 << 48) | (0x0305 << 16) | 0xBAD0)
+    assert stream_fail["write_fail"] and stream_fail["fail_step"] == 8 and stream_fail["fail_reg"] == 0x0305
+    tests.append("CM_ACK_PROBE / CM_ACK_STREAM telemetry & write-fail decode")
+
+    # 4. CM_ACK_DUMP_FRAME 480-byte chunk framing
+    chunk = bytes(range(256)) + bytes(range(224))
+    df = encode_scm1(CM_ACK_DUMP_FRAME, 3, struct.pack("<IHH", 0x1000, len(chunk), 0) + chunk)
+    dcmd, dseq, dpay = decode_scm1(df)
+    assert dcmd == CM_ACK_DUMP_FRAME and dpay[8:] == chunk
+    tests.append("CM_ACK_DUMP_FRAME 480-byte RAW10 chunk round-trip")
+
+    for i, name in enumerate(tests, 1):
+        print(f"  [PASS {i}/{len(tests)}] {name}")
+    print(f"ALL {len(tests)}/{len(tests)} Silo Camera cam_ctl.py self-tests PASSED!")
+    return 0
+
+
+def cmd_probe(link: SiloUsbCamLink) -> int:
+    rcmd, _, rpay, rtt = link.exchange_scm1(CM_CMD_PROBE, 1, b"", timeout_s=6.0)
+    if rcmd != CM_ACK_PROBE:
+        print(f"ERROR: Expected CM_ACK_PROBE (0x81), got 0x{rcmd:02x}", file=sys.stderr)
+        return 1
+    print_probe(decode_ack_probe(rpay), rtt)
+    return 0
+
+
+def cmd_stream(link: SiloUsbCamLink, sensor_name: str, colorbar: bool) -> int:
+    sel = sensor_sel_id(sensor_name)
+    pat = 2 if colorbar else 0
+    pay = struct.pack("<BBH", sel, pat, 0)
+    rcmd, _, rpay, rtt = link.exchange_scm1(CM_CMD_STREAM, 2, pay, timeout_s=8.0)
+    if rcmd != CM_ACK_STREAM:
+        print(f"ERROR: Expected CM_ACK_STREAM (0x82), got 0x{rcmd:02x}", file=sys.stderr)
+        return 1
+    info = decode_ack_stream(rpay)
+    print_stream(info, f"{sensor_name}/{'COLORBAR' if colorbar else 'LIVE'}", rtt)
+    return 0
+
+
+def cmd_reg_rd(link: SiloUsbCamLink, sensor_name: str, reg16: int, width: int) -> int:
+    sel = sensor_sel_id(sensor_name)
+    pay = struct.pack("<BBH", sel, width & 0xFF, reg16 & 0xFFFF)
+    rcmd, _, rpay, rtt = link.exchange_scm1(CM_CMD_REG_RD, 3, pay, timeout_s=3.0)
+    if rcmd != CM_ACK_REG_RD or len(rpay) != 8:
+        print(f"ERROR: Expected CM_ACK_REG_RD (0x83, 8B), got 0x{rcmd:02x}", file=sys.stderr)
+        return 1
+    meta, val = struct.unpack("<II", rpay)
+    ok = (val >> 31) & 1
+    data = val & 0xFFFF
+    print(f"{sensor_name}[0x{reg16:04x}] ({width}B) = 0x{data:04x}  ok={ok}  ({rtt:.2f} ms)")
+    return 0 if ok else 1
+
+
+def cmd_reg_wr(link: SiloUsbCamLink, sensor_name: str, reg16: int, val16: int, width: int) -> int:
+    sel = sensor_sel_id(sensor_name)
+    pay = struct.pack("<BBHHH", sel, width & 0xFF, reg16 & 0xFFFF, val16 & 0xFFFF, 0)
+    rcmd, _, rpay, rtt = link.exchange_scm1(CM_CMD_REG_WR, 4, pay, timeout_s=3.0)
+    if rcmd != CM_ACK_REG_WR or len(rpay) != 8:
+        print(f"ERROR: Expected CM_ACK_REG_WR (0x84, 8B), got 0x{rcmd:02x}", file=sys.stderr)
+        return 1
+    _, res = struct.unpack("<II", rpay)
+    ok = res & 0xFFFF
+    rb = (res >> 16) & 0xFFFF
+    print(f"{sensor_name}[0x{reg16:04x}] <- 0x{val16:04x} ({width}B)  ok={ok}  readback=0x{rb:04x}  ({rtt:.2f} ms)")
+    return 0 if ok else 1
+
+
+def cmd_dump_frame(link: SiloUsbCamLink, out_path: str, total_bytes: int) -> int:
+    out = bytearray()
+    seq = 0x10
+    t0 = time.perf_counter()
+    off = 0
+    while off < total_bytes:
+        clen = min(SCM1_MAX_DUMP_CHUNK, total_bytes - off)
+        pay = struct.pack("<IHH", off, clen, 0)
+        rcmd, _, rpay, _ = link.exchange_scm1(CM_CMD_DUMP_FRAME, seq, pay, timeout_s=3.0)
+        if rcmd != CM_ACK_DUMP_FRAME or len(rpay) < 8:
+            print(f"\nERROR: Bad CM_ACK_DUMP_FRAME at off=0x{off:x}: cmd=0x{rcmd:02x}", file=sys.stderr)
+            return 1
+        roff, rlen, _ = struct.unpack_from("<IHH", rpay, 0)
+        raw = rpay[8:8 + rlen]
+        if roff != off or len(raw) == 0:
+            print(f"\nERROR: Dump mismatch at off=0x{off:x}: roff=0x{roff:x} rlen={rlen}", file=sys.stderr)
+            return 1
+        out.extend(raw)
+        off += len(raw)
+        seq = (seq + 1) & 0xFF
+        pct = 100.0 * off / max(1, total_bytes)
+        print(f"\r  [RAW10] {off}/{total_bytes} B ({pct:5.1f}%)", end="", flush=True)
+    dt = time.perf_counter() - t0
+    print(f"  done in {dt:.2f}s")
+    with open(out_path, "wb") as f:
+        f.write(out)
+    nz = sum(1 for b in out if b != 0)
+    print(f"Saved {len(out)} B -> {out_path}  (non-zero={nz} B, head={out[:16].hex()})")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Silo EL2 Live Camera Inspector & RAW10 Dumper (SCM1 over USB-C)")
+    ap.add_argument("--self-test", action="store_true", help="Run offline SCM1 / telemetry unit tests")
+    ap.add_argument("--probe", action="store_true", help="Probe rails, SLG51002, pd_ispfe, S5KGNK, IMX858 & CSIS")
+    ap.add_argument("--stream", metavar="rear|front", help="Power on + CSIS + stream Rear S5KGNK or Front IMX858")
+    ap.add_argument("--colorbar", action="store_true", help="Enable hardware 100%% color-bar test pattern with --stream")
+    ap.add_argument("--reg-rd", nargs="+", metavar="ARG", help="Read sensor reg: <rear|front> <regHex> [1|2]")
+    ap.add_argument("--reg-wr", nargs="+", metavar="ARG", help="Write sensor reg: <rear|front> <regHex> <valHex> [1|2]")
+    ap.add_argument("--dump-frame", metavar="OUT_RAW", help="Dump captured RAW10 frame from 0x84600000 to file")
+    ap.add_argument("--size", type=lambda s: int(s, 0), default=DEFAULT_RAW10_BYTES, help="Bytes for --dump-frame")
+    ap.add_argument("--timeout", type=float, default=10.0, help="USB open timeout seconds")
+    args = ap.parse_args()
+
+    if args.self_test:
+        return run_self_test()
+
+    if not (args.probe or args.stream or args.reg_rd or args.reg_wr or args.dump_frame):
+        ap.print_help()
+        return 1
+
+    link = SiloUsbCamLink()
+    link.open(timeout_s=args.timeout)
+    try:
+        rc = 0
+        if args.probe:
+            rc |= cmd_probe(link)
+        if args.stream:
+            rc |= cmd_stream(link, args.stream, colorbar=args.colorbar)
+        if args.reg_rd:
+            if len(args.reg_rd) not in (2, 3):
+                ap.error("--reg-rd expects <rear|front> <regHex> [1|2]")
+            w = int(args.reg_rd[2], 0) if len(args.reg_rd) == 3 else 2
+            rc |= cmd_reg_rd(link, args.reg_rd[0], int(args.reg_rd[1], 0), w)
+        if args.reg_wr:
+            if len(args.reg_wr) not in (3, 4):
+                ap.error("--reg-wr expects <rear|front> <regHex> <valHex> [1|2]")
+            w = int(args.reg_wr[3], 0) if len(args.reg_wr) == 4 else 2
+            rc |= cmd_reg_wr(link, args.reg_wr[0], int(args.reg_wr[1], 0), int(args.reg_wr[2], 0), w)
+        if args.dump_frame:
+            rc |= cmd_dump_frame(link, args.dump_frame, args.size)
+        return rc
+    finally:
+        link.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

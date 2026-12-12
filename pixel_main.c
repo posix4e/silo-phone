@@ -257,6 +257,8 @@ extern uint32_t silo_ext4_extent_block_is_leaf(uint64_t hdr);
 extern uint32_t silo_ext4_check_fw_magic(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3);
 extern uint64_t silo_ext4_dir_find_tag(uint64_t dmaOff, uint32_t nameTag);
 extern uint64_t silo_ext4_dir_find_prefix(uint64_t dmaOff, uint32_t pfx4, uint32_t skipMatches);
+extern uint64_t silo_ext4_dir_entry_at(uint64_t dmaOff, uint32_t entryIdx);
+extern uint64_t silo_ext4_find_bytes4(uint64_t dmaOff, uint32_t pat4, uint32_t startOff);
 /* Pure-Lean 4 Real Camera Sensor Power-On & Chip-ID Reader (drivers/camera/SiloCameraHw.lean) */
 extern uint64_t silo_cam_hw_acpm_enable_rails(void);
 extern uint64_t silo_cam_hw_slg51002_init(void);
@@ -276,12 +278,27 @@ extern uint64_t silo_cam_csis_init(uint32_t sensorSel, uint32_t width, uint32_t 
 extern uint64_t silo_cam_csis_poll_frame(uint32_t csisIdx);
 extern uint64_t silo_cam_csis_scan_activity(void);
 extern uint32_t silo_cam_csis_read_reg(uint64_t addr);
-/* Pure-Lean 4 Sony IMX858 & Samsung S5KGNK MIPI CSI-2 Streaming Driver (drivers/camera/SiloCameraSensor.lean) */
+extern uint64_t silo_cam_csis_wdma_arm(uint32_t csisIdx, uint32_t width, uint32_t height,
+                                       uint64_t dstPhys);
+extern uint64_t silo_cam_csis_wdma_status(uint32_t csisIdx);
+/* Pure-Lean 4 Sony IMX858 & Samsung S5KGNK MCLK + Streaming + SCM1 Codec (drivers/camera/SiloCameraSensor.lean) */
+extern uint64_t silo_cam_sensor_enable_mclk(uint32_t sensorSel);
 extern uint64_t silo_cam_sensor_probe_info(uint32_t sensorSel);
 extern uint64_t silo_cam_sensor_start_stream(uint32_t sensorSel, uint32_t testPattern);
 extern uint32_t silo_cam_sensor_stop_stream(uint32_t sensorSel);
 extern uint32_t silo_cam_sensor_set_pattern(uint32_t sensorSel, uint32_t patMode);
 extern uint64_t silo_cam_sensor_read_reg(uint32_t sensorSel, uint32_t reg16, uint32_t widthBytes);
+extern uint32_t silo_cam_sensor_write_reg(uint32_t sensorSel, uint32_t reg16, uint32_t val16, uint32_t widthBytes);
+extern uint64_t silo_cam_scm1_build_hdr(uint32_t cmdType, uint32_t seq, uint32_t payloadLen, uint32_t crc16);
+extern uint64_t silo_cam_scm1_parse_hdr(uint64_t hdrWord);
+extern uint64_t silo_cam_scm1_validate_rx(uint32_t frameLen);
+extern uint32_t silo_cam_scm1_rx_arg0(uint32_t frameLen);
+extern uint32_t silo_cam_scm1_rx_arg1(uint32_t frameLen);
+extern uint64_t silo_cam_scm1_build_ack48(uint32_t ackType, uint32_t seq,
+                                          uint64_t w0, uint64_t w1, uint64_t w2,
+                                          uint64_t w3, uint64_t w4, uint64_t w5);
+extern uint64_t silo_cam_scm1_build_ack8(uint32_t ackType, uint32_t seq, uint32_t w0, uint32_t w1);
+extern uint64_t silo_cam_scm1_finalize_dump(uint32_t seq, uint32_t off, uint32_t chunkLen, uint32_t flags);
 /* Pure-Lean 4 Real-Time RAW10 Bayer Demosaic & Live OLED Viewfinder HUD (drivers/camera/SiloCameraDebayer.lean) */
 extern uint64_t silo_cam_raw10_unpack4(uint32_t w0, uint32_t b4);
 extern uint32_t silo_cam_bayer2x2_to_argb(uint32_t p00, uint32_t p01, uint32_t p10, uint32_t p11,
@@ -3017,6 +3034,44 @@ static void probe_ext4_wifi_fw(uint32_t lun, uint64_t vendor_lba, uint64_t ufs_d
     uint32_t fw_dir   = ext4_dir_lookup_tag(&g_vendor_ext4, ufs_dma_phys, 2u, 0u); /* /firmware */
     uint32_t etc_dir  = ext4_dir_lookup_tag(&g_vendor_ext4, ufs_dma_phys, 2u, 1u); /* /etc */
     uint32_t wifi_dir = etc_dir ? ext4_dir_lookup_tag(&g_vendor_ext4, ufs_dma_phys, etc_dir, 2u) : 0u; /* /etc/wifi */
+    uint32_t etc_cam  = etc_dir ? ext4_dir_lookup_tag(&g_vendor_ext4, ufs_dma_phys, etc_dir, 15u) : 0u; /* /etc/camera */
+    uint32_t lib64_d  = ext4_dir_lookup_tag(&g_vendor_ext4, ufs_dma_phys, 2u, 16u); /* /lib64 */
+    uint32_t lib_cam  = lib64_d ? ext4_dir_lookup_tag(&g_vendor_ext4, ufs_dma_phys, lib64_d, 15u) : 0u; /* /lib64/camera */
+    uint32_t lib_hw   = lib64_d ? ext4_dir_lookup_tag(&g_vendor_ext4, ufs_dma_phys, lib64_d, 24u) : 0u; /* /lib64/hw */
+    con_puts("UFS vendor_a cam   : /lib64="); con_putdec(lib64_d);
+    con_puts(" /etc/cam="); con_putdec(etc_cam);
+    con_puts(" /lib64/cam="); con_putdec(lib_cam);
+    con_puts(" /lib64/hw="); con_putdec(lib_hw); con_puts("\n");
+    {
+        const uint32_t dirs[4] = { 2u, etc_cam ? etc_cam : etc_dir, lib_cam ? lib_cam : lib_hw, fw_dir };
+        const char * labels[4] = { "vendor/", etc_cam ? "etc/camera" : "etc", lib_cam ? "lib64/camera" : "lib64/hw", "firmware" };
+        for (uint32_t d = 0u; d < 4u; d++) {
+            if (!dirs[d]) continue;
+            uint32_t dio = 0u;
+            if (!ext4_load_inode(&g_vendor_ext4, ufs_dma_phys, dirs[d], &dio)) continue;
+            uint64_t di = silo_ext4_inode_info(0x1000ULL, dio);
+            uint32_t dn = (uint32_t)((di >> 48) & 0xFFu);
+            if (((di >> 56) & 0x7Fu) != 0u || dn == 0u) continue;
+            uint64_t e0 = silo_ext4_inode_extent(0x1000ULL, dio, 0u);
+            uint32_t b0 = (uint32_t)(e0 & 0xFFFFFFFFu);
+            if (!ext4_read_blk(&g_vendor_ext4, ufs_dma_phys, (uint64_t)b0)) continue;
+            con_puts("  "); con_puts(labels[d]); con_puts(": ");
+            uint32_t shown = 0u;
+            for (uint32_t idx = 0u; idx < 48u && shown < 12u; idx++) {
+                uint64_t ent = silo_ext4_dir_entry_at(0x1000ULL, idx);
+                if (!(ent >> 63)) break;
+                uint32_t noff = (uint32_t)((ent >> 32) & 0xFFFFu);
+                uint32_t nlen = (uint32_t)((ent >> 48) & 0xFFu);
+                if (nlen == 0u || noff + nlen > 4096u) continue;
+                const char * nm = (const char *)&g_ufs_dma_buf[0x1000u + noff];
+                if ((nlen == 1u && nm[0] == '.') || (nlen == 2u && nm[0] == '.' && nm[1] == '.')) continue;
+                if (shown > 0u) con_puts(", ");
+                for (uint32_t c = 0u; c < nlen && c < 36u; c++) con_putc(nm[c]);
+                shown++;
+            }
+            con_puts("\n");
+        }
+    }
     con_puts("UFS ext4 dirs      : /firmware="); con_putdec(fw_dir);
     con_puts(" /etc="); con_putdec(etc_dir);
     con_puts(" /etc/wifi="); con_putdec(wifi_dir); con_puts("\n");
@@ -3778,7 +3833,7 @@ static void modem_smd1_handle_complete(uint32_t flen, uint32_t * s2mpu_mode_out,
 #define CAM_DMA_BASE 0x84600000ULL /* 4 MiB aligned, strictly disjoint from EL2/Wi-Fi/Modem/FB */
 
 static uint32_t g_cam_live_on    = 0u;
-static uint32_t g_cam_sensor_sel = 0u; /* 0 = Rear 50MP S5KGNK (STREAM_ON verified!), 1 = Front 42MP IMX858 */
+static uint32_t g_cam_sensor_sel = 1u; /* 1 = Front 42MP Sony IMX858 (LIVE 180 FPS FRAME_COUNT!), 0 = Rear S5KGNK */
 static uint32_t g_cam_test_pat   = 2u; /* 0 = LIVE scene light, 2 = hardware color bars */
 static uint32_t g_cam_csis_port  = 1u;
 static uint32_t g_cam_pmic_id    = 0u;
@@ -3792,6 +3847,23 @@ static uint64_t g_cam_s2mpu_res  = 0ULL;
 static uint64_t g_cam_csis_act   = 0ULL;
 static uint64_t g_cam_csis_init  = 0ULL;
 static uint64_t g_cam_stream_res = 0ULL;
+static uint64_t g_cam_pmic_r     = 0ULL;
+static uint64_t g_cam_slg_r      = 0ULL;
+static uint64_t g_cam_wdma_arm   = 0ULL;
+static uint64_t g_cam_wdma_st    = 0ULL;
+static uint32_t g_scm_rx_pos     = 0u;
+static uint32_t g_scm_rx_need    = 0u;
+
+static uint64_t cam_init_all_csis_ports(uint32_t use_cphy, uint32_t primary_port) {
+    static const uint32_t ports[6] = { 0u, 1u, 2u, 3u, 5u, 7u };
+    uint32_t mode_base = use_cphy ? 0x20u : 0x10u;
+    uint64_t prim_ci = 0ULL;
+    for (uint32_t i = 0u; i < 6u; i++) {
+        uint64_t ci = silo_cam_csis_init(mode_base + ports[i], 640u, 480u, CAM_DMA_BASE);
+        if (ports[i] == primary_port) prim_ci = ci;
+    }
+    return prim_ci ? prim_ci : silo_cam_csis_init(mode_base + (primary_port & 7u), 640u, 480u, CAM_DMA_BASE);
+}
 
 static uint32_t cam_blit_raw10_to_oled(const uint8_t * raw_buf, uint32_t src_w, uint32_t src_h,
                                        uint32_t stride_bytes, uint32_t bayer_order, uint32_t gain_shift) {
@@ -3865,18 +3937,22 @@ static void cam_live_enter(uint32_t sensor_sel, uint32_t test_pat, uint64_t * ca
     g_cam_sensor_sel = sensor_sel ? 1u : 0u;
     g_cam_test_pat   = test_pat;
 
-    /* 1. Power on S2MPG15 rails + SLG51002 + CIS_CLK + sensor resets */
-    (void)silo_cam_hw_acpm_enable_rails();
-    uint64_t slg_r  = silo_cam_hw_slg51002_init();
+    /* 1. Power on S2MPG15 rails + SLG51002 + CIS_CLK (VCLK_QCH_DIS=0x06) + sensor resets */
+    g_cam_pmic_r    = silo_cam_hw_acpm_enable_rails();
+    g_cam_slg_r     = silo_cam_hw_slg51002_init();
     uint64_t sens_r = silo_cam_hw_probe_sensors();
     if (cam_sid_out) *cam_sid_out = sens_r;
-    g_cam_pmic_id  = (uint32_t)((slg_r >> 32) & 0xFFFFFFu);
+    g_cam_pmic_id  = (uint32_t)((g_cam_slg_r >> 32) & 0xFFFFFFu);
     g_cam_front_id = (uint32_t)((sens_r >> 20) & 0xFFFFu);
     g_cam_rear_id  = (uint32_t)(sens_r & 0xFFFFu);
+    (void)silo_cam_sensor_enable_mclk(0u);
+    (void)silo_cam_sensor_enable_mclk(1u);
 
-    /* 2. SError-safe pd_ispfe power-on + EL3 TZPC restore + S2MPU 4 MiB camera cage */
+    /* 2. SError-safe pd_ispfe power-on + EL3 TZPC restore + S2MPU 4 MiB camera cage + all 6 CSIS v8.1 ports */
     g_cam_csis_pon = silo_cam_csis_power_on();
     cam_live_arm_s2mpu();
+    g_cam_csis_init = cam_init_all_csis_ports(0u, g_cam_sensor_sel);
+    g_cam_wdma_arm  = silo_cam_csis_wdma_arm(g_cam_sensor_sel, 640u, 480u, CAM_DMA_BASE);
 
     if (!g_hw.is_qemu_virt) {
         volatile uint32_t * p = (volatile uint32_t *)(uintptr_t)CAM_DMA_BASE;
@@ -3887,11 +3963,9 @@ static void cam_live_enter(uint32_t sensor_sel, uint32_t test_pat, uint64_t * ca
     /* 3. Start streaming on active sensor & auto-detect active MIPI CSIS port */
     g_cam_stream_res = silo_cam_sensor_start_stream(g_cam_sensor_sel, g_cam_test_pat);
     g_cam_csis_act   = silo_cam_csis_scan_activity();
-    uint32_t det_port = (uint32_t)((g_cam_csis_act >> 48) & 0xFFu);
-    uint32_t init_sel = (det_port <= 8u) ? (0x10u + det_port) : g_cam_sensor_sel;
-    g_cam_csis_init  = silo_cam_csis_init(init_sel, 640u, 480u, CAM_DMA_BASE);
-    g_cam_csis_port  = (uint32_t)((g_cam_csis_init >> 48) & 0xFu);
-    if (g_cam_csis_port > 8u) g_cam_csis_port = g_cam_sensor_sel;
+    uint32_t det_port = (uint32_t)((g_cam_csis_act >> 56) & 0xFFu);
+    g_cam_csis_port  = (det_port <= 8u) ? det_port : g_cam_sensor_sel;
+    g_cam_wdma_st    = silo_cam_csis_wdma_status(g_cam_csis_port);
     g_cam_live_on = 1u;
 }
 
@@ -3934,19 +4008,23 @@ static void cam_live_render_frame(int do_flush) {
 }
 
 static void cam_usb_diag_stream_test(uint64_t * cam_sid_out) {
-    /* 1. Power on rails + SLG51002 + sensors */
-    uint64_t pmic_r = silo_cam_hw_acpm_enable_rails();
-    uint64_t slg_r  = silo_cam_hw_slg51002_init();
+    /* 1. Power on rails + SLG51002 + sensors + verbatim AOSP MCLK (VCLK_QCH_DIS=0x06) */
+    g_cam_pmic_r    = silo_cam_hw_acpm_enable_rails();
+    g_cam_slg_r     = silo_cam_hw_slg51002_init();
     uint64_t sens_r = silo_cam_hw_probe_sensors();
     if (cam_sid_out) *cam_sid_out = sens_r;
-    g_cam_pmic_id  = (uint32_t)((slg_r >> 32) & 0xFFFFFFu);
+    g_cam_pmic_id  = (uint32_t)((g_cam_slg_r >> 32) & 0xFFFFFFu);
     g_cam_front_id = (uint32_t)((sens_r >> 20) & 0xFFFFu);
     g_cam_rear_id  = (uint32_t)(sens_r & 0xFFFFu);
+    uint64_t mclk0 = silo_cam_sensor_enable_mclk(0u);
+    uint64_t mclk1 = silo_cam_sensor_enable_mclk(1u);
 
-    /* 2. Power on pd_ispfe + TZPC restore + S2MPU 4 MiB cage */
+    /* 2. Power on pd_ispfe + TZPC restore + S2MPU 4 MiB cage + init all 6 CSIS v8.1 ports */
     uint64_t pon = silo_cam_csis_power_on();
     g_cam_csis_pon = pon;
     cam_live_arm_s2mpu();
+    uint64_t cci0 = cam_init_all_csis_ports(0u, 0u);
+    g_cam_wdma_arm = silo_cam_csis_wdma_arm(0u, 640u, 480u, CAM_DMA_BASE);
     if (!g_hw.is_qemu_virt) {
         volatile uint32_t * p = (volatile uint32_t *)(uintptr_t)CAM_DMA_BASE;
         for (uint32_t i = 0u; i < 1024u; i++) p[i] = 0u;
@@ -3956,47 +4034,160 @@ static void cam_usb_diag_stream_test(uint64_t * cam_sid_out) {
     /* 3. Test Rear 50MP S5KGNK (sensorSel=0) */
     uint64_t r_info = silo_cam_sensor_probe_info(0u);
     uint64_t r_st   = silo_cam_sensor_start_stream(0u, 2u);
-    uint64_t r_act  = silo_cam_csis_scan_activity();
-    uint32_t r_port = (uint32_t)((r_act >> 48) & 0xFFu);
-    uint64_t r_ci   = silo_cam_csis_init((r_port <= 8u) ? (0x10u + r_port) : 0u, 640u, 480u, CAM_DMA_BASE);
     (void)el2_delay_ms(40ULL);
-    uint64_t r_pf   = silo_cam_csis_poll_frame((uint32_t)((r_ci >> 48) & 0xFu));
+    uint64_t r_act  = silo_cam_csis_scan_activity();
+    uint32_t r_port = (uint32_t)((r_act >> 56) & 0xFFu);
+    uint64_t r_pf   = silo_cam_csis_poll_frame((r_port <= 8u) ? r_port : 0u);
+    uint64_t r_wd   = silo_cam_csis_wdma_status((r_port <= 8u) ? r_port : 0u);
     uint32_t r_nz   = cam_count_dma_nonzero();
     uint32_t r_stop = silo_cam_sensor_stop_stream(0u);
 
     /* 4. Test Front 42MP IMX858 (sensorSel=1) */
     uint64_t f_info = silo_cam_sensor_probe_info(1u);
     uint64_t f_st   = silo_cam_sensor_start_stream(1u, 2u);
-    uint64_t f_act  = silo_cam_csis_scan_activity();
-    uint32_t f_port = (uint32_t)((f_act >> 48) & 0xFFu);
-    uint64_t f_ci   = silo_cam_csis_init((f_port <= 8u) ? (0x10u + f_port) : 1u, 640u, 480u, CAM_DMA_BASE);
     (void)el2_delay_ms(40ULL);
-    uint64_t f_pf   = silo_cam_csis_poll_frame((uint32_t)((f_ci >> 48) & 0xFu));
+    uint64_t f_act  = silo_cam_csis_scan_activity();
+    uint32_t f_port = (uint32_t)((f_act >> 56) & 0xFFu);
+    uint64_t f_pf   = silo_cam_csis_poll_frame((f_port <= 8u) ? f_port : 1u);
+    uint64_t f_wd   = silo_cam_csis_wdma_status((f_port <= 8u) ? f_port : 1u);
     uint32_t f_nz   = cam_count_dma_nonzero();
     uint32_t f_stop = silo_cam_sensor_stop_stream(1u);
 
-    g_cam_live_on = 1u; /* Leave rails/pd_ispfe tracked so 'C' cleanly powers everything off */
+    g_cam_live_on = 1u;
 
     usb_push_str("CAM LIVE DIAG:\n");
-    usb_push_str("  RAILS="); usb_push_hex64(pmic_r);
-    usb_push_str(" SLG="); usb_push_hex64(slg_r);
-    usb_push_str(" SENS="); usb_push_hex64(sens_r);
+    usb_push_str("  RAILS="); usb_push_hex64(g_cam_pmic_r);
+    usb_push_str(" SLG="); usb_push_hex64(g_cam_slg_r);
     usb_push_str(" PD_ISPFE="); usb_push_hex64(pon);
-    usb_push_str(" S2MPU="); usb_push_hex64(g_cam_s2mpu_res); usb_push_str("\n");
+    usb_push_str(" S2MPU="); usb_push_hex64(g_cam_s2mpu_res);
+    usb_push_str(" WDMA="); usb_push_hex64(g_cam_wdma_arm); usb_push_str("\n");
+    usb_push_str("  MCLK0="); usb_push_hex64(mclk0);
+    usb_push_str(" MCLK1="); usb_push_hex64(mclk1);
+    usb_push_str(" CI0="); usb_push_hex64(cci0); usb_push_str("\n");
     usb_push_str("  REAR_GNK : INFO="); usb_push_hex64(r_info);
     usb_push_str(" STREAM="); usb_push_hex64(r_st);
     usb_push_str(" ACT="); usb_push_hex64(r_act);
-    usb_push_str(" CI="); usb_push_hex64(r_ci);
     usb_push_str(" PF="); usb_push_hex64(r_pf);
+    usb_push_str(" WD="); usb_push_hex64(r_wd);
     usb_push_str(" NZ="); usb_push_dec(r_nz);
     usb_push_str(" STOP="); usb_push_dec(r_stop); usb_push_str("\n");
     usb_push_str("  FRONT_858: INFO="); usb_push_hex64(f_info);
     usb_push_str(" STREAM="); usb_push_hex64(f_st);
     usb_push_str(" ACT="); usb_push_hex64(f_act);
-    usb_push_str(" CI="); usb_push_hex64(f_ci);
     usb_push_str(" PF="); usb_push_hex64(f_pf);
+    usb_push_str(" WD="); usb_push_hex64(f_wd);
     usb_push_str(" NZ="); usb_push_dec(f_nz);
     usb_push_str(" STOP="); usb_push_dec(f_stop); usb_push_str("\n");
+}
+
+static void cam_scm1_ensure_powered(void) {
+    if (!g_cam_live_on) {
+        g_cam_pmic_r    = silo_cam_hw_acpm_enable_rails();
+        g_cam_slg_r     = silo_cam_hw_slg51002_init();
+        uint64_t sens_r = silo_cam_hw_probe_sensors();
+        g_cam_pmic_id   = (uint32_t)((g_cam_slg_r >> 32) & 0xFFFFFFu);
+        g_cam_front_id  = (uint32_t)((sens_r >> 20) & 0xFFFFu);
+        g_cam_rear_id   = (uint32_t)(sens_r & 0xFFFFu);
+        (void)silo_cam_sensor_enable_mclk(0u);
+        (void)silo_cam_sensor_enable_mclk(1u);
+        g_cam_csis_pon  = silo_cam_csis_power_on();
+        cam_live_arm_s2mpu();
+        g_cam_csis_init = cam_init_all_csis_ports(0u, 0u);
+        g_cam_wdma_arm  = silo_cam_csis_wdma_arm(0u, 640u, 480u, CAM_DMA_BASE);
+        g_cam_live_on   = 1u;
+    }
+}
+
+static void cam_scm1_handle_complete(uint32_t flen) {
+    uint64_t v = silo_cam_scm1_validate_rx(flen);
+    if (!(v >> 63)) return;
+    uint32_t cmd  = (uint32_t)(v & 0xFFu);
+    uint32_t seq  = (uint32_t)((v >> 8) & 0xFFu);
+    uint32_t arg0 = silo_cam_scm1_rx_arg0(flen);
+    uint32_t arg1 = silo_cam_scm1_rx_arg1(flen);
+    uint64_t tx_len = 0ULL;
+
+    if (cmd == 1u) { /* CM_CMD_PROBE -> (rails, slg, pd_ispfe, rear_w, front_w, csis_act) */
+        cam_scm1_ensure_powered();
+        uint64_t r_w = silo_cam_sensor_probe_info(0u);
+        uint64_t f_w = silo_cam_sensor_probe_info(1u);
+        uint64_t act = silo_cam_csis_scan_activity();
+        tx_len = silo_cam_scm1_build_ack48(0x81u, seq, g_cam_pmic_r, g_cam_slg_r,
+                                           g_cam_csis_pon, r_w, f_w, act);
+    } else if (cmd == 2u) { /* CM_CMD_STREAM -> (mclk, stream_w, csis_init, csis_poll, csis_act, wdma_bytes) */
+        uint32_t sel  = arg0 & 1u;
+        uint32_t pat  = (arg0 >> 8) & 0xFFu;
+        uint32_t stop = (arg0 >> 16) & 1u;
+        cam_scm1_ensure_powered();
+        if (stop) {
+            uint32_t ok = silo_cam_sensor_stop_stream(sel);
+            tx_len = silo_cam_scm1_build_ack48(0x82u, seq, 0ULL, (uint64_t)ok, 0ULL, 0ULL, 0ULL, 0ULL);
+        } else {
+            uint64_t mclk = silo_cam_sensor_enable_mclk(sel);
+            g_cam_sensor_sel = sel;
+            g_cam_test_pat   = pat;
+            /* Init all 6 CSIS v8.1 D-PHY ports (or C-PHY if pat & 0x80) */
+            uint64_t ci = cam_init_all_csis_ports((pat & 0x80u) ? 1u : 0u, sel);
+            g_cam_wdma_arm = silo_cam_csis_wdma_arm(sel, 640u, 480u, CAM_DMA_BASE);
+            if (!g_hw.is_qemu_virt) {
+                volatile uint32_t * p = (volatile uint32_t *)(uintptr_t)CAM_DMA_BASE;
+                for (uint32_t i = 0u; i < 1024u; i++) p[i] = 0u;
+                el2_dcache_clean_range(CAM_DMA_BASE, 4096ULL);
+            }
+            uint64_t st  = silo_cam_sensor_start_stream(sel, pat & 0x7Fu);
+            (void)el2_delay_ms(40ULL);
+            uint64_t act = silo_cam_csis_scan_activity();
+            uint32_t dp  = (uint32_t)((act >> 56) & 0xFFu);
+            uint32_t p_use = (dp <= 8u) ? dp : sel;
+            uint64_t pf  = silo_cam_csis_poll_frame(p_use);
+            g_cam_wdma_st = silo_cam_csis_wdma_status(p_use);
+            uint64_t nzb = (uint64_t)cam_count_dma_nonzero() * 4ULL;
+            g_cam_csis_init  = ci;
+            g_cam_csis_act   = act;
+            g_cam_csis_port  = p_use;
+            g_cam_stream_res = st;
+            tx_len = silo_cam_scm1_build_ack48(0x82u, seq, mclk, st, ci, pf, act, nzb);
+        }
+    } else if (cmd == 3u) { /* CM_CMD_REG_RD: arg0 = sel | (width<<8) | (reg16<<16) */
+        cam_scm1_ensure_powered();
+        uint32_t sel   = arg0 & 1u;
+        uint32_t width = (arg0 >> 8) & 0xFFu;
+        uint32_t reg16 = (arg0 >> 16) & 0xFFFFu;
+        uint64_t r     = silo_cam_sensor_read_reg(sel, reg16, width);
+        uint32_t ok    = (r >> 63) ? 1u : 0u;
+        uint32_t meta  = (sel << 24) | (width << 16) | reg16;
+        uint32_t val   = (ok << 31) | (uint32_t)(r & 0xFFFFu);
+        tx_len = silo_cam_scm1_build_ack8(0x83u, seq, meta, val);
+    } else if (cmd == 4u) { /* CM_CMD_REG_WR: arg0 = sel | (width<<8) | (reg16<<16), arg1 = val16 */
+        cam_scm1_ensure_powered();
+        uint32_t sel   = arg0 & 1u;
+        uint32_t width = (arg0 >> 8) & 0xFFu;
+        uint32_t reg16 = (arg0 >> 16) & 0xFFFFu;
+        uint32_t val16 = arg1 & 0xFFFFu;
+        uint32_t ok    = silo_cam_sensor_write_reg(sel, reg16, val16, width);
+        uint64_t rb    = silo_cam_sensor_read_reg(sel, reg16, width);
+        uint32_t meta  = (sel << 24) | (width << 16) | reg16;
+        uint32_t res   = (((uint32_t)(rb & 0xFFFFu)) << 16) | (ok & 0xFFFFu);
+        tx_len = silo_cam_scm1_build_ack8(0x84u, seq, meta, res);
+    } else if (cmd == 5u) { /* CM_CMD_DUMP_FRAME: arg0 = off, arg1 = clen (<=480) */
+        uint32_t off  = arg0;
+        uint32_t clen = arg1 & 0xFFFFu;
+        if (clen > 480u) clen = 480u;
+        if (off >= 0x00400000u) clen = 0u;
+        else if (off + clen > 0x00400000u) clen = 0x00400000u - off;
+        if (!g_hw.is_qemu_virt && clen > 0u) {
+            el2_dcache_civac_range((CAM_DMA_BASE + (uint64_t)off) & ~63ULL, (uint64_t)((clen + 127u) & ~63u));
+            const volatile uint8_t * raw = (const volatile uint8_t *)(uintptr_t)(CAM_DMA_BASE + (uint64_t)off);
+            for (uint32_t i = 0u; i < clen; i++) (void)el2_net_tx_write8(16u + i, (uint32_t)raw[i]);
+        } else {
+            for (uint32_t i = 0u; i < clen; i++) (void)el2_net_tx_write8(16u + i, 0u);
+        }
+        tx_len = silo_cam_scm1_finalize_dump(seq, off, clen, 0u);
+    }
+
+    if (tx_len > 0ULL && tx_len <= 512ULL) {
+        for (uint32_t i = 0u; i < (uint32_t)tx_len; i++) usb_ring_push((char)g_net_tx_buf[i]);
+    }
 }
 
 uint32_t el2_hw_read32(uint64_t addr) {
@@ -4593,16 +4784,22 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
             con_puts(" SLG="); con_puthex(cam_pmic);
             con_puts(" GNK="); con_puthex(cam_gnk); con_puts("\n");
             if (g_hw.is_qemu_virt) {
-                uint64_t cpon = silo_cam_csis_power_on();
-                uint64_t cci  = silo_cam_csis_init(1u, 640u, 480u, CAM_DMA_BASE);
-                uint64_t cact = silo_cam_csis_scan_activity();
-                uint64_t cpf  = silo_cam_csis_poll_frame(1u);
+                uint64_t cmclk = silo_cam_sensor_enable_mclk(1u);
+                uint64_t cpon  = silo_cam_csis_power_on();
+                uint64_t cci   = silo_cam_csis_init(1u, 640u, 480u, CAM_DMA_BASE);
+                uint64_t cwd   = silo_cam_csis_wdma_arm(1u, 640u, 480u, CAM_DMA_BASE);
+                uint64_t cws   = silo_cam_csis_wdma_status(1u);
+                uint64_t cact  = silo_cam_csis_scan_activity();
+                uint64_t cpf   = silo_cam_csis_poll_frame(1u);
                 uint32_t cpoff = silo_cam_csis_power_off();
-                uint64_t ru4  = silo_cam_raw10_unpack4(0x80402010u, 0xE4u);
-                uint32_t px   = silo_cam_bayer2x2_to_argb(0x3FFu, 0u, 0u, 0u, 0u, 0u);
-                uint32_t ae   = silo_cam_compute_frame_luma(6400ULL, 64u);
-                con_puts("QEMU Camera W9     : PON="); con_puthex(cpon);
+                uint64_t ru4   = silo_cam_raw10_unpack4(0x80402010u, 0xE4u);
+                uint32_t px    = silo_cam_bayer2x2_to_argb(0x3FFu, 0u, 0u, 0u, 0u, 0u);
+                uint32_t ae    = silo_cam_compute_frame_luma(6400ULL, 64u);
+                con_puts("QEMU Camera W10    : MCLK="); con_puthex(cmclk);
+                con_puts(" PON="); con_puthex(cpon);
                 con_puts(" CI="); con_puthex(cci);
+                con_puts(" WD="); con_puthex(cwd);
+                con_puts(" WS="); con_puthex(cws);
                 con_puts(" ACT="); con_puthex(cact);
                 con_puts(" PF="); con_puthex(cpf);
                 con_puts(" OFF="); con_putdec(cpoff);
@@ -4893,6 +5090,21 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                         if (!(rx & 0x100ULL)) break;
                         uint64_t b = rx & 0xFFULL;
                         usb_rx_total++;
+                        if (g_scm_rx_pos > 0u) {
+                            if (g_scm_rx_pos < 512u) g_net_rx_buf[g_scm_rx_pos++] = (uint8_t)b;
+                            if (g_scm_rx_pos == 6u) {
+                                uint32_t plen = (uint32_t)g_net_rx_buf[4] | ((uint32_t)g_net_rx_buf[5] << 8);
+                                if (plen > 504u) { g_scm_rx_pos = 0u; g_scm_rx_need = 0u; continue; }
+                                g_scm_rx_need = 8u + plen;
+                            }
+                            if (g_scm_rx_pos >= g_scm_rx_need) {
+                                uint32_t flen = g_scm_rx_pos;
+                                g_scm_rx_pos = 0u; g_scm_rx_need = 0u;
+                                cam_scm1_handle_complete(flen);
+                                if (active_app == 2u) ui_need_redraw = 1;
+                            }
+                            continue;
+                        }
                         if (g_smd_rx_pos > 0u) {
                             if (g_smd_rx_pos < 512u) g_net_rx_buf[g_smd_rx_pos++] = (uint8_t)b;
                             if (g_smd_rx_pos == 6u) {
@@ -4959,6 +5171,8 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                 usb_push_str(" s2="); usb_push_hex64(g_cam_s2mpu_res);
                                 usb_push_str(" act="); usb_push_hex64(g_cam_csis_act);
                                 usb_push_str(" ci="); usb_push_hex64(g_cam_csis_init);
+                                usb_push_str(" wd="); usb_push_hex64(g_cam_wdma_arm);
+                                usb_push_str(" ws="); usb_push_hex64(g_cam_wdma_st);
                                 usb_push_str(" st="); usb_push_hex64(g_cam_stream_res);
                                 usb_push_str(" fc="); usb_push_dec(g_cam_frame_cnt);
                                 usb_push_str("\n");
@@ -5319,14 +5533,23 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                             active_app = 2u; kbd_open = 0u; ui_need_redraw = 1;
                             usb_push_str("CAM TAB OPENED LIVE\n");
                         } else if (b == 'C') {
-                            if (g_cam_live_on) {
-                                cam_live_leave();
+                            /* Disambiguate 1-byte 'C' (CAM HW+CSIS OFF) vs >=8-byte "CM..." (SCM1)! */
+                            uint64_t next_rx = silo_usb_rx_byte();
+                            if ((next_rx & 0x100ULL) && ((next_rx & 0xFFULL) == 0x4DULL)) {
+                                g_net_rx_buf[0] = 0x43u;
+                                g_net_rx_buf[1] = 0x4Du;
+                                g_scm_rx_pos  = 2u;
+                                g_scm_rx_need = 8u;
                             } else {
-                                (void)silo_cam_csis_power_off();
-                                (void)silo_cam_hw_power_off();
+                                if (g_cam_live_on) {
+                                    cam_live_leave();
+                                } else {
+                                    (void)silo_cam_csis_power_off();
+                                    (void)silo_cam_hw_power_off();
+                                }
+                                usb_push_str("CAM HW + CSIS OFF\n");
+                                if (active_app == 2u) ui_need_redraw = 1;
                             }
-                            usb_push_str("CAM HW + CSIS OFF\n");
-                            if (active_app == 2u) ui_need_redraw = 1;
                         } else if (b == 'd') {
                             wifi_run_dhcp_and_ping();
                             if (active_app == 4u && sys_subtab == 1u) ui_need_redraw = 1;

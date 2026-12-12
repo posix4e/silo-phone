@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Hands-free Silo EL2 USB-C controller (macOS libusb via ctypes, zero pip deps).
+Commands:
+  log        Connect to 18d1:5110, send 'P', print full boot + probe log.
+  reboot-fb  Send 'F' over USB-C and wait until fastboot detects the device.
+  dialer     Send 'U' over USB-C to toggle Console <-> Pure-Lean Phone Dialer UI.
+  deploy     If running Silo EL2, send 'F' -> wait for fastboot -> RAM-boot image -> wait for 18d1:5110 -> print full boot log!
+"""
+import ctypes, os, subprocess, sys, time
+
+VID = 0x18D1
+PID = 0x5110
+SERIAL = os.environ.get("ANDROID_SERIAL", "").strip()
+DEFAULT_IMG = os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "build", "silo-pixel-boot.img")
+)
+
+lib = ctypes.CDLL("/opt/homebrew/lib/libusb-1.0.dylib")
+lib.libusb_init.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+lib.libusb_exit.argtypes = [ctypes.c_void_p]
+lib.libusb_open_device_with_vid_pid.restype = ctypes.c_void_p
+lib.libusb_open_device_with_vid_pid.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16]
+lib.libusb_claim_interface.argtypes = [ctypes.c_void_p, ctypes.c_int]
+lib.libusb_release_interface.argtypes = [ctypes.c_void_p, ctypes.c_int]
+lib.libusb_close.argtypes = [ctypes.c_void_p]
+lib.libusb_bulk_transfer.argtypes = [
+    ctypes.c_void_p, ctypes.c_ubyte, ctypes.c_void_p, ctypes.c_int,
+    ctypes.POINTER(ctypes.c_int), ctypes.c_uint,
+]
+
+
+def open_silo(ctx, timeout_s=20.0):
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        h = lib.libusb_open_device_with_vid_pid(ctx, VID, PID)
+        if h:
+            if lib.libusb_claim_interface(h, 0) == 0:
+                return h, time.time() - t0
+            lib.libusb_close(h)
+        time.sleep(0.25)
+    return None, time.time() - t0
+
+
+def send_cmd(h, ch):
+    tx = (ctypes.c_ubyte * 1)(ord(ch))
+    sent = ctypes.c_int(0)
+    return lib.libusb_bulk_transfer(h, 0x01, tx, 1, ctypes.byref(sent), 1000)
+
+
+def read_boot_log(h):
+    buf = (ctypes.c_ubyte * 512)()
+    # Drain stale telemetry
+    for _ in range(40):
+        got = ctypes.c_int(0)
+        if lib.libusb_bulk_transfer(h, 0x81, buf, 512, ctypes.byref(got), 40) != 0:
+            break
+    if send_cmd(h, "P") != 0:
+        raise RuntimeError("Failed to send 'P'")
+    chunks = []
+    text = ""
+    t0 = time.time()
+    while time.time() - t0 < 8.0:
+        got = ctypes.c_int(0)
+        r = lib.libusb_bulk_transfer(h, 0x81, buf, 512, ctypes.byref(got), 200)
+        if r == 0 and got.value > 0:
+            chunks.append(bytes(buf[:got.value]))
+            text = b"".join(chunks).decode("utf-8", "replace")
+            if "<EOF>" in text:
+                break
+        elif chunks and r == -7:
+            break
+    return text.split("<EOF>")[0]
+
+
+def has_fastboot_device(out):
+    if SERIAL:
+        return SERIAL in out
+    return any("fastboot" in line for line in out.splitlines())
+
+
+def wait_fastboot(timeout_s=28.0):
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        out = subprocess.check_output(["fastboot", "devices"], text=True).strip()
+        if has_fastboot_device(out):
+            return time.time() - t0
+        time.sleep(0.3)
+    return None
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "log"
+    ctx = ctypes.c_void_p()
+    assert lib.libusb_init(ctypes.byref(ctx)) == 0
+    try:
+        if cmd == "log":
+            h, dt = open_silo(ctx, 10.0)
+            if not h:
+                print("ERROR: 18d1:5110 not found", file=sys.stderr)
+                return 1
+            print(read_boot_log(h))
+            lib.libusb_release_interface(h, 0)
+            lib.libusb_close(h)
+            return 0
+        elif cmd == "dialer":
+            h, _ = open_silo(ctx, 5.0)
+            if not h:
+                print("ERROR: 18d1:5110 not found", file=sys.stderr)
+                return 1
+            send_cmd(h, "U")
+            print("Toggled Dialer UI over USB-C!")
+            lib.libusb_release_interface(h, 0)
+            lib.libusb_close(h)
+            return 0
+        elif cmd == "reboot-fb":
+            h, _ = open_silo(ctx, 3.0)
+            if h:
+                send_cmd(h, "F")
+                lib.libusb_release_interface(h, 0)
+                lib.libusb_close(h)
+                print("Sent 'F' over USB-C -> waiting for Fastboot...")
+            dt = wait_fastboot(28.0)
+            if dt is None:
+                print("ERROR: Fastboot did not appear", file=sys.stderr)
+                return 1
+            print(f"Fastboot ready in {dt:.1f}s!")
+            return 0
+        elif cmd == "deploy":
+            img = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_IMG
+            out = subprocess.check_output(["fastboot", "devices"], text=True).strip()
+            if not has_fastboot_device(out):
+                h, _ = open_silo(ctx, 3.0)
+                if h:
+                    send_cmd(h, "F")
+                    lib.libusb_release_interface(h, 0)
+                    lib.libusb_close(h)
+                    print("Sent 'F' over USB-C -> waiting for Fastboot...", flush=True)
+                dt = wait_fastboot(28.0)
+                if dt is None:
+                    print("ERROR: Fastboot did not appear", file=sys.stderr)
+                    return 1
+                print(f"Fastboot ready in {dt:.1f}s!", flush=True)
+            fb_cmd = ["fastboot"] + (["-s", SERIAL] if SERIAL else []) + ["boot", img]
+            subprocess.check_call(fb_cmd)
+            h, dt = open_silo(ctx, 20.0)
+            if not h:
+                print("ERROR: 18d1:5110 did not enumerate within 20s", file=sys.stderr)
+                return 1
+            print(f"=== CONNECTED TO 18d1:5110 OVER USB-C IN {dt:.1f}s ===", flush=True)
+            print(read_boot_log(h), flush=True)
+            lib.libusb_release_interface(h, 0)
+            lib.libusb_close(h)
+            return 0
+        else:
+            print(__doc__)
+            return 1
+    finally:
+        lib.libusb_exit(ctx)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

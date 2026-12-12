@@ -1,0 +1,306 @@
+.section .text.head, "ax"
+.global _image_start
+.global _start_el2
+.global el2_enter_el1
+.global el2_psci_system_off
+.global el2_enable_dit
+.global el2_enable_mmu_caches
+.global el2_install_stage2
+.global el2_dcache_clean_range
+.global el2_dcache_civac_range
+.global el2_smc4_raw
+
+/* ============================================================================
+ * Standard 64-byte ARM64 Linux Image Header (required by Pixel ABL & QEMU -kernel)
+ * ============================================================================ */
+_image_start:
+    b _start_el2                    /* 0x00: code0 */
+    .word 0                         /* 0x04: code1 */
+    .quad 0x00080000                /* 0x08: text_offset (512 KiB) */
+    .quad _image_end - _image_start /* 0x10: image_size (includes .bss & stack) */
+    .quad 0x000000000000000A        /* 0x18: flags = LE, 4K pages, load anywhere */
+    .quad 0                         /* 0x20: res2 */
+    .quad 0                         /* 0x28: res3 */
+    .quad 0                         /* 0x30: res4 */
+    .word 0x644d5241                /* 0x38: magic "ARM\x64" */
+    .word 0                         /* 0x3c: res5 */
+
+.section .text.boot, "ax"
+_start_el2:
+    /* Mask interrupts */
+    msr daifset, #0xf
+
+    /* Save x0 = FDT physical address from bootloader (ABL / QEMU) */
+    mov x20, x0
+
+    /* Compute actual runtime load address via PC-relative ADR */
+    adr x19, _image_start
+
+    /* Apply R_AARCH64_RELATIVE (type 1027) relocations in .rela.dyn */
+    adrp x1, _rela_start
+    add  x1, x1, :lo12:_rela_start
+    adrp x2, _rela_end
+    add  x2, x2, :lo12:_rela_end
+1:
+    cmp x1, x2
+    b.hs 2f
+    ldp x3, x4, [x1]        /* x3 = r_offset, x4 = r_info */
+    ldr x5, [x1, #16]       /* x5 = r_addend */
+    and x4, x4, #0xffffffff
+    cmp x4, #1027           /* R_AARCH64_RELATIVE */
+    b.ne 3f
+    add x6, x19, x5
+    str x6, [x19, x3]
+3:
+    add x1, x1, #24
+    b 1b
+2:
+    /* Zero .bss */
+    adrp x1, _bss_start
+    add  x1, x1, :lo12:_bss_start
+    adrp x2, _bss_end
+    add  x2, x2, :lo12:_bss_end
+4:
+    cmp x1, x2
+    b.hs 5f
+    str xzr, [x1], #8
+    b 4b
+5:
+    /* Set up stack (PC-relative) */
+    adrp x0, _el2_stack_top
+    add  x0, x0, :lo12:_el2_stack_top
+    mov sp, x0
+
+    /* Only install VBAR_EL2 if we actually booted at EL2 */
+    mrs x0, CurrentEL
+    lsr x0, x0, #2
+    cmp x0, #2
+    b.ne 6f
+    adrp x0, el2_vectors
+    add  x0, x0, :lo12:el2_vectors
+    msr vbar_el2, x0
+    isb
+6:
+    /* Call pixel_main(fdt_pa, runtime_base) */
+    mov x0, x20
+    mov x1, x19
+    bl pixel_main
+
+park_core:
+    wfe
+    b park_core
+
+/* Enable PSTATE.DIT if ID_AA64PFR0_EL1.DIT [51:48] != 0 */
+el2_enable_dit:
+    mrs x0, id_aa64pfr0_el1
+    ubfx x0, x0, #48, #4
+    cbz x0, 1f
+    .inst 0xd503415f        /* msr DIT, #1 */
+    isb
+    mov x0, #1
+    ret
+1:
+    mov x0, #0
+    ret
+
+/* void el2_enable_mmu_caches(uint64_t l1_phys, uint64_t tcr_el2)
+ * Enables EL2 Stage-1 identity MMU + L1/L2 Data & Instruction Caches.
+ * Attr0 = Device-nGnRnE (0x00), Attr1 = Normal WB-WA (0xFF). */
+el2_enable_mmu_caches:
+    dsb sy
+    mov x2, #0xFF00
+    msr mair_el2, x2
+    msr tcr_el2, x1
+    msr ttbr0_el2, x0
+    isb
+    tlbi alle2
+    ic iallu
+    dsb sy
+    isb
+    mrs x2, sctlr_el2
+    mov x3, #0x1005                 /* I (bit 12) | C (bit 2) | M (bit 0) */
+    orr x2, x2, x3
+    bic x2, x2, #(1 << 19)          /* clear WXN */
+    bic x2, x2, #(1 << 1)           /* clear A (allow unaligned normal accesses) */
+    msr sctlr_el2, x2
+    isb
+    ret
+
+/* void el2_dcache_clean_range(uint64_t start, uint64_t size) */
+el2_dcache_clean_range:
+    add x1, x0, x1
+    and x0, x0, #~63
+1:
+    cmp x0, x1
+    b.hs 2f
+    dc cvac, x0
+    add x0, x0, #64
+    b 1b
+2:
+    dsb sy
+    ret
+
+/* void el2_dcache_civac_range(uint64_t start, uint64_t size) */
+el2_dcache_civac_range:
+    add x1, x0, x1
+    and x0, x0, #~63
+1:
+    cmp x0, x1
+    b.hs 2f
+    dc civac, x0
+    add x0, x0, #64
+    b 1b
+2:
+    dsb sy
+    ret
+
+/* void el2_install_stage2(uint64_t l1_phys, uint64_t vtcr) */
+el2_install_stage2:
+    msr vttbr_el2, x0
+    msr vtcr_el2, x1
+    dsb sy
+    isb
+    tlbi vmalls12e1
+    dsb sy
+    isb
+    ret
+
+/* void el2_enter_el1(uint64_t entry, uint64_t sp_el1, uint64_t arg0_secret, uint64_t arg1_shared) */
+el2_enter_el1:
+    mov x4, #3
+    msr cnthctl_el2, x4
+    msr cntvoff_el2, xzr
+    msr cptr_el2, xzr
+
+    ldr x4, =0x30d00800
+    msr sctlr_el1, x4
+
+    /* HCR_EL2: RW (31) | TSC (19, trap SMC) | SWIO (1) | VM (0, Stage-2 on) */
+    ldr x4, =0x80080003
+    msr hcr_el2, x4
+
+    msr sp_el1, x1
+    msr elr_el2, x0
+
+    mov x4, #0x3c5          /* EL1h, DAIF masked */
+    msr spsr_el2, x4
+
+    /* Pass runtime addresses to position-independent EL1 guest in x0, x1 */
+    mov x0, x2
+    mov x1, x3
+    isb
+    eret
+
+el2_psci_system_off:
+    ldr x0, =0x84000008
+    smc #0
+1:
+    wfe
+    b 1b
+
+/* uint64_t el2_smc4_raw(uint64_t fid, uint64_t arg1, uint64_t arg2, uint64_t arg3) */
+el2_smc4_raw:
+    mov x4, xzr
+    mov x5, xzr
+    mov x6, xzr
+    mov x7, xzr
+    smc #0
+    ret
+
+/* ============================================================================
+ * EL2 Exception Vector Table (2 KiB aligned)
+ * ============================================================================ */
+.section .text.vectors, "ax"
+.balign 0x800
+el2_vectors:
+    .balign 0x80
+    b el2_unexpected
+    .balign 0x80
+    b el2_unexpected
+    .balign 0x80
+    b el2_unexpected
+    .balign 0x80
+    b el2_unexpected
+
+    .balign 0x80
+    b el2_unexpected
+    .balign 0x80
+    b el2_unexpected
+    .balign 0x80
+    b el2_unexpected
+    .balign 0x80
+    b el2_unexpected
+
+    .balign 0x80
+    b el2_lower_sync_entry
+    .balign 0x80
+    b el2_unexpected
+    .balign 0x80
+    b el2_unexpected
+    .balign 0x80
+    b el2_unexpected
+
+    .balign 0x80
+    b el2_unexpected
+    .balign 0x80
+    b el2_unexpected
+    .balign 0x80
+    b el2_unexpected
+    .balign 0x80
+    b el2_unexpected
+
+el2_unexpected:
+    mrs x0, esr_el2
+    mrs x1, elr_el2
+    mrs x2, far_el2
+    bl el2_panic
+    b park_core
+
+el2_lower_sync_entry:
+    sub sp, sp, #272
+    stp x0,  x1,  [sp, #0]
+    stp x2,  x3,  [sp, #16]
+    stp x4,  x5,  [sp, #32]
+    stp x6,  x7,  [sp, #48]
+    stp x8,  x9,  [sp, #64]
+    stp x10, x11, [sp, #80]
+    stp x12, x13, [sp, #96]
+    stp x14, x15, [sp, #112]
+    stp x16, x17, [sp, #128]
+    stp x18, x19, [sp, #144]
+    stp x20, x21, [sp, #160]
+    stp x22, x23, [sp, #176]
+    stp x24, x25, [sp, #192]
+    stp x26, x27, [sp, #208]
+    stp x28, x29, [sp, #224]
+    str x30,      [sp, #240]
+
+    mrs x0, elr_el2
+    mrs x1, spsr_el2
+    stp x0, x1, [sp, #248]
+
+    mov x0, sp
+    bl el2_handle_lower_sync
+
+    ldp x0, x1, [sp, #248]
+    msr elr_el2, x0
+    msr spsr_el2, x1
+
+    ldp x0,  x1,  [sp, #0]
+    ldp x2,  x3,  [sp, #16]
+    ldp x4,  x5,  [sp, #32]
+    ldp x6,  x7,  [sp, #48]
+    ldp x8,  x9,  [sp, #64]
+    ldp x10, x11, [sp, #80]
+    ldp x12, x13, [sp, #96]
+    ldp x14, x15, [sp, #112]
+    ldp x16, x17, [sp, #128]
+    ldp x18, x19, [sp, #144]
+    ldp x20, x21, [sp, #160]
+    ldp x22, x23, [sp, #176]
+    ldp x24, x25, [sp, #192]
+    ldp x26, x27, [sp, #208]
+    ldp x28, x29, [sp, #224]
+    ldr x30,      [sp, #240]
+    add sp, sp, #272
+    eret

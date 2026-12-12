@@ -1,0 +1,694 @@
+/-! # SiloAudio — Pure Lean 4 Dual CS35L41 Smart Speaker Amps + Acoustic DTMF/Ringtone Driver
+
+Target: Google Pixel 9 Pro XL (`komodo`, Tensor G4 / `zumapro`)
+Bus:    `spi_19: spi@111C0000` (`BLK_HSI0 USI1_HSI0`, 4 KiB window, 64-byte FIFO)
+Sysreg: `SYSREG_HSI0` (`0x11020000`) + `0x1018` = `0x11021018` (`USI_SPI_SW_CONF = 0x2`)
+Clocks: `CMU_HSI0` (`0x11000000`): `MUX_CLK_HSI0_USI1` (`+0x1018`, `SELECT=1` -> 24.576 MHz `OSCCLK_HSI0`),
+        `DIV_CLK_HSI0_USI1` (`+0x1818`), gates (`+0x20B0`, `+0x20F4`, `+0x20F8`, `+0x211C`), `QCH` (`+0x30C8`)
+Amps:
+  - Left  (`cs35l41_1`, `reg = <0>`): HW CS0 (`spi_19 + 0x0C`), Reset `gpp6-3` (`GPIO_PERIC0 0x108400C0..C4`, ACTIVE_HIGH)
+  - Right (`cs35l41_2`, `reg = <1>`): GPIO CS1 `gpn1-0` (`GPIO_CUSTOM_ALIVE 0x15060020..24`, ACTIVE_LOW),
+                                      Reset `gph2-1` (`GPIO_HSI1 0x12040040..44`, ACTIVE_HIGH; RMW-safe vs `gph2-3` haptics!)
+Rails:  `VA = s_bucka_reg` (`S2MPG15_BUCKA`, `regulator-always-on`), `VP = V_SYS` (always-on) — zero ACPM steps needed!
+Acoustic Cue Path (Zero-AoC):
+  - CS35L41's DAC mux (`DAC_PCM1_SRC`, `0x4C00`) accepts only `ASPRX1/2` (AoC TDM) or `DSP1_TX1/2` (loaded `.wmfw`),
+    with no hardware sine generator; CS35L41's internal oscillator (`PLLSRC_SELF = 3`, `PLL_OPENLOOP = 1`) still lets
+    EL2 probe, configure boost (`1.0 uH`, `4 uF`, `3.5 A`), and verify OTP/silicon health without AoC!
+  - For immediate audible DTMF keypad cues & ringtone cadences without AoC TDM, `silo_audio_dtmf_tone` and
+    `silo_audio_ringtone` drive Pixel 9 Pro XL's live `CS40L26A@0x43` (`hsi2c_9@10C90000`) Halo ROM DSP
+    (`DSP_VIRTUAL1_MBOX_1 = 0x00013020`, ROM waves + OTP `BUZZGEN 1`), paired with ITU-T Q.23 DTMF frequency tables.
+
+Verified verbatim against AOSP `android-gs-caimito-6.1-android16`:
+  - `kernel/devices/google/caimito/dts/zuma-caimito-audio.dtsi`
+  - `kernel/devices/google/caimito/dts/zuma-komodo-audio.dtsi`
+  - `kernel/devices/google/caimito/dts/zuma-caimito-pmic.dtsi` (`s_bucka_reg` always-on)
+  - `kernel/devices/google/zumapro/dts/zumapro.dtsi`, `zumapro-usi.dtsi`
+  - `kernel/google-modules/soc/gs/drivers/pinctrl/gs/pinctrl-gs.c` (`gpp6`, `gph2`, `gpn1`)
+  - `kernel/google-modules/soc/gs/drivers/soc/google/cal-if/zuma/cmucal-sfr.c` (`USI1_HSI0`)
+  - `kernel/google-modules/amplifiers/cs35l41/cs35l41.h`, `cs35l41.c`, `cs35l41-spi.c`
+
+Freestanding ARM64 EL2 invariants:
+  - Zero Linux, zero `Nat` / `Int` / `String` / heap allocations (`UInt32` / `UInt64` / `Bool` only).
+  - Manifest-checked MMIO boundary (`el2_hw_read32` / `el2_hw_write32` / `el2_delay_ms`), zero raw pointers.
+-/
+
+namespace SiloAudio
+
+/-! ## 1. Narrow Hardware Boundary (shared with `pixel_main.c`) -/
+
+@[extern "el2_hw_read32"]
+opaque hwRead32 (addr : UInt64) : BaseIO UInt32
+
+@[extern "el2_hw_write32"]
+opaque hwWrite32 (addr : UInt64) (val : UInt32) : BaseIO Unit
+
+@[extern "el2_delay_ms"]
+opaque delayMs (ms : UInt64) : BaseIO Unit
+
+/-! ## 2. Verified Tensor G4 (`zumapro` / `komodo`) Physical Addresses & Offsets -/
+
+/-- `CMU_HSI0` (`0x11000000`) clocks for `USI1_HSI0` (`spi_19`, `cal-if/zuma/cmucal-sfr.c`). -/
+def cmuHsi0MuxUsi1      : UInt64 := 0x11001018 -- CLK_CON_MUX_MUX_CLK_HSI0_USI1 (SELECT[0]=1 -> 24.576 MHz OSCCLK)
+def cmuHsi0DivUsi1      : UInt64 := 0x11001818 -- CLK_CON_DIV_DIV_CLK_HSI0_USI1 (DIVRATIO[3:0]=0 -> /1 -> 6.144 MHz SCLK)
+def cmuHsi0GatRstUsi1   : UInt64 := 0x110020B0 -- CLK_CON_GAT_CLK_BLK_HSI0_UID_RSTNSYNC_CLK_HSI0_USI1_IPCLKPORT_CLK
+def cmuHsi0GatIpclkUsi1 : UInt64 := 0x110020F4 -- CLK_CON_GAT_CLK_BLK_HSI0_UID_USI1_HSI0_IPCLKPORT_IPCLK
+def cmuHsi0GatPclkUsi1  : UInt64 := 0x110020F8 -- CLK_CON_GAT_CLK_BLK_HSI0_UID_USI1_HSI0_IPCLKPORT_PCLK
+def cmuHsi0GatUsi1      : UInt64 := 0x1100211C -- CLK_CON_GAT_GATE_CLK_HSI0_USI1
+def cmuHsi0QchUsi1      : UInt64 := 0x110030C8 -- QCH_CON_USI1_HSI0_QCH (ENABLE[0]=0, CLOCK_REQ[1]=1)
+
+/-- `SYSREG_HSI0` (`0x11020000`) + `0x1018`: `USI1_HSI0` `USI_SW_CONF` (`0x2` = SPI). -/
+def sysregHsi0Usi1      : UInt64 := 0x11021018
+
+/-- `spi_19: spi@111C0000` (`BLK_HSI0 USI1_HSI0`, 4 KiB window, 64-byte FIFO). -/
+def spi19Base           : UInt64 := 0x111C0000
+
+/-- Exynos S3C64xx / USI-SPI register offsets (`drivers/spi/spi-s3c64xx.c`, matches `SiloTouch.lean`). -/
+def regChCfg            : UInt64 := 0x00 -- CH_CFG: HS_EN(6) SW_RST(5) SLAVE(4) CPOL_L(3) CPHA_B(2) RXCH_ON(1) TXCH_ON(0)
+def regModeCfg          : UInt64 := 0x08 -- MODE_CFG: CH_TSZ(30:29) TRAILCNT(28:19) BUS_TSZ(18:17) DMA(2:1)
+def regSlaveSel         : UInt64 := 0x0C -- SLAVE_SEL: AUTO(1) SIG_INACT(0) -> CS0 for cs35l41_1
+def regIntEn            : UInt64 := 0x10 -- INT_EN
+def regStatus           : UInt64 := 0x14 -- STATUS: TX_DONE(25) RX_FIFO_LVL(21:15) TX_FIFO_LVL(12:6)
+def regTxData           : UInt64 := 0x18 -- TX_DATA
+def regRxData           : UInt64 := 0x1C -- RX_DATA
+def regPacketCnt        : UInt64 := 0x20 -- PACKET_CNT: PACKET_CNT_EN(16) | COUNT(15:0)
+def regPendingClr       : UInt64 := 0x24 -- PENDING_CLR
+def regSwapCfg          : UInt64 := 0x28 -- SWAP_CFG
+def regFbClk            : UInt64 := 0x2C -- FB_CLK (`samsung,spi-feedback-delay = <1>`)
+def regUsiCon           : UInt64 := 0xC4 -- USI_CON: bit 0 = active-high USI_RESET
+def regUsiOption        : UInt64 := 0xC8 -- USI_OPTION
+
+/-- CS35L41 GPIOs (`zuma-caimito-audio.dtsi` + `pinctrl-gs.c`):
+    - `cs35l41_1_rst` = `gpp6-3` (`pinctrl_11@10840000` `GPIO_PERIC0` + `0xC0`, ACTIVE_HIGH)
+    - `cs35l41_2_rst` = `gph2-1` (`pinctrl_8@12040000` `GPIO_HSI1` + `0x40`, ACTIVE_HIGH; bit 3 is CS40L26A!)
+    - `cs35l41_cs2`   = `gpn1-0` (`pinctrl_1@15060000` `GPIO_CUSTOM_ALIVE` + `0x20`, ACTIVE_LOW) -/
+def gpioGpp6Con         : UInt64 := 0x108400C0
+def gpioGpp6Dat         : UInt64 := 0x108400C4
+def gpioGph2Con         : UInt64 := 0x12040040
+def gpioGph2Dat         : UInt64 := 0x12040044
+def gpioGpn1Con         : UInt64 := 0x15060020
+def gpioGpn1Dat         : UInt64 := 0x15060024
+
+/-- `hsi2c_9@10C90000` (`CS40L26A@0x43`) for immediate zero-AoC acoustic DTMF & ringtone cues. -/
+def hsi2c9Base          : UInt64 := 0x10C90000
+def regI2cCtl           : UInt64 := 0x00
+def regI2cFifoCtl       : UInt64 := 0x04
+def regI2cIntEn         : UInt64 := 0x20
+def regI2cIntStat       : UInt64 := 0x24
+def regI2cFifoStat      : UInt64 := 0x30
+def regI2cTxData        : UInt64 := 0x34
+def regI2cConf          : UInt64 := 0x40
+def regI2cAutoConf      : UInt64 := 0x44
+def regI2cAddr          : UInt64 := 0x70
+def cs40l26I2cAddr      : UInt64 := 0x43
+def cs40l26Mbox1        : UInt64 := 0x00013020
+def cs40l26RomBase      : UInt64 := 0x01800000
+def cs40l26BuzzgenOtp   : UInt64 := 0x01800080
+
+/-! ## 3. Verified Cirrus Logic CS35L41 Register Map (`cs35l41.h` / `cs35l41.c`) -/
+
+def cs35RegDevid         : UInt64 := 0x00000000 -- Expected: 0x00035A40 (CS35L41) or 0x00035B40 (CS35L41R)
+def cs35RegRevid         : UInt64 := 0x00000004 -- Revision ID (A0=0xA0, B0=0xB0, B2=0xB2)
+def cs35RegFabid         : UInt64 := 0x00000008
+def cs35RegRelid         : UInt64 := 0x0000000C
+def cs35RegSftReset      : UInt64 := 0x00000020 -- Write 0x5A000000 for soft reset
+def cs35RegPwrCtrl1      : UInt64 := 0x00002014 -- bit 0 = GLOBAL_EN
+def cs35RegPwrCtrl2      : UInt64 := 0x00002018 -- bit 0 = AMP_EN, [5:4] = BST_EN (0x2=active)
+def cs35RegPwrCtrl3      : UInt64 := 0x0000201C -- WKFET_AMP_EN / CLASSH_EN / SYNC_EN
+def cs35RegAmpOutMute    : UInt64 := 0x00002024 -- bit 4 = AMP_OUT_MUTE
+def cs35RegPllClkCtrl    : UInt64 := 0x00002C04 -- [2:0]=PLL_CLK_SEL (3=SELF), [4]=PLL_CLK_EN, [11]=PLL_OPENLOOP
+def cs35RegDspClkCtrl    : UInt64 := 0x00002C08
+def cs35RegGlobalClkCtrl : UInt64 := 0x00002C0C -- [4:0]=GLOBAL_FS (0x03=48 kHz)
+def cs35RegBstVctrl1     : UInt64 := 0x00003800 -- Boost target voltage
+def cs35RegBstVctrl2     : UInt64 := 0x00003804 -- Boost Class-H / MDSYNC control
+def cs35RegBstPeakCur    : UInt64 := 0x00003808 -- [6:0]=BST_IPK (`komodo` 3500 mA -> 0x36)
+def cs35RegBstCoeff      : UInt64 := 0x00003810 -- [15:8]=K2, [7:0]=K1 (`komodo` 1.0uH/4uF -> 0x2424)
+def cs35RegBstSlopeLbst  : UInt64 := 0x00003814 -- [15:8]=SLOPE (0x75), [1:0]=LBST (0=1.0uH) -> 0x7500
+def cs35RegSpEnables     : UInt64 := 0x00004800 -- ASP TX/RX enables
+def cs35RegDacPcm1Src    : UInt64 := 0x00004C00 -- 0x08=ASPRX1, 0x32=DSP1_TX1
+def cs35RegAmpDigVol     : UInt64 := 0x00006000 -- Digital volume (0x0200 = mute)
+def cs35RegAmpGainCtrl   : UInt64 := 0x00006C04
+def cs35RegIrq1Status1   : UInt64 := 0x00010010
+def cs35RegIrq1Status3   : UInt64 := 0x00010018 -- bit 31 = OTP_BOOT_ERR
+def cs35RegIrq1Status4   : UInt64 := 0x0001001C -- bit 1 (0x02) = OTP_BOOT_DONE
+
+def cs35ChipIdStd        : UInt64 := 0x00035A40 -- CS35L41_CHIP_ID
+def cs35ChipIdR          : UInt64 := 0x00035B40 -- CS35L41R_CHIP_ID
+def cs35OtpBootDoneBit   : UInt64 := 0x00000002
+def cs35OtpBootErrBit    : UInt64 := 0x80000000
+
+-- Verified `komodo` boost constants (`zuma-caimito-audio.dtsi` + `cs35l41.c:189-205,2925-3005`):
+-- boost-ind-nanohenry = 1000 (idx 0), boost-cap-microfarad = 4 (idx 0), boost-peak-milliamp = 3500
+def komodoBstCoeff       : UInt64 := 0x00002424 -- K2=0x24 << 8 | K1=0x24
+def komodoBstSlopeLbst   : UInt64 := 0x00007500 -- SLOPE=0x75 << 8 | LBST=0 (1.0 uH)
+def komodoBstIpk3500mA   : UInt64 := 0x00000036 -- ((3500 - 1600) / 50) + 0x10 = 54 = 0x36
+
+-- Self-clocked open-loop PLL word (`PLL_OPENLOOP=1 (1<<11) | PLL_CLK_EN=1 (1<<4) | PLLSRC_SELF=3`)
+def cs35PllSelfOpenLoop  : UInt64 := 0x00000813
+
+/-! ## 4. Pure SPI Command Framing, Validators, DTMF Table & Kernel `decide` Proofs -/
+
+/-- Encodes a 32-bit CS35L41 SPI address header word:
+    `isRead = true` sets bit 31 (`read_flag_mask = 0x80` on MSB byte 0 per `regmap-spi`). -/
+def cs35SpiAddrWord (reg : UInt64) (isRead : Bool) : UInt64 :=
+  let masked := reg &&& 0x7FFFFFFF
+  if isRead then masked ||| 0x80000000 else masked
+
+/-- Extracts byte `idx ∈ 0..3` of a 32-bit word in big-endian (MSB-first) wire order. -/
+def beByte32 (word idx : UInt64) : UInt64 :=
+  if idx == 0 then (word >>> 24) &&& 0xFF
+  else if idx == 1 then (word >>> 16) &&& 0xFF
+  else if idx == 2 then (word >>> 8) &&& 0xFF
+  else word &&& 0xFF
+
+/-- Packs 4 big-endian SPI/I2C wire bytes `(b0, b1, b2, b3)` into a 32-bit host word. -/
+def packBe32 (b0 b1 b2 b3 : UInt64) : UInt64 :=
+  ((b0 &&& 0xFF) <<< 24) |||
+  ((b1 &&& 0xFF) <<< 16) |||
+  ((b2 &&& 0xFF) <<< 8)  |||
+  (b3 &&& 0xFF)
+
+/-- True iff `devid` matches Cirrus Logic `CS35L41` (`0x35A40`) or `CS35L41R` (`0x35B40`). -/
+def isValidCs35l41DevId (devid : UInt64) : Bool :=
+  let d := devid &&& 0x00FFFFFF
+  d == cs35ChipIdStd || d == cs35ChipIdR
+
+/-- True iff `off` is a 4-byte-aligned register offset inside `spi_19@111C0000` (`< 0x100`). -/
+def isValidSpi19Offset (off : UInt64) : Bool :=
+  (off &&& 3) == 0 && off < 0x100
+
+/-- True iff `reg` is a 4-byte-aligned CS35L41 register (`reg_stride = 4`, `<= CS35L41_LASTREG`). -/
+def isValidCs35Reg (reg : UInt64) : Bool :=
+  (reg &&& 3) == 0 && reg <= 0x03804FE8
+
+/-- Computes `BSTCVRT_PEAK_CUR` register code from peak current in 50 mA steps above 1600 mA
+    (`stepCount = (mA - 1600) / 50`, clamped to `0..58` -> `0x10..0x4A`). -/
+def bstIpkCodeFromSteps50mA (stepsAbove1600 : UInt64) : UInt64 :=
+  let clamped := if stepsAbove1600 <= 58 then stepsAbove1600 else 58
+  0x10 + clamped
+
+/-- ITU-T Q.23 DTMF dual-frequency lookup for dialer key `0..11` (`0..9`, `10='*'`, `11='#'`).
+    Returns `(highFreqHz <<< 16) | lowFreqHz`, or `0` for non-DTMF keys. -/
+@[export silo_audio_dtmf_freqs]
+def dtmfFreqs (key : UInt64) : UInt64 :=
+  let lowHz : UInt64 :=
+    if key == 1 || key == 2 || key == 3 then 697
+    else if key == 4 || key == 5 || key == 6 then 770
+    else if key == 7 || key == 8 || key == 9 then 852
+    else if key == 10 || key == 0 || key == 11 then 941
+    else 0
+  let highHz : UInt64 :=
+    if key == 1 || key == 4 || key == 7 || key == 10 then 1209
+    else if key == 2 || key == 5 || key == 8 || key == 0 then 1336
+    else if key == 3 || key == 6 || key == 9 || key == 11 then 1477
+    else 0
+  if lowHz == 0 || highHz == 0 then 0
+  else (highHz <<< 16) ||| lowHz
+
+/-- Maps each dialer key `0..11` to a distinct CS40L26A ROM wavetable cue (`0..15`). -/
+def romCueForDtmfKey (key : UInt64) : UInt64 :=
+  if key == 1 then 0
+  else if key == 2 then 1
+  else if key == 3 then 2
+  else if key == 4 then 3
+  else if key == 5 then 5
+  else if key == 6 then 6
+  else if key == 7 then 7
+  else if key == 8 then 8
+  else if key == 9 then 9
+  else if key == 0 then 10
+  else if key == 10 then 11 -- '*'
+  else if key == 11 then 12 -- '#'
+  else 0
+
+/-! ### Kernel-Verified Protocol & Register Proofs (`decide`) -/
+
+theorem cs35_spi_read_write_framing :
+    cs35SpiAddrWord cs35RegDevid true = 0x80000000 ∧
+    cs35SpiAddrWord cs35RegDevid false = 0x00000000 ∧
+    cs35SpiAddrWord cs35RegIrq1Status4 true = 0x8001001C ∧
+    beByte32 (cs35SpiAddrWord cs35RegIrq1Status4 true) 0 = 0x80 ∧
+    beByte32 (cs35SpiAddrWord cs35RegIrq1Status4 true) 1 = 0x01 ∧
+    beByte32 (cs35SpiAddrWord cs35RegIrq1Status4 true) 2 = 0x00 ∧
+    beByte32 (cs35SpiAddrWord cs35RegIrq1Status4 true) 3 = 0x1C ∧
+    packBe32 0x00 0x03 0x5A 0x40 = cs35ChipIdStd ∧
+    packBe32 0x00 0x03 0x5B 0x40 = cs35ChipIdR := by
+  decide
+
+theorem cs35_devid_and_komodo_boost_exact :
+    isValidCs35l41DevId 0x00035A40 = true ∧
+    isValidCs35l41DevId 0x00035B40 = true ∧
+    isValidCs35l41DevId 0x00000000 = false ∧
+    isValidCs35l41DevId 0xFFFFFFFF = false ∧
+    bstIpkCodeFromSteps50mA 38 = komodoBstIpk3500mA ∧
+    bstIpkCodeFromSteps50mA 99 = 0x4A := by
+  decide
+
+theorem all_spi19_offsets_aligned :
+    isValidSpi19Offset regChCfg = true ∧
+    isValidSpi19Offset regModeCfg = true ∧
+    isValidSpi19Offset regSlaveSel = true ∧
+    isValidSpi19Offset regIntEn = true ∧
+    isValidSpi19Offset regStatus = true ∧
+    isValidSpi19Offset regTxData = true ∧
+    isValidSpi19Offset regRxData = true ∧
+    isValidSpi19Offset regPacketCnt = true ∧
+    isValidSpi19Offset regPendingClr = true ∧
+    isValidSpi19Offset regSwapCfg = true ∧
+    isValidSpi19Offset regFbClk = true ∧
+    isValidSpi19Offset regUsiCon = true ∧
+    isValidSpi19Offset regUsiOption = true := by
+  decide
+
+theorem all_cs35l41_regs_aligned :
+    isValidCs35Reg cs35RegDevid = true ∧
+    isValidCs35Reg cs35RegRevid = true ∧
+    isValidCs35Reg cs35RegPwrCtrl1 = true ∧
+    isValidCs35Reg cs35RegPwrCtrl2 = true ∧
+    isValidCs35Reg cs35RegPwrCtrl3 = true ∧
+    isValidCs35Reg cs35RegAmpOutMute = true ∧
+    isValidCs35Reg cs35RegPllClkCtrl = true ∧
+    isValidCs35Reg cs35RegGlobalClkCtrl = true ∧
+    isValidCs35Reg cs35RegBstVctrl1 = true ∧
+    isValidCs35Reg cs35RegBstPeakCur = true ∧
+    isValidCs35Reg cs35RegBstCoeff = true ∧
+    isValidCs35Reg cs35RegBstSlopeLbst = true ∧
+    isValidCs35Reg cs35RegDacPcm1Src = true ∧
+    isValidCs35Reg cs35RegAmpDigVol = true ∧
+    isValidCs35Reg cs35RegIrq1Status3 = true ∧
+    isValidCs35Reg cs35RegIrq1Status4 = true := by
+  decide
+
+/-- Every ITU-T Q.23 dialer key `0..11` produces a distinct, non-zero `(highHz, lowHz)` pair. -/
+theorem dtmf_all_12_keys_valid_and_distinct :
+    ∀ i j : Fin 12,
+      dtmfFreqs (UInt64.ofNat i.val) ≠ 0 ∧
+      (i ≠ j → dtmfFreqs (UInt64.ofNat i.val) ≠ dtmfFreqs (UInt64.ofNat j.val)) := by
+  decide
+
+theorem dtmf_standard_reference_pairs :
+    dtmfFreqs 1 = ((1209 : UInt64) <<< 16) ||| 697 ∧
+    dtmfFreqs 5 = ((1336 : UInt64) <<< 16) ||| 770 ∧
+    dtmfFreqs 9 = ((1477 : UInt64) <<< 16) ||| 852 ∧
+    dtmfFreqs 0 = ((1336 : UInt64) <<< 16) ||| 941 ∧
+    dtmfFreqs 10 = ((1209 : UInt64) <<< 16) ||| 941 ∧
+    dtmfFreqs 11 = ((1477 : UInt64) <<< 16) ||| 941 ∧
+    dtmfFreqs 12 = 0 := by
+  decide
+
+/-! ## 5. `CMU_HSI0 USI1`, `SYSREG_HSI0`, GPIOs & Polled `spi_19@111C0000` Master -/
+
+private partial def waitCmuNotBusy (regAddr : UInt64) (fuel : UInt32) : BaseIO Unit := do
+  if fuel == 0 then return ()
+  let v ← hwRead32 regAddr
+  if (v &&& 0x00010000) == 0 then return ()
+  else waitCmuNotBusy regAddr (fuel - 1)
+
+private def cmuUngate (regAddr : UInt64) : BaseIO Unit := do
+  let v ← hwRead32 regAddr
+  hwWrite32 regAddr ((v &&& 0xEFFFFFFF) ||| 0x00200000)
+
+/-- Ungates `CMU_HSI0` `USI1_HSI0` clocks (`OSCCLK_HSI0` 24.576 MHz -> 6.144 MHz SCLK) and
+    routes `SYSREG_HSI0 + 0x1018` (`0x11021018`) to `USI_SPI_SW_CONF (0x2)`. -/
+private def enableSpi19ClocksAndMux : BaseIO Unit := do
+  let mux0 ← hwRead32 cmuHsi0MuxUsi1
+  hwWrite32 cmuHsi0MuxUsi1 ((mux0 &&& 0xEFFFFFFE) ||| 0x00000001)
+  waitCmuNotBusy cmuHsi0MuxUsi1 10000
+  cmuUngate cmuHsi0GatUsi1
+  let div0 ← hwRead32 cmuHsi0DivUsi1
+  hwWrite32 cmuHsi0DivUsi1 (div0 &&& 0xEFFFFFF0)
+  waitCmuNotBusy cmuHsi0DivUsi1 10000
+  cmuUngate cmuHsi0GatRstUsi1
+  cmuUngate cmuHsi0GatIpclkUsi1
+  cmuUngate cmuHsi0GatPclkUsi1
+  let qch0 ← hwRead32 cmuHsi0QchUsi1
+  hwWrite32 cmuHsi0QchUsi1 ((qch0 &&& 0xFFFFFFFC) ||| 0x00000002)
+  -- Glitch-free USI1 SPI mux switch (`spi-s3c64xx.c:1970-1976`)
+  let cur ← hwRead32 sysregHsi0Usi1
+  let base := cur &&& 0xFFFFFFF8
+  hwWrite32 sysregHsi0Usi1 (base ||| 0x4)
+  hwWrite32 (spi19Base + regUsiCon) 0
+  hwWrite32 sysregHsi0Usi1 (base ||| 0x2)
+
+/-- Configures `gpn1-0` (`cs35l41_2` CS1, ACTIVE_LOW) as output HIGH (deasserted). -/
+private def initCs1GpioHigh : BaseIO Unit := do
+  let con ← hwRead32 gpioGpn1Con
+  hwWrite32 gpioGpn1Con ((con &&& 0xFFFFFFF0) ||| 0x00000001)
+  let dat ← hwRead32 gpioGpn1Dat
+  hwWrite32 gpioGpn1Dat (dat ||| 0x00000001)
+
+private def cs1GpioAssertLow : BaseIO Unit := do
+  let dat ← hwRead32 gpioGpn1Dat
+  hwWrite32 gpioGpn1Dat (dat &&& 0xFFFFFFFE)
+
+private def cs1GpioDeassertHigh : BaseIO Unit := do
+  let dat ← hwRead32 gpioGpn1Dat
+  hwWrite32 gpioGpn1Dat (dat ||| 0x00000001)
+
+/-- Drives Left (`ampIdx=0`, `gpp6-3`) or Right (`ampIdx=1`, `gph2-1`, RMW-safe!) reset GPIO. -/
+private def setAmpResetLevel (ampIdx high : UInt64) : BaseIO Unit := do
+  if ampIdx == 0 then
+    let con ← hwRead32 gpioGpp6Con
+    -- gpp6-3 is bits [15:12] in CON, bit 3 (0x08) in DAT
+    hwWrite32 gpioGpp6Con ((con &&& 0xFFFF0FFF) ||| 0x00001000)
+    let dat ← hwRead32 gpioGpp6Dat
+    if high != 0 then hwWrite32 gpioGpp6Dat (dat ||| 0x00000008)
+    else hwWrite32 gpioGpp6Dat (dat &&& 0xFFFFFFF7)
+  else
+    let con ← hwRead32 gpioGph2Con
+    -- gph2-1 is bits [7:4] in CON, bit 1 (0x02) in DAT (strictly preserves gph2-3 haptics reset!)
+    hwWrite32 gpioGph2Con ((con &&& 0xFFFFFF0F) ||| 0x00000010)
+    let dat ← hwRead32 gpioGph2Dat
+    if high != 0 then hwWrite32 gpioGph2Dat (dat ||| 0x00000002)
+    else hwWrite32 gpioGph2Dat (dat &&& 0xFFFFFFFD)
+
+private partial def spinDelay (iters : UInt32) : BaseIO Unit := do
+  if iters == 0 then return ()
+  let _ ← hwRead32 (spi19Base + regStatus)
+  spinDelay (iters - 1)
+
+private partial def waitTxFifoEmpty (fuel : UInt32) : BaseIO UInt64 := do
+  if fuel == 0 then return 0
+  let st ← hwRead32 (spi19Base + regStatus)
+  if ((st.toUInt64 >>> 6) &&& 0x7F) == 0 then return 1
+  else waitTxFifoEmpty (fuel - 1)
+
+private partial def drainRxFifo (fuel : UInt32) : BaseIO Unit := do
+  if fuel == 0 then return ()
+  let st ← hwRead32 (spi19Base + regStatus)
+  if ((st.toUInt64 >>> 15) &&& 0x7F) == 0 then return ()
+  else
+    let _ ← hwRead32 (spi19Base + regRxData)
+    drainRxFifo (fuel - 1)
+
+private partial def waitRxFifoAtLeast (needed : UInt64) (fuel : UInt32) : BaseIO UInt64 := do
+  if fuel == 0 then return 0
+  let st ← hwRead32 (spi19Base + regStatus)
+  if ((st.toUInt64 >>> 15) &&& 0x7F) >= needed then return 1
+  else waitRxFifoAtLeast needed (fuel - 1)
+
+private def spi19FlushFifo : BaseIO Unit := do
+  let ch0 ← hwRead32 (spi19Base + regChCfg)
+  hwWrite32 (spi19Base + regChCfg) (ch0 &&& 0xFFFFFFFC)
+  hwWrite32 (spi19Base + regPacketCnt) 0
+  let ch1 ← hwRead32 (spi19Base + regChCfg)
+  hwWrite32 (spi19Base + regChCfg) ((ch1 ||| 0x00000020) &&& 0xFFFFFFBF)
+  let _ ← waitTxFifoEmpty 10000
+  drainRxFifo 128
+  let ch2 ← hwRead32 (spi19Base + regChCfg)
+  hwWrite32 (spi19Base + regChCfg) (ch2 &&& 0xFFFFFFDF)
+  let m0 ← hwRead32 (spi19Base + regModeCfg)
+  hwWrite32 (spi19Base + regModeCfg) (m0 &&& 0xFFFFFFF9)
+
+/-- Initializes `spi_19@111C0000` in polled 8-bit SPI Mode 0 with manual CS0 + GPIO CS1. -/
+private def spi19Init : BaseIO Unit := do
+  enableSpi19ClocksAndMux
+  initCs1GpioHigh
+  hwWrite32 (spi19Base + regUsiCon) 0
+  hwWrite32 (spi19Base + regSlaveSel) 0x00000001 -- CS0 deasserted HIGH
+  hwWrite32 (spi19Base + regIntEn) 0
+  hwWrite32 (spi19Base + regPacketCnt) 0
+  hwWrite32 (spi19Base + regPendingClr) 0x0000001F
+  hwWrite32 (spi19Base + regPendingClr) 0
+  hwWrite32 (spi19Base + regChCfg) 0x00000000
+  hwWrite32 (spi19Base + regSwapCfg) 0x00000000
+  hwWrite32 (spi19Base + regFbClk) 0x00000001 -- `samsung,spi-feedback-delay = <1>`
+  hwWrite32 (spi19Base + regModeCfg) 0x1FF80000
+  spi19FlushFifo
+
+private def spi19CsAssert (ampIdx : UInt64) : BaseIO Unit := do
+  if ampIdx == 0 then
+    cs1GpioDeassertHigh
+    hwWrite32 (spi19Base + regSlaveSel) 0x00000000
+  else
+    hwWrite32 (spi19Base + regSlaveSel) 0x00000001
+    cs1GpioAssertLow
+  spinDelay 32
+
+private def spi19CsDeassert (ampIdx : UInt64) : BaseIO Unit := do
+  if ampIdx == 0 then
+    hwWrite32 (spi19Base + regSlaveSel) 0x00000001
+  else
+    cs1GpioDeassertHigh
+  spinDelay 32
+
+private def spi19XferByte (tx : UInt64) : BaseIO UInt64 := do
+  hwWrite32 (spi19Base + regChCfg) 0x00000000
+  hwWrite32 (spi19Base + regPacketCnt) 0x00000000
+  hwWrite32 (spi19Base + regPacketCnt) 0x00000001
+  hwWrite32 (spi19Base + regPacketCnt) 0x00010001
+  hwWrite32 (spi19Base + regTxData) (tx &&& 0xFF).toUInt32
+  hwWrite32 (spi19Base + regChCfg) 0x00000003
+  let ok ← waitRxFifoAtLeast 1 4000
+  if ok == 1 then
+    let rx ← hwRead32 (spi19Base + regRxData)
+    hwWrite32 (spi19Base + regChCfg) 0x00000000
+    hwWrite32 (spi19Base + regPacketCnt) 0x00000000
+    return ((1 : UInt64) <<< 8) ||| (rx.toUInt64 &&& 0xFF)
+  else
+    hwWrite32 (spi19Base + regChCfg) 0x00000000
+    hwWrite32 (spi19Base + regPacketCnt) 0x00000000
+    spi19FlushFifo
+    return 0
+
+/-! ## 6. CS35L41 10-Byte SPI Register Read / Write (`32b addr + 16b pad + 32b val`) -/
+
+/-- Reads a 32-bit big-endian register from CS35L41 amp `ampIdx` (`0`=Left, `1`=Right).
+    Returns `((1 : UInt64) <<< 32) | val32` on success, or `0x10000000 | step` on SPI timeout. -/
+@[export silo_audio_reg_read]
+def cs35Read32 (ampIdx reg : UInt64) : BaseIO UInt64 := do
+  let addrW := cs35SpiAddrWord reg true
+  spi19CsAssert ampIdx
+  let a0 ← spi19XferByte (beByte32 addrW 0)
+  let a1 ← spi19XferByte (beByte32 addrW 1)
+  let a2 ← spi19XferByte (beByte32 addrW 2)
+  let a3 ← spi19XferByte (beByte32 addrW 3)
+  let p0 ← spi19XferByte 0x00
+  let p1 ← spi19XferByte 0x00
+  let d0 ← spi19XferByte 0x00
+  let d1 ← spi19XferByte 0x00
+  let d2 ← spi19XferByte 0x00
+  let d3 ← spi19XferByte 0x00
+  spi19CsDeassert ampIdx
+  if (a0 >>> 8) == 0 || (a1 >>> 8) == 0 || (a2 >>> 8) == 0 || (a3 >>> 8) == 0 ||
+     (p0 >>> 8) == 0 || (p1 >>> 8) == 0 then
+    return 0x10000001
+  if (d0 >>> 8) == 0 || (d1 >>> 8) == 0 || (d2 >>> 8) == 0 || (d3 >>> 8) == 0 then
+    return 0x10000002
+  let val := packBe32 (d0 &&& 0xFF) (d1 &&& 0xFF) (d2 &&& 0xFF) (d3 &&& 0xFF)
+  return ((1 : UInt64) <<< 32) ||| val
+
+/-- Writes a 32-bit big-endian register to CS35L41 amp `ampIdx` (`0`=Left, `1`=Right).
+    Returns `1` on success, or `0` on SPI timeout. -/
+@[export silo_audio_reg_write]
+def cs35Write32 (ampIdx reg val : UInt64) : BaseIO UInt64 := do
+  let addrW := cs35SpiAddrWord reg false
+  spi19CsAssert ampIdx
+  let a0 ← spi19XferByte (beByte32 addrW 0)
+  let a1 ← spi19XferByte (beByte32 addrW 1)
+  let a2 ← spi19XferByte (beByte32 addrW 2)
+  let a3 ← spi19XferByte (beByte32 addrW 3)
+  let p0 ← spi19XferByte 0x00
+  let p1 ← spi19XferByte 0x00
+  let d0 ← spi19XferByte (beByte32 val 0)
+  let d1 ← spi19XferByte (beByte32 val 1)
+  let d2 ← spi19XferByte (beByte32 val 2)
+  let d3 ← spi19XferByte (beByte32 val 3)
+  spi19CsDeassert ampIdx
+  if (a0 >>> 8) == 0 || (a1 >>> 8) == 0 || (a2 >>> 8) == 0 || (a3 >>> 8) == 0 ||
+     (p0 >>> 8) == 0 || (p1 >>> 8) == 0 ||
+     (d0 >>> 8) == 0 || (d1 >>> 8) == 0 || (d2 >>> 8) == 0 || (d3 >>> 8) == 0 then
+    return 0
+  return 1
+
+private partial def waitOtpBootDone (ampIdx : UInt64) (fuel : UInt32) : BaseIO UInt64 := do
+  if fuel == 0 then return 0
+  let r ← cs35Read32 ampIdx cs35RegIrq1Status4
+  if (r >>> 32) == 1 && ((r &&& cs35OtpBootDoneBit) != 0) then
+    return 1
+  delayMs 1
+  waitOtpBootDone ampIdx (fuel - 1)
+
+/-- Probes a single CS35L41 amp (`ampIdx = 0` Left, `1` Right).
+    First attempts a non-destructive read; if reset was held low by ABL, releases reset cleanly
+    and waits for `OTP_BOOT_DONE`.
+    Returns `(1 <<< 32) | ((devId24 <<< 8) | revId8)` on success, or error code (`top32 = 0`). -/
+@[export silo_audio_probe_amp]
+def probeAmp (ampIdx : UInt64) : BaseIO UInt64 := do
+  -- 1. Try non-destructive read first (in case reset pin is already high)
+  let r0 ← cs35Read32 ampIdx cs35RegDevid
+  let d0 := r0 &&& 0x00FFFFFF
+  if (r0 >>> 32) == 1 && isValidCs35l41DevId d0 then
+    let rv ← cs35Read32 ampIdx cs35RegRevid
+    let rev8 := if (rv >>> 32) == 1 then rv &&& 0xFF else 0
+    return ((1 : UInt64) <<< 32) ||| (d0 <<< 8) ||| rev8
+
+  -- 2. Release reset cleanly (2 ms LOW -> 3 ms HIGH per cs35l41.c:4210-4228)
+  setAmpResetLevel ampIdx 0
+  delayMs 2
+  setAmpResetLevel ampIdx 1
+  delayMs 3
+  let _ ← waitOtpBootDone ampIdx 20
+
+  let r1 ← cs35Read32 ampIdx cs35RegDevid
+  if (r1 >>> 32) == 0 then
+    return (0x20000000 : UInt64) ||| (ampIdx <<< 24) ||| (r1 &&& 0xFFFFFF)
+  let d1 := r1 &&& 0x00FFFFFF
+  if !isValidCs35l41DevId d1 then
+    return (0x50000000 : UInt64) ||| (ampIdx <<< 24) ||| d1
+  let rv1 ← cs35Read32 ampIdx cs35RegRevid
+  let rev8 := if (rv1 >>> 32) == 1 then rv1 &&& 0xFF else 0
+  return ((1 : UInt64) <<< 32) ||| (d1 <<< 8) ||| rev8
+
+/-- Initializes `CMU_HSI0 USI1` + `spi_19@111C0000` and probes both Pixel 9 Pro XL CS35L41 amps
+    (Left `@0` + Right `@1`).
+    Returns:
+      - On success (at least one amp online):
+        `(onlineMask <<< 32) | ((devId24 <<< 8) | revId8)` where `onlineMask` bit 0 = Left, bit 1 = Right
+        (e.g. `0x3_35A40B2` when both Left & Right CS35L41 Rev B2 are online!).
+      - On failure: `0x00000000_xxxxxxxx` diagnostic error word (never faults). -/
+@[export silo_audio_probe]
+def audioProbe : BaseIO UInt64 := do
+  spi19Init
+  let pL ← probeAmp 0
+  let pR ← probeAmp 1
+  let lOk : UInt64 := if (pL >>> 32) != 0 then 1 else 0
+  let rOk : UInt64 := if (pR >>> 32) != 0 then 2 else 0
+  let mask := lOk ||| rOk
+  if mask == 0 then
+    return pL &&& 0xFFFFFFFF
+  let idWord := if lOk != 0 then pL &&& 0xFFFFFFFF else pR &&& 0xFFFFFFFF
+  return (mask <<< 32) ||| idWord
+
+/-- Configures one CS35L41 amp with verified `komodo` boost parameters (`1.0 uH`, `4 uF`, `3.5 A`),
+    self-clocked open-loop PLL (`PLLSRC_SELF = 3`, `48 kHz`), and safe output mute (no DC pop without AoC). -/
+private def initOneAmp (ampIdx : UInt64) : BaseIO UInt64 := do
+  let p ← probeAmp ampIdx
+  if (p >>> 32) == 0 then return 0
+  -- Verify zero OTP_BOOT_ERR
+  let s3 ← cs35Read32 ampIdx cs35RegIrq1Status3
+  if (s3 >>> 32) == 1 && ((s3 &&& cs35OtpBootErrBit) != 0) then
+    return 0
+  -- Keep amplifier muted while configuring boost & self-clocked PLL
+  let _ ← cs35Write32 ampIdx cs35RegAmpDigVol 0x00000200
+  let _ ← cs35Write32 ampIdx cs35RegAmpOutMute 0x00000010
+  -- Exact `komodo` boost parameters (`zuma-caimito-audio.dtsi` + `cs35l41_boost_config`)
+  let _ ← cs35Write32 ampIdx cs35RegBstCoeff komodoBstCoeff
+  let _ ← cs35Write32 ampIdx cs35RegBstSlopeLbst komodoBstSlopeLbst
+  let _ ← cs35Write32 ampIdx cs35RegBstPeakCur komodoBstIpk3500mA
+  -- Configure internal self-clocked open-loop PLL (`PLLSRC_SELF = 3`, 48 kHz global FS)
+  let _ ← cs35Write32 ampIdx cs35RegGlobalClkCtrl 0x00000003
+  let _ ← cs35Write32 ampIdx cs35RegPllClkCtrl cs35PllSelfOpenLoop
+  -- Route DAC PCM1 to ASPRX1 ready for AoC TDM handoff
+  let _ ← cs35Write32 ampIdx cs35RegDacPcm1Src 0x00000008
+  return p
+
+/-- Probes & safely initializes both Pixel 9 Pro XL CS35L41 speaker amplifiers (`komodo` boost +
+    self-clocked open-loop PLL, safely muted until AoC TDM or Halo DSP `.wmfw` supplies PCM).
+    Returns `(onlineMask <<< 32) | ((devId24 <<< 8) | revId8)` on success, or diagnostic error. -/
+@[export silo_audio_init]
+def audioInit : BaseIO UInt64 := do
+  spi19Init
+  let iL ← initOneAmp 0
+  let iR ← initOneAmp 1
+  let lOk : UInt64 := if (iL >>> 32) != 0 then 1 else 0
+  let rOk : UInt64 := if (iR >>> 32) != 0 then 2 else 0
+  let mask := lOk ||| rOk
+  if mask == 0 then
+    return 0x60000000
+  let idWord := if lOk != 0 then iL &&& 0xFFFFFFFF else iR &&& 0xFFFFFFFF
+  return (mask <<< 32) ||| idWord
+
+/-! ## 7. Zero-AoC Acoustic DTMF & Ringtone Engine (CS40L26A ROM DSP over `hsi2c_9@10C90000`) -/
+
+private partial def pollI2cTransDone (fuel : UInt32) : BaseIO UInt32 := do
+  if fuel == 0 then return 0
+  let st ← hwRead32 (hsi2c9Base + regI2cIntStat)
+  if (st &&& 0x0F80) != 0 then
+    hwWrite32 (hsi2c9Base + regI2cIntStat) st
+    return st
+  else
+    pollI2cTransDone (fuel - 1)
+
+private partial def waitI2cTxSpace (fuel : UInt32) : BaseIO UInt64 := do
+  if fuel == 0 then return 0
+  let fs ← hwRead32 (hsi2c9Base + regI2cFifoStat)
+  if ((fs.toUInt64 >>> 7) &&& 1) == 0 then return 1
+  else waitI2cTxSpace (fuel - 1)
+
+/-- Sends a single 32-bit mailbox command to Pixel 9 Pro XL's `CS40L26A@0x43` (`hsi2c_9@10C90000`).
+    Assumes `SiloHaptics.silo_haptics_init` has already brought up `hsi2c_9` + `CS40L26A`.
+    Returns `1` on ACK, `0` on timeout/NACK (non-fatal). -/
+private def cs40l26MboxTrigger (cmd : UInt64) : BaseIO UInt64 := do
+  let st0 ← hwRead32 (hsi2c9Base + regI2cIntStat)
+  hwWrite32 (hsi2c9Base + regI2cIntStat) st0
+  hwWrite32 (hsi2c9Base + regI2cAddr) 0x00010C00
+  hwWrite32 (hsi2c9Base + regI2cFifoCtl) 0x00010013
+  let ctl0 ← hwRead32 (hsi2c9Base + regI2cCtl)
+  hwWrite32 (hsi2c9Base + regI2cCtl) ((ctl0 &&& 0xFFFFFF3F) ||| 0x00000089)
+  let conf0 ← hwRead32 (hsi2c9Base + regI2cConf)
+  hwWrite32 (hsi2c9Base + regI2cConf) (conf0 ||| 0x80000000)
+  hwWrite32 (hsi2c9Base + regI2cIntEn) 0x0FC3
+  hwWrite32 (hsi2c9Base + regI2cAutoConf) (0x80020000 ||| 8) -- MASTER_RUN | STOP | len=8
+  let _ ← waitI2cTxSpace 4000
+  -- 4-byte BE register address: `cs40l26Mbox1 = 0x00013020`
+  hwWrite32 (hsi2c9Base + regI2cTxData) 0x00
+  hwWrite32 (hsi2c9Base + regI2cTxData) 0x01
+  hwWrite32 (hsi2c9Base + regI2cTxData) 0x30
+  hwWrite32 (hsi2c9Base + regI2cTxData) 0x20
+  hwWrite32 (hsi2c9Base + regI2cTxData) (beByte32 cmd 0).toUInt32
+  hwWrite32 (hsi2c9Base + regI2cTxData) (beByte32 cmd 1).toUInt32
+  hwWrite32 (hsi2c9Base + regI2cTxData) (beByte32 cmd 2).toUInt32
+  hwWrite32 (hsi2c9Base + regI2cTxData) (beByte32 cmd 3).toUInt32
+  let st ← pollI2cTransDone 100000
+  hwWrite32 (hsi2c9Base + regI2cIntEn) 0
+  if (st &&& 0x0080) != 0 then return 1 else return 0
+
+/-- Plays crisp acoustic/haptic DTMF keypad feedback for dialer key `0..11` (`0..9`, `*`, `#`)
+    via CS40L26A's Halo ROM DSP (`hsi2c_9@10C90000`) with distinct ROM waveforms per key.
+    Returns `(1 <<< 32) | ((highHz <<< 16) | lowHz)` on success, or `0` on invalid key/NACK. -/
+@[export silo_audio_dtmf_tone]
+def audioDtmfTone (key : UInt64) : BaseIO UInt64 := do
+  let freqs := dtmfFreqs key
+  if freqs == 0 then return 0
+  let romIdx := romCueForDtmfKey key
+  let ok ← cs40l26MboxTrigger (cs40l26RomBase ||| romIdx)
+  if ok == 1 then
+    return ((1 : UInt64) <<< 32) ||| freqs
+  else
+    return freqs
+
+/-- Plays an unmistakable acoustic/haptic ringtone cadence on Pixel 9 Pro XL without AoC TDM:
+    - `pattern == 0` : Incoming Call Ring (dual-burst `BUZZGEN 1` + ROM harmonic cadence)
+    - `pattern == 1` : Beeper / SMS Chime (crisp rising triple-tap + buzz)
+    - `pattern == 2` : Urgent Alarm (3 strong `BUZZGEN 1` pulses)
+    Returns `(1 <<< 32) | pattern` on success, or `0` if CS40L26A did not ACK. -/
+@[export silo_audio_ringtone]
+def audioRingtone (pattern : UInt64) : BaseIO UInt64 := do
+  if pattern == 1 then
+    -- Beeper / SMS Chime
+    let ok0 ← cs40l26MboxTrigger (cs40l26RomBase ||| 1)
+    delayMs 70
+    let _ ← cs40l26MboxTrigger (cs40l26RomBase ||| 4)
+    delayMs 70
+    let ok1 ← cs40l26MboxTrigger cs40l26BuzzgenOtp
+    if ok0 == 1 || ok1 == 1 then return ((1 : UInt64) <<< 32) ||| 1 else return 0
+  else if pattern == 2 then
+    -- Urgent 3-burst Alarm
+    let ok0 ← cs40l26MboxTrigger cs40l26BuzzgenOtp
+    delayMs 150
+    let _ ← cs40l26MboxTrigger cs40l26BuzzgenOtp
+    delayMs 150
+    let ok1 ← cs40l26MboxTrigger cs40l26BuzzgenOtp
+    if ok0 == 1 || ok1 == 1 then return ((1 : UInt64) <<< 32) ||| 2 else return 0
+  else
+    -- Classic Incoming Phone Call Ring (pattern 0)
+    let ok0 ← cs40l26MboxTrigger cs40l26BuzzgenOtp
+    delayMs 120
+    let _ ← cs40l26MboxTrigger (cs40l26RomBase ||| 4)
+    delayMs 180
+    let ok1 ← cs40l26MboxTrigger cs40l26BuzzgenOtp
+    delayMs 120
+    let _ ← cs40l26MboxTrigger (cs40l26RomBase ||| 4)
+    if ok0 == 1 || ok1 == 1 then return ((1 : UInt64) <<< 32) else return 0
+
+end SiloAudio

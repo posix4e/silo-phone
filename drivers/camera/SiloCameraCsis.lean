@@ -165,6 +165,8 @@ def csisCoreOffProcSrc  : UInt64 := 0x0024     -- IMG_PROC src ([0]=SOF [1]=EOF 
 def csisCoreOffProcMsk  : UInt64 := 0x0030
 def csisCoreOffErrSrc   : UInt64 := 0x0038     -- IMG_ERR src ([3]=EBUF_OVF [5]=WDMA_ERR [12]=WDMA_CSR_CHECK_FAIL)
 def csisCoreOffErrMsk   : UInt64 := 0x0044
+def csisCoreOffMuteSrc  : UInt64 := 0x004C     -- IMG_MUTE src ([0]=MUTE_EN [1]=UNMUTE_EN)
+def csisCoreOffMuteMsk  : UInt64 := 0x0058
 def csisCoreLoch0Proc   : UInt64 := 0x1C320424
 def csisCoreLoch0Err    : UInt64 := 0x1C320438
 def ispfeRegEnd         : UInt64 := 0x1C395FFC -- End of PDMA WRAP (`0x1C395000 + 0x1000`)
@@ -346,6 +348,18 @@ def buildCsisCmnCtrl (laneNum : UInt64) (useCphy : Bool) : UInt32 :=
 @[inline]
 def isValidIspfeAddr (addr : UInt64) : Bool :=
   (addr &&& 3) == 0 && addr >= cmuIspfeBase && addr <= ispfeRegEnd
+
+/-- Returns `true` iff `addr` is 4-byte aligned and inside verbatim `zuma-isp.dtsi` writable `BLK_ISPFE`
+    sub-blocks (`SYSREG_ISPFE`, `CSIS0..11`/`MIPI DCPHY`, and `ISPFE`/`CSIS_CORE`/`FC`/`LMP`/`PDMA`),
+    strictly REFUSING `CMU_ISPFE`/`D_TZPC` (`0x1C000000..0x1C01FFFC`), `S2MPU_S0/S1/S2_ISPFE`
+    (`0x1C140000..0x1C1FFFFC`), and the unmapped `0x1C200000..0x1C2FFFFC` gap! -/
+def isSafeIspfeWriteAddr (addr : UInt64) : Bool :=
+  if (addr &&& 3) != 0 then false
+  else
+    let inSysreg := addr >= 0x1C020000 && addr <= 0x1C02FFFC
+    let inCsis   := addr >= 0x1C040000 && addr <= 0x1C103FFC
+    let inIspfe  := addr >= 0x1C300000 && addr <= ispfeRegEnd
+    inSysreg || inCsis || inIspfe
 
 def s2IsWritableGb (gb : UInt64) : Bool :=
   gb < 64 && (gb < 4 || gb > 33)
@@ -561,6 +575,24 @@ theorem csis6_cphy_settle_sweep_profiles_verified :
     buildCphyAnaCon5 2 = 0x00002200 ∧ buildCphyCrcCon1 2 = 0x00001500 ∧ buildCphyCmnCtrl 2 = 0x00202201 ∧
     buildCphyTimeCon0 0x48 3 = 0x00000148 ∧ buildCphyTimeCon1 3 = 0x00000074 ∧
     buildCphyAnaCon5 3 = 0x00002100 ∧ buildCphyCrcCon1 3 = 0x00001501 ∧ buildCphyCmnCtrl 3 = 0x00200201 := by
+  decide
+
+theorem ispfe_write_guard_and_wdma_subblocks_verified :
+    -- Critical CMU, D_TZPC, S2MPU_S0/S1/S2, unmapped 0x1C200000 gap, and unaligned addrs REFUSED!
+    isSafeIspfeWriteAddr 0x1C002000 = false ∧
+    isSafeIspfeWriteAddr 0x1C010204 = false ∧
+    isSafeIspfeWriteAddr 0x1C140000 = false ∧
+    isSafeIspfeWriteAddr 0x1C180000 = false ∧
+    isSafeIspfeWriteAddr 0x1C1C0000 = false ∧
+    isSafeIspfeWriteAddr 0x1C200000 = false ∧
+    isSafeIspfeWriteAddr 0x1C320001 = false ∧
+    -- Verbatim `zuma-isp.dtsi` writable blocks (`SYSREG`, `CSIS6`, `ISPFE`, `LOCH0/6`, `PDMA`) ALLOWED!
+    isSafeIspfeWriteAddr 0x1C020500 = true ∧
+    isSafeIspfeWriteAddr 0x1C0A0004 = true ∧
+    isSafeIspfeWriteAddr 0x1C300000 = true ∧
+    isSafeIspfeWriteAddr 0x1C320400 = true ∧
+    isSafeIspfeWriteAddr 0x1C321C00 = true ∧
+    isSafeIspfeWriteAddr 0x1C395580 = true := by
   decide
 
 /-! ## 5. Low-Level Helpers (`PMU_ALIVE` SMC, `CMU_ISPFE`, `S2MPU_ISPFE`, `MIPI DCPHY`) -/
@@ -836,7 +868,25 @@ private def scanOneCsisPort (idx : UInt64) : BaseIO UInt64 := do
     else 0
   return (active <<< 8) ||| (st.toUInt64 &&& 0xFF)
 
-/-! ## 6. Exported Bare-Metal Tensor G4 `pd_ispfe` / `CSIS` / `D-PHY` / `S2MPU` API (14 Exports) -/
+private def armOneLochIrqs (lochBase : UInt64) : BaseIO Unit := do
+  hwWrite32 (lochBase + csisCoreOffAbortSrc) 0xFFFFFFFF
+  hwWrite32 (lochBase + csisCoreOffAbortMsk) 0x00000007
+  hwWrite32 (lochBase + csisCoreOffProcSrc)  0xFFFFFFFF
+  hwWrite32 (lochBase + csisCoreOffProcMsk)  0x0000003F -- SOF|EOF|EOL|SDW|DMA_DONE|FRAME_DONE
+  hwWrite32 (lochBase + csisCoreOffErrSrc)   0xFFFFFFFF
+  hwWrite32 (lochBase + csisCoreOffErrMsk)   0x00003FFF -- LOST_VSYNC..WDMA_ERROR..WDMA_CSR_CHECK_FAIL
+  hwWrite32 (lochBase + csisCoreOffMuteSrc)  0xFFFFFFFF
+  hwWrite32 (lochBase + csisCoreOffMuteMsk)  0x00000003 -- MUTE_EN|UNMUTE_EN
+
+private partial def scanNonZeroLoop (addr rem count firstNz : UInt64) : BaseIO UInt64 := do
+  if rem == 0 || !isSafeIspfeWriteAddr addr then
+    return (count <<< 32) ||| (firstNz &&& 0xFFFFFFFF)
+  let v ← hwRead32 addr
+  let newCnt   := if v != 0 then count + 1 else count
+  let newFirst := if v != 0 && firstNz == 0 then addr else firstNz
+  scanNonZeroLoop (addr + 4) (rem - 1) newCnt newFirst
+
+/-! ## 6. Exported Bare-Metal Tensor G4 `pd_ispfe` / `CSIS` / `D-PHY` / `S2MPU` API (16 Exports) -/
 
 /-- SError-safe Tensor G4 `pd_ispfe@0x15462480` power-on + EL3 TZPC restore (`0x1C010204`) +
     `CMU_ISPFE` ungate + MIPI PHY isolation bypass (`0x15463EBC`).
@@ -1283,22 +1333,24 @@ def camCsisWdmaArm (csisIdx width height : UInt32) (dstPhys : UInt64) : BaseIO U
   let w : UInt64 := if width.toUInt64 == 0 then 640 else width.toUInt64
   let _h : UInt64 := if height.toUInt64 == 0 then 480 else height.toUInt64
 
-  -- Clear & unmask verbatim AOSP `CSIS_CORE` CMN / EBUF / LOCH IMG_ABORT / IMG_PROC / IMG_ERR latches
+  -- Clear & unmask verbatim AOSP `CSIS_CORE` CMN / EBUF / LOCH IMG_ABORT / IMG_PROC / IMG_ERR / IMG_MUTE
   hwWrite32 csisCoreCmnIntSrc  0xFFFFFFFF
   hwWrite32 csisCoreCmnIntMsk  0xFFFFFFFF
   hwWrite32 csisCoreEbufIntSrc 0xFFFFFFFF
   hwWrite32 csisCoreEbufIntMsk 0x00000001
-  hwWrite32 (lochBase + csisCoreOffAbortSrc) 0xFFFFFFFF
-  hwWrite32 (lochBase + csisCoreOffAbortMsk) 0x00000007
-  hwWrite32 (lochBase + csisCoreOffProcSrc)  0xFFFFFFFF
-  hwWrite32 (lochBase + csisCoreOffProcMsk)  0x0000003F -- SOF|EOF|EOL|SDW|DMA_DONE|FRAME_DONE
-  hwWrite32 (lochBase + csisCoreOffErrSrc)   0xFFFFFFFF
-  hwWrite32 (lochBase + csisCoreOffErrMsk)   0x00003FFF -- LOST_VSYNC..WDMA_ERROR..WDMA_CSR_CHECK_FAIL
+  armOneLochIrqs lochBase
+  if loch != 0 then
+    -- Also arm `LOCH0` (`0x1C320400`) alongside `LOCH[loch]` (`LOCH6 @ 0x1C321C00`) so whichever logical
+    -- channel receives `CSIS6` immediately surfaces `SOF/EOF/DMA_DONE/FRAME_DONE` & `IMG_ERR`!
+    armOneLochIrqs csisCoreLoch0Base
 
   let coreHdr  ← hwRead32 csisCoreBase
   let lochProc ← hwRead32 (lochBase + csisCoreOffProcSrc)
   let lochErr  ← hwRead32 (lochBase + csisCoreOffErrSrc)
-  let s2Prot   ← hwRead32 (s2mpuIspfeS0Base + s2RegV9ProtEnSet)
+  let s2Prot0  ← hwRead32 (s2mpuIspfeS0Base + s2RegV9ProtEnSet)
+  let s2Prot1  ← hwRead32 (s2mpuIspfeS1Base + s2RegV9ProtEnSet)
+  let s2Prot2  ← hwRead32 (s2mpuIspfeS2Base + s2RegV9ProtEnSet)
+  let s2Prot   := s2Prot0 ||| s2Prot1 ||| s2Prot2
   let stride   := raw10StrideBytes w
   let s2Bit    : UInt64 := if (s2Prot &&& 0xFF) != 0 then 0x10 else 0
   return ((0x5D : UInt64) <<< 56) |||
@@ -1330,7 +1382,10 @@ def camCsisWdmaStatus (csisIdx : UInt32) : BaseIO UInt64 := do
   let lochProc ← hwRead32 (lochBase + csisCoreOffProcSrc)
   let lochErr  ← hwRead32 (lochBase + csisCoreOffErrSrc)
   let fcnt     ← hwRead32 (csisLinkBase idx + csisRegFrmCntCh0)
-  let s2Flt    ← hwRead32 (s2mpuIspfeS0Base + s2RegFaultStatus)
+  let s2Flt0   ← hwRead32 (s2mpuIspfeS0Base + s2RegFaultStatus)
+  let s2Flt1   ← hwRead32 (s2mpuIspfeS1Base + s2RegFaultStatus)
+  let s2Flt2   ← hwRead32 (s2mpuIspfeS2Base + s2RegFaultStatus)
+  let s2Flt    := s2Flt0 ||| s2Flt1 ||| s2Flt2
 
   if lochProc != 0 then hwWrite32 (lochBase + csisCoreOffProcSrc) lochProc
   if lochErr  != 0 then hwWrite32 (lochBase + csisCoreOffErrSrc)  lochErr
@@ -1506,5 +1561,34 @@ def camCsisCphySetSettle (csisIdx hsSettle calMode : UInt32) : BaseIO UInt64 := 
   -- 6. Wait 60 ms (~2.4 full frames at 40 FPS) and return live `silo_cam_csis_diag_port(csisIdx)`!
   delayMs 60
   camCsisDiagPort csisIdx
+
+/-- `pd_ispfe`- and safety-bounds-guarded 32-bit write inside writable `BLK_ISPFE` sub-blocks
+    (`SYSREG_ISPFE 0x1C020000..0x1C02FFFC`, `CSIS0..11`/`MIPI DCPHY 0x1C040000..0x1C103FFC`,
+    and `ISPFE`/`CSIS_CORE`/`FC`/`LMP`/`PDMA 0x1C300000..0x1C395FFC`).
+    Strictly REFUSES `CMU_ISPFE`/`D_TZPC`, `S2MPU_S0/S1/S2_ISPFE`, and unmapped `0x1C200000..0x1C2FFFFC`!
+    Returns `0` on OK, `0xE0` if `pd_ispfe` is OFF, or `0xE1` if `addr` is refused/unaligned. -/
+@[export silo_cam_csis_write_reg]
+def camCsisWriteReg (addr val : UInt32) : BaseIO UInt32 := do
+  let on ← isIspfePoweredOn
+  if !on then return 0xE0
+  let a := addr.toUInt64
+  if !isSafeIspfeWriteAddr a then return 0xE1
+  hwWrite32 a val
+  return 0
+
+/-- `pd_ispfe`-guarded hardware block mapper: scans up to `countWords` (capped at `4096` = 16 KiB)
+    consecutive 32-bit registers starting at `startAddr` inside verbatim writable `BLK_ISPFE` windows,
+    stopping automatically at any window boundary.
+    Returns `0` safely if `pd_ispfe` is OFF or `startAddr` is invalid, otherwise:
+      `(nonZeroCount <<< 32) | firstNonZeroAddr`. -/
+@[export silo_cam_csis_find_nonzero_range]
+def camCsisFindNonZeroRange (startAddr countWords : UInt32) : BaseIO UInt64 := do
+  let on ← isIspfePoweredOn
+  if !on then return 0
+  let start64 := startAddr.toUInt64
+  if !isSafeIspfeWriteAddr start64 then return 0
+  let nWords : UInt64 :=
+    if countWords.toUInt64 > 4096 then 4096 else countWords.toUInt64
+  scanNonZeroLoop start64 nWords 0 0
 
 end SiloCameraCsis

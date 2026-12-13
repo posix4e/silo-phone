@@ -58,10 +58,10 @@ Building on Wave 10 (`#142`, where `IMX858` locked and ticked live at ~180–210
   5. `sensor_bus_and_pattern_invariants_verified`
   6. `imx858_mipi_tx_cphy_and_30fps_verified` (`0x0110/0111/0114/0310/0808/0820..0822`, D-PHY `2948 Mbps` vs C-PHY `2211 Msps`, `589,824,000 == 30 * 4800 * 4096`, `packMipiRegsDump`).
 - **Freestanding AArch64 Link-Audit (`ld64.lld -pie -nostdlib --gc-sections`):**
-  - Linked all **17** exported functions into a **15 KiB** standalone ARM64 ELF using **ONLY** existing externs (`el2_hw_read32`, `el2_hw_write32`, `el2_delay_ms`, `el2_net_rx_read8`, `el2_net_tx_write8`, `el2_net_tx_read8`).
+  - Linked all **17** exported functions into a **16 KiB** standalone ARM64 ELF using **ONLY** existing externs (`el2_hw_read32`, `el2_hw_write32`, `el2_delay_ms`, `el2_net_rx_read8`, `el2_net_tx_write8`, `el2_net_tx_read8`).
   - **0 forbidden symbols** in `.o`; **0 `lean_*` runtime symbols** in linked ELF; **0 `lean.h` changes**; **0 new C externs**; **0 new `mmio_window_allowed()` entries**.
-- **`cam_ctl.py --self-test`:** **7/7 PASS** (adds `CM_CMD_SWEEP_CPHY (6)` / `CM_ACK_SWEEP_CPHY (0x86)` framing & `FS/FE/FCNT` lock detection).
-- **Compiled Lean `.dylib` Mock-HSI2C & SCM1 Parity Suite:** **4/4 PASS** (verifies C-PHY AUTO & MANUAL never touch D-PHY `0x080A..0x0819`, zero cal/scram, `silo_cam_sensor_set_cphy_timing`, and bit-for-bit `CM_CMD_SWEEP_CPHY` parity with `cam_ctl.py`).
+- **`cam_ctl.py --self-test`:** **8/8 PASS** (adds `CM_CMD_CSIS_RD (7)` / `CM_CMD_CSIS_WR (8)`, `--golden-cphy` (`0xB0`), `raw16` `1280 B/row` PNG decode & pixel stats).
+- **Compiled Lean `.dylib` Parity Suite:** **PASS** (100% bit-for-bit parity on `CM_CMD_CSIS_RD (7)`/`CM_ACK_CSIS_RD (0x87)` and `CM_CMD_CSIS_WR (8)`/`CM_ACK_CSIS_WR (0x88)` + offline `raw16` CLI PNG verification).
 
 ---
 
@@ -84,6 +84,15 @@ extern uint32_t silo_cam_sensor_set_cphy_timing(uint32_t sensorSel, uint32_t aut
    (void)silo_cam_sensor_set_cphy_timing(1u, (arg0 >> 16) & 0xFFu, (arg0 >> 24) & 0xFFu, 0u);
    uint64_t diag = silo_cam_csis_cphy_set_settle(6u, arg0 & 0xFFu, (arg0 >> 8) & 0xFFu);
    tx_len = silo_cam_scm1_build_ack8(0x86u, seq, (uint32_t)diag, (uint32_t)(diag >> 32)); */
+
+/* SCM1 CM_CMD_CSIS_RD (cmd == 7, 4B arg0 = addr32):
+   uint32_t val = (uint32_t)silo_cam_csis_read_reg(arg0);
+   tx_len = silo_cam_scm1_build_ack8(0x87u, seq, arg0, val); */
+
+/* SCM1 CM_CMD_CSIS_WR (cmd == 8, 8B arg0 = addr32, arg1 = val32):
+   uint32_t ok = silo_cam_csis_write_reg(arg0, arg1);
+   uint32_t rb = (uint32_t)silo_cam_csis_read_reg(arg0);
+   tx_len = silo_cam_scm1_build_ack8(0x88u, seq, ok, rb); */
 
 /* SCM1 ("CM") USB-C framing codec (reuses el2_net_rx_read8 / el2_net_tx_write8 / el2_net_tx_read8) */
 extern uint64_t silo_cam_scm1_build_hdr(uint32_t cmdType, uint32_t seq, uint32_t payloadLen, uint32_t crc16);
@@ -110,7 +119,11 @@ python3 drivers/camera/cam_ctl.py --stream front --colorbar --low-rate         #
 python3 drivers/camera/cam_ctl.py --stream front --colorbar --2lane --low-rate # 2-lane D-PHY, 786 Mbps (393M/lane)
 python3 drivers/camera/cam_ctl.py --stream front --colorbar --cphy             # 3-trio C-PHY, 2211 Msps
 python3 drivers/camera/cam_ctl.py --stream front --colorbar --cphy --low-rate  # 3-trio C-PHY, 1179 Msps (393M/trio)
-python3 drivers/camera/cam_ctl.py --stream front --cphy --auto-phy             # C-PHY + CCS AUTO PHY_CTRL (0x0808=0)
+python3 drivers/camera/cam_ctl.py --stream front --golden-cphy --colorbar      # Proven zero-CRC C-PHY tuple (0x66)
+python3 drivers/camera/cam_ctl.py --ispfe-rd 0x1c320000 64 --nonzero-only    # Live ISPFE / CSIS_CORE register map
+python3 drivers/camera/cam_ctl.py --ispfe-wr 0x1c320400 0x00000001           # Guarded ISPFE register poke + readback
+python3 drivers/camera/cam_ctl.py --capture-png /tmp/live.png --raw-fmt raw10 --bayer bggr
+python3 drivers/camera/cam_ctl.py --dump-frame /tmp/frame.raw --save-png /tmp/frame.png --raw-fmt raw16 --bayer bggr
 python3 drivers/camera/cam_ctl.py --sweep-cphy                               # Live CSIS6 hsSettle x calMode x AUTO/MAN sweep!
 python3 drivers/camera/cam_ctl.py --reg-rd front 0x0820 2               # verify REQ_LINK_BIT_RATE_MBPS
 python3 drivers/camera/cam_ctl.py --dump-frame /tmp/frame.raw --save-png /tmp/frame.png --bayer bggr

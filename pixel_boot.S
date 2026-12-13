@@ -9,6 +9,8 @@
 .global el2_dcache_clean_range
 .global el2_dcache_civac_range
 .global el2_smc4_raw
+.global el2_probe_read32
+.global el2_probe_write32
 
 /* ============================================================================
  * Standard 64-byte ARM64 Linux Image Header (required by Pixel ABL & QEMU -kernel)
@@ -207,6 +209,58 @@ el2_smc4_raw:
     smc #0
     ret
 
+/* Fault-tolerant MMIO read/write for live hardware exploration (returns 0xDEADFA17 on Sync/SError abort!)
+ * uint32_t el2_probe_read32(uint64_t addr) */
+el2_probe_read32:
+    adrp x2, el2_probe_resume_pc
+    add  x2, x2, :lo12:el2_probe_resume_pc
+    adr  x3, 1f
+    str  x3, [x2]
+    dsb  sy
+    msr  daifclr, #4            /* unmask SError (A bit) during guarded probe */
+    isb
+    ldr  w0, [x0]
+    dsb  sy
+    isb
+    msr  daifset, #4
+    isb
+    str  xzr, [x2]
+    ret
+1:
+    msr  daifset, #4
+    isb
+    ldr  w0, =0xDEADFA17
+    ret
+
+/* uint32_t el2_probe_write32(uint64_t addr, uint32_t val) -> 0=OK, 1=FAULT */
+el2_probe_write32:
+    adrp x2, el2_probe_resume_pc
+    add  x2, x2, :lo12:el2_probe_resume_pc
+    adr  x3, 2f
+    str  x3, [x2]
+    dsb  sy
+    msr  daifclr, #4
+    isb
+    str  w1, [x0]
+    dsb  sy
+    isb
+    msr  daifset, #4
+    isb
+    str  xzr, [x2]
+    mov  w0, #0
+    ret
+2:
+    msr  daifset, #4
+    isb
+    mov  w0, #1
+    ret
+
+.section .bss
+.balign 8
+el2_probe_resume_pc:
+    .quad 0
+.section .text.boot, "ax"
+
 /* ============================================================================
  * EL2 Exception Vector Table (2 KiB aligned)
  * ============================================================================ */
@@ -214,22 +268,22 @@ el2_smc4_raw:
 .balign 0x800
 el2_vectors:
     .balign 0x80
-    b el2_unexpected
+    b el2_curr_fault
     .balign 0x80
     b el2_unexpected
     .balign 0x80
     b el2_unexpected
     .balign 0x80
-    b el2_unexpected
+    b el2_curr_fault
 
     .balign 0x80
-    b el2_unexpected
+    b el2_curr_fault
     .balign 0x80
     b el2_unexpected
     .balign 0x80
     b el2_unexpected
     .balign 0x80
-    b el2_unexpected
+    b el2_curr_fault
 
     .balign 0x80
     b el2_lower_sync_entry
@@ -241,13 +295,24 @@ el2_vectors:
     b el2_unexpected
 
     .balign 0x80
-    b el2_unexpected
+    b el2_curr_fault
     .balign 0x80
     b el2_unexpected
     .balign 0x80
     b el2_unexpected
     .balign 0x80
-    b el2_unexpected
+    b el2_curr_fault
+
+el2_curr_fault:
+    /* If inside el2_probe_read32/write32, jump to el2_probe_resume_pc instead of panicking! */
+    adrp x9, el2_probe_resume_pc
+    add  x9, x9, :lo12:el2_probe_resume_pc
+    ldr  x10, [x9]
+    cbz  x10, el2_unexpected
+    str  xzr, [x9]
+    msr  elr_el2, x10
+    isb
+    eret
 
 el2_unexpected:
     mrs x0, esr_el2

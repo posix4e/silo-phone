@@ -9,15 +9,19 @@ Usage:
   python3 cam_ctl.py --self-test
   python3 cam_ctl.py --probe
   python3 cam_ctl.py --stream rear [--colorbar] [--cphy] [--auto-phy] [--2lane] [--low-rate]
-  python3 cam_ctl.py --stream front [--colorbar] [--cphy] [--auto-phy] [--2lane] [--low-rate]
+  python3 cam_ctl.py --stream front [--colorbar] [--cphy] [--auto-phy] [--2lane] [--low-rate] [--golden-cphy]
   python3 cam_ctl.py --reg-rd rear 0x0000 2
   python3 cam_ctl.py --reg-wr front 0x0600 0x0002 2
-  python3 cam_ctl.py --dump-frame out.raw [--save-png out.png] [--bayer bggr]
-  python3 cam_ctl.py --save-png out.png [--raw-in in.raw] [--bayer bggr]
+  python3 cam_ctl.py --ispfe-rd 0x1c320000 64 [--nonzero-only]
+  python3 cam_ctl.py --ispfe-wr 0x1c320400 0x00000001
+  python3 cam_ctl.py --dump-frame out.raw [--save-png out.png] [--raw-fmt raw10|raw16] [--bayer bggr]
+  python3 cam_ctl.py --capture-png live.png [--colorbar] [--raw-fmt raw10|raw16] [--bayer bggr]
+  python3 cam_ctl.py --save-png out.png [--raw-in in.raw] [--raw-fmt raw10|raw16] [--bayer bggr]
   python3 cam_ctl.py --sweep-cphy [--settles 0x04,0x08,0x0c,0x10,0x18,0x20,0x30] [--cals 0,1,2,3]
 """
 import argparse
 import ctypes
+import math
 import os
 import struct
 import sys
@@ -43,6 +47,8 @@ CM_CMD_REG_RD = 3
 CM_CMD_REG_WR = 4
 CM_CMD_DUMP_FRAME = 5
 CM_CMD_SWEEP_CPHY = 6
+CM_CMD_CSIS_RD = 7
+CM_CMD_CSIS_WR = 8
 
 CM_ACK_PROBE = 0x81
 CM_ACK_STREAM = 0x82
@@ -50,8 +56,11 @@ CM_ACK_REG_RD = 0x83
 CM_ACK_REG_WR = 0x84
 CM_ACK_DUMP_FRAME = 0x85
 CM_ACK_SWEEP_CPHY = 0x86
+CM_ACK_CSIS_RD = 0x87
+CM_ACK_CSIS_WR = 0x88
 
-DEFAULT_RAW10_BYTES = 640 * 5 // 4 * 480  # 384,000 B (640x480 RAW10)
+DEFAULT_RAW10_BYTES = 640 * 5 // 4 * 480  # 384,000 B (640x480 packed RAW10, 800 B/row)
+DEFAULT_RAW16_BYTES = 640 * 2 * 480       # 614,400 B (640x480 unpacked 16-bit RAW10, 1280 B/row)
 
 
 # ============================================================================
@@ -94,8 +103,10 @@ def decode_scm1(frame: bytes):
 
 def extract_scm1_from_stream(buf: bytearray):
     valid_cmds = {
-        CM_CMD_PROBE, CM_CMD_STREAM, CM_CMD_REG_RD, CM_CMD_REG_WR, CM_CMD_DUMP_FRAME, CM_CMD_SWEEP_CPHY,
-        CM_ACK_PROBE, CM_ACK_STREAM, CM_ACK_REG_RD, CM_ACK_REG_WR, CM_ACK_DUMP_FRAME, CM_ACK_SWEEP_CPHY,
+        CM_CMD_PROBE, CM_CMD_STREAM, CM_CMD_REG_RD, CM_CMD_REG_WR, CM_CMD_DUMP_FRAME,
+        CM_CMD_SWEEP_CPHY, CM_CMD_CSIS_RD, CM_CMD_CSIS_WR,
+        CM_ACK_PROBE, CM_ACK_STREAM, CM_ACK_REG_RD, CM_ACK_REG_WR, CM_ACK_DUMP_FRAME,
+        CM_ACK_SWEEP_CPHY, CM_ACK_CSIS_RD, CM_ACK_CSIS_WR,
     }
     while True:
         idx = buf.find(SCM1_MAGIC)
@@ -516,14 +527,50 @@ def encode_rgb24_png(rgb: bytes, width: int, height: int) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
 
 
-def save_raw10_as_png(raw: bytes, out_png: str, width: int = 640, height: int = 480, bayer: str = "bggr") -> int:
-    """Decode MIPI RAW10 bytes and write a standard 24-bit RGB PNG file; returns PNG byte size."""
-    plane = unpack_raw10_to_u8_plane(raw, width=width, height=height)
+def unpack_raw16_to_u8_plane(raw: bytes, width: int = 640, height: int = 480) -> bytes:
+    """Unpack 16-bit LE RAW10/RAW16 (`width*2` B/row) to 8-bit plane (auto-scales LSB-10b `>>2` vs MSB-16b `>>8`)."""
+    expected = width * 2 * height
+    if len(raw) < expected:
+        raw = raw + bytes(expected - len(raw))
+    samples = struct.unpack_from(f"<{width * height}H", raw, 0)
+    peak = max(samples) if samples else 0
+    shift = 8 if peak > 1023 else 2
+    return bytes((v >> shift) & 0xFF for v in samples)
+
+
+def compute_plane_stats(plane: bytes) -> dict:
+    """Compute min/max/mean/stddev/nonzero statistics over an 8-bit sensor plane."""
+    n = len(plane)
+    if n == 0:
+        return {"min": 0, "max": 0, "mean": 0.0, "stddev": 0.0, "nonzero": 0}
+    lo = min(plane)
+    hi = max(plane)
+    s = sum(plane)
+    mean = s / n
+    nz = sum(1 for b in plane if b != 0)
+    var = sum((b - mean) ** 2 for b in plane) / n
+    return {"min": lo, "max": hi, "mean": mean, "stddev": math.sqrt(var), "nonzero": nz}
+
+
+def save_raw10_as_png(
+    raw: bytes,
+    out_png: str,
+    width: int = 640,
+    height: int = 480,
+    bayer: str = "bggr",
+    raw_fmt: str = "raw10",
+) -> tuple[int, dict]:
+    """Decode MIPI RAW10 (`raw10`, 800 B/row) or unpacked 16-bit (`raw16`, 1280 B/row) into a 24-bit RGB PNG."""
+    if raw_fmt == "raw16":
+        plane = unpack_raw16_to_u8_plane(raw, width=width, height=height)
+    else:
+        plane = unpack_raw10_to_u8_plane(raw, width=width, height=height)
+    stats = compute_plane_stats(plane)
     rgb = debayer_plane_to_rgb24(plane, width=width, height=height, bayer=bayer)
     png = encode_rgb24_png(rgb, width=width, height=height)
     with open(out_png, "wb") as f:
         f.write(png)
-    return len(png)
+    return len(png), stats
 
 
 # ============================================================================
@@ -635,6 +682,22 @@ def run_self_test() -> int:
     assert not is_csis_locked(decode_csis_diag_port((0x0070 << 32) | 0xF1))
     tests.append("CM_CMD_SWEEP_CPHY / CM_ACK_SWEEP_CPHY framing & FS/FE/FCNT lock detection")
 
+    # 8. CM_CMD_CSIS_RD (7) / CM_CMD_CSIS_WR (8), --golden-cphy & raw16 (1280 B/row) PNG + stats
+    rd_req = encode_scm1(CM_CMD_CSIS_RD, 14, struct.pack("<I", 0x1C320000))
+    assert decode_scm1(rd_req) == (CM_CMD_CSIS_RD, 14, struct.pack("<I", 0x1C320000))
+    wr_req = encode_scm1(CM_CMD_CSIS_WR, 15, struct.pack("<II", 0x1C320400, 0x00000001))
+    assert decode_scm1(wr_req) == (CM_CMD_CSIS_WR, 15, struct.pack("<II", 0x1C320400, 0x00000001))
+    wr_ack = encode_scm1(CM_ACK_CSIS_WR, 15, struct.pack("<II", 1, 0x00000001))
+    assert decode_scm1(wr_ack) == (CM_ACK_CSIS_WR, 15, struct.pack("<II", 1, 0x00000001))
+    assert (STREAM_FLAG_CPHY | STREAM_FLAG_AUTO_PHY | STREAM_FLAG_LOW_RATE) == 0xB0
+    raw16_lsb = struct.pack(f"<{w * h}H", *[(i * 7) & 0x3FF for i in range(w * h)])
+    p16 = unpack_raw16_to_u8_plane(raw16_lsb, w, h)
+    st16 = compute_plane_stats(p16)
+    assert st16["min"] == 0 and st16["max"] == 255 and st16["stddev"] > 50.0
+    png16 = encode_rgb24_png(debayer_plane_to_rgb24(p16, w, h, "bggr"), w, h)
+    assert png16[:8] == b"\x89PNG\r\n\x1a\n"
+    tests.append("CM_CMD_CSIS_RD/WR (7/8), --golden-cphy (0xB0) & raw16 1280B/row PNG + pixel stats")
+
     for i, name in enumerate(tests, 1):
         print(f"  [PASS {i}/{len(tests)}] {name}")
     print(f"ALL {len(tests)}/{len(tests)} Silo Camera cam_ctl.py self-tests PASSED!")
@@ -708,6 +771,37 @@ def cmd_reg_wr(link: SiloUsbCamLink, sensor_name: str, reg16: int, val16: int, w
     return 0 if ok else 1
 
 
+def cmd_ispfe_rd(link: SiloUsbCamLink, addr: int, count: int, nonzero_only: bool = False) -> int:
+    seq = 0x50
+    t0 = time.perf_counter()
+    shown = 0
+    for i in range(count):
+        a = (addr + i * 4) & 0xFFFFFFFF
+        rcmd, _, rpay, _ = link.exchange_scm1(CM_CMD_CSIS_RD, seq, struct.pack("<I", a), timeout_s=3.0)
+        seq = (seq + 1) & 0xFF
+        if rcmd != CM_ACK_CSIS_RD or len(rpay) != 8:
+            print(f"ERROR: Expected CM_ACK_CSIS_RD (0x87, 8B) at 0x{a:08x}, got 0x{rcmd:02x}", file=sys.stderr)
+            return 1
+        ra, val = struct.unpack("<II", rpay)
+        if (not nonzero_only) or (val != 0):
+            print(f"  0x{ra:08x} (+0x{i * 4:04x}) : 0x{val:08x}")
+            shown += 1
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    print(f"ISPFE RD 0x{addr:08x}..0x{addr + max(0, count - 1) * 4:08x}: {count} words ({shown} shown) in {dt_ms:.1f} ms")
+    return 0
+
+
+def cmd_ispfe_wr(link: SiloUsbCamLink, addr: int, val: int) -> int:
+    pay = struct.pack("<II", addr & 0xFFFFFFFF, val & 0xFFFFFFFF)
+    rcmd, _, rpay, rtt = link.exchange_scm1(CM_CMD_CSIS_WR, 0x55, pay, timeout_s=3.0)
+    if rcmd != CM_ACK_CSIS_WR or len(rpay) != 8:
+        print(f"ERROR: Expected CM_ACK_CSIS_WR (0x88, 8B), got 0x{rcmd:02x}", file=sys.stderr)
+        return 1
+    ok, rb = struct.unpack("<II", rpay)
+    print(f"ISPFE WR 0x{addr:08x} <- 0x{val:08x}  ok={ok}  readback=0x{rb:08x}  ({rtt:.2f} ms)")
+    return 0 if ok else 1
+
+
 def cmd_dump_frame(
     link: SiloUsbCamLink,
     out_path: str | None,
@@ -716,6 +810,7 @@ def cmd_dump_frame(
     width: int = 640,
     height: int = 480,
     bayer: str = "bggr",
+    raw_fmt: str = "raw10",
 ) -> int:
     out = bytearray()
     seq = 0x10
@@ -737,7 +832,7 @@ def cmd_dump_frame(
         off += len(raw)
         seq = (seq + 1) & 0xFF
         pct = 100.0 * off / max(1, total_bytes)
-        print(f"\r  [RAW10] {off}/{total_bytes} B ({pct:5.1f}%)", end="", flush=True)
+        print(f"\r  [{raw_fmt.upper()}] {off}/{total_bytes} B ({pct:5.1f}%)", end="", flush=True)
     dt = time.perf_counter() - t0
     print(f"  done in {dt:.2f}s")
     nz = sum(1 for b in out if b != 0)
@@ -746,8 +841,12 @@ def cmd_dump_frame(
             f.write(out)
         print(f"Saved {len(out)} B -> {out_path}  (non-zero={nz} B, head={out[:16].hex()})")
     if save_png:
-        plen = save_raw10_as_png(bytes(out), save_png, width=width, height=height, bayer=bayer)
-        print(f"Saved {width}x{height} RGB24 PNG ({plen} B, bayer={bayer}, non-zero={nz} B) -> {save_png}")
+        plen, st = save_raw10_as_png(bytes(out), save_png, width=width, height=height, bayer=bayer, raw_fmt=raw_fmt)
+        print(
+            f"Saved {width}x{height} RGB24 PNG ({plen} B, fmt={raw_fmt}, bayer={bayer}) -> {save_png}\n"
+            f"  Pixel stats: min={st['min']} max={st['max']} mean={st['mean']:.2f} "
+            f"stddev={st['stddev']:.2f} nonzero={st['nonzero']}/{width * height}"
+        )
     return 0
 
 
@@ -811,15 +910,21 @@ def main() -> int:
     ap.add_argument("--auto-phy", action="store_true", help="Use CCS AUTO PHY_CTRL (0x0808=0x00) instead of MANUAL (0x02)")
     ap.add_argument("--2lane", dest="two_lane", action="store_true", help="Select 2-lane D-PHY (0x0114=0x01, patFlags|=0x40)")
     ap.add_argument("--low-rate", dest="low_rate", action="store_true", help="Conservative ~393 Mbps/lane OP PLL (MPY=64, patFlags|=0x80)")
+    ap.add_argument("--golden-cphy", action="store_true", help="Golden zero-CRC CSIS6 C-PHY tuple (--cphy --auto-phy --low-rate)")
     ap.add_argument("--reg-rd", nargs="+", metavar="ARG", help="Read sensor reg: <rear|front> <regHex> [1|2]")
     ap.add_argument("--reg-wr", nargs="+", metavar="ARG", help="Write sensor reg: <rear|front> <regHex> <valHex> [1|2]")
-    ap.add_argument("--dump-frame", metavar="OUT_RAW", help="Dump captured RAW10 frame from 0x84600000 to file")
-    ap.add_argument("--save-png", metavar="OUT_PNG", help="Decode RAW10 (live dump or --raw-in) into 24-bit RGB PNG")
-    ap.add_argument("--raw-in", metavar="IN_RAW", help="Offline RAW10 input file to convert with --save-png (no USB needed)")
+    ap.add_argument("--ispfe-rd", nargs="+", metavar="ARG", help="Read ISPFE/CSIS_CORE regs: <addrHex> [countWords]")
+    ap.add_argument("--nonzero-only", action="store_true", help="Only print non-zero words in --ispfe-rd")
+    ap.add_argument("--ispfe-wr", nargs=2, metavar=("ADDR", "VAL"), help="Write guarded ISPFE reg: <addrHex> <valHex>")
+    ap.add_argument("--dump-frame", metavar="OUT_RAW", help="Dump captured frame from 0x84600000 to file")
+    ap.add_argument("--save-png", metavar="OUT_PNG", help="Decode RAW10/RAW16 (live dump or --raw-in) into 24-bit RGB PNG")
+    ap.add_argument("--capture-png", metavar="OUT_PNG", help="One-command golden-C-PHY front stream + live capture -> RGB24 PNG")
+    ap.add_argument("--raw-in", metavar="IN_RAW", help="Offline RAW10/RAW16 input file to convert with --save-png (no USB needed)")
+    ap.add_argument("--raw-fmt", choices=["raw10", "raw16"], default="raw10", help="Pixel packing: raw10 (800B/row) or raw16 (1280B/row)")
     ap.add_argument("--bayer", choices=["bggr", "rggb", "grbg", "gbrg"], default="bggr", help="Bayer CFA order for --save-png")
     ap.add_argument("--width", type=int, default=640, help="Frame width for --save-png (default: 640)")
     ap.add_argument("--height", type=int, default=480, help="Frame height for --save-png (default: 480)")
-    ap.add_argument("--size", type=lambda s: int(s, 0), default=DEFAULT_RAW10_BYTES, help="Bytes for --dump-frame")
+    ap.add_argument("--size", type=lambda s: int(s, 0), default=None, help="Bytes for --dump-frame (auto from --raw-fmt if omitted)")
     ap.add_argument("--sweep-cphy", action="store_true", help="Sweep CSIS6 hsSettle x calMode x IMX858 C-PHY AUTO/MAN")
     ap.add_argument("--settles", default="0x02,0x04,0x08,0x0c,0x10,0x14,0x18,0x20,0x28,0x30,0x38,0x44",
                     help="Comma-separated hsSettle values for --sweep-cphy")
@@ -832,17 +937,30 @@ def main() -> int:
         return run_self_test()
 
     if args.raw_in:
-        if not args.save_png:
+        out_png = args.save_png or args.capture_png
+        if not out_png:
             ap.error("--raw-in requires --save-png <out.png>")
         with open(args.raw_in, "rb") as f:
             raw = f.read()
-        plen = save_raw10_as_png(raw, args.save_png, width=args.width, height=args.height, bayer=args.bayer)
-        print(f"Converted {args.raw_in} ({len(raw)} B) -> {args.save_png} ({plen} B, {args.width}x{args.height} {args.bayer})")
+        plen, st = save_raw10_as_png(raw, out_png, width=args.width, height=args.height, bayer=args.bayer, raw_fmt=args.raw_fmt)
+        print(
+            f"Converted {args.raw_in} ({len(raw)} B) -> {out_png} ({plen} B, {args.width}x{args.height} {args.raw_fmt} {args.bayer})\n"
+            f"  Pixel stats: min={st['min']} max={st['max']} mean={st['mean']:.2f} "
+            f"stddev={st['stddev']:.2f} nonzero={st['nonzero']}/{args.width * args.height}"
+        )
         return 0
 
-    if not (args.probe or args.stream or args.reg_rd or args.reg_wr or args.dump_frame or args.save_png or args.sweep_cphy):
+    if not (args.probe or args.stream or args.reg_rd or args.reg_wr or args.ispfe_rd or args.ispfe_wr
+            or args.dump_frame or args.save_png or args.capture_png or args.sweep_cphy):
         ap.print_help()
         return 1
+
+    dump_size = args.size if args.size is not None else (
+        args.width * 2 * args.height if args.raw_fmt == "raw16" else (args.width * 5 // 4) * args.height
+    )
+    cphy = args.cphy or args.golden_cphy
+    auto_phy = args.auto_phy or args.golden_cphy
+    low_rate = args.low_rate or args.golden_cphy
 
     link = SiloUsbCamLink()
     link.open(timeout_s=args.timeout)
@@ -852,8 +970,12 @@ def main() -> int:
             rc |= cmd_probe(link)
         if args.stream:
             rc |= cmd_stream(
-                link, args.stream, colorbar=args.colorbar, cphy=args.cphy,
-                auto_phy=args.auto_phy, two_lane=args.two_lane, low_rate=args.low_rate,
+                link, args.stream, colorbar=args.colorbar, cphy=cphy,
+                auto_phy=auto_phy, two_lane=args.two_lane, low_rate=low_rate,
+            )
+        elif args.capture_png:
+            rc |= cmd_stream(
+                link, "front", colorbar=args.colorbar, cphy=True, auto_phy=True, low_rate=True,
             )
         if args.sweep_cphy:
             settles = [int(x.strip(), 0) for x in args.settles.split(",") if x.strip()]
@@ -869,10 +991,19 @@ def main() -> int:
                 ap.error("--reg-wr expects <rear|front> <regHex> <valHex> [1|2]")
             w = int(args.reg_wr[3], 0) if len(args.reg_wr) == 4 else 2
             rc |= cmd_reg_wr(link, args.reg_wr[0], int(args.reg_wr[1], 0), int(args.reg_wr[2], 0), w)
-        if args.dump_frame or args.save_png:
+        if args.ispfe_rd:
+            if len(args.ispfe_rd) not in (1, 2):
+                ap.error("--ispfe-rd expects <addrHex> [countWords]")
+            cnt = int(args.ispfe_rd[1], 0) if len(args.ispfe_rd) == 2 else 1
+            rc |= cmd_ispfe_rd(link, int(args.ispfe_rd[0], 0), cnt, nonzero_only=args.nonzero_only)
+        if args.ispfe_wr:
+            rc |= cmd_ispfe_wr(link, int(args.ispfe_wr[0], 0), int(args.ispfe_wr[1], 0))
+        png_out = args.save_png or args.capture_png
+        if args.dump_frame or png_out:
             rc |= cmd_dump_frame(
-                link, args.dump_frame, args.size,
-                save_png=args.save_png, width=args.width, height=args.height, bayer=args.bayer,
+                link, args.dump_frame, dump_size,
+                save_png=png_out, width=args.width, height=args.height,
+                bayer=args.bayer, raw_fmt=args.raw_fmt,
             )
         return rc
     finally:

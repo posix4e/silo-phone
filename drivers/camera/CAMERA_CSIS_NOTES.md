@@ -1,4 +1,4 @@
-# SiloCameraCsis — Pure-Lean Tensor G4 (`komodo`) `pd_ispfe`, Exynos v8.1 MIPI D/C-PHY, `CSIS6` C-PHY `HS_SETTLE` Sweep & Warm `K->C->K` Power Management (Track CAM-A..CAM-8A)
+# SiloCameraCsis — Pure-Lean Tensor G4 (`komodo`) `pd_ispfe`, Exynos v8.1 MIPI D/C-PHY, `CSIS6` Zero-CRC 50 FPS Lock & Live `ISPFE` WDMA Explorer (Track CAM-A..CAM-9A)
 
 Pure Lean 4 (zero Linux, zero ISP firmware blobs, zero `Nat`/`Int`/`String` runtime symbols, zero heap allocations, zero new C externs, zero changes to `include/lean/lean.h`) bare-metal **Tensor G4 `pd_ispfe` power-domain bring-up**, **EL3 TZPC restore**, **complete `CMU_ISPFE` MIPI PHY APB/PCLK/DCPHY/QCH clock ungate**, **Exynos CSIS v8.0/v8.1 (`0x08010000`) MIPI DCPHY (both 4-lane D-PHY & 3-trio C-PHY + per-group analog bias/PLL)**, **ALL 9 `CSIS0..8` receivers & scanner**, **`ISPFE CSIS_CORE LOCH0..6` WDMA monitor**, and **S2MPU v9 Camera DMA cage (`CAM_DMA_BASE = 0x84600000`, 4 MiB)** driver for **Google Pixel 9 Pro XL (`komodo` / `zumapro`)**.
 
@@ -30,8 +30,13 @@ Verified verbatim against AOSP `android-gs-caimito-6.1-android16` and Samsung Ex
 | **`SYSREG_CSIS_RESET`** | `0x1C020500` | 8 B | `pd_ispfe`: bits `[8:0]` release `mipi_phy_csis0..8` reset |
 | **`CSIS0..CSIS8` Links** | `0x1C040000 + ctx*0x10000` | `0x90000` | `pd_ispfe`: `+0x00` VERSION, `+0x04` CMN_CTRL, `+0x0C` UPD_SDW, `+0x10/+0x14` INT0, `+0x18/+0x1C` INT1, `+0x20/+0x24` FS_INT, `+0x28/+0x2C` FE_INT, `+0x40` ISP_CONFIG_CH0 (`RAW10=0x2B`), `+0x44` ISP_RESOL_CH0, `+0x500` FRM_CNT_CH0, `+0x700` PHY_STATUS, `+0x704` PHY_CMN_CTRL |
 | **`MIPI DCPHY` Bias & Lanes** | `0x1C101000` | `0x3000` | `pd_ispfe`: 3 group-local BIAS/PLL blocks (`0x1C101000` for `csis0..1`, `0x1C102000` for `csis2..4`, `0x1C103000` for `csis5..8`: `M_BIAS_CON0..4` + `M_PLL_CON5..9`); 6 full 4-lane D-PHY / 3-trio C-PHY ports (`csis0=0x1C101200`, `csis1=0x1C101700`, `csis2=0x1C102200`, `csis3=0x1C102700`, `csis5=0x1C103100`, `csis7=0x1C103700`) initialized with exact Exynos v8.0/v8.1 (`0x08010000`) `__set_phy_cfg_0800_0000_dphy` & `_cphy` timings (`SC/SD_GNR_CON1=0x3D40`, `ANA_CON1=0xA0F0/0xB349`, `ANA_CON3=0x8600`) |
-| **`S2MPU_S0/S1/S2_ISPFE`** | `0x1C14/18/1C0000` | 3 × 64 KiB | `pd_ispfe`: Stage-2 DMA firewalls (`0x1C140000` already allowlisted; add `0x1C180000`, `0x1C1C0000`) |
-| **`ISPFE CSIS_CORE`** | `0x1C320000` | `0x3000` | `pd_ispfe`: `0x1C32008C`/`0x94` CMN_CTL, `0x1C320110`/`0x11C` EBUF_CTL, `0x1C320400 + ch*0x400` (`LOCH0..6`): `+0x04/+0x10` ABORT, `+0x24/+0x30` IMG_PROC (`[0]=SOF [1]=EOF [4]=DMA_DONE [5]=FRAME_DONE`), `+0x38/+0x44` IMG_ERR (`[3]=EBUF_OVF [5]=WDMA_ERR [12]=WDMA_CSR_CHECK_FAIL`) |
+| **`S2MPU_S0/S1/S2_ISPFE`** | `0x1C14/18/1C0000` | 3 × 64 KiB | `pd_ispfe`: Stage-2 DMA firewalls (`0x1C140000`, `0x1C180000`, `0x1C1C0000`; `FAULT_STATUS` checked across all 3 in `wdma_status`; refused by raw `write_reg`!) |
+| *(Unmapped Gap)* | `0x1C200000..0x1C2FFFFF` | 1 MiB | **NOT mapped in `zuma-isp.dtsi`!** Strictly refused by `isSafeIspfeWriteAddr` & `find_nonzero_range` to prevent bus SErrors! |
+| **`ISPFE` Top (`isp-fe` base)** | `0x1C300000` | `0x20000` | `pd_ispfe`: Top-level `ISPFE` global / mux / clock / IBUF control (`lwis_isp_fe` `reg[0] = <0x1C300000 0x100000>`) |
+| **`ISPFE CSIS_CORE`** | `0x1C320000` | `0x8000` | `pd_ispfe`: `0x1C32008C`/`0x94` CMN_CTL (`LOCH0..27`, `RDMA0..1`), `0x1C320110`/`0x11C` EBUF_CTL; **`0x1C320400 + ch*0x400` (`LOCH0..6 IMG`: `LOCH0=0x1C320400`, `LOCH6=0x1C321C00`)**; `0x1C322000..0x1C323BFF` `LOCH0..6 PD`; `0x1C323C00..0x1C3273FF` `LOCH0..13 VC`; `0x1C327400..0x1C3278FF` `RDMA0..1` |
+| **`ISPFE FC` (Frame Ctrl)** | `0x1C330000` | `0x10000` | `pd_ispfe`: `CTX0..4 BAYER` (`0x1C331300..0x1C339300`, stride `0x2000`), `CTX0..3 PDAF` (`0x1C33B300..0x1C33E300`) |
+| **`ISPFE LMP`** | `0x1C350000` | `0x10000` | `pd_ispfe`: `CTX0..4 LMP BAYER/PDAF` + debug (`0x1C350058..0x1C3501AC`) |
+| **`ISPFE PDMA` & `PDMA_WRAP`** | `0x1C390000` | `0x6000` | `pd_ispfe`: `PDMA CTX0..4` (`0x1C390000..0x1C394FFF`, stride `0x1000`) + `PDMA_WRAP RSTCTL` (`0x1C395180..0x1C395580`) |
 
 ### Track CAM-FINAL-A Audits & Root-Cause Fixes (`zuma-pmic.dtsi`, `zuma-isp.dtsi`, `cmucal-sfr.c`)
 1. **On-SoC MIPI PHY LDO & `PMU_ALIVE` Isolation Audit (Verbatim Verified):**
@@ -76,7 +81,11 @@ Live Pixel 9 Pro XL silicon proved Front 42 MP `IMX858` physically lands on **`C
      - `calMode = 1`: `settle_clk_sel=1`, `SD_TIME_CON1=0x34`, `SD_ANA_CON5=0x2100` (`PABLO_V10`), `SD_CRC_CON1=0x1501`, `CMN_CTRL=0x00202201`
      - `calMode = 2`: `settle_clk_sel=0`, `SD_TIME_CON1=0x14`, `SD_DESKEW_CON0=1`, `SD_CRC_CON1=0x1500` (alt CDR), `CMN_CTRL=0x00202201`
      - `calMode = 3`: `settle_clk_sel=1`, `SD_TIME_CON1=0x74` (wide), `SD_ANA_CON5=0x2100`, `CMN_CTRL=0x00200201` (`DESKEW_LEVEL=0`).
-7. **12th Export `silo_cam_csis_diag_port(csisIdx)` (Non-Destructive Raw Snapshot):**
+7. **Track CAM-9A Live `ISPFE` Hardware Explorer & Multi-`S2MPU` WDMA Monitor (15th & 16th Exports):**
+   - **15th Export `silo_cam_csis_write_reg(uint32_t addr, uint32_t val) -> uint32_t`:** strictly `pd_ispfe`-ON-guarded (`0xE0`), 4-byte-aligned, and bounds-checked via `isSafeIspfeWriteAddr` (`SYSREG_ISPFE 0x1C020000..0x1C02FFFC`, `CSIS0..11`/`MIPI DCPHY 0x1C040000..0x1C103FFC`, and `ISPFE`/`CSIS_CORE`/`FC`/`LMP`/`PDMA 0x1C300000..0x1C395FFC`), strictly REFUSING (`0xE1`) `CMU_ISPFE`/`D_TZPC`, `S2MPU_S0/S1/S2_ISPFE`, and the unmapped `0x1C200000..0x1C2FFFFF` gap! Returns `0` on OK (pair with `silo_cam_csis_read_reg` for `CM_CMD_CSIS_WR (8)` readback!).
+   - **16th Export `silo_cam_csis_find_nonzero_range(uint32_t startAddr, uint32_t countWords) -> uint64_t`:** strictly `pd_ispfe`-guarded hardware block mapper scanning up to 4096 words (16 KiB/call) inside safe `zuma-isp.dtsi` windows (auto-stopping at any window boundary), returning `(nonZeroCount << 32) | firstNonZeroAddr`.
+   - **Upgraded `silo_cam_csis_wdma_arm` & `wdma_status`:** now arms BOTH `LOCH[loch]` (`LOCH6 @ 0x1C321C00`) AND `LOCH0 (0x1C320400)` (including `IMG_MUTE` `+0x4C/+0x58`), checks `PROT_EN` across all 3 ISPFE S2MPUs, and ORs `FAULT_STATUS` across ALL THREE `s2mpu_s0/s1/s2_ispfe` (`0x1C142000`/`0x1C182000`/`0x1C1C2000`) so any Stage-2 DMA fault on any ISPFE AXI master immediately sets bit 63 (`S2MPU_FAULT`)!
+8. **12th Export `silo_cam_csis_diag_port(csisIdx)` (Non-Destructive Raw Snapshot):**
    - Strictly `pd_ispfe`-guarded (`0` if OFF or `csisIdx > 8`), read-only (never clears sticky W1C latches!), and bit-exact compatible with `@net`'s `drivers/camera/cam_ctl.py:decode_csis_diag_port()`:
      - `[63:48]` = `INT_SRC0[15:0]` (`ERR_ID`, `ERR_CRC`, `ERR_ECC`, `ERR_WRONG_CFG`, `ERR_OVER`, `ERR_CRC_PH`, `MAL_CRC`, `ERR_SKEW`, `ERR_DESKEW_OVER`, `RX_INVALID_CODE_HS[3:0]`)
      - `[47:32]` = `((INT_SRC1[6:0] | (INT_SRC0[24] << 7)) << 8) | INT_SRC0[23:16]` (`[35:32]=ERR_SOT_HS[3:0]`, `[39:36]=ERR_SOT_SYNC_HS[3:0]`, `[46:40]=INT_SRC1[6:0]`, `[47]=PHY_TIMING_ERR`)
@@ -109,7 +118,7 @@ Live Pixel 9 Pro XL silicon proved Front 42 MP `IMX858` physically lands on **`C
 - **5G Modem Exynos 5400 DMA:** `[0x84200000, 0x84400000)`
 - **OLED Splash Framebuffer:** `[0xFA000000, 0xFC000000)`
 
-All **8 kernel-checked theorems** (1 universal + 7 `decide`) pass with zero `sorry`:
+All **9 kernel-checked theorems** (1 universal + 8 `decide`) pass with zero `sorry`:
 1. **`cam_dma_cage_never_exposes_el2_ram`** (universal proof): for ANY `(dmaBase, dmaSize)` and ANY `pa ∈ [0x80000000, 0x82000000)`, `camDmaPageProt = 0`.
 2. **`ispfe_pmu_csis_dphy_offsets_verified`** (`by decide`): verifies `PMU_ALIVE`, `SMC_CMD_PREPARE_PD_ONOFF`, `0x1C010204`, `SYSREG_CSIS_RESET`, `CSIS0..7`, `MIPI DCPHY`, and `isValidIspfeAddr`.
 3. **`cam_dma_84600000_disjoint_and_smpt_exact`** (`by decide`): proves `[0x84600000, 0x84A00000)` gets `RW (3)` (GB 2, 64K SMPT words `140..147 = 0xDDDDDDDD`), while EL2, Wi-Fi, Modem, OLED FB, and adjacent pages ALL resolve to `NO_ACCESS (0)`.
@@ -118,16 +127,17 @@ All **8 kernel-checked theorems** (1 universal + 7 `decide`) pass with zero `sor
 6. **`cmu_ispfe_mipi_clocks_and_all9_ports_verified`** (`by decide`): verifies `CMU_ISPFE` MIPI APB/PCLK/DCPHY/QCH offsets (`0x2000`, `0x205C`, `0x2070`, `0x202C..2054`, `0x3048..3070`) and all 9 `CSIS0..8` / `mipi_phy_csis4/6/8` (`0x100`-byte) bases!
 7. **`csis6_full_lane_diag_and_group2_bounds_verified`** (`by decide`): proves `sensorSel = 1 -> CSIS6`, all 7 `sensorSel` mode bands (`0x10..0x78`), Group 2 `mipiPhyGroupHasPll = false` (protecting `mipi_phy_csis5@0x1C103100`), 2L/4L D-PHY + 3T C-PHY `CSIS_CMN_CTRL` encodings, and bit-exact `packCsisDiagPort` matching `cam_ctl.py:decode_csis_diag_port`!
 8. **`csis6_cphy_settle_sweep_profiles_verified`** (`by decide`): proves all 4 verbatim Exynos v8.1 C-PHY `calMode` profiles (`0..3`: `SD_TIME_CON0/1`, `SD_ANA_CON5`, `SD_CRC_CON1`, `CSIS_CMN_CTRL`)!
+9. **`ispfe_write_guard_and_wdma_subblocks_verified`** (`by decide`): proves `isSafeIspfeWriteAddr` strictly refuses `CMU_ISPFE`, `D_TZPC`, `S2MPU_S0/S1/S2`, unmapped `0x1C200000`, and unaligned addresses while allowing `SYSREG_ISPFE`, `CSIS6`, `ISPFE` Top, `LOCH0/6`, and `PDMA_WRAP`!
 
 ---
 
 ## 3. Integration Guide for `@integrator` (`build_pixel.sh` & `pixel_main.c`)
 
-### All 14 Exported C Prototypes (Zero New C Externs, Zero `lean.h` Changes & Zero New `mmio_window_allowed()` Ranges!)
-Verified with `lean -c`, freestanding AArch64 `clang -DNDEBUG -Werror=implicit-function-declaration`, `ld.lld -pie -nostdlib --no-dynamic-linker --gc-sections` (**20 KiB ARM64 PIE ELF, 0 errors, 0 `lean_*`/`Nat`/`Int`/`String`/`alloc` symbols**), and live-asserted host C smoke test (**all 4 `calMode` profiles + `0->DCPHY->1` reset + 60 ms settle capture window + `diag_port` lock return ALL PASS**):
+### All 16 Exported C Prototypes (Zero New C Externs & Zero `lean.h` Changes!)
+Verified with `lean -c`, freestanding AArch64 `clang -DNDEBUG -Werror=implicit-function-declaration`, `ld.lld -pie -nostdlib --no-dynamic-linker --gc-sections` (**21 KiB ARM64 PIE ELF, 0 errors, 0 `lean_*`/`Nat`/`Int`/`String`/`alloc` symbols**), and live-asserted host C smoke test (**`write_reg` guards + `find_nonzero_range` boundary stop + `LOCH0/6` arm + multi-`S2MPU` fault detection ALL PASS**):
 
 ```c
-/* Exported from drivers/camera/SiloCameraCsis.lean (13 prior + Track CAM-8A cphy_set_settle) */
+/* Exported from drivers/camera/SiloCameraCsis.lean (14 prior + Track CAM-9A write_reg & find_nonzero_range) */
 extern uint64_t silo_cam_csis_power_on(void);
 extern uint32_t silo_cam_csis_power_off(void);
 extern uint64_t silo_cam_csis_build_smpt_word(uint64_t gb, uint64_t wordIdx,
@@ -149,20 +159,35 @@ extern uint64_t silo_cam_csis_diag_port(uint32_t csisIdx);
 extern uint64_t silo_cam_csis_dump_ctrl(uint32_t csisIdx);
 /* Track CAM-8A: live C-PHY hsSettle x calMode (0..3) sweep -> 60ms capture -> diag_port(csisIdx) */
 extern uint64_t silo_cam_csis_cphy_set_settle(uint32_t csisIdx, uint32_t hsSettle, uint32_t calMode);
+/* Track CAM-9A: guarded ISPFE write (0=OK, 0xE0=PD_OFF, 0xE1=refused) & live non-zero block scanner */
+extern uint32_t silo_cam_csis_write_reg(uint32_t addr, uint32_t val);
+extern uint64_t silo_cam_csis_find_nonzero_range(uint32_t startAddr, uint32_t countWords);
 ```
 
-### Required `mmio_window_allowed()` Additions (`pixel_main.c`)
+### Required `mmio_window_allowed()` Widenings for Full `ISPFE` Exploration (`pixel_main.c:2878-2884`)
 ```c
     /* Camera pd_ispfe power control & MIPI CSIS PHY isolation (PMU_ALIVE, always-on) */
     if (addr == 0x15462480ULL || addr == 0x15463EBCULL) return 1;
     /* BLK_ISPFE (ONLY accessed while pd_ispfe ON + EL3 TZPC 0x1C010204 restored!) */
     if (addr >= 0x1C000000ULL && addr <= 0x1C003FFCULL) return 1; /* CMU_ISPFE */
-    if (addr >= 0x1C020000ULL && addr <= 0x1C020FFCULL) return 1; /* SYSREG_ISPFE / CSIS_RESET */
-    if (addr >= 0x1C040000ULL && addr <= 0x1C0C0FFCULL) return 1; /* CSIS0..CSIS8 links */
+    if (addr >= 0x1C020000ULL && addr <= 0x1C02FFFCULL) return 1; /* SYSREG_ISPFE (widened from 0x1C020FFC) */
+    if (addr >= 0x1C040000ULL && addr <= 0x1C0FFFFCULL) return 1; /* CSIS0..CSIS11 links (widened from 0x1C0C0FFC) */
     if (addr >= 0x1C101000ULL && addr <= 0x1C103FFCULL) return 1; /* MIPI DCPHY bias & csis0..8 */
     if (addr >= 0x1C180000ULL && addr <= 0x1C18FFFCULL) return 1; /* s2mpu_s1_ispfe */
     if (addr >= 0x1C1C0000ULL && addr <= 0x1C1CFFFCULL) return 1; /* s2mpu_s2_ispfe */
-    if (addr >= 0x1C320000ULL && addr <= 0x1C322FFCULL) return 1; /* ISPFE CSIS_CORE LOCH0..6 */
+    if (addr >= 0x1C300000ULL && addr <= 0x1C395FFCULL) return 1; /* Full ISPFE + CSIS_CORE + FC + LMP + PDMA! */
+```
+*(Note: `0x1C200000..0x1C2FFFFF` is deliberately NOT allowlisted — it is unmapped in `zuma-isp.dtsi`!)*
+
+### `SCM1` `CM_CMD_CSIS_RD (7)` & `CM_CMD_CSIS_WR (8)` Drop-In (`pixel_main.c`)
+```c
+/* cmd == 7 (4B arg0 = addr32): */
+uint32_t v = silo_cam_csis_read_reg((uint64_t)arg0);
+tx_len = silo_cam_scm1_build_ack8(0x87u, seq, arg0, v);
+/* cmd == 8 (8B arg0 = addr32, arg1 = val32): */
+uint32_t rc = silo_cam_csis_write_reg(arg0, arg1);
+uint32_t rb = (rc == 0u) ? silo_cam_csis_read_reg((uint64_t)arg0) : 0xFFFFFFFFu;
+tx_len = silo_cam_scm1_build_ack8(0x88u, seq, (rc == 0u) ? 1u : 0u, rb);
 ```
 
 ### Live Silicon Bring-Up & Physical Port Auto-Detection Sequence (`CAM` Tab / USB)

@@ -300,6 +300,8 @@ extern uint64_t silo_cam_csis_scan_all9(uint32_t startPort);
 extern uint64_t silo_cam_csis_diag_port(uint32_t csisIdx);
 extern uint64_t silo_cam_csis_dump_ctrl(uint32_t csisIdx);
 extern uint64_t silo_cam_csis_cphy_set_settle(uint32_t csisIdx, uint32_t hsSettle, uint32_t calMode);
+extern uint32_t silo_cam_csis_write_reg(uint32_t addr, uint32_t val);
+extern uint64_t silo_cam_csis_find_nonzero_range(uint32_t startAddr, uint32_t countWords);
 /* Pure-Lean 4 Sony IMX858 & Samsung S5KGNK MCLK + Streaming + SCM1 Codec (drivers/camera/SiloCameraSensor.lean) */
 extern uint64_t silo_cam_sensor_enable_mclk(uint32_t sensorSel);
 extern uint64_t silo_cam_sensor_probe_info(uint32_t sensorSel);
@@ -410,6 +412,9 @@ extern void el2_install_stage2(uint64_t l1_phys, uint64_t vtcr);
 extern void el2_enter_el1(uint64_t entry, uint64_t sp_el1, uint64_t arg0, uint64_t arg1);
 extern void el2_psci_system_off(void);
 extern uint64_t el2_smc4_raw(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3);
+extern uint32_t el2_probe_read32(uint64_t addr);
+extern uint32_t el2_probe_write32(uint64_t addr, uint32_t val);
+static uint32_t g_el2_safe_probe = 0u;
 lean_obj_res el2_delay_ms(uint64_t ms);
 
 extern const uint8_t _blob_vm_start[];
@@ -2876,12 +2881,12 @@ static int mmio_window_allowed(uint64_t addr) {
         addr == 0x15462480ULL || addr == 0x15463EBCULL) return 1;
     /* BLK_ISPFE (ONLY accessed while pd_ispfe ON + EL3 TZPC 0x1C010204 restored!) */
     if (addr >= 0x1C000000ULL && addr <= 0x1C003FFCULL) return 1; /* CMU_ISPFE */
-    if (addr >= 0x1C020000ULL && addr <= 0x1C020FFCULL) return 1; /* SYSREG_ISPFE / CSIS_RESET */
-    if (addr >= 0x1C040000ULL && addr <= 0x1C0C0FFCULL) return 1; /* CSIS0..CSIS8 links */
+    if (addr >= 0x1C020000ULL && addr <= 0x1C02FFFCULL) return 1; /* SYSREG_ISPFE */
+    if (addr >= 0x1C040000ULL && addr <= 0x1C0FFFFCULL) return 1; /* CSIS0..CSIS11 links */
     if (addr >= 0x1C101000ULL && addr <= 0x1C103FFCULL) return 1; /* MIPI DCPHY bias & csis0..8 */
     if (addr >= 0x1C180000ULL && addr <= 0x1C18FFFCULL) return 1; /* s2mpu_s1_ispfe */
     if (addr >= 0x1C1C0000ULL && addr <= 0x1C1CFFFCULL) return 1; /* s2mpu_s2_ispfe */
-    if (addr >= 0x1C320000ULL && addr <= 0x1C322FFCULL) return 1; /* ISPFE CSIS_CORE LOCH0..6 */
+    if (addr >= 0x1C300000ULL && addr <= 0x1C395FFCULL) return 1; /* ISPFE Top + CSIS_CORE + FC + LMP + PDMA */
     /* CMU_PERIC0 (USI4/USI5 clock gate status) & Camera hsi2c_3/4/5 + SYSREG_PERIC0 + CMU_TOP CIS_CLK (always-on!) */
     if (addr >= 0x10800000ULL && addr <= 0x10803FFCULL) return 1;
     if (addr >= 0x10821000ULL && addr <= 0x10821FFCULL) return 1;
@@ -4131,7 +4136,7 @@ static void modem_smd1_handle_complete(uint32_t flen, uint32_t * s2mpu_mode_out,
 
 static uint32_t g_cam_live_on    = 0u;
 static uint32_t g_cam_sensor_sel = 1u; /* 1 = Front 42MP Sony IMX858 (LIVE 180 FPS FRAME_COUNT!), 0 = Rear S5KGNK */
-static uint32_t g_cam_test_pat   = 2u; /* 0 = LIVE scene light, 2 = hardware color bars */
+static uint32_t g_cam_test_pat   = 0xB2u; /* 0xB0 = Golden 3T C-PHY AUTO 393M; low nibble 0=LIVE, 2=COLORBAR */
 static uint32_t g_cam_csis_port  = 1u;
 static uint32_t g_cam_pmic_id    = 0u;
 static uint32_t g_cam_rear_id    = 0u;
@@ -4538,6 +4543,19 @@ static void cam_scm1_handle_complete(uint32_t flen) {
         g_cam_csis_port = 6u;
         tx_len = silo_cam_scm1_build_ack8(0x86u, seq, (uint32_t)(diag & 0xFFFFFFFFULL),
                                           (uint32_t)(diag >> 32));
+    } else if (cmd == 7u) { /* CM_CMD_CSIS_RD: 4B arg0 = addr32 -> 8B (addr32 | val32) */
+        cam_scm1_ensure_powered();
+        g_el2_safe_probe = 1u;
+        uint32_t v = silo_cam_csis_read_reg((uint64_t)arg0);
+        g_el2_safe_probe = 0u;
+        tx_len = silo_cam_scm1_build_ack8(0x87u, seq, arg0, v);
+    } else if (cmd == 8u) { /* CM_CMD_CSIS_WR: 8B (arg0 = addr32, arg1 = val32) -> 8B (ok | readback) */
+        cam_scm1_ensure_powered();
+        g_el2_safe_probe = 1u;
+        uint32_t rc = silo_cam_csis_write_reg(arg0, arg1);
+        uint32_t rb = (rc == 0u) ? silo_cam_csis_read_reg((uint64_t)arg0) : 0xFFFFFFFFu;
+        g_el2_safe_probe = 0u;
+        tx_len = silo_cam_scm1_build_ack8(0x88u, seq, (rc == 0u && rb != 0xDEADFA17u) ? 1u : 0u, rb);
     }
 
     if (tx_len > 0ULL && tx_len <= 512ULL) {
@@ -4661,11 +4679,13 @@ uint32_t el2_hw_read32(uint64_t addr) {
         return 0;
     }
     if (!mmio_window_allowed(addr)) {
+        if (g_el2_safe_probe) return 0xDEADFA17u;
         con_puts_col(FB_RED, "[EL2/SILO] MMIO VIOLATION read32 addr=");
         con_puthex(addr); con_puts("\n");
         fb_flush();
         for (;;) __asm__ __volatile__("wfe");
     }
+    if (g_el2_safe_probe) return el2_probe_read32(addr);
     uint32_t v = *(volatile uint32_t *)(uintptr_t)addr;
     __asm__ __volatile__("dsb sy" ::: "memory");
     return v;
@@ -4681,11 +4701,13 @@ lean_obj_res el2_hw_write32(uint64_t addr, uint32_t val) {
         return lean_box(0);
     }
     if (!mmio_window_allowed(addr)) {
+        if (g_el2_safe_probe) return lean_box(0);
         con_puts_col(FB_RED, "[EL2/SILO] MMIO VIOLATION write32 addr=");
         con_puthex(addr); con_puts("\n");
         fb_flush();
         for (;;) __asm__ __volatile__("wfe");
     }
+    if (g_el2_safe_probe) { (void)el2_probe_write32(addr, val); return lean_box(0); }
     *(volatile uint32_t *)(uintptr_t)addr = val;
     __asm__ __volatile__("dsb sy" ::: "memory");
     return lean_box(0);
@@ -5146,6 +5168,8 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                 uint64_t csw6  = silo_cam_csis_cphy_set_settle(6u, 0x0Cu, 0u);
                 uint32_t ctim  = silo_cam_sensor_set_cphy_timing(1u, 1u, 0u, 0u);
                 uint64_t cdg6  = silo_cam_csis_diag_port(6u);
+                uint32_t cwr   = silo_cam_csis_write_reg(0x1C321C00u, 0u);
+                uint64_t cnz   = silo_cam_csis_find_nonzero_range(0x1C040000u, 4u);
                 uint64_t cwd   = silo_cam_csis_wdma_arm(6u, 640u, 480u, CAM_DMA_BASE);
                 uint64_t cws   = silo_cam_csis_wdma_status(6u);
                 uint64_t cact  = silo_cam_csis_scan_activity();
@@ -5167,6 +5191,8 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                 con_puts(" SW6="); con_puthex(csw6 & 0xFFFFULL);
                 con_puts(" TM="); con_putdec(ctim);
                 con_puts(" DG6="); con_puthex(cdg6);
+                con_puts(" WR="); con_putdec(cwr);
+                con_puts(" FNZ="); con_puthex(cnz);
                 con_puts(" WD="); con_puthex(cwd);
                 con_puts(" WS="); con_puthex(cws);
                 con_puts(" S9="); con_puthex(cs9_0 & 0xFFFFULL);
@@ -6192,8 +6218,8 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                     ui_need_redraw = 1;
                                 } else if (ck == 1u) {
                                     /* Toggle Color Bars (2) <-> Live scene light (0) */
-                                    g_cam_test_pat = g_cam_test_pat ? 0u : 2u;
-                                    if (g_cam_live_on) (void)silo_cam_sensor_set_pattern(g_cam_sensor_sel, g_cam_test_pat);
+                                    g_cam_test_pat ^= 2u;
+                                    if (g_cam_live_on) (void)silo_cam_sensor_set_pattern(g_cam_sensor_sel, g_cam_test_pat & 0xFu);
                                     ui_need_redraw = 1;
                                 } else if (ck == 2u) {
                                     cam_dom = silo_camera_probe_domains();
@@ -6210,8 +6236,8 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                     ui_need_redraw = 1;
                                 } else if (ck == 5u) {
                                     cam_flags ^= 4ULL;
-                                    g_cam_test_pat = g_cam_test_pat ? 0u : 2u;
-                                    if (g_cam_live_on) (void)silo_cam_sensor_set_pattern(g_cam_sensor_sel, g_cam_test_pat);
+                                    g_cam_test_pat ^= 2u;
+                                    if (g_cam_live_on) (void)silo_cam_sensor_set_pattern(g_cam_sensor_sel, g_cam_test_pat & 0xFu);
                                     ui_need_redraw = 1;
                                 }
                             }

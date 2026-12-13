@@ -204,6 +204,8 @@ def cmCmdRegRd           : UInt64 := 3    -- payload: 4 B (sel u8 | width u8 | r
 def cmCmdRegWr           : UInt64 := 4    -- payload: 8 B (sel u8 | width u8 | reg16 u16 | val16 u16 | rsvd u16)
 def cmCmdDumpFrame       : UInt64 := 5    -- payload: 8 B (off u32 | chunkLen u16 | rsvd u16)
 def cmCmdSweepCphy       : UInt64 := 6    -- payload: 4 B (hsSettle u8 | calMode u8 | autoMode u8 | t3Prebegin u8)
+def cmCmdCsisRd          : UInt64 := 7    -- payload: 4 B (addr32)
+def cmCmdCsisWr          : UInt64 := 8    -- payload: 8 B (addr32 | val32)
 
 def cmAckProbe           : UInt64 := 0x81 -- payload: 48 B (6 * u64)
 def cmAckStream          : UInt64 := 0x82 -- payload: 48 B (6 * u64)
@@ -211,6 +213,8 @@ def cmAckRegRd           : UInt64 := 0x83 -- payload: 8 B  (meta4 | valOrErr4)
 def cmAckRegWr           : UInt64 := 0x84 -- payload: 8 B  (meta4 | okAndReadback4)
 def cmAckDumpFrame       : UInt64 := 0x85 -- payload: 8 + 1..480 B (off4 | len2 | flags2 | raw)
 def cmAckSweepCphy       : UInt64 := 0x86 -- payload: 8 B  (diagLo32 | diagHi32 = silo_cam_csis_diag_port(6))
+def cmAckCsisRd          : UInt64 := 0x87 -- payload: 8 B  (addr32 | val32)
+def cmAckCsisWr          : UInt64 := 0x88 -- payload: 8 B  (ok32 | readback32)
 
 def cmErrBadMagic        : UInt64 := 1
 def cmErrBadCmd          : UInt64 := 2
@@ -338,10 +342,10 @@ def buildScm1HdrExport (cmdType seq payloadLen crc16 : UInt32) : UInt64 :=
 def validScm1CmdAndLen (cmdType payloadLen : UInt64) : Bool :=
   if payloadLen > scm1MaxPayloadLen then false
   else if cmdType == cmCmdProbe then payloadLen == 0
-  else if cmdType == cmCmdStream || cmdType == cmCmdRegRd || cmdType == cmCmdSweepCphy then payloadLen == 4
-  else if cmdType == cmCmdRegWr || cmdType == cmCmdDumpFrame then payloadLen == 8
+  else if cmdType == cmCmdStream || cmdType == cmCmdRegRd || cmdType == cmCmdSweepCphy || cmdType == cmCmdCsisRd then payloadLen == 4
+  else if cmdType == cmCmdRegWr || cmdType == cmCmdDumpFrame || cmdType == cmCmdCsisWr then payloadLen == 8
   else if cmdType == cmAckProbe || cmdType == cmAckStream then payloadLen == 48
-  else if cmdType == cmAckRegRd || cmdType == cmAckRegWr || cmdType == cmAckSweepCphy then payloadLen == 8
+  else if cmdType == cmAckRegRd || cmdType == cmAckRegWr || cmdType == cmAckSweepCphy || cmdType == cmAckCsisRd || cmdType == cmAckCsisWr then payloadLen == 8
   else if cmdType == cmAckDumpFrame then payloadLen >= 9 && payloadLen <= (8 + scm1MaxDumpChunk)
   else false
 
@@ -356,8 +360,9 @@ def parseScm1Hdr (hdrWord : UInt64) : UInt64 :=
   else if !validScm1CmdAndLen cmd plen then
     let isKnown :=
       cmd == cmCmdProbe || cmd == cmCmdStream || cmd == cmCmdRegRd || cmd == cmCmdRegWr ||
-      cmd == cmCmdDumpFrame || cmd == cmCmdSweepCphy || cmd == cmAckProbe || cmd == cmAckStream ||
-      cmd == cmAckRegRd || cmd == cmAckRegWr || cmd == cmAckDumpFrame || cmd == cmAckSweepCphy
+      cmd == cmCmdDumpFrame || cmd == cmCmdSweepCphy || cmd == cmCmdCsisRd || cmd == cmCmdCsisWr ||
+      cmd == cmAckProbe || cmd == cmAckStream || cmd == cmAckRegRd || cmd == cmAckRegWr ||
+      cmd == cmAckDumpFrame || cmd == cmAckSweepCphy || cmd == cmAckCsisRd || cmd == cmAckCsisWr
     if isKnown then cmErrBadLen else cmErrBadCmd
   else
     okBit ||| (crc <<< 32) ||| (plen <<< 16) ||| (seq <<< 8) ||| cmd
@@ -918,7 +923,7 @@ def validateScm1Rx (frameLen32 : UInt32) : BaseIO UInt64 := do
   let seq   := (parsed >>> 8) &&& 0xFF
   let plen  := (parsed >>> 16) &&& 0xFFFF
   let rxCrc := (parsed >>> 32) &&& 0xFFFF
-  if cmd < cmCmdProbe || cmd > cmCmdSweepCphy then return cmErrBadCmd
+  if cmd < cmCmdProbe || cmd > cmCmdCsisWr then return cmErrBadCmd
   if scm1HeaderLen + plen != flen then return cmErrBadLen
   let c0 := crc16Scm1Prefix cmd seq plen
   let calcCrc ← crcRxRangeLoop scm1HeaderLen flen c0
@@ -1056,6 +1061,10 @@ theorem imx858_mipi_tx_cphy_and_30fps_verified :
     regT3Prepare16 == 0x084E && regT3Lpx16 == 0x0850 && regScramblingCtrl8 == 0x0870 &&
     validScm1CmdAndLen cmCmdSweepCphy 4 && validScm1CmdAndLen cmAckSweepCphy 8 &&
     !validScm1CmdAndLen cmCmdSweepCphy 8 &&
+    validScm1CmdAndLen cmCmdCsisRd 4 && validScm1CmdAndLen cmAckCsisRd 8 &&
+    !validScm1CmdAndLen cmCmdCsisRd 8 &&
+    validScm1CmdAndLen cmCmdCsisWr 8 && validScm1CmdAndLen cmAckCsisWr 8 &&
+    !validScm1CmdAndLen cmCmdCsisWr 4 &&
     csiSigModeFor false == 0x02 && csiLaneModeFor2 false false == 0x03 && csiLaneModeFor2 false true == 0x01 &&
     csiSigModeFor true == 0x03 && csiLaneModeFor2 true false == 0x02 && csiLaneModeFor2 true true == 0x02 &&
     reqLinkBitRateFor2 false false false == 0x0B84 && reqLinkBitRateFor2 false true false == 0x05C2 &&

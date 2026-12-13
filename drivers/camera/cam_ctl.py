@@ -771,10 +771,11 @@ def cmd_reg_wr(link: SiloUsbCamLink, sensor_name: str, reg16: int, val16: int, w
     return 0 if ok else 1
 
 
-def cmd_ispfe_rd(link: SiloUsbCamLink, addr: int, count: int, nonzero_only: bool = False) -> int:
+def cmd_ispfe_rd(link: SiloUsbCamLink, addr: int, count: int, nonzero_only: bool = False, skip_faults: bool = False) -> int:
     seq = 0x50
     t0 = time.perf_counter()
     shown = 0
+    faults = 0
     for i in range(count):
         a = (addr + i * 4) & 0xFFFFFFFF
         rcmd, _, rpay, _ = link.exchange_scm1(CM_CMD_CSIS_RD, seq, struct.pack("<I", a), timeout_s=3.0)
@@ -783,12 +784,32 @@ def cmd_ispfe_rd(link: SiloUsbCamLink, addr: int, count: int, nonzero_only: bool
             print(f"ERROR: Expected CM_ACK_CSIS_RD (0x87, 8B) at 0x{a:08x}, got 0x{rcmd:02x}", file=sys.stderr)
             return 1
         ra, val = struct.unpack("<II", rpay)
+        if val == 0xDEADFA17:
+            faults += 1
+            if skip_faults:
+                continue
         if (not nonzero_only) or (val != 0):
-            print(f"  0x{ra:08x} (+0x{i * 4:04x}) : 0x{val:08x}")
+            tag = "  [EL2 FAULT]" if val == 0xDEADFA17 else ""
+            print(f"  0x{ra:08x} (+0x{i * 4:04x}) : 0x{val:08x}{tag}")
             shown += 1
     dt_ms = (time.perf_counter() - t0) * 1000.0
-    print(f"ISPFE RD 0x{addr:08x}..0x{addr + max(0, count - 1) * 4:08x}: {count} words ({shown} shown) in {dt_ms:.1f} ms")
+    print(f"ISPFE RD 0x{addr:08x}..0x{addr + max(0, count - 1) * 4:08x}: {count} words ({shown} shown, {faults} faults) in {dt_ms:.1f} ms")
     return 0
+
+
+def cmd_discover_wdma(link: SiloUsbCamLink) -> int:
+    print("=== Silo ISPFE Safe WDMA Block Discovery (Golden C-PHY + Fault-Tolerant Scan) ===")
+    rc = cmd_stream(link, "front", colorbar=True, cphy=True, auto_phy=True, low_rate=True)
+    for label, base, words in (
+        ("ISPFE Top",  0x1C300000, 128),
+        ("CSIS_CORE",  0x1C320000, 128),
+        ("LOCH0",      0x1C320400, 128),
+        ("LOCH6",      0x1C321C00, 128),
+        ("PDMA",       0x1C390000, 128),
+    ):
+        print(f"\n--- {label} (0x{base:08x}, {words} words, nonzero & non-fault) ---")
+        rc |= cmd_ispfe_rd(link, base, words, nonzero_only=True, skip_faults=True)
+    return rc
 
 
 def cmd_ispfe_wr(link: SiloUsbCamLink, addr: int, val: int) -> int:
@@ -926,6 +947,7 @@ def main() -> int:
     ap.add_argument("--height", type=int, default=480, help="Frame height for --save-png (default: 480)")
     ap.add_argument("--size", type=lambda s: int(s, 0), default=None, help="Bytes for --dump-frame (auto from --raw-fmt if omitted)")
     ap.add_argument("--sweep-cphy", action="store_true", help="Sweep CSIS6 hsSettle x calMode x IMX858 C-PHY AUTO/MAN")
+    ap.add_argument("--discover-wdma", action="store_true", help="Start golden C-PHY then fault-safely scan ISPFE/CSIS_CORE/LOCH0/LOCH6/PDMA")
     ap.add_argument("--settles", default="0x02,0x04,0x08,0x0c,0x10,0x14,0x18,0x20,0x28,0x30,0x38,0x44",
                     help="Comma-separated hsSettle values for --sweep-cphy")
     ap.add_argument("--cals", default="0,1,2,3", help="Comma-separated calMode values (0..3) for --sweep-cphy")
@@ -951,7 +973,7 @@ def main() -> int:
         return 0
 
     if not (args.probe or args.stream or args.reg_rd or args.reg_wr or args.ispfe_rd or args.ispfe_wr
-            or args.dump_frame or args.save_png or args.capture_png or args.sweep_cphy):
+            or args.dump_frame or args.save_png or args.capture_png or args.sweep_cphy or args.discover_wdma):
         ap.print_help()
         return 1
 
@@ -998,6 +1020,8 @@ def main() -> int:
             rc |= cmd_ispfe_rd(link, int(args.ispfe_rd[0], 0), cnt, nonzero_only=args.nonzero_only)
         if args.ispfe_wr:
             rc |= cmd_ispfe_wr(link, int(args.ispfe_wr[0], 0), int(args.ispfe_wr[1], 0))
+        if args.discover_wdma:
+            rc |= cmd_discover_wdma(link)
         png_out = args.save_png or args.capture_png
         if args.dump_frame or png_out:
             rc |= cmd_dump_frame(

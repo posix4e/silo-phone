@@ -527,6 +527,7 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=5060, help="SIP UDP port (default: 5060)")
     ap.add_argument("--rtp-port", type=int, default=5062, help="RTP UDP port (default: 5062)")
     ap.add_argument("--ring-ms", type=int, default=300, help="Simulated ring duration ms before 200 OK (default: 300)")
+    ap.add_argument("--pixel-ip", help="Optional Pixel Wi-Fi 7 IP: send SIP OPTIONS every 10s so Pixel auto-learns gateway IP/MAC")
     ap.add_argument("--trunk-host", help="Optional PSTN SIP trunk hostname (reads SIP_PASSWORD from env)")
     ap.add_argument("--trunk-port", type=int, default=5060, help="PSTN SIP trunk UDP port (default: 5060)")
     ap.add_argument("--trunk-user", help="PSTN SIP trunk username")
@@ -542,8 +543,28 @@ def main() -> int:
         srv = SiloSipEchoServer(bind_ip=args.bind, sip_port=args.port, rtp_port=args.rtp_port, ring_ms=args.ring_ms)
         srv.start()
         print(f"[SILO SIP] Echo server live on SIP UDP {args.bind}:{srv.actual_sip_port}, RTP UDP {args.bind}:{srv.actual_rtp_port} (Ctrl-C to stop)", flush=True)
+        last_opt = 0.0
+        opt_cseq = 1
         try:
             while True:
+                if args.pixel_ip and (time.monotonic() - last_opt) >= 10.0:
+                    opt_pkt = (
+                        f"OPTIONS sip:silo@{args.pixel_ip} SIP/2.0\r\n"
+                        f"Via: SIP/2.0/UDP 0.0.0.0:{srv.actual_sip_port};branch=z9hG4bKopt{opt_cseq}\r\n"
+                        f"From: <sip:gw@silo>;tag=gw5110\r\n"
+                        f"To: <sip:silo@{args.pixel_ip}>\r\n"
+                        f"Call-ID: opt-{opt_cseq}@silo\r\n"
+                        f"CSeq: {opt_cseq} OPTIONS\r\n"
+                        f"Content-Length: 0\r\n\r\n"
+                    ).encode("ascii")
+                    try:
+                        srv.sip_sock.sendto(opt_pkt, (args.pixel_ip, 5060))
+                        if opt_cseq == 1:
+                            print(f"[SILO SIP] Sent OPTIONS announce to Pixel {args.pixel_ip}:5060 (auto-pairing every 10s)", flush=True)
+                    except OSError:
+                        pass
+                    opt_cseq += 1
+                    last_opt = time.monotonic()
                 time.sleep(0.5)
         except KeyboardInterrupt:
             print("\n[SILO SIP] Shutting down.")

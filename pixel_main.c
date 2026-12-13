@@ -1183,7 +1183,11 @@ static uint32_t g_wifi_my_mac_lo       = 0u;
 static uint32_t g_wifi_gw_mac_hi       = 0u;
 static uint32_t g_wifi_gw_mac_lo       = 0u;
 static uint32_t g_beeper_proxy_ip      = 0u;
+static uint32_t g_beeper_proxy_mac_hi  = 0u;
+static uint32_t g_beeper_proxy_mac_lo  = 0u;
 static uint32_t g_sip_server_ip        = 0u;
+static uint32_t g_sip_server_mac_hi    = 0u;
+static uint32_t g_sip_server_mac_lo    = 0u;
 static uint32_t g_wifi_join_ev[8]      = { 0 };
 static uint32_t g_wifi_join_ev_cnt     = 0u;
 static uint32_t g_wifi_cons_addr       = 0u;
@@ -4369,10 +4373,12 @@ static void beeper_send_composed_reply(uint32_t slot, const char * text, uint32_
     uint64_t sbp_len = silo_beeper_encode_text_reply(slot, len, g_beeper_tx_seq++);
     if (sbp_len == 0ULL || sbp_len > 64ULL) return;
     for (uint32_t i = 0u; i < (uint32_t)sbp_len; i++) usb_ring_push((char)g_net_tx_buf[i]);
-    if (g_wifi_dhcp_ip != 0u && g_beeper_proxy_ip != 0u && (g_wifi_gw_mac_hi | g_wifi_gw_mac_lo) != 0u && g_wifi_flow_created[0]) {
+    if (g_wifi_dhcp_ip != 0u && g_beeper_proxy_ip != 0u && (g_wifi_gw_mac_hi | g_wifi_gw_mac_lo | g_beeper_proxy_mac_hi | g_beeper_proxy_mac_lo) != 0u && g_wifi_flow_created[0]) {
+        uint32_t dmhi = (g_beeper_proxy_mac_hi | g_beeper_proxy_mac_lo) ? g_beeper_proxy_mac_hi : g_wifi_gw_mac_hi;
+        uint32_t dmlo = (g_beeper_proxy_mac_hi | g_beeper_proxy_mac_lo) ? g_beeper_proxy_mac_lo : g_wifi_gw_mac_lo;
         for (uint32_t i = 0u; i < (uint32_t)sbp_len; i++) g_net_rx_buf[i] = g_net_tx_buf[i];
         uint64_t eth_len = silo_beeper_build_udp_sbp1(
-            g_wifi_my_mac_hi, g_wifi_my_mac_lo, g_wifi_gw_mac_hi, g_wifi_gw_mac_lo,
+            g_wifi_my_mac_hi, g_wifi_my_mac_lo, dmhi, dmlo,
             g_wifi_dhcp_ip, g_beeper_proxy_ip, 5110u, (uint32_t)sbp_len);
         if (eth_len >= 50ULL && eth_len <= 512ULL) {
             (void)wifi_flow_tx_eth_frame(2u, g_net_tx_buf, (uint32_t)eth_len);
@@ -4388,6 +4394,9 @@ static int beeper_try_rx_wifi_udp(const uint8_t * eth_frame, uint32_t eth_len, i
     uint32_t sbp_len = (uint32_t)((r >> 32) & 0xFFFFu);
     g_beeper_proxy_ip = ((uint32_t)eth_frame[26] << 24) | ((uint32_t)eth_frame[27] << 16)
                       | ((uint32_t)eth_frame[28] << 8)  | (uint32_t)eth_frame[29];
+    g_beeper_proxy_mac_hi = ((uint32_t)eth_frame[6] << 8) | (uint32_t)eth_frame[7];
+    g_beeper_proxy_mac_lo = ((uint32_t)eth_frame[8] << 24) | ((uint32_t)eth_frame[9] << 16)
+                          | ((uint32_t)eth_frame[10] << 8) | (uint32_t)eth_frame[11];
     for (uint32_t i = 0u; i < sbp_len; i++) {
         (void)beeper_rx_feed_byte(g_net_tx_buf[i], ui_need_redraw);
     }
@@ -4434,11 +4443,13 @@ static void call_start_from_dialer(uint64_t dial_state) {
     g_call_dtmf_tone   = 0u;
     g_call_id++;
     for (uint32_t i = 0u; i < g_call_num_len; i++) g_net_rx_buf[i] = (uint8_t)g_call_num_ascii[i];
-    if (g_wifi_dhcp_ip != 0u && g_wifi_flow_created[0] && (g_wifi_gw_mac_hi | g_wifi_gw_mac_lo) != 0u) {
+    if (g_wifi_dhcp_ip != 0u && g_wifi_flow_created[0] && (g_wifi_gw_mac_hi | g_wifi_gw_mac_lo | g_sip_server_mac_hi | g_sip_server_mac_lo) != 0u) {
         g_call_route = 0u; /* WI-FI 7 SIP/RTP */
         uint32_t dst_ip = g_sip_server_ip ? g_sip_server_ip : g_wifi_gw_ip;
+        uint32_t dmhi   = (g_sip_server_mac_hi | g_sip_server_mac_lo) ? g_sip_server_mac_hi : g_wifi_gw_mac_hi;
+        uint32_t dmlo   = (g_sip_server_mac_hi | g_sip_server_mac_lo) ? g_sip_server_mac_lo : g_wifi_gw_mac_lo;
         uint64_t ilen = silo_sip_build_invite(
-            g_wifi_my_mac_hi, g_wifi_my_mac_lo, g_wifi_gw_mac_hi, g_wifi_gw_mac_lo,
+            g_wifi_my_mac_hi, g_wifi_my_mac_lo, dmhi, dmlo,
             g_wifi_dhcp_ip, dst_ip, g_call_id, 1u, g_call_num_len);
         if (ilen >= 100ULL && ilen <= 512ULL) {
             (void)wifi_flow_tx_eth_frame(2u, g_net_tx_buf, (uint32_t)ilen);
@@ -4452,9 +4463,11 @@ static void call_start_from_dialer(uint64_t dial_state) {
 static void call_hangup_active(void) {
     if (g_call_route == 0u && g_wifi_dhcp_ip != 0u && g_wifi_flow_created[0]) {
         uint32_t dst_ip = g_sip_server_ip ? g_sip_server_ip : g_wifi_gw_ip;
+        uint32_t dmhi   = (g_sip_server_mac_hi | g_sip_server_mac_lo) ? g_sip_server_mac_hi : g_wifi_gw_mac_hi;
+        uint32_t dmlo   = (g_sip_server_mac_hi | g_sip_server_mac_lo) ? g_sip_server_mac_lo : g_wifi_gw_mac_lo;
         for (uint32_t i = 0u; i < g_call_num_len; i++) g_net_rx_buf[i] = (uint8_t)g_call_num_ascii[i];
         uint64_t blen = silo_sip_build_ack_or_bye(
-            1u, g_wifi_my_mac_hi, g_wifi_my_mac_lo, g_wifi_gw_mac_hi, g_wifi_gw_mac_lo,
+            1u, g_wifi_my_mac_hi, g_wifi_my_mac_lo, dmhi, dmlo,
             g_wifi_dhcp_ip, dst_ip, g_call_id, 2u, g_call_num_len);
         if (blen >= 80ULL && blen <= 512ULL) {
             (void)wifi_flow_tx_eth_frame(2u, g_net_tx_buf, (uint32_t)blen);
@@ -4480,8 +4493,10 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
         if (cnt - s_last_rtp_tx >= frq / 50ULL) { /* 20 ms RTP PCMU pacing */
             s_last_rtp_tx = cnt;
             uint32_t dst_ip = g_sip_server_ip ? g_sip_server_ip : g_wifi_gw_ip;
+            uint32_t dmhi   = (g_sip_server_mac_hi | g_sip_server_mac_lo) ? g_sip_server_mac_hi : g_wifi_gw_mac_hi;
+            uint32_t dmlo   = (g_sip_server_mac_hi | g_sip_server_mac_lo) ? g_sip_server_mac_lo : g_wifi_gw_mac_lo;
             uint64_t rtp_len = silo_sip_build_rtp_pcmu(
-                g_wifi_my_mac_hi, g_wifi_my_mac_lo, g_wifi_gw_mac_hi, g_wifi_gw_mac_lo,
+                g_wifi_my_mac_hi, g_wifi_my_mac_lo, dmhi, dmlo,
                 g_wifi_dhcp_ip, dst_ip, g_call_rtp_port,
                 g_call_rtp_seq++, g_call_rtp_ts, 0x5110BEEFu, g_call_dtmf_tone);
             g_call_rtp_ts += 160u;
@@ -4489,7 +4504,40 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
         }
     }
     uint32_t rlen = wifi_flow_poll_rx_eth(bg_eth, sizeof(bg_eth));
-    if (rlen < 50u || rlen > 512u) return;
+    if (rlen < 42u || rlen > 512u) return;
+
+    /* 1. LAN ARP Auto-Responder so Mac hosts (Beeper proxy / SIP echo server) resolve Pixel IP cleanly! */
+    if (bg_eth[12] == 0x08u && bg_eth[13] == 0x06u) {
+        for (uint32_t i = 0u; i < rlen; i++) g_net_rx_buf[i] = bg_eth[i];
+        uint64_t arq = silo_wifinet_parse_arp(rlen, g_wifi_dhcp_ip);
+        if (((arq >> 60) & 0xFu) == 1u) {
+            uint32_t phi = (uint32_t)((arq >> 32) & 0xFFFFULL);
+            uint32_t plo = (uint32_t)(arq & 0xFFFFFFFFULL);
+            uint32_t pip = ((uint32_t)bg_eth[28] << 24) | ((uint32_t)bg_eth[29] << 16)
+                         | ((uint32_t)bg_eth[30] << 8)  | (uint32_t)bg_eth[31];
+            if (silo_wifinet_build_arp_reply(g_wifi_my_mac_hi, g_wifi_my_mac_lo, phi, plo, g_wifi_dhcp_ip, pip) == 42ULL) {
+                (void)wifi_flow_tx_eth_frame(2u, g_net_tx_buf, 42u);
+            }
+        }
+        return;
+    }
+    if (rlen < 50u) return;
+
+    /* 2. Auto-learn LAN SIP gateway IP & MAC on any incoming UDP/5060 packet (e.g. sip_gateway.py OPTIONS)! */
+    if (bg_eth[12] == 0x08u && bg_eth[13] == 0x00u && bg_eth[23] == 17u) {
+        uint32_t ihl = ((uint32_t)(bg_eth[14] & 0x0Fu)) * 4u;
+        if (14u + ihl + 8u <= rlen) {
+            uint32_t dport = ((uint32_t)bg_eth[14u + ihl + 2u] << 8) | (uint32_t)bg_eth[14u + ihl + 3u];
+            if (dport == 5060u) {
+                g_sip_server_ip     = ((uint32_t)bg_eth[26] << 24) | ((uint32_t)bg_eth[27] << 16)
+                                    | ((uint32_t)bg_eth[28] << 8)  | (uint32_t)bg_eth[29];
+                g_sip_server_mac_hi = ((uint32_t)bg_eth[6] << 8) | (uint32_t)bg_eth[7];
+                g_sip_server_mac_lo = ((uint32_t)bg_eth[8] << 24) | ((uint32_t)bg_eth[9] << 16)
+                                    | ((uint32_t)bg_eth[10] << 8) | (uint32_t)bg_eth[11];
+            }
+        }
+    }
+
     if (beeper_try_rx_wifi_udp(bg_eth, rlen, ui_need_redraw)) return;
     if (g_call_state != 0u && g_call_route == 0u) {
         for (uint32_t i = 0u; i < rlen; i++) g_net_rx_buf[i] = bg_eth[i];
@@ -4506,9 +4554,11 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
                 g_call_rtp_port = rport ? rport : 5062u;
                 g_call_state = 3u;
                 uint32_t dst_ip = g_sip_server_ip ? g_sip_server_ip : g_wifi_gw_ip;
+                uint32_t dmhi   = (g_sip_server_mac_hi | g_sip_server_mac_lo) ? g_sip_server_mac_hi : g_wifi_gw_mac_hi;
+                uint32_t dmlo   = (g_sip_server_mac_hi | g_sip_server_mac_lo) ? g_sip_server_mac_lo : g_wifi_gw_mac_lo;
                 for (uint32_t i = 0u; i < g_call_num_len; i++) g_net_rx_buf[i] = (uint8_t)g_call_num_ascii[i];
                 uint64_t alen = silo_sip_build_ack_or_bye(
-                    0u, g_wifi_my_mac_hi, g_wifi_my_mac_lo, g_wifi_gw_mac_hi, g_wifi_gw_mac_lo,
+                    0u, g_wifi_my_mac_hi, g_wifi_my_mac_lo, dmhi, dmlo,
                     g_wifi_dhcp_ip, dst_ip, g_call_id, 1u, g_call_num_len);
                 if (alen >= 80ULL && alen <= 512ULL) {
                     (void)wifi_flow_tx_eth_frame(2u, g_net_tx_buf, (uint32_t)alen);

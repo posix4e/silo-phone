@@ -150,26 +150,43 @@ def s2RegCtxCfgVid      : UInt64 := 0x0104
 def s2RegAllInv         : UInt64 := 0x1000
 def s2RegFaultStatus    : UInt64 := 0x2000
 
--- ISPFE CSIS_CORE (`0x1C300000 + 0x20000 = 0x1C320000`, `zuma-isp-event-info.dtsi:1238-1671`)
-def ispfeBase           : UInt64 := 0x1C300000
-def csisCoreBase        : UInt64 := 0x1C320000
-def csisCoreCmnIntSrc   : UInt64 := 0x1C32008C -- LOCH0..31 aggregate IRQ status
-def csisCoreCmnIntMsk   : UInt64 := 0x1C320094 -- LOCH0..31 aggregate IRQ mask
-def csisCoreEbufIntSrc  : UInt64 := 0x1C320110 -- EBUF_FULL IRQ status
-def csisCoreEbufIntMsk  : UInt64 := 0x1C32011C -- EBUF_FULL IRQ mask
-def csisCoreLoch0Base   : UInt64 := 0x1C320400 -- LOCH0..6 base (stride 0x400)
-def csisCoreLochStride  : UInt64 := 0x00000400
-def csisCoreOffAbortSrc : UInt64 := 0x0004     -- IMG_ABORT_DONE src (+0x10 mask)
-def csisCoreOffAbortMsk : UInt64 := 0x0010
-def csisCoreOffProcSrc  : UInt64 := 0x0024     -- IMG_PROC src ([0]=SOF [1]=EOF [2]=EOL [3]=SDW [4]=DMA_DONE [5]=FRAME_DONE)
-def csisCoreOffProcMsk  : UInt64 := 0x0030
-def csisCoreOffErrSrc   : UInt64 := 0x0038     -- IMG_ERR src ([3]=EBUF_OVF [5]=WDMA_ERR [12]=WDMA_CSR_CHECK_FAIL)
-def csisCoreOffErrMsk   : UInt64 := 0x0044
-def csisCoreOffMuteSrc  : UInt64 := 0x004C     -- IMG_MUTE src ([0]=MUTE_EN [1]=UNMUTE_EN)
-def csisCoreOffMuteMsk  : UInt64 := 0x0058
-def csisCoreLoch0Proc   : UInt64 := 0x1C320424
-def csisCoreLoch0Err    : UInt64 := 0x1C320438
-def ispfeRegEnd         : UInt64 := 0x1C395FFC -- End of PDMA WRAP (`0x1C395000 + 0x1000`)
+-- ISPFE CSIS_CORE (`0x1C300000 + 0x20000 = 0x1C320000`, `zuma-isp-event-info.dtsi:1238-1671`
+-- + live Pixel 9 Pro XL 256-word register dumps of `CSIS_CORE`, `LOCH0`, `LOCH6`)
+def ispfeBase                 : UInt64 := 0x1C300000
+def csisCoreBase              : UInt64 := 0x1C320000
+def csisCoreCmnIntSrc         : UInt64 := 0x1C32008C -- LOCH0..29 aggregate IRQ status
+def csisCoreCmnIntEn          : UInt64 := 0x1C320090 -- LOCH0..29 aggregate IRQ enable (reset 0x3FFFFFFF)
+def csisCoreCmnIntMsk         : UInt64 := 0x1C320094 -- LOCH0..29 aggregate IRQ mask (reset 0x3FFFFFFF)
+def csisCoreEbufIntSrc        : UInt64 := 0x1C320110 -- EBUF_FULL IRQ status
+def csisCoreEbufIntEn         : UInt64 := 0x1C320118 -- EBUF_FULL IRQ enable (reset 0x1)
+def csisCoreEbufIntMsk        : UInt64 := 0x1C32011C -- EBUF_FULL IRQ mask (reset 0x1)
+def csisCoreLoch0Base         : UInt64 := 0x1C320400 -- LOCH0..6 base (stride 0x400)
+def csisCoreLochStride        : UInt64 := 0x00000400
+def csisCoreOffAbortSrc       : UInt64 := 0x0004     -- IMG_ABORT_DONE src (+0x0C en, +0x10 mask = 0x7)
+def csisCoreOffAbortEn        : UInt64 := 0x000C
+def csisCoreOffAbortMsk       : UInt64 := 0x0010
+def csisCoreOffProcSrc        : UInt64 := 0x0024     -- IMG_PROC src ([0]=SOF [1]=EOF [2]=EOL [3]=SDW [4]=DMA_DONE [5]=FRAME_DONE)
+def csisCoreOffProcEn         : UInt64 := 0x002C
+def csisCoreOffProcMsk        : UInt64 := 0x0030
+def csisCoreOffErrSrc         : UInt64 := 0x0038     -- IMG_ERR src ([3]=EBUF_OVF [5]=WDMA_ERR [12]=WDMA_CSR_CHECK_FAIL)
+def csisCoreOffErrEn          : UInt64 := 0x0040
+def csisCoreOffErrMsk         : UInt64 := 0x0044
+def csisCoreOffMuteSrc        : UInt64 := 0x004C     -- IMG_MUTE src ([0]=MUTE_EN [1]=UNMUTE_EN)
+def csisCoreOffMuteEn         : UInt64 := 0x0054
+def csisCoreOffMuteMsk        : UInt64 := 0x0058
+-- Live-verified `LOCH0/6` Image WDMA CSR address bounds & 32-entry ring buffer (`0x1C320400`/`0x1C321C00`):
+def csisCoreOffWdmaCsrMinLo   : UInt64 := 0x0150     -- Primary WDMA CSR check min PA low (32B aligned)
+def csisCoreOffWdmaCsrMaxLo   : UInt64 := 0x0154     -- Primary WDMA CSR check max PA low (reset 0xFFFFFFE0)
+def csisCoreOffWdmaCsrMaxHi   : UInt64 := 0x0158     -- Primary WDMA CSR check max PA high (reset 0x00000001)
+def csisCoreOffWdmaRingLo     : UInt64 := 0x01C0     -- 32 × 32-bit WDMA frame base PA low (`+0x1C0..+0x23C`)
+def csisCoreOffWdmaRingHi     : UInt64 := 0x0240     -- 32 × 32-bit WDMA frame base PA high (`+0x240..+0x2BC`)
+def csisCoreOffSqWdmaCsrMinLo : UInt64 := 0x02C0     -- Secondary SQ_WDMA CSR check min PA low
+def csisCoreOffSqWdmaCsrMaxLo : UInt64 := 0x02C4     -- Secondary SQ_WDMA CSR check max PA low (reset 0xFFFFFFE0)
+def csisCoreOffSqWdmaCsrMaxHi : UInt64 := 0x02C8     -- Secondary SQ_WDMA CSR check max PA high (reset 0x00000001)
+def csisCoreWdmaRingEntries   : UInt64 := 32         -- 64-word (`256 B`) uninit ring (`+0x1C0..+0x2BC`)
+def csisCoreLoch0Proc         : UInt64 := 0x1C320424
+def csisCoreLoch0Err          : UInt64 := 0x1C320438
+def ispfeRegEnd               : UInt64 := 0x1C395FFC -- End of PDMA WRAP (`0x1C395000 + 0x1000`)
 
 -- MIPI CSI-2 Data Type for RAW10 (`0x2B`)
 def csiDtRaw10          : UInt64 := 0x2B
@@ -316,6 +333,18 @@ def buildCphyCrcCon1 (calMode : UInt32) : UInt32 :=
 @[inline]
 def buildCphyCmnCtrl (calMode : UInt32) : UInt32 :=
   if (calMode &&& 0x3) == 3 then 0x00200201 else 0x00202201
+
+/-- Computes the 32-byte-aligned primary `LOCH` `WDMA_CSR_CHECK` upper PA bound (`+0x0154`),
+    matching Tensor G4 silicon reset value `0xFFFFFFE0` (low 5 bits masked to 0). -/
+@[inline]
+def wdmaCsrMaxAddrLo (dstPhys dmaSize : UInt64) : UInt32 :=
+  (((dstPhys + dmaSize - 32) &&& 0xFFFFFFE0)).toUInt32
+
+/-- Real-silicon S2MPU v9 armed predicate for `S2MPU_S0/S1/S2_ISPFE`:
+    `REG_NS_V9_CTRL_PROT_EN_PER_VID_SET (+0x50)` is Write-1-to-Set (reads `0` on Tensor G4 silicon),
+    so also accepts live `CONTEXT_CFG_VALID_VID (+0x104) != 0 && (L1ENTRY_ATTR(0, gb) & 0x9) == 0x9`! -/
+def isS2mpuIspfeRegArmed (ctxCfg l1AttrGb s2Prot : UInt32) : Bool :=
+  ((ctxCfg != 0) && ((l1AttrGb &&& 0x00000009) == 0x00000009)) || ((s2Prot &&& 0x000000FF) == 0x000000FF)
 
 /-- Division-free, multiplication-free MIPI CSI-2 `RAW10` (`DT = 0x2B`) 16-byte-aligned line stride:
     `ceil(width * 5 / 4)` rounded up to a 16-byte DMA burst boundary! -/
@@ -524,7 +553,20 @@ theorem csis_v8_dcphy_and_wdma_loch_verified :
     (csisCoreLochBase 1 + csisCoreOffProcSrc) = 0x1C320824 ∧
     (csisCoreLochBase 6 + csisCoreOffProcSrc) = 0x1C321C24 ∧
     csisCoreCmnIntSrc = 0x1C32008C ∧ csisCoreEbufIntSrc = 0x1C320110 ∧
-    isValidIspfeAddr (csisCoreLochBase 6 + csisCoreOffErrSrc) = true := by
+    isValidIspfeAddr (csisCoreLochBase 6 + csisCoreOffErrSrc) = true ∧
+    -- Live-verified `LOCH6` (`0x1C321C00`) WDMA CSR check bounds & 32-entry ring buffer (`+0x1C0..+0x2BC`)
+    (csisCoreLochBase 6 + csisCoreOffWdmaCsrMinLo) = 0x1C321D50 ∧
+    (csisCoreLochBase 6 + csisCoreOffWdmaCsrMaxLo) = 0x1C321D54 ∧
+    (csisCoreLochBase 6 + csisCoreOffWdmaCsrMaxHi) = 0x1C321D58 ∧
+    (csisCoreLochBase 6 + csisCoreOffWdmaRingLo)   = 0x1C321DC0 ∧
+    (csisCoreLochBase 6 + csisCoreOffWdmaRingHi)   = 0x1C321E40 ∧
+    (csisCoreLochBase 6 + csisCoreOffSqWdmaCsrMaxLo) = 0x1C321EC4 ∧
+    isSafeIspfeWriteAddr (csisCoreLochBase 6 + csisCoreOffWdmaCsrMinLo) = true ∧
+    isSafeIspfeWriteAddr (csisCoreLochBase 6 + csisCoreOffWdmaRingHi + 124) = true ∧
+    wdmaCsrMaxAddrLo camDefaultDmaBase camDefaultDmaSize = 0x849FFFE0 ∧
+    isS2mpuIspfeRegArmed 0xFEDCBA98 0x00000009 0 = true ∧
+    isS2mpuIspfeRegArmed 0 0 0xFF = true ∧
+    isS2mpuIspfeRegArmed 0 0 0 = false := by
   decide
 
 theorem cmu_ispfe_mipi_clocks_and_all9_ports_verified :
@@ -870,13 +912,29 @@ private def scanOneCsisPort (idx : UInt64) : BaseIO UInt64 := do
 
 private def armOneLochIrqs (lochBase : UInt64) : BaseIO Unit := do
   hwWrite32 (lochBase + csisCoreOffAbortSrc) 0xFFFFFFFF
+  hwWrite32 (lochBase + csisCoreOffAbortEn)  0x00000007
   hwWrite32 (lochBase + csisCoreOffAbortMsk) 0x00000007
   hwWrite32 (lochBase + csisCoreOffProcSrc)  0xFFFFFFFF
+  hwWrite32 (lochBase + csisCoreOffProcEn)   0x0000003F
   hwWrite32 (lochBase + csisCoreOffProcMsk)  0x0000003F -- SOF|EOF|EOL|SDW|DMA_DONE|FRAME_DONE
   hwWrite32 (lochBase + csisCoreOffErrSrc)   0xFFFFFFFF
+  hwWrite32 (lochBase + csisCoreOffErrEn)    0x00003FFF
   hwWrite32 (lochBase + csisCoreOffErrMsk)   0x00003FFF -- LOST_VSYNC..WDMA_ERROR..WDMA_CSR_CHECK_FAIL
   hwWrite32 (lochBase + csisCoreOffMuteSrc)  0xFFFFFFFF
+  hwWrite32 (lochBase + csisCoreOffMuteEn)   0x00000003
   hwWrite32 (lochBase + csisCoreOffMuteMsk)  0x00000003 -- MUTE_EN|UNMUTE_EN
+
+private partial def stageLochWdmaRingLoop (lochBase idx : UInt64) (paLo paHi : UInt32) : BaseIO Unit := do
+  if idx >= csisCoreWdmaRingEntries then return ()
+  hwWrite32 (lochBase + csisCoreOffWdmaRingLo + (idx <<< 2)) paLo
+  hwWrite32 (lochBase + csisCoreOffWdmaRingHi + (idx <<< 2)) paHi
+  stageLochWdmaRingLoop lochBase (idx + 1) paLo paHi
+
+private def checkOneIspfeS2mpuArmed (s2Base gb : UInt64) : BaseIO Bool := do
+  let ctxCfg ← hwRead32 (s2Base + s2RegCtxCfgVid)
+  let l1Attr ← hwRead32 (s2Base + s2RegL1Attr 0 gb)
+  let s2Prot ← hwRead32 (s2Base + s2RegV9ProtEnSet)
+  return isS2mpuIspfeRegArmed ctxCfg l1Attr s2Prot
 
 private partial def scanNonZeroLoop (addr rem count firstNz : UInt64) : BaseIO UInt64 := do
   if rem == 0 || !isSafeIspfeWriteAddr addr then
@@ -1335,8 +1393,10 @@ def camCsisWdmaArm (csisIdx width height : UInt32) (dstPhys : UInt64) : BaseIO U
 
   -- Clear & unmask verbatim AOSP `CSIS_CORE` CMN / EBUF / LOCH IMG_ABORT / IMG_PROC / IMG_ERR / IMG_MUTE
   hwWrite32 csisCoreCmnIntSrc  0xFFFFFFFF
-  hwWrite32 csisCoreCmnIntMsk  0xFFFFFFFF
+  hwWrite32 csisCoreCmnIntEn   0x3FFFFFFF
+  hwWrite32 csisCoreCmnIntMsk  0x3FFFFFFF
   hwWrite32 csisCoreEbufIntSrc 0xFFFFFFFF
+  hwWrite32 csisCoreEbufIntEn  0x00000001
   hwWrite32 csisCoreEbufIntMsk 0x00000001
   armOneLochIrqs lochBase
   if loch != 0 then
@@ -1344,19 +1404,31 @@ def camCsisWdmaArm (csisIdx width height : UInt32) (dstPhys : UInt64) : BaseIO U
     -- channel receives `CSIS6` immediately surfaces `SOF/EOF/DMA_DONE/FRAME_DONE` & `IMG_ERR`!
     armOneLochIrqs csisCoreLoch0Base
 
-  let coreHdr  ← hwRead32 csisCoreBase
+  -- Program live-verified `LOCH[loch]` WDMA CSR address bounds (`+0x150..+0x158`) to `[dstPhys, dstPhys+4M-32]`
+  -- AND sanitize all 32 entries of the uninitialized power-on `WDMA` ring (`+0x1C0..+0x2BC`) to `dstPhys`!
+  -- (Zero unverified zero-reset `ENABLE` bits are poked, preventing bus hangs or rogue DMA.)
+  let paLo    : UInt32 := (dstPhys &&& 0xFFFFFFE0).toUInt32
+  let paHi    : UInt32 := (dstPhys >>> 32).toUInt32
+  let maxPaLo : UInt32 := wdmaCsrMaxAddrLo dstPhys camDefaultDmaSize
+  hwWrite32 (lochBase + csisCoreOffWdmaCsrMinLo) paLo
+  hwWrite32 (lochBase + csisCoreOffWdmaCsrMaxLo) maxPaLo
+  hwWrite32 (lochBase + csisCoreOffWdmaCsrMaxHi) paHi
+  stageLochWdmaRingLoop lochBase 0 paLo paHi
+
+  let ringRb   ← hwRead32 (lochBase + csisCoreOffWdmaRingLo)
   let lochProc ← hwRead32 (lochBase + csisCoreOffProcSrc)
   let lochErr  ← hwRead32 (lochBase + csisCoreOffErrSrc)
-  let s2Prot0  ← hwRead32 (s2mpuIspfeS0Base + s2RegV9ProtEnSet)
-  let s2Prot1  ← hwRead32 (s2mpuIspfeS1Base + s2RegV9ProtEnSet)
-  let s2Prot2  ← hwRead32 (s2mpuIspfeS2Base + s2RegV9ProtEnSet)
-  let s2Prot   := s2Prot0 ||| s2Prot1 ||| s2Prot2
+  let gb       := dstPhys >>> 30
+  let s2Arm0   ← checkOneIspfeS2mpuArmed s2mpuIspfeS0Base gb
+  let s2Arm1   ← checkOneIspfeS2mpuArmed s2mpuIspfeS1Base gb
+  let s2Arm2   ← checkOneIspfeS2mpuArmed s2mpuIspfeS2Base gb
   let stride   := raw10StrideBytes w
-  let s2Bit    : UInt64 := if (s2Prot &&& 0xFF) != 0 then 0x10 else 0
+  let s2Bit    : UInt64 := if s2Arm0 || s2Arm1 || s2Arm2 then 0x10 else 0
+  let ringOk   : UInt64 := if ringRb == paLo then 0x20 else 0
   return ((0x5D : UInt64) <<< 56) |||
-         ((s2Bit ||| (loch &&& 0xF)) <<< 48) |||
+         ((ringOk ||| s2Bit ||| (loch &&& 0xF)) <<< 48) |||
          ((stride &&& (0xFFFF : UInt64)) <<< 32) |||
-         ((coreHdr.toUInt64 &&& (0xFFFF : UInt64)) <<< 16) |||
+         (((ringRb.toUInt64 >>> 16) &&& (0xFFFF : UInt64)) <<< 16) |||
          (((lochErr.toUInt64 &&& (0xFF : UInt64)) <<< 8) ||| (lochProc.toUInt64 &&& (0xFF : UInt64)))
 
 /-- `pd_ispfe`-guarded live `CSIS_CORE` (`LOCH0..6`) WDMA & `S2MPU_ISPFE` fault status snapshot.

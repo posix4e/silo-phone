@@ -4079,17 +4079,7 @@ static void modem_refresh_msi_dram(void) {
 }
 
 static void modem_wake_and_probe(uint32_t pulse, uint32_t * s2mpu_mode_out, uint64_t * modem_word_out) {
-    /* 1. Build 8 KiB 64K SMPT for [0x84200000, 0x84400000) (2 MiB, disjoint from EL2/Wi-Fi/FB) */
-    for (uint64_t w = 0; w < 2048ULL; w++) {
-        g_modem_smpt_64k[w] = (uint32_t)silo_modem_build_cage_smpt_word(
-            MODEM_DMA_BASE >> 30, w, MODEM_DMA_BASE, 0x00200000ULL);
-    }
-    el2_dcache_clean_range((uint64_t)(uintptr_t)g_modem_smpt_64k, sizeof(g_modem_smpt_64k));
-    g_modem_s2mpu_word = silo_modem_s2mpu_cage_with_smpt(
-        MODEM_DMA_BASE, 0x00200000ULL, (uint64_t)(uintptr_t)g_modem_smpt_64k, 1u);
-    if (s2mpu_mode_out) *s2mpu_mode_out = (g_modem_s2mpu_word >> 32) ? 1u : 0u;
-
-    /* 2. Zero SHMEM header page [0x84200000..+4096) & clean D-cache before modem DMA */
+    /* 1. Zero SHMEM header page [0x84200000..+4096) & clean D-cache before modem DMA */
     g_modem_msi_boot_st = 0u;
     g_modem_msi_err_rep = 0u;
     g_modem_msi_cafe    = 0u;
@@ -4100,7 +4090,7 @@ static void modem_wake_and_probe(uint32_t pulse, uint32_t * s2mpu_mode_out, uint
         el2_dcache_clean_range(MODEM_DMA_BASE, 4096ULL);
     }
 
-    /* 3. Power on Exynos 5400 + train PCIe0 Gen1 x1 S_L0 */
+    /* 2. Power on Exynos 5400 + train PCIe0 Gen1 x1 S_L0 (S2MPU_HSI1 stays DENY ALL during link training!) */
     g_modem_pcie_word = silo_modem_pcie0_bringup(pulse);
     if (modem_word_out) *modem_word_out = g_modem_pcie_word;
     uint64_t mep  = silo_modem_pcie0_probe_ep();
@@ -4111,8 +4101,17 @@ static void modem_wake_and_probe(uint32_t pulse, uint32_t * s2mpu_mode_out, uint
     g_modem_bootrom_word = 0ULL;
     uint32_t db0 = 0u, diag0 = 0u;
     if (((g_modem_pcie_word >> 56) & 0xFFu) == 0x06u) {
-        /* 4. Enumerate BAR0/BAR2, clear DBI2 masks, enable MEM|BM, program iATU OB1/OB2 */
+        /* 3. Enumerate BAR0/BAR2, clear DBI2 masks, enable MEM|BM, program iATU OB1/OB2 */
         g_modem_bar_word   = silo_modem_pcie0_enum_bars();
+        /* 4. Now arm 8 KiB 64K SMPT S2MPU_HSI1 cage for [0x84200000, 0x84400000) (2 MiB, disjoint from EL2/Wi-Fi/FB) */
+        for (uint64_t w = 0; w < 2048ULL; w++) {
+            g_modem_smpt_64k[w] = (uint32_t)silo_modem_build_cage_smpt_word(
+                MODEM_DMA_BASE >> 30, w, MODEM_DMA_BASE, 0x00200000ULL);
+        }
+        el2_dcache_clean_range((uint64_t)(uintptr_t)g_modem_smpt_64k, sizeof(g_modem_smpt_64k));
+        g_modem_s2mpu_word = silo_modem_s2mpu_cage_with_smpt(
+            MODEM_DMA_BASE, 0x00200000ULL, (uint64_t)(uintptr_t)g_modem_smpt_64k, 1u);
+        if (s2mpu_mode_out) *s2mpu_mode_out = (g_modem_s2mpu_word >> 32) ? 1u : 0u;
         /* 5. Arm RC/EP MSI + 1:1 inbound DMA into S2MPU-caged 0x84200000 */
         g_modem_shmem_word = silo_modem_setup_inbound_shmem(MODEM_DMA_BASE, MODEM_DMA_BASE, 0x00200000ULL);
         /* 6. Probe live Boot ROM doorbell/diag/MSI & SIM/eSIM GPIOs */
@@ -4199,7 +4198,9 @@ static void modem_smd1_handle_complete(uint32_t flen, uint32_t * s2mpu_mode_out,
             (void)ext4_read_file_bytes(&g_modem_ext4, (uint64_t)(uintptr_t)g_ufs_dma_buf,
                                        g_modem_bin_ino, boff,
                                        (uint8_t *)(uintptr_t)0x84280000ULL, bsize);
-            el2_dcache_clean_range(0x84280000ULL, (uint64_t)((bsize + 63u) & ~63u));
+            uint64_t clean_sz = (uint64_t)((bsize + 63u) & ~63u);
+            if (clean_sz < 0x22000ULL) clean_sz = 0x22000ULL;
+            el2_dcache_clean_range(0x84280000ULL, clean_sz);
         }
         uint64_t st1 = silo_modem_pcie0_boot_stage1(0x84280000ULL, bsize);
         modem_refresh_msi_dram();
@@ -5156,7 +5157,9 @@ uint32_t el2_hw_read32(uint64_t addr) {
         uint64_t s2_off = addr & 0xFFFFULL;
         uint64_t s2_base = addr & ~0xFFFFULL;
         if (s2_base == 0x11070000ULL || s2_base == 0x12090000ULL ||
-            s2_base == 0x131F0000ULL || s2_base == 0x19870000ULL) {
+            s2_base == 0x131F0000ULL || s2_base == 0x19870000ULL ||
+            s2_base == 0x1C140000ULL || s2_base == 0x1C180000ULL ||
+            s2_base == 0x1C1C0000ULL) {
             if (s2_off == 0x0060ULL) return 0x90000001u; /* S2MPU v9 */
             if (s2_off == 0x0064ULL) return 0x00000040u; /* INFO: 64 sets */
             if (s2_off == 0x0100ULL) return 0x00000008u; /* NUM_CONTEXT = 8 */
@@ -5173,6 +5176,9 @@ uint32_t el2_hw_read32(uint64_t addr) {
         for (;;) __asm__ __volatile__("wfe");
     }
     if (g_el2_safe_probe) return el2_probe_read32(addr);
+    if (addr >= 0x84200000ULL && addr <= 0x84200FFCULL) {
+        el2_dcache_civac_range(addr & ~63ULL, 64ULL);
+    }
     uint32_t v = *(volatile uint32_t *)(uintptr_t)addr;
     __asm__ __volatile__("dsb sy" ::: "memory");
     return v;
@@ -5197,6 +5203,9 @@ lean_obj_res el2_hw_write32(uint64_t addr, uint32_t val) {
     if (g_el2_safe_probe) { (void)el2_probe_write32(addr, val); return lean_box(0); }
     *(volatile uint32_t *)(uintptr_t)addr = val;
     __asm__ __volatile__("dsb sy" ::: "memory");
+    if (addr >= 0x84200000ULL && addr <= 0x84200FFCULL) {
+        el2_dcache_civac_range(addr & ~63ULL, 64ULL);
+    }
     return lean_box(0);
 }
 

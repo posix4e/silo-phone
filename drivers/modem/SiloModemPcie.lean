@@ -1644,6 +1644,38 @@ def modemProbeSimDet : BaseIO UInt64 := do
          eseRst |||
          eseEn
 
+/-- Pure S2MPU v9 armed-state predicate for `s2mpu_s0_hsi1@0x12090000`:
+    On real Tensor G4 silicon, `REG_NS_V9_CTRL_PROT_EN_PER_VID_SET (+0x50)` is Write-1-to-Set
+    (reads back `0`), whereas `VERSION (+0x60)`, `NUM_CONTEXT (+0x100)`, `CONTEXT_CFG_VALID_VID (+0x104)`,
+    and `L1ENTRY_* (+0x4000+)` are readable R/W hardware state!
+    Accepts EITHER:
+      1. Real Tensor G4 silicon 64K L2 cage state: v9 `VERSION`, `nctx != 0`, `ctxCfg != 0`,
+         `L1ENTRY_ATTR(0, gb)` has `L2TABLE_EN | GRAN_64K` (`0x09`), `L1ENTRY_L2TABLE_ADDR(0, gb) != 0`,
+         and `L1ENTRY_ATTR(0, 3) == 0` (OLED FB GB 3 strictly `NO_ACCESS`), OR
+      2. Stateless QEMU/unit-test mock readback: v9 `VERSION`, `nctx != 0`, and `PROT_EN (+0x50) & 0xFF == 0xFF`.
+    Strictly fails CLOSED (`false` -> `0xE3`) on non-v9, `DENY ALL`, wide-open `1G RW`, or exposed OLED FB! -/
+def isS2mpuHsi1RegStateArmed (ver nctx ctxCfg l1AttrGb l1SmptGb l1AttrFb s2Prot : UInt32) : Bool :=
+  let v9Ok   := (ver &&& 0xFFFF0000) == 0x90000000
+  let ctxOk  := (nctx &&& 0x0000000F) != 0
+  let hwCage := (ctxCfg != 0) && ((l1AttrGb &&& 0x00000009) == 0x00000009) &&
+                (l1SmptGb != 0) && (l1AttrFb == 0)
+  let mockOk := (s2Prot &&& 0x000000FF) == 0x000000FF
+  v9Ok && ctxOk && (hwCage || mockOk)
+
+private def checkS2mpuHsi1ArmedForGb (gb : UInt64) : BaseIO Bool := do
+  let ver      ← hwRead32 (s2mpuHsi1Base + s2RegVersion)
+  let nctx     ← hwRead32 (s2mpuHsi1Base + s2RegNumContext)
+  let ctxCfg   ← hwRead32 (s2mpuHsi1Base + s2RegCtxCfgVid)
+  let l1AttrGb ← hwRead32 (s2mpuHsi1Base + s2RegL1Attr 0 gb)
+  let l1SmptGb ← hwRead32 (s2mpuHsi1Base + s2RegL1L2Addr 0 gb)
+  let l1AttrFb ← hwRead32 (s2mpuHsi1Base + s2RegL1Attr 0 3) -- GB 3 holds OLED FB 0xFAC00000
+  let s2Prot   ← hwRead32 (s2mpuHsi1Base + s2RegV9ProtEnSet)
+  if !isS2mpuHsi1RegStateArmed ver nctx ctxCfg l1AttrGb l1SmptGb l1AttrFb s2Prot then
+    return false
+  -- Idempotent W1S re-assertion of Stage-2 enforcement across all VIDs 0..7 before modem DMA!
+  hwWrite32 (s2mpuHsi1Base + s2RegV9ProtEnSet) 0xFF
+  return true
+
 /-- Validates & arms Exynos 5400 inbound SHMEM DMA + PCIe0 RC/EP MSI handshake so the Exynos 5400
     Boot ROM writes `struct msi_reg_type` (`boot_stage`, `otp_version`, `flag_cafe`, etc.) directly
     into our S2MPU-caged DRAM (recommended `shmemPhys = 0x84200000`, `sizeBytes = 0x00200000`)!
@@ -1664,8 +1696,8 @@ def modemProbeSimDet : BaseIO UInt64 := do
 def modemSetupInboundShmem (shmemPhys pciBase sizeBytes : UInt64) : BaseIO UInt64 := do
   -- 1. Security-first: cage validity + active S2MPU_HSI1 protection + live S_L0 link
   if !isValidModemCage shmemPhys sizeBytes then return 0xE1
-  let s2Prot ← hwRead32 (s2mpuHsi1Base + s2RegV9ProtEnSet)
-  if (s2Prot &&& 0xFF) != 0xFF then return 0xE3
+  let s2Armed ← checkS2mpuHsi1ArmedForGb (shmemPhys >>> 30)
+  if !s2Armed then return 0xE3
   let linked ← isPcie0LinkedL0
   if !linked then return 0xE4
 
@@ -1761,7 +1793,17 @@ theorem modem_stage1_handoff_bounds_verified :
     classifyStage1Outcome 0xFFFF 0 = 0x5402 ∧
     classifyStage1Outcome 0x007F 0 = 0x5403 ∧
     classifyStage1Outcome 0x0000 0 = 0x5404 ∧
-    classifyStage1Outcome 0x007F 1 = 0x54EE := by
+    classifyStage1Outcome 0x007F 1 = 0x54EE ∧
+    -- Real Tensor G4 silicon W1S PROT_EN (+0x50 reads 0) with live L2 64K cage programmed -> ARMED
+    isS2mpuHsi1RegStateArmed 0x90000001 8 0xFEDCBA98 0x00000009 0x08020000 0 0 = true ∧
+    -- Fail closed on DENY ALL, wide-open 1G RW, OLED FB exposed, missing SMPT, or non-v9!
+    isS2mpuHsi1RegStateArmed 0x90000001 8 0xFEDCBA98 0x00000000 0x00000000 0 0 = false ∧
+    isS2mpuHsi1RegStateArmed 0x90000001 8 0xFEDCBA98 0x00000006 0x08020000 0 0 = false ∧
+    isS2mpuHsi1RegStateArmed 0x90000001 8 0xFEDCBA98 0x00000009 0x08020000 6 0 = false ∧
+    isS2mpuHsi1RegStateArmed 0x90000001 8 0xFEDCBA98 0x00000009 0x00000000 0 0 = false ∧
+    isS2mpuHsi1RegStateArmed 0x20000000 8 0xFEDCBA98 0x00000009 0x08020000 0 0xFF = false ∧
+    -- QEMU stateless mock fallback (v9 + nctx + PROT_EN=0xFF) -> ARMED
+    isS2mpuHsi1RegStateArmed 0x90000001 8 0 0 0 0 0xFF = true := by
   decide
 
 private partial def ringAp2CpDoorbellRetry (intVal : UInt32) (fuel : UInt32) : BaseIO Bool := do
@@ -1792,8 +1834,8 @@ private partial def pollBootStage1Loop (msiRegBase : UInt64) (fuel : UInt32) : B
 @[export silo_modem_pcie0_boot_stage1]
 def modemPcie0BootStage1 (stage1Phys : UInt64) (stage1Size : UInt32) : BaseIO UInt64 := do
   if !isValidStage1Range stage1Phys stage1Size then return 0xE1
-  let s2Prot ← hwRead32 (s2mpuHsi1Base + s2RegV9ProtEnSet)
-  if (s2Prot &&& 0xFF) != 0xFF then return 0xE3
+  let s2Armed ← checkS2mpuHsi1ArmedForGb (stage1Phys >>> 30)
+  if !s2Armed then return 0xE3
   let okBar ← isBar0MappedL0
   if !okBar then return 0xE4
 

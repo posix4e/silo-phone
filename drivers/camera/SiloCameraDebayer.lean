@@ -49,8 +49,18 @@ def hudTopY         : UInt64 := 408
 def hudTopH         : UInt64 := 64
 def liveVideoY      : UInt64 := 472
 def liveVideoH      : UInt64 := 1216 -- 1216 × 1216 live debayer canvas (`y = 472..1688`)
+def live640X        : UInt64 := 64   -- 640×480 -> 1216×912 2×-upscaled live video rect
+def live640Y        : UInt64 := 560  -- centered inside y = 472..1688 (disjoint from HUD & dock!)
+def live640W        : UInt64 := 1216
+def live640H        : UInt64 := 912
 def hudBotY         : UInt64 := 1688
 def hudBotH         : UInt64 := 224  -- `y = 1688..1912`
+def camDmaArenaSize : UInt64 := 0x00400000 -- 4 MiB CAM_DMA_BASE @ 0x84600000
+
+-- HUD Mode Flags (`modeFlags` argument of `silo_cam_render_hud`)
+def modeFlagFront   : UInt64 := 0x01 -- bit 0: Front IMX858 else Rear S5KGNK
+def modeFlagColorBar: UInt64 := 0x02 -- bit 1: Hardware COLORBAR else LIVE
+def modeFlagRealDma : UInt64 := 0x08 -- bit 3: REAL_DMA_FRAME captured in 0x84600000!
 
 -- CFA Bayer Orders
 def cfaRggb         : UInt64 := 0
@@ -193,6 +203,39 @@ def isRectInsideShell (x y w h : UInt64) : Bool :=
   x < screenW && x + w <= screenW &&
   y >= shellTopY && y + h <= shellBotY
 
+/-- MIPI CSI-2 `RAW10` row stride in bytes: `((width + 3) / 4) * 5` (pure shifts & adds, zero `*`/`/`). -/
+def raw10RowStride (width : UInt64) : UInt64 :=
+  let g := (width + 3) >>> 2
+  g + (g <<< 2)
+
+/-- Exact shift-add product `y * stride` for `y ∈ [0, 8191]` (13 bits, zero `lean_uint64_mul`, zero recursion!). -/
+private def mul13Bit (y stride : UInt64) : UInt64 :=
+  let s0  := if (y &&& 0x0001) != 0 then stride else 0
+  let s1  := if (y &&& 0x0002) != 0 then stride <<< 1 else 0
+  let s2  := if (y &&& 0x0004) != 0 then stride <<< 2 else 0
+  let s3  := if (y &&& 0x0008) != 0 then stride <<< 3 else 0
+  let s4  := if (y &&& 0x0010) != 0 then stride <<< 4 else 0
+  let s5  := if (y &&& 0x0020) != 0 then stride <<< 5 else 0
+  let s6  := if (y &&& 0x0040) != 0 then stride <<< 6 else 0
+  let s7  := if (y &&& 0x0080) != 0 then stride <<< 7 else 0
+  let s8  := if (y &&& 0x0100) != 0 then stride <<< 8 else 0
+  let s9  := if (y &&& 0x0200) != 0 then stride <<< 9 else 0
+  let s10 := if (y &&& 0x0400) != 0 then stride <<< 10 else 0
+  let s11 := if (y &&& 0x0800) != 0 then stride <<< 11 else 0
+  let s12 := if (y &&& 0x1000) != 0 then stride <<< 12 else 0
+  s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + s9 + s10 + s11 + s12
+
+/-- Byte offset of row `y` in a packed MIPI CSI-2 `RAW10` frame of pixel width `width`. -/
+def raw10RowOffset (y width : UInt64) : UInt64 :=
+  mul13Bit (y &&& 0x1FFF) (raw10RowStride width)
+
+/-- Detects real captured pixel variance across 8 sampled 32-bit DMA words vs an all-zero,
+    all-`0xFFFFFFFF`, or constant-fill canary DMA buffer. Returns `1` iff real variance exists, else `0`. -/
+def detectNonzeroFrame (w0 w1 w2 w3 w4 w5 w6 w7 : UInt64) : UInt64 :=
+  let orAll := w0 ||| w1 ||| w2 ||| w3 ||| w4 ||| w5 ||| w6 ||| w7
+  let andAll := w0 &&& w1 &&& w2 &&& w3 &&& w4 &&& w5 &&& w6 &&& w7
+  if orAll != andAll then 1 else 0
+
 /-! ## 4. Kernel-Checked `decide` Proof Bundles -/
 
 theorem raw10_unpack_roundtrip_exact :
@@ -257,6 +300,36 @@ theorem cam_preview_bounds_inside_shell :
     vpOuterY + vpOuterH < btnZoneTopY := by
   decide
 
+theorem cam_640x480_preview_rect_disjoint_from_hud_and_dock :
+    isRectInsideShell live640X live640Y live640W live640H = true ∧
+    live640X = 64 ∧
+    live640X + live640W = 1280 ∧
+    live640Y = 560 ∧
+    live640Y + live640H = 1472 ∧
+    -- Strictly contained inside y ∈ [472, 1688), disjoint from top HUD, bottom HUD, buttons & dock!
+    hudTopY + hudTopH <= live640Y ∧
+    live640Y + live640H <= hudBotY ∧
+    hudBotY + hudBotH < btnZoneTopY ∧
+    btnZoneTopY < shellBotY := by
+  decide
+
+theorem cam_raw10_row_offset_and_variance_exact :
+    raw10RowStride 640 = 800 ∧
+    raw10RowOffset 0 640 = 0 ∧
+    raw10RowOffset 1 640 = 800 ∧
+    raw10RowOffset 480 640 = 384000 ∧
+    raw10RowOffset 480 640 < camDmaArenaSize ∧
+    raw10RowStride 1280 = 1600 ∧
+    raw10RowOffset 960 1280 = 1536000 ∧
+    raw10RowOffset 960 1280 < camDmaArenaSize ∧
+    -- Variance detector rejects all-zero, all-ones, and constant-fill canaries, accepts real pixels
+    detectNonzeroFrame 0 0 0 0 0 0 0 0 = 0 ∧
+    detectNonzeroFrame 0xFFFFFFFF 0xFFFFFFFF 0xFFFFFFFF 0xFFFFFFFF 0xFFFFFFFF 0xFFFFFFFF 0xFFFFFFFF 0xFFFFFFFF = 0 ∧
+    detectNonzeroFrame 0xDEADBEEF 0xDEADBEEF 0xDEADBEEF 0xDEADBEEF 0xDEADBEEF 0xDEADBEEF 0xDEADBEEF 0xDEADBEEF = 0 ∧
+    detectNonzeroFrame 0x10203040 0x10203040 0x10203041 0x10203040 0x10203040 0x10203040 0x10203040 0x10203040 = 1 ∧
+    detectNonzeroFrame 0 0 0 0 0 0 0 0x004080FF = 1 := by
+  decide
+
 /-! ## 5. Pure-Lean Exports for Fast 60 FPS Pixel Math -/
 
 /-- Unpacks 4 × 10-bit MIPI CSI-2 `RAW10` (`DT = 0x2B`) pixels from `(w0, b4)` into 4 × 16-bit lanes. -/
@@ -273,6 +346,19 @@ def camBayer2x2ToArgb (p00 p01 p10 p11 bayerOrder gainShift : UInt32) : UInt32 :
 @[export silo_cam_compute_frame_luma]
 def camComputeFrameLuma (sumLuma : UInt64) (sampleCount : UInt32) : UInt32 :=
   (computeFrameLuma sumLuma sampleCount.toUInt64).toUInt32
+
+/-- Returns byte offset of row `y` (`0..8191`) in a packed MIPI CSI-2 `RAW10` buffer of width `width`
+    (`640 -> 800 B/row`, `480` rows = `384,000 B`). Zero multiplication/division. -/
+@[export silo_cam_raw10_row_offset]
+def camRaw10RowOffset (y width : UInt32) : UInt32 :=
+  (raw10RowOffset y.toUInt64 width.toUInt64).toUInt32
+
+/-- Detects real captured pixel variance across 8 sampled 32-bit DMA words vs all-zero / all-ones /
+    constant-fill canary buffers. Returns `1` when real pixel variance is present, `0` otherwise. -/
+@[export silo_cam_detect_nonzero_frame]
+def camDetectNonzeroFrame (w0 w1 w2 w3 w4 w5 w6 w7 : UInt32) : UInt32 :=
+  (detectNonzeroFrame w0.toUInt64 w1.toUInt64 w2.toUInt64 w3.toUInt64
+                      w4.toUInt64 w5.toUInt64 w6.toUInt64 w7.toUInt64).toUInt32
 
 /-! ## 6. Compact OLED Text & Live Viewfinder / HUD Renderer (Zero `String`, Zero Heap) -/
 
@@ -305,21 +391,25 @@ private def drawHex24 (x y v : UInt64) (scale fg bg : UInt32) : BaseIO Unit := d
   drawHex16 (x + step + step) y v scale fg bg
 
 /-- Draws live OLED Camera HUD strips (`top y=408..472` + `bottom y=1688..1912`, strictly inside
-    the `CAM` viewport and NON-OVERLAPPING with the live debayered video in `y=472..1688`):
+    the `CAM` viewport and NON-OVERLAPPING with the live `1216×912` video rect `y=560..1472` inside `y=472..1688`):
       - `pmicId24` : live `SLG51002` `PATN_ID` (e.g. `0xB13103`)
       - `rearId16` : live Rear 50 MP `S5KGNK` Chip ID (e.g. `0x08EF`)
       - `frontId16`: live Front 42 MP `IMX858` Chip ID (e.g. `0x0858`)
-      - `csisStat` : live `CSIS` lane/frame diagnostic word (low 16b hex, bit 31 = streaming active)
+      - `csisStat` : `[31]=active | [27:24]=CSIS port (0..8) | [15:0]=FS/FE/PHY status hex`
       - `frameCnt` : live sensor/WDMA frame counter
       - `aeWord`   : return of `silo_cam_compute_frame_luma` (`[9:8]=gainShift`, `[7:0]=avg8`)
-      - `modeFlags`: `bit 0` = Front (`IMX858`) else Rear (`S5KGNK`); `bit 1` = `COLORBAR` else `LIVE`. -/
+      - `modeFlags`: `bit 0` = Front (`IMX858`) else Rear (`S5KGNK`); `bit 1` = `COLORBAR` else `LIVE`;
+                     `bit 3` (`0x08`) = `REAL_DMA_FRAME` -> lights up emerald **`LIVE LENS`** badge! -/
 @[export silo_cam_render_hud]
 def camRenderHud
     (pmicId24 rearId16 frontId16 csisStat frameCnt aeWord modeFlags : UInt32) : BaseIO Unit := do
   let mf := modeFlags.toUInt64
-  let isFront := (mf &&& 1) != 0
-  let isColorBar := (mf &&& 2) != 0
-  let csisActive := (csisStat.toUInt64 &&& 0x80000000) != 0
+  let isFront := (mf &&& modeFlagFront) != 0
+  let isColorBar := (mf &&& modeFlagColorBar) != 0
+  let isRealDma := (mf &&& modeFlagRealDma) != 0
+  let cs64 := csisStat.toUInt64
+  let csisActive := (cs64 &&& 0x80000000) != 0
+  let csisPort := (cs64 >>> 24) &&& 0xF
   let avg8 := aeWord.toUInt64 &&& 0xFF
   let gShift := (aeWord.toUInt64 >>> 8) &&& 3
 
@@ -340,8 +430,14 @@ def camRenderHud
     drawWord4 316 428 0x4E474B35 4 3 colWhite colHudBg   -- "5KGN"
     drawWord4 412 428 0x0000204B 2 3 colWhite colHudBg   -- "K "
 
-  -- Pattern Badge: "COLORBAR" (amber) vs "LIVE" (emerald)
-  if isColorBar then
+  -- Status Pill: emerald "LIVE LENS" when REAL_DMA_FRAME (bit 3) is set, else "COLORBAR" / "LIVE"
+  if isRealDma then
+    fbFillRect 508 414 252 52 colEmerald
+    fbFillRect 512 418 244 44 colHudBg
+    drawWord4 524 428 0x4556494C 4 3 colEmerald colHudBg -- "LIVE"
+    drawWord4 620 428 0x4E454C20 4 3 colEmerald colHudBg -- " LEN"
+    drawCh    716 428 0x53       3 colEmerald colHudBg   -- "S"
+  else if isColorBar then
     fbFillRect 520 416 228 48 colBarBg
     drawWord4 532 428 0x4F4C4F43 4 3 colAmber colBarBg -- "COLO"
     drawWord4 628 428 0x52414252 4 3 colAmber colBarBg -- "RBAR"
@@ -357,18 +453,20 @@ def camRenderHud
   fbFillRect 64 1688 1216 224 colHudBg
   fbFillRect 64 1688 1216 3 colBorder
 
-  -- Row 1 (y = 1712): "PMIC: SLG51002 xxxxxx"  |  "CSIS: xxxx"
+  -- Row 1 (y = 1712): "PMIC: SLG51002 xxxxxx"  |  "CSIS P<n>: xxxx"
   drawWord4 88  1712 0x43494D50 4 3 colMuted colHudBg   -- "PMIC"
   drawWord4 184 1712 0x4C53203A 4 3 colMuted colHudBg   -- ": SL"
   drawWord4 280 1712 0x30313547 4 3 colWhite colHudBg   -- "G510"
   drawWord4 376 1712 0x203230   3 3 colWhite colHudBg   -- "02 "
   drawHex24 448 1712 pmicId24.toUInt64 3 colEmerald colHudBg
 
-  let csisCol := if csisActive then colEmerald else colAmber
-  fbFillRect 780 1712 24 24 csisCol
-  drawWord4 820 1712 0x53495343 4 3 colMuted colHudBg -- "CSIS"
-  drawWord4 916 1712 0x0000203A 2 3 colMuted colHudBg -- ": "
-  drawHex16 964 1712 csisStat.toUInt64 3 csisCol colHudBg
+  let csisCol := if isRealDma || csisActive then colEmerald else colAmber
+  fbFillRect 740 1712 24 24 csisCol
+  drawWord4 776 1712 0x53495343 4 3 colMuted colHudBg -- "CSIS"
+  drawWord4 872 1712 0x00005020 2 3 colMuted colHudBg -- " P"
+  drawHexNibble 920 1712 csisPort 3 csisCol colHudBg  -- port digit 0..8
+  drawWord4 944 1712 0x0000203A 2 3 colMuted colHudBg -- ": "
+  drawHex16 992 1712 cs64 3 csisCol colHudBg
 
   -- Row 2 (y = 1776): "REAR: S5KGNK xxxx"  |  "FRONT: IMX858 xxxx"
   drawWord4 88  1776 0x52414552 4 3 colMuted colHudBg -- "REAR"

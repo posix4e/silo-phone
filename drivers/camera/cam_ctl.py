@@ -8,11 +8,12 @@ cleanly disjoint from `SBP1` (`0xBE 0x50`), `SNT1` (`0x53 0x4E`), `SWF1` (`0x57 
 Usage:
   python3 cam_ctl.py --self-test
   python3 cam_ctl.py --probe
-  python3 cam_ctl.py --stream rear [--colorbar]
-  python3 cam_ctl.py --stream front [--colorbar]
+  python3 cam_ctl.py --stream rear [--colorbar] [--cphy] [--auto-phy]
+  python3 cam_ctl.py --stream front [--colorbar] [--cphy] [--auto-phy]
   python3 cam_ctl.py --reg-rd rear 0x0000 2
   python3 cam_ctl.py --reg-wr front 0x0600 0x0002 2
-  python3 cam_ctl.py --dump-frame out.raw [--size 384000]
+  python3 cam_ctl.py --dump-frame out.raw [--save-png out.png] [--bayer bggr]
+  python3 cam_ctl.py --save-png out.png [--raw-in in.raw] [--bayer bggr]
 """
 import argparse
 import ctypes
@@ -20,6 +21,7 @@ import os
 import struct
 import sys
 import time
+import zlib
 
 # Silo EL2 High-Speed USB-C Bulk Gadget (SiloUsb.lean)
 VID = 0x18D1
@@ -338,6 +340,113 @@ class SiloUsbCamLink:
 
 
 # ============================================================================
+# Pure-Python Zero-Dep MIPI RAW10 -> 24-bit RGB PNG Decoder & MIPI Reg Decode
+# ============================================================================
+
+STREAM_FLAG_CPHY = 0x10
+STREAM_FLAG_AUTO_PHY = 0x20
+
+
+def decode_mipi_regs_dump(word: int) -> dict:
+    """Decode `silo_cam_sensor_dump_mipi_regs(sensorSel)` packed u64."""
+    return {
+        "ok": bool(word & (1 << 63)),
+        "ok_mask": (word >> 56) & 0x3F,
+        "fc": (word >> 48) & 0xFF,
+        "link_rate_mbps": (word >> 32) & 0xFFFF,
+        "phy_ctrl": (word >> 24) & 0xFF,
+        "lane_mode": (word >> 16) & 0xFF,
+        "sig_mode": (word >> 8) & 0xFF,
+        "mode_sel": word & 0xFF,
+    }
+
+
+def unpack_raw10_to_u8_plane(raw: bytes, width: int = 640, height: int = 480) -> bytes:
+    """Unpack MIPI CSI-2 packed RAW10 (5 bytes -> 4 pixels) into an 8-bit plane (width * height)."""
+    if width % 4 != 0:
+        raise ValueError(f"RAW10 width must be a multiple of 4, got {width}")
+    row_bytes = (width * 5) // 4
+    expected = row_bytes * height
+    if len(raw) < expected:
+        raw = raw + bytes(expected - len(raw))
+    out = bytearray(width * height)
+    dst = 0
+    for y in range(height):
+        src = y * row_bytes
+        for _ in range(0, width, 4):
+            # MIPI RAW10: bytes 0..3 are MSBs [9:2] of pixels 0..3; byte 4 holds LSBs [1:0]
+            out[dst] = raw[src]
+            out[dst + 1] = raw[src + 1]
+            out[dst + 2] = raw[src + 2]
+            out[dst + 3] = raw[src + 3]
+            src += 5
+            dst += 4
+    return bytes(out)
+
+
+def debayer_plane_to_rgb24(plane: bytes, width: int = 640, height: int = 480, bayer: str = "bggr") -> bytes:
+    """Fast pure-Python 2x2-neighborhood Bayer -> RGB24 demosaic (supports bggr/rggb/grbg/gbrg)."""
+    pat = bayer.lower()
+    if pat not in ("bggr", "rggb", "grbg", "gbrg"):
+        raise ValueError(f"Unsupported Bayer pattern: {bayer}")
+    rgb = bytearray(width * height * 3)
+    for y in range(0, height - 1, 2):
+        row0 = y * width
+        row1 = (y + 1) * width
+        out0 = row0 * 3
+        out1 = row1 * 3
+        for x in range(0, width - 1, 2):
+            p00 = plane[row0 + x]
+            p01 = plane[row0 + x + 1]
+            p10 = plane[row1 + x]
+            p11 = plane[row1 + x + 1]
+            if pat == "bggr":
+                b, g, r = p00, (p01 + p10) >> 1, p11
+            elif pat == "rggb":
+                r, g, b = p00, (p01 + p10) >> 1, p11
+            elif pat == "grbg":
+                g, r, b = (p00 + p11) >> 1, p01, p10
+            else:  # gbrg
+                g, b, r = (p00 + p11) >> 1, p01, p10
+            o0 = out0 + x * 3
+            o1 = out1 + x * 3
+            rgb[o0] = r; rgb[o0 + 1] = g; rgb[o0 + 2] = b
+            rgb[o0 + 3] = r; rgb[o0 + 4] = g; rgb[o0 + 5] = b
+            rgb[o1] = r; rgb[o1 + 1] = g; rgb[o1 + 2] = b
+            rgb[o1 + 3] = r; rgb[o1 + 4] = g; rgb[o1 + 5] = b
+    return bytes(rgb)
+
+
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+
+def encode_rgb24_png(rgb: bytes, width: int, height: int) -> bytes:
+    """Encode packed 24-bit RGB bytes into a valid PNG using only Python stdlib (zlib + struct)."""
+    stride = width * 3
+    if len(rgb) != stride * height:
+        raise ValueError(f"Expected {stride * height} RGB bytes, got {len(rgb)}")
+    scanlines = bytearray()
+    for y in range(height):
+        scanlines.append(0)  # filter type 0 (None)
+        scanlines.extend(rgb[y * stride:(y + 1) * stride])
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)  # 8-bit truecolor RGB
+    idat = zlib.compress(bytes(scanlines), level=6)
+    return b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+
+
+def save_raw10_as_png(raw: bytes, out_png: str, width: int = 640, height: int = 480, bayer: str = "bggr") -> int:
+    """Decode MIPI RAW10 bytes and write a standard 24-bit RGB PNG file; returns PNG byte size."""
+    plane = unpack_raw10_to_u8_plane(raw, width=width, height=height)
+    rgb = debayer_plane_to_rgb24(plane, width=width, height=height, bayer=bayer)
+    png = encode_rgb24_png(rgb, width=width, height=height)
+    with open(out_png, "wb") as f:
+        f.write(png)
+    return len(png)
+
+
+# ============================================================================
 # CLI Operations & Self-Test
 # ============================================================================
 
@@ -364,7 +473,7 @@ def run_self_test() -> int:
         pass
     tests.append("SCM1 framing encode/decode, stream resync & CRC rejection")
 
-    # 3. CM_ACK_PROBE & CM_ACK_STREAM decode (incl. write-fail diagnostic)
+    # 3. CM_ACK_PROBE & CM_ACK_STREAM decode (incl. write-fail & MIPI regs dump)
     probe_pay = struct.pack(
         "<6Q",
         0x80100000AE00001F, 0x80B1310300000319, 0xCA00000108010000,
@@ -379,7 +488,9 @@ def run_self_test() -> int:
     assert stream_ok["stream"]["streaming"] and stream_ok["stream"]["fc_after"] == 3 and stream_ok["wdma_bytes"] == 384000
     stream_fail = decode_stream_word((8 << 48) | (0x0305 << 16) | 0xBAD0)
     assert stream_fail["write_fail"] and stream_fail["fail_step"] == 8 and stream_fail["fail_reg"] == 0x0305
-    tests.append("CM_ACK_PROBE / CM_ACK_STREAM telemetry & write-fail decode")
+    md = decode_mipi_regs_dump((1 << 63) | (0x3F << 56) | (0x12 << 48) | (0x0B84 << 32) | (0x02 << 24) | (0x03 << 16) | (0x02 << 8) | 0x01)
+    assert md["ok"] and md["link_rate_mbps"] == 2948 and md["phy_ctrl"] == 2 and md["sig_mode"] == 2 and md["lane_mode"] == 3
+    tests.append("CM_ACK_PROBE / CM_ACK_STREAM telemetry, write-fail & MIPI regs dump decode")
 
     # 4. CM_ACK_DUMP_FRAME 480-byte chunk framing
     chunk = bytes(range(256)) + bytes(range(224))
@@ -387,6 +498,38 @@ def run_self_test() -> int:
     dcmd, dseq, dpay = decode_scm1(df)
     assert dcmd == CM_ACK_DUMP_FRAME and dpay[8:] == chunk
     tests.append("CM_ACK_DUMP_FRAME 480-byte RAW10 chunk round-trip")
+
+    # 5. Pure-Python RAW10 -> 24-bit RGB PNG encoder (640x480 Bayer synthetic color-bar)
+    w, h = 640, 480
+    synth_raw = bytearray((w * 5 // 4) * h)
+    for y in range(h):
+        row_off = y * (w * 5 // 4)
+        for gx in range(w // 4):
+            x = gx * 4
+            # Vertical bars across 640px
+            val = ((x // 80) * 32 + 16) & 0xFF
+            o = row_off + gx * 5
+            synth_raw[o] = val
+            synth_raw[o + 1] = (val ^ 0x40) & 0xFF
+            synth_raw[o + 2] = val
+            synth_raw[o + 3] = (val ^ 0x80) & 0xFF
+            synth_raw[o + 4] = 0xAA
+    for bayer in ("bggr", "rggb", "grbg", "gbrg"):
+        plane = unpack_raw10_to_u8_plane(bytes(synth_raw), w, h)
+        rgb = debayer_plane_to_rgb24(plane, w, h, bayer=bayer)
+        png = encode_rgb24_png(rgb, w, h)
+        assert png[:8] == b"\x89PNG\r\n\x1a\n"
+        ihdr_len, ihdr_tag = struct.unpack(">I4s", png[8:16])
+        assert ihdr_len == 13 and ihdr_tag == b"IHDR"
+        pw, ph, bd, ct = struct.unpack(">IIBB", png[16:26])
+        assert (pw, ph, bd, ct) == (w, h, 8, 2)
+        assert png[-12:] == _png_chunk(b"IEND", b"")
+        # Verify IDAT decompresses to exact height * (1 + width * 3) scanlines
+        idat_len, idat_tag = struct.unpack(">I4s", png[33:41])
+        assert idat_tag == b"IDAT"
+        raw_scan = zlib.decompress(png[41:41 + idat_len])
+        assert len(raw_scan) == h * (1 + w * 3)
+    tests.append("Pure-Python RAW10 -> 640x480 RGB24 PNG decode (bggr/rggb/grbg/gbrg)")
 
     for i, name in enumerate(tests, 1):
         print(f"  [PASS {i}/{len(tests)}] {name}")
@@ -403,16 +546,18 @@ def cmd_probe(link: SiloUsbCamLink) -> int:
     return 0
 
 
-def cmd_stream(link: SiloUsbCamLink, sensor_name: str, colorbar: bool) -> int:
+def cmd_stream(link: SiloUsbCamLink, sensor_name: str, colorbar: bool, cphy: bool = False, auto_phy: bool = False) -> int:
     sel = sensor_sel_id(sensor_name)
-    pat = 2 if colorbar else 0
+    pat = (2 if colorbar else 0) | (STREAM_FLAG_CPHY if cphy else 0) | (STREAM_FLAG_AUTO_PHY if auto_phy else 0)
     pay = struct.pack("<BBH", sel, pat, 0)
     rcmd, _, rpay, rtt = link.exchange_scm1(CM_CMD_STREAM, 2, pay, timeout_s=8.0)
     if rcmd != CM_ACK_STREAM:
         print(f"ERROR: Expected CM_ACK_STREAM (0x82), got 0x{rcmd:02x}", file=sys.stderr)
         return 1
     info = decode_ack_stream(rpay)
-    print_stream(info, f"{sensor_name}/{'COLORBAR' if colorbar else 'LIVE'}", rtt)
+    phy_lbl = "C-PHY-3T" if cphy else "D-PHY-4L"
+    ctl_lbl = "AUTO" if auto_phy else "MAN"
+    print_stream(info, f"{sensor_name}/{'COLORBAR' if colorbar else 'LIVE'}/{phy_lbl}/{ctl_lbl}", rtt)
     return 0
 
 
@@ -444,7 +589,15 @@ def cmd_reg_wr(link: SiloUsbCamLink, sensor_name: str, reg16: int, val16: int, w
     return 0 if ok else 1
 
 
-def cmd_dump_frame(link: SiloUsbCamLink, out_path: str, total_bytes: int) -> int:
+def cmd_dump_frame(
+    link: SiloUsbCamLink,
+    out_path: str | None,
+    total_bytes: int,
+    save_png: str | None = None,
+    width: int = 640,
+    height: int = 480,
+    bayer: str = "bggr",
+) -> int:
     out = bytearray()
     seq = 0x10
     t0 = time.perf_counter()
@@ -468,22 +621,33 @@ def cmd_dump_frame(link: SiloUsbCamLink, out_path: str, total_bytes: int) -> int
         print(f"\r  [RAW10] {off}/{total_bytes} B ({pct:5.1f}%)", end="", flush=True)
     dt = time.perf_counter() - t0
     print(f"  done in {dt:.2f}s")
-    with open(out_path, "wb") as f:
-        f.write(out)
     nz = sum(1 for b in out if b != 0)
-    print(f"Saved {len(out)} B -> {out_path}  (non-zero={nz} B, head={out[:16].hex()})")
+    if out_path:
+        with open(out_path, "wb") as f:
+            f.write(out)
+        print(f"Saved {len(out)} B -> {out_path}  (non-zero={nz} B, head={out[:16].hex()})")
+    if save_png:
+        plen = save_raw10_as_png(bytes(out), save_png, width=width, height=height, bayer=bayer)
+        print(f"Saved {width}x{height} RGB24 PNG ({plen} B, bayer={bayer}, non-zero={nz} B) -> {save_png}")
     return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Silo EL2 Live Camera Inspector & RAW10 Dumper (SCM1 over USB-C)")
-    ap.add_argument("--self-test", action="store_true", help="Run offline SCM1 / telemetry unit tests")
+    ap.add_argument("--self-test", action="store_true", help="Run offline SCM1 / telemetry / PNG unit tests")
     ap.add_argument("--probe", action="store_true", help="Probe rails, SLG51002, pd_ispfe, S5KGNK, IMX858 & CSIS")
     ap.add_argument("--stream", metavar="rear|front", help="Power on + CSIS + stream Rear S5KGNK or Front IMX858")
     ap.add_argument("--colorbar", action="store_true", help="Enable hardware 100%% color-bar test pattern with --stream")
+    ap.add_argument("--cphy", action="store_true", help="Select 3-trio MIPI C-PHY (0x0111=0x03, 0x0114=0x02) with --stream")
+    ap.add_argument("--auto-phy", action="store_true", help="Use CCS AUTO PHY_CTRL (0x0808=0x00) instead of MANUAL (0x02)")
     ap.add_argument("--reg-rd", nargs="+", metavar="ARG", help="Read sensor reg: <rear|front> <regHex> [1|2]")
     ap.add_argument("--reg-wr", nargs="+", metavar="ARG", help="Write sensor reg: <rear|front> <regHex> <valHex> [1|2]")
     ap.add_argument("--dump-frame", metavar="OUT_RAW", help="Dump captured RAW10 frame from 0x84600000 to file")
+    ap.add_argument("--save-png", metavar="OUT_PNG", help="Decode RAW10 (live dump or --raw-in) into 24-bit RGB PNG")
+    ap.add_argument("--raw-in", metavar="IN_RAW", help="Offline RAW10 input file to convert with --save-png (no USB needed)")
+    ap.add_argument("--bayer", choices=["bggr", "rggb", "grbg", "gbrg"], default="bggr", help="Bayer CFA order for --save-png")
+    ap.add_argument("--width", type=int, default=640, help="Frame width for --save-png (default: 640)")
+    ap.add_argument("--height", type=int, default=480, help="Frame height for --save-png (default: 480)")
     ap.add_argument("--size", type=lambda s: int(s, 0), default=DEFAULT_RAW10_BYTES, help="Bytes for --dump-frame")
     ap.add_argument("--timeout", type=float, default=10.0, help="USB open timeout seconds")
     args = ap.parse_args()
@@ -491,7 +655,16 @@ def main() -> int:
     if args.self_test:
         return run_self_test()
 
-    if not (args.probe or args.stream or args.reg_rd or args.reg_wr or args.dump_frame):
+    if args.raw_in:
+        if not args.save_png:
+            ap.error("--raw-in requires --save-png <out.png>")
+        with open(args.raw_in, "rb") as f:
+            raw = f.read()
+        plen = save_raw10_as_png(raw, args.save_png, width=args.width, height=args.height, bayer=args.bayer)
+        print(f"Converted {args.raw_in} ({len(raw)} B) -> {args.save_png} ({plen} B, {args.width}x{args.height} {args.bayer})")
+        return 0
+
+    if not (args.probe or args.stream or args.reg_rd or args.reg_wr or args.dump_frame or args.save_png):
         ap.print_help()
         return 1
 
@@ -502,7 +675,7 @@ def main() -> int:
         if args.probe:
             rc |= cmd_probe(link)
         if args.stream:
-            rc |= cmd_stream(link, args.stream, colorbar=args.colorbar)
+            rc |= cmd_stream(link, args.stream, colorbar=args.colorbar, cphy=args.cphy, auto_phy=args.auto_phy)
         if args.reg_rd:
             if len(args.reg_rd) not in (2, 3):
                 ap.error("--reg-rd expects <rear|front> <regHex> [1|2]")
@@ -513,8 +686,11 @@ def main() -> int:
                 ap.error("--reg-wr expects <rear|front> <regHex> <valHex> [1|2]")
             w = int(args.reg_wr[3], 0) if len(args.reg_wr) == 4 else 2
             rc |= cmd_reg_wr(link, args.reg_wr[0], int(args.reg_wr[1], 0), int(args.reg_wr[2], 0), w)
-        if args.dump_frame:
-            rc |= cmd_dump_frame(link, args.dump_frame, args.size)
+        if args.dump_frame or args.save_png:
+            rc |= cmd_dump_frame(
+                link, args.dump_frame, args.size,
+                save_png=args.save_png, width=args.width, height=args.height, bayer=args.bayer,
+            )
         return rc
     finally:
         link.close()

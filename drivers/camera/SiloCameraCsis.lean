@@ -64,13 +64,27 @@ def cmuTopIspfeNocMux   : UInt64 := 0x260410BC -- CLK_CON_MUX_MUX_CLKCMU_ISPFE_N
 def cmuTopIspfeNocDiv   : UInt64 := 0x260418B4 -- CLK_CON_DIV_CLKCMU_ISPFE_NOC
 def cmuTopIspfeNocGat   : UInt64 := 0x260420E4 -- CLK_CON_GAT_GATE_CLKCMU_ISPFE_NOC
 
--- CMU_ISPFE (`0x1C000000`, ONLY access while pd_ispfe ON + TZPC restored!)
+-- CMU_ISPFE (`0x1C000000`, ONLY access while pd_ispfe ON + TZPC restored! Verified in `cmucal-sfr.c`)
 def cmuIspfeBase        : UInt64 := 0x1C000000
 def cmuIspfeNocUser     : UInt64 := 0x1C000600 -- PLL_CON0_MUX_CLKCMU_ISPFE_NOC_USER
 def cmuIspfeCtrlOpt     : UInt64 := 0x1C000800 -- ISPFE_CMU_ISPFE_CONTROLLER_OPTION (bit 24)
-def cmuIspfeClkIspfe    : UInt64 := 0x1C0020B8 -- ISPFE_IPCLKPORT_CLK_ISPFE
-def cmuIspfeClkCsis0    : UInt64 := 0x1C0020CC -- CSIS_LINK_ACLK_CSIS0..7 (stride 4)
+def cmuIspfeDivDcphy    : UInt64 := 0x1C001800 -- CLK_CON_DIV_DIV_CLK_ISPFE_DCPHY
+def cmuIspfeDivNocp     : UInt64 := 0x1C001804 -- CLK_CON_DIV_DIV_CLK_ISPFE_NOCP
+def cmuIspfeClkMipiApb  : UInt64 := 0x1C002000 -- AD_APB_MIPI_PHY_IPCLKPORT_PCLKM (DCPHY APB bridge!)
+def cmuIspfeClkRef      : UInt64 := 0x1C002010 -- ISPFE_IPCLKPORT_CLK_REF
 def cmuIspfeClkCsis8    : UInt64 := 0x1C002024 -- CSIS_LINK_ACLK_CSIS8
+def cmuIspfePclkCsis0   : UInt64 := 0x1C00202C -- CSIS_LINK_PCLK_CSIS0
+def cmuIspfePclkCsis1   : UInt64 := 0x1C002030 -- CSIS_LINK_PCLK_CSIS1
+def cmuIspfePclkCsis2   : UInt64 := 0x1C00203C -- CSIS_LINK_PCLK_CSIS2..8 (stride 4: 203C..2054)
+def cmuIspfeClkPhySPclk : UInt64 := 0x1C00205C -- MIPI_PHY_LINK_WRAP_IPCLKPORT_CSIS_PHY_S_PCLK
+def cmuIspfeClkDcphyRst : UInt64 := 0x1C002070 -- RSTNSYNC_CLK_ISPFE_DCPHY_IPCLKPORT_CLK
+def cmuIspfeClkNocdTop  : UInt64 := 0x1C002074 -- RSTNSYNC_CLK_ISPFE_NOCD_IPTOP
+def cmuIspfeClkOscRst   : UInt64 := 0x1C002078 -- RSTNSYNC_CLK_ISPFE_OSCCLK
+def cmuIspfeClkOscTop   : UInt64 := 0x1C00207C -- RSTNSYNC_CLK_ISPFE_OSCCLK_IPTOP
+def cmuIspfeClkNocpSr   : UInt64 := 0x1C002080 -- RSTNSYNC_SR_CLK_ISPFE_NOCP
+def cmuIspfeClkIspfe    : UInt64 := 0x1C0020B8 -- ISPFE_IPCLKPORT_CLK_ISPFE
+def cmuIspfeClkLhD0     : UInt64 := 0x1C0020BC -- LH_AXI_SI_D0..D3_ISPFE (20BC..20C8)
+def cmuIspfeClkCsis0    : UInt64 := 0x1C0020CC -- CSIS_LINK_ACLK_CSIS0..7 (stride 4: 20CC..20E8)
 def cmuIspfeClkSysmmu0  : UInt64 := 0x1C00213C -- SYSMMU_S0_ISPFE
 def cmuIspfeClkSysmmu00 : UInt64 := 0x1C002140 -- SYSMMU_S0_PMMU0_ISPFE
 def cmuIspfeClkSysmmu01 : UInt64 := 0x1C002144 -- SYSMMU_S0_PMMU1_ISPFE
@@ -78,6 +92,10 @@ def cmuIspfeClkSysmmu1  : UInt64 := 0x1C002148 -- SYSMMU_S1_PMMU0_ISPFE
 def cmuIspfeClkSysmmu2  : UInt64 := 0x1C00214C -- SYSMMU_S2_PMMU0_ISPFE
 def cmuIspfeClkSysreg   : UInt64 := 0x1C002150 -- SYSREG_ISPFE_PCLK
 def cmuIspfeQchIspfe    : UInt64 := 0x1C00302C -- QCH_CON_ISPFE_QCH_ISPFE
+def cmuIspfeQchLhD0     : UInt64 := 0x1C003034 -- QCH_CON_LH_AXI_SI_D0..D3_ISPFE (3034..3040)
+def cmuIspfeQchCsis0    : UInt64 := 0x1C003048 -- QCH_CON_MIPI_PHY_LINK_WRAP_QCH_CSIS0
+def cmuIspfeQchCsis1    : UInt64 := 0x1C00304C -- QCH_CON_MIPI_PHY_LINK_WRAP_QCH_CSIS1
+def cmuIspfeQchCsis2    : UInt64 := 0x1C003058 -- QCH_CON_MIPI_PHY_LINK_WRAP_QCH_CSIS2..8 (3058..3070)
 def cmuIspfeQchSysreg   : UInt64 := 0x1C0030CC -- QCH_CON_SYSREG_ISPFE_QCH
 
 -- SYSREG_ISPFE (`0x1C020000`, `zuma-isp.dtsi:15-17`)
@@ -396,6 +414,22 @@ theorem csis_v8_dcphy_and_wdma_loch_verified :
     isValidIspfeAddr (csisCoreLochBase 6 + csisCoreOffErrSrc) = true := by
   decide
 
+theorem cmu_ispfe_mipi_clocks_and_all9_ports_verified :
+    -- Exact CMU_ISPFE MIPI PHY / DCPHY / CSIS0..8 PCLK + QCH offsets (`cmucal-sfr.c`)
+    cmuIspfeClkMipiApb = 0x1C002000 ∧ cmuIspfeClkPhySPclk = 0x1C00205C ∧
+    cmuIspfeClkDcphyRst = 0x1C002070 ∧
+    cmuIspfePclkCsis0 = 0x1C00202C ∧ cmuIspfePclkCsis1 = 0x1C002030 ∧
+    cmuIspfePclkCsis2 = 0x1C00203C ∧ (cmuIspfePclkCsis2 + 0x18) = 0x1C002054 ∧
+    cmuIspfeQchCsis0 = 0x1C003048 ∧ cmuIspfeQchCsis1 = 0x1C00304C ∧
+    cmuIspfeQchCsis2 = 0x1C003058 ∧ (cmuIspfeQchCsis2 + 0x18) = 0x1C003070 ∧
+    -- Exact 9-port `mipi_phy_csis0..8` bases + 4-lane vs 1-lane (0x100-byte) classification
+    mipiPhyBase 4 = 0x1C102C00 ∧ isFull4LanePhy 4 = false ∧
+    mipiPhyBase 6 = 0x1C103600 ∧ isFull4LanePhy 6 = false ∧
+    mipiPhyBase 8 = 0x1C103C00 ∧ isFull4LanePhy 8 = false ∧
+    csisLinkBase 4 = 0x1C080000 ∧ csisLinkBase 6 = 0x1C0A0000 ∧ csisLinkBase 8 = 0x1C0C0000 ∧
+    isValidIspfeAddr (csisLinkBase 8 + csisRegPhyCmnCtrl) = true := by
+  decide
+
 /-! ## 5. Low-Level Helpers (`PMU_ALIVE` SMC, `CMU_ISPFE`, `S2MPU_ISPFE`, `MIPI DCPHY`) -/
 
 private def pmuPrivWrite (addr : UInt64) (val : UInt32) : BaseIO Unit := do
@@ -420,7 +454,8 @@ private def cmuUngate (addr : UInt64) : BaseIO Unit := do
 
 private def cmuQchForceReq (addr : UInt64) : BaseIO Unit := do
   let v ← hwRead32 addr
-  hwWrite32 addr ((v &&& 0xFFFFFFFC) ||| 0x00000002)
+  -- Clear QCH ENABLE (bit 0) and set CLOCK_REQ (bit 1) | IGNORE_FORCE_PM_EN (bit 2) = 0x6 (`VCLK_QCH_DIS`)
+  hwWrite32 addr ((v &&& 0xFFFFFFF8) ||| 0x00000006)
 
 private partial def s2PollIdle (base : UInt64) (fuel : UInt32) : BaseIO Bool := do
   if fuel == 0 then return false
@@ -511,7 +546,21 @@ private def initMipiDcphyCphyLaneV8 (phyBase laneOff : UInt64) : BaseIO Unit := 
   hwWrite32 (b + 0x0000) 0x00000001 -- SD_GNR_CON0 = enable (must be LAST)
 
 private def initMipiDcphyV8 (csisIdx phyBase numLanes : UInt64) (useCphy : Bool) : BaseIO Unit := do
-  -- 1. Disable clock + data lanes for analog reset
+  -- 1. Group-local BIAS/PLL (`0x1C101000` / `0x1C102000` / `0x1C103000`)
+  let biasBase := mipiPhyBiasBaseFor csisIdx
+  if biasBase != 0 then
+    initMipiDcphyBiasV8 biasBase useCphy
+
+  -- 2. Single-lane 0x100-byte C-PHY ports (`csis4@1C102C00`, `csis6@1C103600`, `csis8@1C103C00`):
+  --    STRICTLY keep writes inside `[phyBase, phyBase + 0xFC]` so we never spill into adjacent ports!
+  if !isFull4LanePhy csisIdx then
+    hwWrite32 (phyBase + 0x0000) 0x00000000
+    delayMs 1
+    initMipiDcphyCphyLaneV8 phyBase 0x0000
+    delayMs 1
+    return ()
+
+  -- 3. Full 0x500-byte 4-lane D-PHY / 3-trio C-PHY ports (`csis0,1,2,3,5,7`)
   if !useCphy then hwWrite32 (phyBase + 0x0000) 0x00000000
   if numLanes >= 1 then hwWrite32 (phyBase + 0x0100) 0x00000000
   if numLanes >= 2 then hwWrite32 (phyBase + 0x0200) 0x00000000
@@ -519,12 +568,6 @@ private def initMipiDcphyV8 (csisIdx phyBase numLanes : UInt64) (useCphy : Bool)
   if numLanes >= 4 then hwWrite32 (phyBase + 0x0400) 0x00000000
   delayMs 1
 
-  -- 2. Group-local BIAS/PLL (`0x1C101000` / `0x1C102000` / `0x1C103000`)
-  let biasBase := mipiPhyBiasBaseFor csisIdx
-  if biasBase != 0 then
-    initMipiDcphyBiasV8 biasBase useCphy
-
-  -- 3. Configure Clock + Data lanes (D-PHY) or 3 Trios (C-PHY) per Exynos v8.0/v8.1 spec
   if !useCphy then
     hwWrite32 (phyBase + 0x0004) 0x00003D40 -- SC_GNR_CON1
     hwWrite32 (phyBase + 0x0008) 0x00000004 -- SC_ANA_CON0
@@ -544,6 +587,41 @@ private def initMipiDcphyV8 (csisIdx phyBase numLanes : UInt64) (useCphy : Bool)
     if numLanes >= 2 then initMipiDcphyCphyLaneV8 phyBase 0x0200
     if numLanes >= 3 then initMipiDcphyCphyLaneV8 phyBase 0x0300
   delayMs 1
+
+/-- Scans a single CSIS port (`0..8`), lazily powering its DCPHY + CSIS enable if idle,
+    and returns a 16-bit packed status slot (`flags8 << 8 | phyStatus[7:0]`). -/
+private def scanOnePort16 (idx : UInt64) : BaseIO UInt64 := do
+  if idx > 8 then return 0
+  let b := csisLinkBase idx
+  let phyCmn ← hwRead32 (b + csisRegPhyCmnCtrl)
+  if phyCmn == 0 then
+    let phyBase := mipiPhyBase idx
+    let full4 := isFull4LanePhy idx
+    if phyBase != 0 then
+      initMipiDcphyV8 idx phyBase (if full4 then 4 else 1) (!full4)
+    hwWrite32 (b + csisRegIntMsk0) 0x01FF01FF
+    hwWrite32 (b + csisRegIntMsk1) 0x0000007F
+    hwWrite32 (b + csisRegFsIntMsk) 0x0000000F
+    hwWrite32 (b + csisRegFeIntMsk) 0x0000000F
+    hwWrite32 (b + csisRegPhyCmnCtrl) (if full4 then 0x0000001F else 0x00000003)
+    hwWrite32 (b + csisRegCmnCtrl) (buildCsisCmnCtrl (if full4 then 3 else 0) (!full4))
+  let st   ← hwRead32 (b + csisRegPhyStatus)
+  let int0 ← hwRead32 (b + csisRegIntSrc0)
+  let int1 ← hwRead32 (b + csisRegIntSrc1)
+  let fs   ← hwRead32 (b + csisRegFsIntSrc)
+  let fe   ← hwRead32 (b + csisRegFeIntSrc)
+  let fcnt ← hwRead32 (b + csisRegFrmCntCh0)
+  let s64  := st.toUInt64
+  let i1   := int1.toUInt64
+  let clkHs : UInt64 := if (s64 &&& (0x01 : UInt64)) == 0 then 2 else 0
+  let datHs : UInt64 := if (s64 &&& (0xF0 : UInt64)) != 0xF0 then 4 else 0
+  let fsBit : UInt64 := if fs != 0 || (i1 &&& (0x04 : UInt64)) != 0 then 8 else 0
+  let feBit : UInt64 := if fe != 0 || (i1 &&& (0x02 : UInt64)) != 0 then 16 else 0
+  let erBit : UInt64 := if int0 != 0 then 32 else 0
+  let fcBit : UInt64 := if fcnt != 0 then 64 else 0
+  let anyAct : UInt64 := if (clkHs ||| datHs ||| fsBit ||| feBit ||| erBit ||| fcBit) != 0 then 128 else 0
+  let flg : UInt64 := (1 : UInt64) ||| clkHs ||| datHs ||| fsBit ||| feBit ||| erBit ||| fcBit ||| anyAct
+  return (flg <<< 8) ||| (s64 &&& (0xFF : UInt64))
 
 private def scanOneCsisPort (idx : UInt64) : BaseIO UInt64 := do
   let b := csisLinkBase idx
@@ -587,27 +665,64 @@ def camCsisPowerOn : BaseIO UInt64 := do
   let tzRc ← smcCall4 smcCmdPreparePd exynosPdWakeup ispfeNeedSmc runtimePmTzpcGroup
   delayMs 1
 
-  -- 4. Switch CMU_ISPFE NOC user mux to CLKCMU_ISPFE_NOC & ungate CSIS0..8 / ISPFE / SYSREG / SYSMMU
+  -- 4. Switch CMU_ISPFE NOC user mux & ungate ALL MIPI DCPHY + CSIS0..8 ACLK/PCLK/QCH + ISPFE/SYSMMU clocks!
   let mux0 ← hwRead32 cmuIspfeNocUser
   hwWrite32 cmuIspfeNocUser (mux0 ||| 0x00000010)
+  -- Critical MIPI PHY APB, slave PCLK, DCPHY clock sync, and ISPFE ref/AXI gates (`cmucal-sfr.c:1791-1813`)
+  cmuUngate cmuIspfeClkMipiApb
+  cmuUngate cmuIspfeClkRef
+  cmuUngate cmuIspfeClkPhySPclk
+  cmuUngate cmuIspfeClkDcphyRst
+  cmuUngate cmuIspfeClkNocdTop
+  cmuUngate cmuIspfeClkOscRst
+  cmuUngate cmuIspfeClkOscTop
+  cmuUngate cmuIspfeClkNocpSr
   cmuUngate cmuIspfeClkIspfe
   cmuUngate cmuIspfeClkSysreg
+  cmuUngate cmuIspfeClkLhD0
+  cmuUngate (cmuIspfeClkLhD0 + 0x04)
+  cmuUngate (cmuIspfeClkLhD0 + 0x08)
+  cmuUngate (cmuIspfeClkLhD0 + 0x0C)
+  -- ALL 9 CSIS0..8 PCLKs (`0x202C, 2030, 203C..2054`) & ACLKs (`0x20CC..20E8, 0x2024`)
+  cmuUngate cmuIspfePclkCsis0
+  cmuUngate cmuIspfePclkCsis1
+  cmuUngate cmuIspfePclkCsis2
+  cmuUngate (cmuIspfePclkCsis2 + 0x04) -- PCLK CSIS3
+  cmuUngate (cmuIspfePclkCsis2 + 0x08) -- PCLK CSIS4
+  cmuUngate (cmuIspfePclkCsis2 + 0x0C) -- PCLK CSIS5
+  cmuUngate (cmuIspfePclkCsis2 + 0x10) -- PCLK CSIS6
+  cmuUngate (cmuIspfePclkCsis2 + 0x14) -- PCLK CSIS7
+  cmuUngate (cmuIspfePclkCsis2 + 0x18) -- PCLK CSIS8
   cmuUngate cmuIspfeClkCsis0
-  cmuUngate (cmuIspfeClkCsis0 + 0x04) -- CSIS1
-  cmuUngate (cmuIspfeClkCsis0 + 0x08) -- CSIS2
-  cmuUngate (cmuIspfeClkCsis0 + 0x0C) -- CSIS3
-  cmuUngate (cmuIspfeClkCsis0 + 0x10) -- CSIS4
-  cmuUngate (cmuIspfeClkCsis0 + 0x14) -- CSIS5
-  cmuUngate (cmuIspfeClkCsis0 + 0x18) -- CSIS6
-  cmuUngate (cmuIspfeClkCsis0 + 0x1C) -- CSIS7
+  cmuUngate (cmuIspfeClkCsis0 + 0x04) -- ACLK CSIS1
+  cmuUngate (cmuIspfeClkCsis0 + 0x08) -- ACLK CSIS2
+  cmuUngate (cmuIspfeClkCsis0 + 0x0C) -- ACLK CSIS3
+  cmuUngate (cmuIspfeClkCsis0 + 0x10) -- ACLK CSIS4
+  cmuUngate (cmuIspfeClkCsis0 + 0x14) -- ACLK CSIS5
+  cmuUngate (cmuIspfeClkCsis0 + 0x18) -- ACLK CSIS6
+  cmuUngate (cmuIspfeClkCsis0 + 0x1C) -- ACLK CSIS7
   cmuUngate cmuIspfeClkCsis8
   cmuUngate cmuIspfeClkSysmmu0
   cmuUngate cmuIspfeClkSysmmu00
   cmuUngate cmuIspfeClkSysmmu01
   cmuUngate cmuIspfeClkSysmmu1
   cmuUngate cmuIspfeClkSysmmu2
+  -- Force QCHs active (`0x6 = CLOCK_REQ | IGNORE_FORCE_PM_EN`) across ISPFE, AXI, SYSREG & ALL 9 CSIS0..8!
   cmuQchForceReq cmuIspfeQchIspfe
   cmuQchForceReq cmuIspfeQchSysreg
+  cmuQchForceReq cmuIspfeQchLhD0
+  cmuQchForceReq (cmuIspfeQchLhD0 + 0x04)
+  cmuQchForceReq (cmuIspfeQchLhD0 + 0x08)
+  cmuQchForceReq (cmuIspfeQchLhD0 + 0x0C)
+  cmuQchForceReq cmuIspfeQchCsis0
+  cmuQchForceReq cmuIspfeQchCsis1
+  cmuQchForceReq cmuIspfeQchCsis2
+  cmuQchForceReq (cmuIspfeQchCsis2 + 0x04) -- QCH CSIS3
+  cmuQchForceReq (cmuIspfeQchCsis2 + 0x08) -- QCH CSIS4
+  cmuQchForceReq (cmuIspfeQchCsis2 + 0x0C) -- QCH CSIS5
+  cmuQchForceReq (cmuIspfeQchCsis2 + 0x10) -- QCH CSIS6
+  cmuQchForceReq (cmuIspfeQchCsis2 + 0x14) -- QCH CSIS7
+  cmuQchForceReq (cmuIspfeQchCsis2 + 0x18) -- QCH CSIS8
 
   -- 5. Release PMU_ALIVE MIPI CSIS PHY isolation (`0x15463EBC` bit 0 = 1, `zuma-isp.dtsi:25`)
   let iso0 ← hwRead32 pmuMipiPhyIso
@@ -630,7 +745,7 @@ def camCsisPowerOn : BaseIO UInt64 := do
 def camCsisPowerOff : BaseIO UInt32 := do
   let on ← isIspfePoweredOn
   if on then
-    -- Disable CSIS0/1/2/3/5/7 receivers & PHY lane enables
+    -- Disable ALL 9 CSIS0..8 receivers & PHY lane enables
     hwWrite32 (csisLinkBase 0 + csisRegCmnCtrl) 0
     hwWrite32 (csisLinkBase 0 + csisRegPhyCmnCtrl) 0
     hwWrite32 (csisLinkBase 1 + csisRegCmnCtrl) 0
@@ -639,13 +754,35 @@ def camCsisPowerOff : BaseIO UInt32 := do
     hwWrite32 (csisLinkBase 2 + csisRegPhyCmnCtrl) 0
     hwWrite32 (csisLinkBase 3 + csisRegCmnCtrl) 0
     hwWrite32 (csisLinkBase 3 + csisRegPhyCmnCtrl) 0
+    hwWrite32 (csisLinkBase 4 + csisRegCmnCtrl) 0
+    hwWrite32 (csisLinkBase 4 + csisRegPhyCmnCtrl) 0
     hwWrite32 (csisLinkBase 5 + csisRegCmnCtrl) 0
     hwWrite32 (csisLinkBase 5 + csisRegPhyCmnCtrl) 0
+    hwWrite32 (csisLinkBase 6 + csisRegCmnCtrl) 0
+    hwWrite32 (csisLinkBase 6 + csisRegPhyCmnCtrl) 0
     hwWrite32 (csisLinkBase 7 + csisRegCmnCtrl) 0
     hwWrite32 (csisLinkBase 7 + csisRegPhyCmnCtrl) 0
+    hwWrite32 (csisLinkBase 8 + csisRegCmnCtrl) 0
+    hwWrite32 (csisLinkBase 8 + csisRegPhyCmnCtrl) 0
     hwWrite32 sysregCsisReset 0
     let iso0 ← hwRead32 pmuMipiPhyIso
     pmuPrivWrite pmuMipiPhyIso (iso0 &&& 0xFFFFFFFE)
+    -- Restore HW QCH handshake (`0x1 = ENABLE`) before TZPC save + PD off so `pd_ispfe` idles cleanly!
+    hwWrite32 cmuIspfeQchIspfe 1
+    hwWrite32 cmuIspfeQchSysreg 1
+    hwWrite32 cmuIspfeQchLhD0 1
+    hwWrite32 (cmuIspfeQchLhD0 + 0x04) 1
+    hwWrite32 (cmuIspfeQchLhD0 + 0x08) 1
+    hwWrite32 (cmuIspfeQchLhD0 + 0x0C) 1
+    hwWrite32 cmuIspfeQchCsis0 1
+    hwWrite32 cmuIspfeQchCsis1 1
+    hwWrite32 cmuIspfeQchCsis2 1
+    hwWrite32 (cmuIspfeQchCsis2 + 0x04) 1
+    hwWrite32 (cmuIspfeQchCsis2 + 0x08) 1
+    hwWrite32 (cmuIspfeQchCsis2 + 0x0C) 1
+    hwWrite32 (cmuIspfeQchCsis2 + 0x10) 1
+    hwWrite32 (cmuIspfeQchCsis2 + 0x14) 1
+    hwWrite32 (cmuIspfeQchCsis2 + 0x18) 1
     -- `exynos_pd_tz_save(0x1C010204)` + `ispfe_off[]` (`flexpmu_cal_local_zuma.h:1463-1467`)
     let _ ← smcCall4 smcCmdPreparePd exynosPdDown ispfeNeedSmc runtimePmTzpcGroup
     let opt0 ← hwRead32 cmuIspfeCtrlOpt
@@ -963,5 +1100,28 @@ def camCsisWdmaStatus (csisIdx : UInt32) : BaseIO UInt64 := do
          ((sf &&& (0xFF : UInt64)) <<< 24) |||
          ((lp &&& (0xFF : UInt64)) <<< 16) |||
          (cmnSrc.toUInt64 &&& (0xFFFF : UInt64))
+
+/-- `pd_ispfe`-guarded 100%-coverage MIPI activity scanner across ALL 9 Tensor G4 `CSIS0..8` ports!
+    Call with `startPort = 0` (`CSIS0..3`), `startPort = 4` (`CSIS4..7`), and `startPort = 8` (`CSIS8`)!
+    Releases `SYSREG_CSIS_RESET |= 0x1FF` and lazily initializes any idle port's v8.1 DCPHY + group
+    BIAS/PLL + CSIS receiver (strictly preserving already-configured ports and keeping `CSIS4/6/8`
+    within their `0x100`-byte MMIO bounds!).
+    Returns `0` if `pd_ispfe` is OFF, else 4 × 16-bit slots `[slot3 | slot2 | slot1 | slot0]`:
+      - `slot[15:8]` = flags: `[0]=VALID`, `[1]=CLK_HS_ACTIVE`, `[2]=DAT_HS_ACTIVE`,
+                              `[3]=FS_ANY`, `[4]=FE_ANY`, `[5]=ERR_ANY`, `[6]=FCNT_NZ`, `[7]=ANY_ACTIVITY`
+      - `slot[7:0]`  = `PHY_STATUS[7:0]` (`0xF1` = LP11 idle, non-`0xF1` = active HS/LP!). -/
+@[export silo_cam_csis_scan_all9]
+def camCsisScanAll9 (startPort : UInt32) : BaseIO UInt64 := do
+  let on ← isIspfePoweredOn
+  if !on then return 0
+  let sp := startPort.toUInt64
+  if sp > 8 then return 0
+  let rst0 ← hwRead32 sysregCsisReset
+  hwWrite32 sysregCsisReset (rst0 ||| 0x000001FF) -- Release reset for ALL 9 ports (0..8)
+  let s0 ← scanOnePort16 sp
+  let s1 ← scanOnePort16 (sp + 1)
+  let s2 ← scanOnePort16 (sp + 2)
+  let s3 ← scanOnePort16 (sp + 3)
+  return s0 ||| (s1 <<< 16) ||| (s2 <<< 32) ||| (s3 <<< 48)
 
 end SiloCameraCsis

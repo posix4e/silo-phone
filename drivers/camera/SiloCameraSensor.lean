@@ -90,9 +90,10 @@ def regSonyModelId       : UInt64 := 0x0016 -- 16b BE: 0x0858 (IMX858)
 def regSonyRevNum        : UInt64 := 0x0018 -- 8b revision
 def regModeSelect        : UInt64 := 0x0100 -- Sony 8b: 0x00/0x01; S5K 16b: 0x0000/0x0100
 def regSwReset           : UInt64 := 0x0103 -- 8b: 0x01 = SW reset (Sony CCS)
+def regCsiChannelId      : UInt64 := 0x0110 -- 8b: 0x00 = Virtual Channel 0
 def regCsiSignalingMode  : UInt64 := 0x0111 -- 8b: 0x02 = D-PHY, 0x03 = C-PHY
 def regCsiDataFormat     : UInt64 := 0x0112 -- 16b BE: 0x0A0A = RAW10
-def regCsiLaneMode       : UInt64 := 0x0114 -- 8b: 0x03 = 4-lane D-PHY
+def regCsiLaneMode       : UInt64 := 0x0114 -- 8b: 0x03 = 4-lane D-PHY, 0x02 = 3-trio C-PHY
 def regExckFreq          : UInt64 := 0x0136 -- 16b BE 8.8 fixed point MHz: 24.576 MHz = 0x1893!
 def regCoarseIntegTime   : UInt64 := 0x0202 -- 16b BE exposure lines
 def regAnaGainGlobal     : UInt64 := 0x0204 -- 16b BE analog gain
@@ -116,6 +117,7 @@ def regSonyOpPixClkDiv8  : UInt64 := 0x0309 -- 8-bit!
 def regSonyOpSysClkDiv8  : UInt64 := 0x030B -- 8-bit!
 def regSonyPrePllOpDiv8  : UInt64 := 0x030D -- 8-bit!
 def regSonyPllOpMpy16    : UInt64 := 0x030E -- 16-bit BE (0x030E..0x030F)
+def regPllMode8          : UInt64 := 0x0310 -- 8-bit: 0=Single PLL, 1=Dual PLL (VT + OP/MIPI TX!)
 
 def regFrameLengthLines  : UInt64 := 0x0340 -- 16b BE
 def regLineLengthPck     : UInt64 := 0x0342 -- 16b BE
@@ -125,20 +127,49 @@ def regXAddrEnd          : UInt64 := 0x0348 -- 16b BE
 def regYAddrEnd          : UInt64 := 0x034A -- 16b BE
 def regXOutputSize       : UInt64 := 0x034C -- 16b BE
 def regYOutputSize       : UInt64 := 0x034E -- 16b BE
+def regScaleMode8        : UInt64 := 0x0401 -- 8b: 0=scaling disabled
+def regScaleM16          : UInt64 := 0x0404 -- 16b BE: 0x0010 = 1:1
+def regDigCropXOff       : UInt64 := 0x0408 -- 16b BE
+def regDigCropYOff       : UInt64 := 0x040A -- 16b BE
 def regDigCropWidth      : UInt64 := 0x040C -- 16b BE
 def regDigCropHeight     : UInt64 := 0x040E -- 16b BE
 def regTestPatternMode   : UInt64 := 0x0600 -- 16b BE: 0=Live, 1=Solid, 2=100% Color Bars
 
+-- Sony CCS / IMX MIPI TX PHY Control, Timings & Link Bitrate (`ccs-regs.h`, `imx477.c:250,634-654`)
+def regPhyCtrl8          : UInt64 := 0x0808 -- 8b: 0=AUTO, 1=UI, 2=MANUAL
+def regTclkPostEx16      : UInt64 := 0x080A -- 16b BE
+def regThsPrepareEx16    : UInt64 := 0x080C -- 16b BE
+def regThsZeroMinEx16    : UInt64 := 0x080E -- 16b BE
+def regThsTrailEx16      : UInt64 := 0x0810 -- 16b BE
+def regTclkTrailMinEx16  : UInt64 := 0x0812 -- 16b BE
+def regTclkPrepareEx16   : UInt64 := 0x0814 -- 16b BE
+def regTclkZeroEx16      : UInt64 := 0x0816 -- 16b BE
+def regTlpxEx16          : UInt64 := 0x0818 -- 16b BE
+def regReqLinkBitRateH16 : UInt64 := 0x0820 -- 16b BE integer total Mbps/Msps (16.16 fixed-point)
+def regReqLinkBitRateL16 : UInt64 := 0x0822 -- 16b BE fractional part
+def regBinningMode8      : UInt64 := 0x0900 -- 8b: 0=off
+def regBinningType8      : UInt64 := 0x0901 -- 8b: 0x11 = 1x1
+
 def exckFreq24576Mhz     : UInt64 := 0x1893 -- 24.576 MHz in 8.8 fixed point
-def csiModeDphy          : UInt64 := 0x02
-def csiLanes4            : UInt64 := 0x03
+def csiModeDphy          : UInt64 := 0x02   -- CCS_CSI_SIGNALING_MODE_CSI_2_DPHY
+def csiModeCphy          : UInt64 := 0x03   -- CCS_CSI_SIGNALING_MODE_CSI_2_CPHY
+def csiLanes4            : UInt64 := 0x03   -- 4-lane D-PHY
+def csiTrios3            : UInt64 := 0x02   -- 3-trio C-PHY
 def csiFormatRaw10       : UInt64 := 0x0A0A
+def reqLinkMbpsDphy4     : UInt64 := 2948   -- 0x0B84: 737 Mbps/lane * 4 lanes (OP VCO 737.28 MHz)
+def reqLinkMspsCphy3     : UInt64 := 2211   -- 0x08A3: 737 Msps/trio * 3 trios
+def phyCtrlAuto          : UInt64 := 0x00
+def phyCtrlManual        : UInt64 := 0x02
 def previewOutW          : UInt64 := 640    -- 0x0280
 def previewOutH          : UInt64 := 480    -- 0x01E0
-def previewFrameLines    : UInt64 := 1200   -- 0x04B0
-def previewLineLenPck    : UInt64 := 1600   -- 0x0640
+-- Empirically calibrated from Wave 10 (#142: 195 FPS @ MPY=64, 1200x1600):
+-- VT VCO = 24.576/4 * 96 = 589.824 MHz; 589,824,000 / (4800 * 4096) = EXACTLY 30.00 FPS!
+def previewFrameLines    : UInt64 := 4096   -- 0x1000
+def previewLineLenPck    : UInt64 := 4800   -- 0x12C0
 def patModeLive          : UInt64 := 0
 def patModeColorBars     : UInt64 := 2
+def streamFlagCphy       : UInt64 := 0x10   -- testPattern32 bit 4: 0=4-lane D-PHY, 1=3-trio C-PHY
+def streamFlagAutoPhy    : UInt64 := 0x20   -- testPattern32 bit 5: 0=PHY_CTRL MANUAL(2), 1=AUTO(0)
 
 -- `SCM1` (`0x43 0x4D`, `"CM"`) USB-C Live Camera Inspector framing
 def scm1Magic0           : UInt64 := 0x43 -- 'C'
@@ -239,6 +270,26 @@ def packWriteFail (step reg16 : UInt64) : UInt64 :=
 
 def isSafeSensorBus (busBase : UInt64) : Bool :=
   busBase == hsi2c3Base || busBase == hsi2c5Base
+
+def extractTestPattern (flags : UInt64) : UInt64 := flags &&& (0x0F : UInt64)
+def isCphyFlag (flags : UInt64) : Bool := (flags &&& streamFlagCphy) != 0
+def isAutoPhyFlag (flags : UInt64) : Bool := (flags &&& streamFlagAutoPhy) != 0
+def csiSigModeFor (cphy : Bool) : UInt64 := if cphy then csiModeCphy else csiModeDphy
+def csiLaneModeFor (cphy : Bool) : UInt64 := if cphy then csiTrios3 else csiLanes4
+def reqLinkBitRateFor (cphy : Bool) : UInt64 := if cphy then reqLinkMspsCphy3 else reqLinkMbpsDphy4
+def phyCtrlFor (autoPhy : Bool) : UInt64 := if autoPhy then phyCtrlAuto else phyCtrlManual
+
+/-- Pack live MIPI TX register readback from `silo_cam_sensor_dump_mipi_regs`:
+    `(okBit) | (okMask[5:0] <<< 56) | (fc <<< 48) | (linkRateH <<< 32) | (phyCtrl <<< 24) | (lane <<< 16) | (sig <<< 8) | modeSel`. -/
+def packMipiRegsDump (okMask fc linkRateH phyCtrl lane sig modeSel : UInt64) : UInt64 :=
+  (if (okMask &&& (1 : UInt64)) != 0 then okBit else 0) |||
+  ((okMask &&& (0x3F : UInt64)) <<< (56 : UInt64)) |||
+  ((fc &&& (0xFF : UInt64)) <<< (48 : UInt64)) |||
+  ((linkRateH &&& (0xFFFF : UInt64)) <<< (32 : UInt64)) |||
+  ((phyCtrl &&& (0xFF : UInt64)) <<< (24 : UInt64)) |||
+  ((lane &&& (0xFF : UInt64)) <<< (16 : UInt64)) |||
+  ((sig &&& (0xFF : UInt64)) <<< (8 : UInt64)) |||
+  (modeSel &&& (0xFF : UInt64))
 
 def buildScm1Hdr (cmdType seq payloadLen crc16 : UInt64) : UInt64 :=
   scm1Magic0 |||
@@ -485,55 +536,89 @@ private def wr16Step (bus addr step reg16 val16 : UInt64) : BaseIO UInt64 := do
   let ok ← i2cWrite16Val16 bus addr reg16 val16
   return if ok != 0 then 0 else packWriteFail step reg16
 
-/-- Program exact width-matched Sony `IMX858` (8-bit PLL dividers + 16-bit BE timing) OR
+/-- Program exact width-matched Sony `IMX858` (8-bit PLL dividers + Dual PLL `0x0310=1` +
+    MIPI TX `0x0110/0111/0114` D-PHY or C-PHY + `0x0808` PHY_CTRL + `0x0820..0823` link bitrate +
+    `0x080A..0819` PHY timings + 30 FPS `4800x4096` timing + 1:1 `640x480` ROI) OR
     Samsung `S5KGNK` (strictly even-aligned 16-bit BE registers!) preview configuration.
+    `patFlags` bits `[3:0]` = testPattern (`0=live`, `2=color bars`), `bit 4` = C-PHY (`0=D-PHY 4-lane`, `1=C-PHY 3-trio`),
+    `bit 5` = PHY_CTRL AUTO (`0=MANUAL 0x02`, `1=AUTO 0x00`).
     Returns `0` on full ACK success, or `(failStep <<< 48) | (failReg <<< 16) | 0xBAD0` on first NACK! -/
-private def programSensorStrict (bus addr sel testPattern : UInt64) : BaseIO UInt64 := do
+private def programSensorStrict (bus addr sel patFlags : UInt64) : BaseIO UInt64 := do
+  let testPattern := extractTestPattern patFlags
+  let cphy        := isCphyFlag patFlags
+  let autoPhy     := isAutoPhyFlag patFlags
+  let sigMode     := csiSigModeFor cphy
+  let laneMode    := csiLaneModeFor cphy
+  let linkRateH   := reqLinkBitRateFor cphy
+  let phyCtrlVal  := phyCtrlFor autoPhy
   if sel == sensorSelFrontImx858 then
     -- Sony IMX858 (`reg-value-bitwidth = 8`): SW_RESET + strict 8-bit writes to odd PLL dividers!
     let e1 ← wr8Step bus addr 1 regModeSelect 0x00; if e1 != 0 then return e1
     let _  ← i2cWrite16Val8 bus addr regSwReset 0x01
     delayMs 10
-    let e2 ← wr8Step  bus addr 2  regCsiSignalingMode csiModeDphy;      if e2 != 0 then return e2
-    let e3 ← wr8Step  bus addr 3  regCsiLaneMode      csiLanes4;        if e3 != 0 then return e3
+    let _  ← i2cWrite16Val8 bus addr regCsiChannelId 0x00
+    let e2 ← wr8Step  bus addr 2  regCsiSignalingMode sigMode;          if e2 != 0 then return e2
+    let e3 ← wr8Step  bus addr 3  regCsiLaneMode      laneMode;         if e3 != 0 then return e3
     let e4 ← wr16Step bus addr 4  regCsiDataFormat    csiFormatRaw10;   if e4 != 0 then return e4
     let e5 ← wr16Step bus addr 5  regExckFreq         exckFreq24576Mhz; if e5 != 0 then return e5
     -- Exact 8-bit writes to Sony odd-addressed CCS PLL dividers (NEVER 16-bit writes here!)
-    let e6  ← wr8Step  bus addr 6  regSonyVtPixClkDiv8 0x05; if e6  != 0 then return e6
-    let e7  ← wr8Step  bus addr 7  regSonyVtSysClkDiv8 0x02; if e7  != 0 then return e7
-    let e8  ← wr8Step  bus addr 8  regSonyPrePllVtDiv8 0x04; if e8  != 0 then return e8
-    let e9  ← wr16Step bus addr 9  regSonyPllVtMpy16   0x0040; if e9 != 0 then return e9
-    let e10 ← wr8Step  bus addr 10 regSonyOpPixClkDiv8 0x0A; if e10 != 0 then return e10
-    let e11 ← wr8Step  bus addr 11 regSonyOpSysClkDiv8 0x02; if e11 != 0 then return e11
-    let e12 ← wr8Step  bus addr 12 regSonyPrePllOpDiv8 0x04; if e12 != 0 then return e12
-    let e13 ← wr16Step bus addr 13 regSonyPllOpMpy16   0x0040; if e13 != 0 then return e13
+    -- VT PLL: 24.576 / 4 * 96 = 589.824 MHz (30.00 FPS @ 4800 x 4096)
+    -- OP PLL: 24.576 / 4 * 120 = 737.28 MHz -> ~737 Mbps/lane D-PHY (2948 Mbps) or ~737 Msps/trio C-PHY (2211 Msps)
+    let e6  ← wr8Step  bus addr 6  regSonyVtPixClkDiv8 0x05;   if e6  != 0 then return e6
+    let e7  ← wr8Step  bus addr 7  regSonyVtSysClkDiv8 0x02;   if e7  != 0 then return e7
+    let e8  ← wr8Step  bus addr 8  regSonyPrePllVtDiv8 0x04;   if e8  != 0 then return e8
+    let e9  ← wr16Step bus addr 9  regSonyPllVtMpy16   0x0060; if e9  != 0 then return e9
+    let e10 ← wr8Step  bus addr 10 regSonyOpPixClkDiv8 0x0A;   if e10 != 0 then return e10
+    let e11 ← wr8Step  bus addr 11 regSonyOpSysClkDiv8 0x02;   if e11 != 0 then return e11
+    let e12 ← wr8Step  bus addr 12 regSonyPrePllOpDiv8 0x04;   if e12 != 0 then return e12
+    let e13 ← wr16Step bus addr 13 regSonyPllOpMpy16   0x0078; if e13 != 0 then return e13
+    -- Dual PLL mode (`0x0310 = 1`, per imx477.c:634 / imx708.c:340) + MIPI TX PHY timing & link bitrate!
+    let _   ← i2cWrite16Val8  bus addr regPllMode8         0x01
+    let _   ← i2cWrite16Val16 bus addr regTclkPostEx16     0x007F
+    let _   ← i2cWrite16Val16 bus addr regThsPrepareEx16   0x004F
+    let _   ← i2cWrite16Val16 bus addr regThsZeroMinEx16   0x0077
+    let _   ← i2cWrite16Val16 bus addr regThsTrailEx16     0x005F
+    let _   ← i2cWrite16Val16 bus addr regTclkTrailMinEx16 0x0057
+    let _   ← i2cWrite16Val16 bus addr regTclkPrepareEx16  0x004F
+    let _   ← i2cWrite16Val16 bus addr regTclkZeroEx16     0x0127
+    let _   ← i2cWrite16Val16 bus addr regTlpxEx16         0x003F
+    let e28 ← wr8Step  bus addr 28 regPhyCtrl8         phyCtrlVal; if e28 != 0 then return e28
+    let e29 ← wr16Step bus addr 29 regReqLinkBitRateH16 linkRateH; if e29 != 0 then return e29
+    let e30 ← wr16Step bus addr 30 regReqLinkBitRateL16 0x0000;    if e30 != 0 then return e30
+    -- Explicit 1:1 no-scaling, no-binning, zero-offset digital crop (`imx412.c:292-313`)
+    let _   ← i2cWrite16Val8  bus addr regBinningMode8     0x00
+    let _   ← i2cWrite16Val8  bus addr regBinningType8     0x11
+    let _   ← i2cWrite16Val8  bus addr regScaleMode8       0x00
+    let _   ← i2cWrite16Val16 bus addr regScaleM16         0x0010
+    let _   ← i2cWrite16Val16 bus addr regDigCropXOff      0x0000
+    let _   ← i2cWrite16Val16 bus addr regDigCropYOff      0x0000
   else
     -- Samsung S5KGNK (`reg-value-bitwidth = 16`): strictly even-aligned 16-bit BE register writes!
     let e1 ← wr16Step bus addr 1 regModeSelect 0x0000; if e1 != 0 then return e1
     delayMs 5
     let e2 ← wr16Step bus addr 2 regCsiDataFormat    csiFormatRaw10;   if e2 != 0 then return e2
-    let e3 ← wr16Step bus addr 3 regCsiLaneMode      (csiLanes4 <<< 8); if e3 != 0 then return e3
+    let e3 ← wr16Step bus addr 3 regCsiLaneMode      (laneMode <<< 8); if e3 != 0 then return e3
     let e4 ← wr16Step bus addr 4 regExckFreq         exckFreq24576Mhz; if e4 != 0 then return e4
     let e6  ← wr16Step bus addr 6  regS5kVtPixClkDiv  0x0005; if e6  != 0 then return e6
     let e7  ← wr16Step bus addr 7  regS5kVtSysClkDiv  0x0002; if e7  != 0 then return e7
     let e8  ← wr16Step bus addr 8  regS5kPrePllClkDiv 0x0004; if e8  != 0 then return e8
-    let e9  ← wr16Step bus addr 9  regS5kPllMpy       0x0040; if e9  != 0 then return e9
+    let e9  ← wr16Step bus addr 9  regS5kPllMpy       0x0060; if e9  != 0 then return e9
     let e10 ← wr16Step bus addr 10 regS5kOpPixClkDiv  0x000A; if e10 != 0 then return e10
     let e11 ← wr16Step bus addr 11 regS5kOpSysClkDiv  0x0002; if e11 != 0 then return e11
     let e12 ← wr16Step bus addr 12 regS5kSecPrePllDiv 0x0004; if e12 != 0 then return e12
-    let e13 ← wr16Step bus addr 13 regS5kSecPllMpy    0x0040; if e13 != 0 then return e13
-  -- Common even-aligned 16-bit BE timing, crop, exposure, gain & test pattern
+    let e13 ← wr16Step bus addr 13 regS5kSecPllMpy    0x0078; if e13 != 0 then return e13
+  -- Common even-aligned 16-bit BE timing, 1:1 640x480 ROI, exposure, gain & test pattern
   let e14 ← wr16Step bus addr 14 regFrameLengthLines previewFrameLines; if e14 != 0 then return e14
   let e15 ← wr16Step bus addr 15 regLineLengthPck    previewLineLenPck; if e15 != 0 then return e15
   let e16 ← wr16Step bus addr 16 regXAddrStart       0;                 if e16 != 0 then return e16
   let e17 ← wr16Step bus addr 17 regYAddrStart       0;                 if e17 != 0 then return e17
-  let e18 ← wr16Step bus addr 18 regXAddrEnd         2559;              if e18 != 0 then return e18
-  let e19 ← wr16Step bus addr 19 regYAddrEnd         1919;              if e19 != 0 then return e19
+  let e18 ← wr16Step bus addr 18 regXAddrEnd         (previewOutW - 1); if e18 != 0 then return e18
+  let e19 ← wr16Step bus addr 19 regYAddrEnd         (previewOutH - 1); if e19 != 0 then return e19
   let e20 ← wr16Step bus addr 20 regXOutputSize      previewOutW;       if e20 != 0 then return e20
   let e21 ← wr16Step bus addr 21 regYOutputSize      previewOutH;       if e21 != 0 then return e21
   let e22 ← wr16Step bus addr 22 regDigCropWidth     previewOutW;       if e22 != 0 then return e22
   let e23 ← wr16Step bus addr 23 regDigCropHeight    previewOutH;       if e23 != 0 then return e23
-  let e24 ← wr16Step bus addr 24 regCoarseIntegTime  0x0200;            if e24 != 0 then return e24
+  let e24 ← wr16Step bus addr 24 regCoarseIntegTime  0x0C00;            if e24 != 0 then return e24
   let e25 ← wr16Step bus addr 25 regAnaGainGlobal    (if sel == sensorSelFrontImx858 then 0x0100 else 0x0080)
   if e25 != 0 then return e25
   let e26 ← wr16Step bus addr 26 regTestPatternMode  (testPattern &&& 0xFFFF)
@@ -637,6 +722,36 @@ def writeReg (sensorSel32 reg1632 val1632 widthBytes32 : UInt32) : BaseIO UInt32
   i2cInitBus bus
   let ok ← if wb == 1 then i2cWrite16Val8 bus addr reg v else i2cWrite16Val16 bus addr reg v
   return ok.toUInt32
+
+/-- Live diagnostic readback of MIPI TX registers (`0x0100`, `0x0111`, `0x0114`, `0x0808`, `0x0820..21`, `0x0005`).
+    Returns `(okBit) | (okMask[5:0] <<< 56) | (fc <<< 48) | (linkRateH <<< 32) | (phyCtrl <<< 24) | (lane <<< 16) | (sig <<< 8) | modeSel`. -/
+@[export silo_cam_sensor_dump_mipi_regs]
+def dumpMipiRegs (sensorSel32 : UInt32) : BaseIO UInt64 := do
+  let sel := sensorSel32.toUInt64
+  if sel > 1 then return 0
+  let bus := sensorBusBasePure sel
+  let addr := sensorI2cAddrPure sel
+  i2cInitBus bus
+  let rMode ← i2cRead16 bus addr regModeSelect 1
+  let rSig  ← i2cRead16 bus addr regCsiSignalingMode 1
+  let rLane ← i2cRead16 bus addr regCsiLaneMode 1
+  let rPhy  ← i2cRead16 bus addr regPhyCtrl8 1
+  let rLink ← i2cRead16 bus addr regReqLinkBitRateH16 2
+  let rFc   ← i2cRead16 bus addr regFrameCount 1
+  let m0 : UInt64 := if (rMode &&& okBit) != 0 then 0x01 else 0
+  let m1 : UInt64 := if (rSig  &&& okBit) != 0 then 0x02 else 0
+  let m2 : UInt64 := if (rLane &&& okBit) != 0 then 0x04 else 0
+  let m3 : UInt64 := if (rPhy  &&& okBit) != 0 then 0x08 else 0
+  let m4 : UInt64 := if (rLink &&& okBit) != 0 then 0x10 else 0
+  let m5 : UInt64 := if (rFc   &&& okBit) != 0 then 0x20 else 0
+  let okMask := m0 ||| m1 ||| m2 ||| m3 ||| m4 ||| m5
+  let modeSel := if m0 != 0 then rMode &&& 0xFF else 0
+  let sig     := if m1 != 0 then rSig  &&& 0xFF else 0
+  let lane    := if m2 != 0 then rLane &&& 0xFF else 0
+  let phyCtrl := if m3 != 0 then rPhy  &&& 0xFF else 0
+  let linkH   := if m4 != 0 then rLink &&& 0xFFFF else 0
+  let fc      := if m5 != 0 then rFc   &&& 0xFF else 0xFF
+  return packMipiRegsDump okMask fc linkH phyCtrl lane sig modeSel
 
 /-! ## 6. `SCM1` (`0x43 0x4D`, `"CM"`) USB-C Live Camera Inspector Codec -/
 
@@ -829,6 +944,24 @@ theorem sensor_bus_and_pattern_invariants_verified :
     sensorBusBasePure sensorSelFrontImx858 == 0x108A0000 &&
     sensorI2cAddrPure sensorSelRearGnk == 0x3D &&
     sensorI2cAddrPure sensorSelFrontImx858 == 0x1A := by
+  decide
+
+/-- Proof 6: Sony `IMX858` MIPI TX registers (`0x0110/0111/0114/0310/0808/0820..0822`),
+    D-PHY (`0x02`/`0x03`/`2948 Mbps`) vs C-PHY (`0x03`/`0x02`/`2211 Msps`) selection,
+    30.00 FPS calibrated timing (`589,824,000 == 30 * 4800 * 4096`), and `packMipiRegsDump` round-trip. -/
+theorem imx858_mipi_tx_cphy_and_30fps_verified :
+    let d := packMipiRegsDump 0x3F 0x12 0x0B84 0x02 0x03 0x02 0x01
+    regCsiChannelId == 0x0110 && regPllMode8 == 0x0310 &&
+    regPhyCtrl8 == 0x0808 && regReqLinkBitRateH16 == 0x0820 && regReqLinkBitRateL16 == 0x0822 &&
+    csiSigModeFor false == 0x02 && csiLaneModeFor false == 0x03 && reqLinkBitRateFor false == 0x0B84 &&
+    csiSigModeFor true == 0x03 && csiLaneModeFor true == 0x02 && reqLinkBitRateFor true == 0x08A3 &&
+    extractTestPattern 0x12 == 2 && isCphyFlag 0x12 == true && isAutoPhyFlag 0x12 == false &&
+    extractTestPattern 0x02 == 2 && isCphyFlag 0x02 == false && isAutoPhyFlag 0x20 == true &&
+    previewLineLenPck == 4800 && previewFrameLines == 4096 &&
+    (589824000 : UInt64) == 30 * previewLineLenPck * previewFrameLines &&
+    (d &&& okBit) != 0 && ((d >>> 56) &&& 0x3F) == 0x3F && ((d >>> 48) &&& 0xFF) == 0x12 &&
+    ((d >>> 32) &&& 0xFFFF) == 0x0B84 && ((d >>> 24) &&& 0xFF) == 0x02 &&
+    ((d >>> 16) &&& 0xFF) == 0x03 && ((d >>> 8) &&& 0xFF) == 0x02 && (d &&& 0xFF) == 0x01 := by
   decide
 
 end SiloCameraSensor

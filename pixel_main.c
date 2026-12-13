@@ -5401,7 +5401,7 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
             uint32_t peak = (uint32_t)((rr >> 48) & 0x7FFFu);
             g_call_vu_level = (peak * 15u) / 32767u;
             g_call_rtp_pkts++;
-            *ui_need_redraw = 1;
+            if (g_call_rtp_pkts == 1u || (g_call_rtp_pkts % 25u) == 0u) *ui_need_redraw = 1;
         }
     }
 }
@@ -5445,6 +5445,20 @@ static void cam_stage_trace(uint32_t stage) {
         tag[7] = '\0';
         fb_fill_rect(1080u, 176u, 224u, 36u, 0xFF0A141Cu);
         fb_draw_str_scaled(1096u, 184u, tag, 3u, FB_AMBER, 0xFF0A141Cu);
+        fb_flush_rows(176u, 36u);
+    }
+    (void)silo_usb_poll();
+    usb_tx_drain_chunk();
+}
+
+static void wifi_stage_trace(uint32_t stage) {
+    if (!g_hw.is_qemu_virt && g_hw.fb_base) {
+        char tag[12] = "WIFI F00";
+        tag[6] = (char)('0' + ((stage / 10u) % 10u));
+        tag[7] = (char)('0' + (stage % 10u));
+        tag[8] = '\0';
+        fb_fill_rect(1080u, 176u, 224u, 36u, 0xFF0A141Cu);
+        fb_draw_str_scaled(1096u, 184u, tag, 3u, FB_CYAN, 0xFF0A141Cu);
         fb_flush_rows(176u, 36u);
     }
     (void)silo_usb_poll();
@@ -7204,7 +7218,9 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                             if (active_app == 4u && sys_subtab == 1u) ui_need_redraw = 1;
                         } else if (b == 'f') {
                             /* Track WF-A/B/C: BCM4390 B1 (0x2A0000..0x5C0000) FWPKG + NVRAM + SBoot rTLV + MsgBuf! */
+                            wifi_stage_trace(1u);
                             if ((g_wifi_pcie_word >> 56) != 0x07ULL) wifi_word = wifi_powerup_and_discover();
+                            wifi_stage_trace(2u);
                             uint32_t arm_wrap = (uint32_t)(g_wifi_arm_core >> 32);
                             uint64_t sm       = silo_wifi_bcm_sysmem_size();
                             uint32_t ram_base = (uint32_t)(sm >> 32);
@@ -7224,10 +7240,12 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                             if (g_vendor_ext4.valid && g_wifi_fw_ino != 0u && arm_wrap != 0u) {
                                 uint64_t ufs_pa = (uint64_t)(uintptr_t)g_ufs_dma_buf;
                                 /* 1. Halt ARMCA7 (out of reset + OOBR dmp_ctrl SICF_CPUHALT=0x20) & clear tail */
+                                wifi_stage_trace(3u);
                                 halt_r = silo_wifi_bcm_arm_halt_reset(arm_wrap, 1u);
                                 (void)silo_wifi_bcm_ram_write32(ram_end - 4u, 0u);
 
                                 /* 2. Parse Broadcom FWPKG footer (last 20 B) & backward rTLVs (TAG_FW=1, TAG_SIG=2) */
+                                wifi_stage_trace(4u);
                                 if (g_wifi_fw_size >= 28u) {
                                     uint8_t fhdr[20];
                                     if (ext4_read_file_bytes(&g_vendor_ext4, ufs_pa, g_wifi_fw_ino,
@@ -7256,6 +7274,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                 }
 
                                 /* 3. Stream 100% sparse-exact firmware [0..fw_len) into dongle RAM @ ram_base (0x2A0000) */
+                                wifi_stage_trace(5u);
                                 if (fw_off == 0u && fw_len > 0u && fw_len <= ram_size) {
                                     fw_w = ext4_stream_file_to_bcm_ram(&g_vendor_ext4, ufs_pa, g_wifi_fw_ino,
                                                                         fw_len, ram_base, &fw_st);
@@ -7263,6 +7282,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                 }
 
                                 /* 4. Format bcmdhd.cal_4390_b1 via silo_wifi_bcm_nvram_step -> ramTop & nvram_csm */
+                                wifi_stage_trace(6u);
                                 if (g_wifi_cal_ino != 0u && g_wifi_cal_size > 0u && g_wifi_cal_size <= sizeof(g_wifi_raw_cal_buf)) {
                                     uint32_t rcal = ext4_read_file_bytes(&g_vendor_ext4, ufs_pa, g_wifi_cal_ino,
                                                                          0u, g_wifi_raw_cal_buf, g_wifi_cal_size);
@@ -7318,9 +7338,11 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                 }
 
                                 /* 7. Release ARMCA7 (clear OOBR SICF_CPUHALT) & poll 0x5BFFFC (NEVER clobber nvTok!) */
+                                wifi_stage_trace(7u);
                                 boot_r = silo_wifi_bcm_arm_boot_and_wait(arm_wrap, ram_size, 2500u);
                             }
 
+                            wifi_stage_trace(8u);
                             usb_push_str("WIFI FW BOOT: fwIno="); usb_push_hex64((uint64_t)g_wifi_fw_ino);
                             usb_push_str(" fwSize="); usb_push_hex64((uint64_t)g_wifi_fw_size);
                             usb_push_str(" fwBytes="); usb_push_hex64((uint64_t)fw_w);
@@ -7379,7 +7401,9 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                     usb_push_str("\n");
                                 }
 
+                                wifi_stage_trace(9u);
                                 if (wifi_msgbuf_init_rings(sh_addr)) {
+                                    wifi_stage_trace(10u);
                                     uint8_t rbuf[256];
                                     uint32_t rlen = 0u;
                                     int32_t fw_st_code = 0;
@@ -7440,6 +7464,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                         usb_push_str("\n");
                                     }
                                     /* Stream factory CLM regulatory blob (bcmdhd_clm.blob_4390_b1) via WLC_SET_VAR "clmload" so 2.4/5/6 GHz channels & WLC_UP work! */
+                                    wifi_stage_trace(11u);
                                     if (g_vendor_ext4.valid && g_wifi_clm_ino != 0u && g_wifi_clm_size > 0u) {
                                         uint64_t ufs_pa = (uint64_t)(uintptr_t)g_ufs_dma_buf;
                                         uint8_t clm_pkt[8 + 12 + 1400];
@@ -7468,6 +7493,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                         usb_push_str(" sz="); usb_push_hex64((uint64_t)g_wifi_clm_size);
                                         usb_push_str("\n");
                                     }
+                                    wifi_stage_trace(12u);
                                     wifi_enable_radio_events();
                                     uint8_t isup_req[8] = { 'i','s','u','p',0, 0,0,0 };
                                     uint8_t isup_out[8] = { 0 };
@@ -7505,6 +7531,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                             } else {
                                 usb_push_str("\n");
                             }
+                            wifi_stage_trace(99u);
                         } else if (b == 'c') {
                             uint64_t pmic_r = silo_cam_hw_acpm_enable_rails();
                             uint64_t scan4  = silo_cam_hw_i2c_scan(0x108B0000ULL); /* hsi2c_4: expect 0x75, 0x77 */
@@ -8096,7 +8123,6 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                 if (ui_need_redraw) {
                     if (active_app == 0u) {
                         if (g_call_state != 0u) {
-                            (void)silo_shell_draw_app_bg();
                             (void)silo_call_ui_draw(g_call_state, g_call_route,
                                 silo_ui_dial_state_buf(dial_state), silo_ui_dial_state_len(dial_state),
                                 g_call_elapsed_sec, g_call_rtp_pkts, g_call_vu_level,

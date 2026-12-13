@@ -782,7 +782,7 @@ def main() -> int:
     if args.oauth:
         oauth_host = args.host or "127.0.0.1"
         access_token = oauth_acquire_token(
-            f"http://127.0.0.1:{args.port}",
+            f"http://{oauth_host}:{args.port}",
             timeout_s=args.oauth_timeout,
         )
         tok_len = len(access_token.encode("utf-8"))

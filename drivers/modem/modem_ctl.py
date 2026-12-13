@@ -11,7 +11,11 @@ Usage:
   python3 modem_ctl.py --toc
   python3 modem_ctl.py --bar0-read 0x10
   python3 modem_ctl.py --dump-bar0 17
-  python3 modem_ctl.py --boot-stage1
+  python3 modem_ctl.py --boot-stage1 [--boff HEX] [--bsize HEX]
+  python3 modem_ctl.py --boot-stage2 [--db-mask] [--boff HEX] [--bsize HEX]
+  python3 modem_ctl.py --dump-msi
+  python3 modem_ctl.py --peek-meta
+  python3 modem_ctl.py --peek TARGET OFF LEN [--out FILE]
   python3 modem_ctl.py --sim-status
   python3 modem_ctl.py --dial +17875551234
   python3 modem_ctl.py --answer
@@ -47,6 +51,9 @@ MD_CMD_SIM_STATUS = 6
 MD_CMD_DIAL = 7
 MD_CMD_CALL_CTRL = 8
 MD_CMD_SEND_SMS = 9
+MD_CMD_BOOT_STAGE2 = 10
+MD_CMD_MSI_DUMP = 11
+MD_CMD_MODEM_PEEK = 12
 
 MD_ACK_INFO = 0x81
 MD_ACK_BAR0_RD = 0x82
@@ -57,6 +64,11 @@ MD_ACK_SIM_STATUS = 0x86
 MD_ACK_DIAL = 0x87
 MD_ACK_CALL_CTRL = 0x88
 MD_ACK_SEND_SMS = 0x89
+MD_ACK_BOOT_STAGE2 = 0x8A
+MD_ACK_MSI_DUMP = 0x8B
+MD_ACK_MODEM_PEEK = 0x8C
+
+PEEK_TARGETS = {"modem": 0, "staged": 1, "cbd": 2}
 
 # Verbatim AOSP s5400 constants (modem_ctrl.h / sbd.h / exynos_ipc.h / sipc5.h)
 MODEM_DMA_BASE = 0x84200000
@@ -137,6 +149,17 @@ STAGE1_CODE_NAMES = {
     0x5403: "IN_PROGRESS",
     0x5404: "POLL_TIMEOUT",
     0x54EE: "CP_ERR_REPORT",
+    0x54FA: "TRAPPED_BY_CRASH_GUARD",
+}
+
+STAGE2_CODE_NAMES = {
+    0x5420: "STAGE2_PSP_RELINK_OK",
+    0x5421: "STUCK_AT_BL1",
+    0x5422: "WAIT_CP2AP_WAKE_TIMEOUT",
+    0x5423: "RELINK_TIMEOUT",
+    0x5424: "PSP_IN_PROGRESS_TIMEOUT",
+    0x54EE: "CP_ERR_REPORT",
+    0x54FA: "TRAPPED_BY_CRASH_GUARD",
 }
 
 
@@ -182,8 +205,10 @@ def extract_smd1_from_stream(buf: bytearray):
     valid_cmds = {
         MD_CMD_INFO, MD_CMD_BAR0_RD, MD_CMD_TOC_INFO, MD_CMD_POWER_OFF,
         MD_CMD_BOOT_STAGE1, MD_CMD_SIM_STATUS, MD_CMD_DIAL, MD_CMD_CALL_CTRL, MD_CMD_SEND_SMS,
+        MD_CMD_BOOT_STAGE2, MD_CMD_MSI_DUMP, MD_CMD_MODEM_PEEK,
         MD_ACK_INFO, MD_ACK_BAR0_RD, MD_ACK_TOC_INFO, MD_ACK_POWER_OFF,
         MD_ACK_BOOT_STAGE1, MD_ACK_SIM_STATUS, MD_ACK_DIAL, MD_ACK_CALL_CTRL, MD_ACK_SEND_SMS,
+        MD_ACK_BOOT_STAGE2, MD_ACK_MSI_DUMP, MD_ACK_MODEM_PEEK,
     }
     while True:
         idx = buf.find(SMD1_MAGIC)
@@ -384,6 +409,19 @@ def decode_stage1_ack(w64: int) -> dict:
         "diag0_lo16": diag0,
         "boot_stage": bs,
         "boot_decoded": decode_boot_stage(bs),
+    }
+
+
+def decode_stage2_ack(w64: int) -> dict:
+    code = (w64 >> 48) & 0xFFFF
+    mid = (w64 >> 32) & 0xFFFF
+    lo32 = w64 & 0xFFFFFFFF
+    return {
+        "raw": w64,
+        "stage_code": code,
+        "stage_name": STAGE2_CODE_NAMES.get(code, f"ERR_0x{w64 & 0xFF:02x}" if code == 0 else f"0x{code:04x}"),
+        "meta16": mid,
+        "lo32": lo32,
     }
 
 
@@ -654,9 +692,23 @@ def run_self_test() -> int:
     assert len(sms_f) == 43 and sms_f[34:] == bytes.fromhex("E8329BFD4697D9EC37")
     st1 = decode_stage1_ack(0x5401A5A500003FFF)
     assert st1["stage_name"] == "BL1_DOWNLOAD_DONE" and st1["diag0_lo16"] == 0xA5A5
+    st2_ok = decode_stage2_ack(0x54200711A5A5144D)
+    assert st2_ok["stage_name"] == "STAGE2_PSP_RELINK_OK" and st2_ok["lo32"] == 0xA5A5144D
+    assert decode_stage2_ack(0x5421000000003FFF)["stage_name"] == "STUCK_AT_BL1"
+    assert decode_stage2_ack(0x542200010000FFFF)["stage_name"] == "WAIT_CP2AP_WAKE_TIMEOUT"
+    assert decode_stage2_ack(0x542304010000FFFF)["stage_name"] == "RELINK_TIMEOUT"
+    assert decode_stage2_ack(0x54FA000000000001)["stage_name"] == "TRAPPED_BY_CRASH_GUARD"
+    assert decode_smd1(encode_smd1(MD_CMD_BOOT_STAGE2, 25, b"")) == (MD_CMD_BOOT_STAGE2, 25, b"")
+    st2_pay = struct.pack("<III", 0xB810, 0x16800, 1)
+    assert decode_smd1(encode_smd1(MD_CMD_BOOT_STAGE2, 26, st2_pay)) == (MD_CMD_BOOT_STAGE2, 26, st2_pay)
+    st1_pay = struct.pack("<II", 0x410, 0xB400)
+    assert decode_smd1(encode_smd1(MD_CMD_BOOT_STAGE1, 29, st1_pay)) == (MD_CMD_BOOT_STAGE1, 29, st1_pay)
+    assert decode_smd1(encode_smd1(MD_CMD_MSI_DUMP, 27, b"")) == (MD_CMD_MSI_DUMP, 27, b"")
+    peek_pay = struct.pack("<II", (2 << 28) | 0x400, 256)
+    assert decode_smd1(encode_smd1(MD_CMD_MODEM_PEEK, 28, peek_pay)) == (MD_CMD_MODEM_PEEK, 28, peek_pay)
     smd_dial = encode_smd1(MD_CMD_DIAL, 21, b"+17875551234")
     assert decode_smd1(smd_dial) == (MD_CMD_DIAL, 21, b"+17875551234")
-    tests.append("3GPP GSM-7 ('hellohello'==E8329BFD4697D9EC37), BCD, SIT_DIAL/SMS & Stage-1 handoff")
+    tests.append("3GPP GSM-7 ('hellohello'==E8329BFD4697D9EC37), BCD, SIT_DIAL/SMS & Stage-1/2 handoff")
 
     for i, name in enumerate(tests, 1):
         print(f"  [PASS {i}/{len(tests)}] {name}")
@@ -664,12 +716,16 @@ def run_self_test() -> int:
     return 0
 
 
+def send_wake(link: SiloUsbModemLink) -> None:
+    print("Sending 'M' over USB-C -> waking s5910 + S2MPU_HSI1 + Exynos 5400 PCIe0...", flush=True)
+    link.send_bytes(b"M")
+    time.sleep(0.7)
+    link._drain_rx()
+
+
 def cmd_info(link: SiloUsbModemLink, wake: bool) -> int:
     if wake:
-        print("Sending 'M' over USB-C -> waking s5910 + S2MPU_HSI1 + Exynos 5400 PCIe0...", flush=True)
-        link.send_bytes(b"M")
-        time.sleep(0.7)
-        link._drain_rx()
+        send_wake(link)
     rcmd, _, rpay, rtt_ms = link.exchange_smd1(MD_CMD_INFO, 1, b"")
     if rcmd != MD_ACK_INFO:
         print(f"ERROR: Expected MD_ACK_INFO (0x81), got 0x{rcmd:02x}", file=sys.stderr)
@@ -720,8 +776,13 @@ def cmd_power_off(link: SiloUsbModemLink) -> int:
     return 0 if status == 0 else 1
 
 
-def cmd_boot_stage1(link: SiloUsbModemLink) -> int:
-    rcmd, _, rpay, rtt_ms = link.exchange_smd1(MD_CMD_BOOT_STAGE1, 0x20, b"", timeout_s=5.0)
+def cmd_boot_stage1(link: SiloUsbModemLink, boff=None, bsize=None) -> int:
+    pay = b""
+    if boff is not None or bsize is not None:
+        use_boff = 0x410 if boff is None else boff
+        use_bsize = 0xB400 if bsize is None else bsize
+        pay = struct.pack("<II", use_boff & 0xFFFFFFFF, use_bsize & 0xFFFFFFFF)
+    rcmd, _, rpay, rtt_ms = link.exchange_smd1(MD_CMD_BOOT_STAGE1, 0x20, pay, timeout_s=5.0)
     if rcmd != MD_ACK_BOOT_STAGE1 or len(rpay) != 8:
         print(f"ERROR: Expected MD_ACK_BOOT_STAGE1 (0x85, 8B), got 0x{rcmd:02x} ({len(rpay)}B)", file=sys.stderr)
         return 1
@@ -732,6 +793,131 @@ def cmd_boot_stage1(link: SiloUsbModemLink) -> int:
         f"(raw=0x{w64:016x} diag0=0x{d['diag0_lo16']:04x} boot_stage=0x{d['boot_stage']:08x} [{d['boot_decoded']['class_name']}])"
     )
     return 0 if d["stage_code"] in (0x5401, 0x5402, 0x5403) else 1
+
+
+def cmd_boot_stage2(link: SiloUsbModemLink, boff=None, bsize=None, db_mask=False) -> int:
+    pay = b""
+    if boff is not None or bsize is not None or db_mask:
+        use_boff = 0xB810 if boff is None else boff
+        use_bsize = 0x16800 if bsize is None else bsize
+        flags = 1 if db_mask else 0
+        pay = struct.pack("<III", use_boff & 0xFFFFFFFF, use_bsize & 0xFFFFFFFF, flags)
+    rcmd, _, rpay, rtt_ms = link.exchange_smd1(MD_CMD_BOOT_STAGE2, 0x25, pay, timeout_s=10.0)
+    if rcmd != MD_ACK_BOOT_STAGE2 or len(rpay) != 8:
+        print(f"ERROR: Expected MD_ACK_BOOT_STAGE2 (0x8A, 8B), got 0x{rcmd:02x} ({len(rpay)}B)", file=sys.stderr)
+        return 1
+    (w64,) = struct.unpack("<Q", rpay)
+    d = decode_stage2_ack(w64)
+    extra = ""
+    if d["stage_code"] == 0x5420:
+        gpa5 = (d["meta16"] >> 8) & 0xFF
+        ltssm = d["meta16"] & 0xFF
+        vid = d["lo32"] & 0xFFFF
+        did = (d["lo32"] >> 16) & 0xFFFF
+        extra = f" gpa5=0x{gpa5:02x} ltssm=0x{ltssm:02x} id={vid:04x}:{did:04x}"
+    elif d["stage_code"] in (0x5421, 0x5424, 0x54EE):
+        extra = f" sub_boot_stage=0x{d['meta16']:04x} boot_stage=0x{d['lo32']:08x}"
+    elif d["stage_code"] == 0x5422:
+        extra = f" gpa5=0x{d['meta16']:04x} (waiting CP2AP_WAKEUP==1)"
+    elif d["stage_code"] == 0x5423:
+        ltssm = (d["meta16"] >> 8) & 0xFF
+        gpa5 = d["meta16"] & 0xFF
+        extra = f" ltssm=0x{ltssm:02x} gpa5=0x{gpa5:02x}"
+    elif d["stage_code"] == 0x54FA:
+        extra = f" fault_seq={d['lo32']}"
+    print(f"STAGE-2a PSP HANDOFF ({rtt_ms:.2f} ms): {d['stage_name']} (raw=0x{w64:016x}{extra})")
+    return 0 if d["stage_code"] == 0x5420 else 1
+
+
+def cmd_dump_msi(link: SiloUsbModemLink) -> int:
+    rcmd, _, rpay, rtt_ms = link.exchange_smd1(MD_CMD_MSI_DUMP, 0x26, b"", timeout_s=3.0)
+    if rcmd != MD_ACK_MSI_DUMP or len(rpay) != 128:
+        print(f"ERROR: Expected MD_ACK_MSI_DUMP (0x8B, 128B), got 0x{rcmd:02x} ({len(rpay)}B)", file=sys.stderr)
+        return 1
+    words = struct.unpack("<32I", rpay)
+    print(f"=== Exynos 5400 MSI SHMEM & Staging Dump (SMD1 RTT={rtt_ms:.2f} ms) ===")
+    for i in range(20):
+        off = i * 4
+        name = MSI_REG_NAMES.get(off, f"off_0x{off:02x}")
+        note = f" [{decode_boot_stage(words[i])['class_name']}]" if off == 0x10 else ""
+        print(f"  SHMEM[+0x{off:02x}] {name:<14s} = 0x{words[i]:08x}{note}")
+    stg = " ".join(f"0x{words[20 + k]:08x}" for k in range(8))
+    print(f"  STAGED[0x84280000..+1C] = {stg}")
+    gpa5, gpp16, b9200, b9204 = words[28], words[29], words[30], words[31]
+    print(
+        f"  GPIOs: gpa5=0x{gpa5:04x} (PS_HOLD={gpa5 & 1} CP2AP_WAKE={(gpa5 >> 1) & 1} CP_ACTIVE={(gpa5 >> 2) & 1}) "
+        f"gpp16=0x{gpp16:04x} (AP2CP_WAKE={gpp16 & 1} DUMP={(gpp16 >> 1) & 1} PDA_ACT={(gpp16 >> 2) & 1} CP_WRST={(gpp16 >> 3) & 1})"
+    )
+    print(f"  BAR0[0x9200]=0x{b9200:08x}  BAR0[0x9204]=0x{b9204:08x}")
+    return 0
+
+
+def cmd_peek_meta(link: SiloUsbModemLink) -> int:
+    pay = struct.pack("<II", 3 << 28, 0)
+    rcmd, _, rpay, rtt_ms = link.exchange_smd1(MD_CMD_MODEM_PEEK, 0x30, pay, timeout_s=3.0)
+    if rcmd != MD_ACK_MODEM_PEEK or len(rpay) != 32:
+        print(f"ERROR: Expected MD_ACK_MODEM_PEEK (0x8C, 32B), got 0x{rcmd:02x} ({len(rpay)}B)", file=sys.stderr)
+        return 1
+    m_ino, m_sz, m_dn, c_ino, c_sz, c_dn, v_valid, m_valid = struct.unpack("<8I", rpay)
+    print(f"=== Modem & Vendor ext4 Metadata (SMD1 RTT={rtt_ms:.2f} ms) ===")
+    print(
+        f"  modem_a/modem.bin  : valid={m_valid} ino={m_ino} size={m_sz} (0x{m_sz:08x}) "
+        f"depth={m_dn >> 16} nent={m_dn & 0xFFFF}"
+    )
+    print(
+        f"  vendor_a/bin/cbd   : valid={v_valid} ino={c_ino} size={c_sz} (0x{c_sz:08x}) "
+        f"depth={c_dn >> 16} nent={c_dn & 0xFFFF}"
+    )
+    return 0
+
+
+def _print_hex_dump(data: bytes, base_off: int) -> None:
+    for pos in range(0, len(data), 16):
+        chunk = data[pos : pos + 16]
+        hexs = " ".join(f"{b:02x}" for b in chunk)
+        asci = "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
+        print(f"  0x{base_off + pos:08x}: {hexs:<47s}  |{asci}|")
+
+
+def cmd_peek(link: SiloUsbModemLink, target_name: str, off: int, req_len: int, out_path=None) -> int:
+    if target_name not in PEEK_TARGETS:
+        print(f"ERROR: Unknown peek target '{target_name}' (use modem, staged, cbd)", file=sys.stderr)
+        return 1
+    target_id = PEEK_TARGETS[target_name]
+    data = bytearray()
+    cur_off = off
+    remaining = req_len
+    seq = 0x40
+    t0 = time.perf_counter()
+    next_prog = 65536
+    while remaining > 0:
+        chunk_req = min(256, remaining)
+        raw0 = ((target_id & 0xF) << 28) | (cur_off & 0x0FFFFFFF)
+        pay = struct.pack("<II", raw0, chunk_req)
+        rcmd, _, rpay, _ = link.exchange_smd1(MD_CMD_MODEM_PEEK, seq & 0xFF, pay, timeout_s=5.0)
+        seq = (seq + 1) & 0xFF
+        if rcmd != MD_ACK_MODEM_PEEK:
+            print(f"ERROR: Expected MD_ACK_MODEM_PEEK (0x8C), got 0x{rcmd:02x}", file=sys.stderr)
+            return 1
+        if not rpay:
+            break
+        data.extend(rpay)
+        cur_off += len(rpay)
+        remaining -= len(rpay)
+        if req_len >= 65536 and len(data) >= next_prog:
+            print(f"  ... read {len(data)}/{req_len} B ({time.perf_counter() - t0:.2f}s)", flush=True)
+            next_prog += 65536
+        if len(rpay) < chunk_req:
+            break
+    elapsed = time.perf_counter() - t0
+    if out_path is not None:
+        with open(out_path, "wb") as f:
+            f.write(data)
+        print(f"PEEK {target_name}@0x{off:x} -> {len(data)} bytes written to {out_path} ({elapsed:.2f}s)")
+    else:
+        print(f"=== PEEK {target_name}@0x{off:08x} ({len(data)} B, {elapsed:.2f}s) ===")
+        _print_hex_dump(bytes(data), off)
+    return 0
 
 
 def cmd_sim_status(link: SiloUsbModemLink) -> int:
@@ -789,11 +975,19 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Silo EL2 Exynos 5400 5G Modem Operator (SMD1 over USB-C)")
     ap.add_argument("--self-test", action="store_true", help="Run offline SMD1 / Boot Stage / SBD / SIT / 3GPP SMS unit tests")
     ap.add_argument("--info", action="store_true", help="Query Exynos 5400 SPMI/SIM/PCIe0/BAR/boot_stage/S2MPU/TOC info")
-    ap.add_argument("--wake", action="store_true", help="Send 'M' to wake Exynos 5400 PCIe0 before --info")
+    ap.add_argument("--wake", action="store_true", help="Send 'M' to wake Exynos 5400 PCIe0 before commands")
     ap.add_argument("--toc", action="store_true", help="Fetch parsed modem_a Samsung TOC entries")
     ap.add_argument("--bar0-read", metavar="OFF_HEX", help="Peek single 32-bit Exynos 5400 BAR0 register")
     ap.add_argument("--dump-bar0", type=int, metavar="COUNT", help="Dump COUNT consecutive 32-bit BAR0 registers")
-    ap.add_argument("--boot-stage1", action="store_true", help="Trigger Exynos 5400 Stage-1 BOOT PCIe BootROM handoff")
+    ap.add_argument("--boot-stage1", action="store_true", help="Trigger Exynos 5400 Stage-1 BL1 handoff (TOC[1] 0x410/0xB400)")
+    ap.add_argument("--boot-stage2", action="store_true", help="Trigger Exynos 5400 Stage-2a Bootloader (TOC[1]+0xB400) handoff + PCIe recycle")
+    ap.add_argument("--boff", metavar="HEX", help="Override modem.bin file offset for --boot-stage1 / --boot-stage2")
+    ap.add_argument("--bsize", metavar="HEX", help="Override image byte size for --boot-stage1 / --boot-stage2")
+    ap.add_argument("--db-mask", action="store_true", help="Use DOORBELL_INT_MASK(0) = 0x00010000 for --boot-stage2")
+    ap.add_argument("--dump-msi", action="store_true", help="Dump SHMEM msi_reg_type, staged[0..7], GPIOs & BAR0 diag")
+    ap.add_argument("--peek-meta", action="store_true", help="Read modem.bin and vendor_a/bin/cbd inode metadata")
+    ap.add_argument("--peek", nargs=3, metavar=("TARGET", "OFF", "LEN"), help="Read bytes from modem|staged|cbd")
+    ap.add_argument("--out", metavar="FILE", help="Write --peek raw bytes to FILE instead of hex dump")
     ap.add_argument("--sim-status", action="store_true", help="Query SIM/eSIM & baseband registration status")
     ap.add_argument("--dial", metavar="NUMBER", help="Build & send SIT_DIAL outgoing cellular voice call")
     ap.add_argument("--hangup", action="store_true", help="Send SIT_HANGUP call release")
@@ -808,8 +1002,9 @@ def main() -> int:
 
     any_op = any([
         args.info, args.toc, args.bar0_read is not None, args.dump_bar0 is not None,
-        args.boot_stage1, args.sim_status, args.dial is not None, args.hangup,
-        args.answer, args.send_sms is not None, args.power_off,
+        args.boot_stage1, args.boot_stage2, args.dump_msi, args.peek_meta, args.peek is not None,
+        args.sim_status, args.dial is not None, args.hangup, args.answer,
+        args.send_sms is not None, args.power_off,
     ])
     if not any_op:
         ap.print_help()
@@ -819,16 +1014,29 @@ def main() -> int:
     link.open(timeout_s=args.timeout)
     try:
         rc = 0
+        if args.wake:
+            send_wake(link)
         if args.info:
-            rc |= cmd_info(link, wake=args.wake)
+            rc |= cmd_info(link, wake=False)
         if args.toc:
             rc |= cmd_toc(link)
         if args.bar0_read is not None:
             rc |= cmd_bar0_read(link, int(args.bar0_read, 0))
         if args.dump_bar0 is not None:
             rc |= cmd_dump_bar0(link, args.dump_bar0)
+        boff_v = int(args.boff, 0) if args.boff is not None else None
+        bsize_v = int(args.bsize, 0) if args.bsize is not None else None
         if args.boot_stage1:
-            rc |= cmd_boot_stage1(link)
+            rc |= cmd_boot_stage1(link, boff=boff_v, bsize=bsize_v)
+        if args.boot_stage2:
+            rc |= cmd_boot_stage2(link, boff=boff_v, bsize=bsize_v, db_mask=args.db_mask)
+        if args.dump_msi:
+            rc |= cmd_dump_msi(link)
+        if args.peek_meta:
+            rc |= cmd_peek_meta(link)
+        if args.peek is not None:
+            p_tgt, p_off, p_len = args.peek
+            rc |= cmd_peek(link, p_tgt, int(p_off, 0), int(p_len, 0), out_path=args.out)
         if args.sim_status:
             rc |= cmd_sim_status(link)
         if args.dial is not None:

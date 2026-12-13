@@ -1782,7 +1782,8 @@ def classifyStage1Outcome (bootStage errRep : UInt32) : UInt64 :=
   else 0x5404
 
 theorem modem_stage1_handoff_bounds_verified :
-    isValidStage1Range 0x84280000 0x00021C00 = true ∧  -- Live TOC[1] BOOT (138,240 B)
+    isValidStage1Range 0x84280000 0x0000B400 = true ∧  -- Live Stage-1 BL1 slice (46,080 B)
+    isValidStage1Range 0x84280000 0x00021C00 = true ∧  -- Full TOC[1] BOOT (138,240 B)
     isValidStage1Range 0x84200000 0x00021C00 = false ∧ -- Refuses MSI reg page overlap!
     isValidStage1Range 0x80080000 0x00021C00 = false ∧ -- Refuses EL2 RAM!
     isValidStage1Range 0x84000000 0x00021C00 = false ∧ -- Refuses Wi-Fi DMA!
@@ -1866,5 +1867,176 @@ def modemPcie0BootStage1 (stage1Phys : UInt64) (stage1Size : UInt32) : BaseIO UI
   let diag0 ← hwRead32 (pcie0Bar0Default + modemBar0Diag0Off)
   let stageCode := classifyStage1Outcome bs32 er32
   return (stageCode <<< 48) ||| ((diag0.toUInt64 &&& 0xFFFF) <<< 32) ||| bs32.toUInt64
+
+/-! ## 10. Stage-2a (`TOC[2] PSP`) Bootloader Handoff & PCIe0-Only Link Recycle -/
+
+def ap2cpDbMsgMask     : UInt32 := 0x00010000 -- `DOORBELL_INT_MASK(0)` (`modem_ctrl_s5100.c:911,921`)
+def ap2cpDbLinkAckMask : UInt32 := 0x0001000E -- `DOORBELL_INT_MASK(14)` (`modem_ctrl_s5100.c:911,922`)
+
+/-- Classifies Exynos 5400 Stage-2a `PSP` handoff outcome prior to PCIe0 recycle:
+    `0x54EE`=CP `err_report` non-zero, `0x5402`=`BOOT_STAGE_5400_DONE (0xFFFF)`,
+    `0x5421`=`STUCK_AT_BL1 (0x3FFF)`, `0x5424`=`PSP_IN_PROGRESS_TIMEOUT`. -/
+def classifyStage2PspOutcome (bootStage errRep : UInt32) : UInt64 :=
+  if errRep != 0 then 0x54EE
+  else if bootStage == 0x0000FFFF then 0x5402
+  else if bootStage == 0x00003FFF then 0x5421
+  else 0x5424
+
+theorem modem_stage2_psp_bounds_verified :
+    isValidStage1Range 0x84280000 0x00016800 = true ∧ -- Live Stage-2a Bootloader (TOC[1]+0xB400, 92,160 B)
+    isValidStage1Range 0x84280000 0x0003D210 = true ∧ -- Legacy/TOC[2] PSP bound check (250,384 B)
+    ap2cpDbMsgMask = 0x00010000 ∧
+    ap2cpDbLinkAckMask = 0x0001000E ∧
+    classifyStage2PspOutcome 0x0000FFFF 0 = 0x5402 ∧
+    classifyStage2PspOutcome 0x00003FFF 0 = 0x5421 ∧
+    classifyStage2PspOutcome 0x00007FFF 0 = 0x5424 ∧
+    classifyStage2PspOutcome 0x00003FFF 1 = 0x54EE := by
+  decide
+
+private partial def pollBootStage2PspLoop (msiRegBase : UInt64) (fuel : UInt32) : BaseIO UInt64 := do
+  delayMs 20
+  let bs ← hwRead32 (msiRegBase + msiRegOffBootStage)
+  let er ← hwRead32 (msiRegBase + msiRegOffErrReport)
+  let done := (bs == 0x0000FFFF) || (er != 0)
+  if done || fuel == 0 then
+    return (er.toUInt64 <<< 32) ||| bs.toUInt64
+  pollBootStage2PspLoop msiRegBase (fuel - 1)
+
+private partial def pollCp2ApWakeupHigh (fuel : UInt32) : BaseIO UInt64 := do
+  let gpa5 ← hwRead32 gpa5DatAddr
+  if (gpa5.toUInt64 &&& 2) != 0 then
+    delayMs 20
+    return ((1 : UInt64) <<< 32) ||| gpa5.toUInt64
+  if fuel == 0 then
+    return gpa5.toUInt64
+  delayMs 20
+  pollCp2ApWakeupHigh (fuel - 1)
+
+/-- Verbatim `s5100_poweroff_pcie(mc, false)` minimal PCIe0-only link shutdown:
+    waits 30 ms, clears EP Bus Master & MSI_EN, drops `AP2CP_WAKEUP` (`gpp16-0 = 0`),
+    stops PCIe0 LTSSM & `PERST#` while strictly keeping `CP_PWR_ON`, `CP_NRESET_N`,
+    `CP_WRST_N`, `PM_WRST_N`, `s5910`, and `S2MPU_HSI1` ON! -/
+private def pcie0LinkOnlyPowerOff : BaseIO Unit := do
+  delayMs 30
+  let linked ← isPcie0LinkedL0
+  if linked then
+    let cmd ← hwRead32 (pcie0Cfg0Base + epCfgCommand)
+    hwWrite32 (pcie0Cfg0Base + epCfgCommand) (cmd &&& 0xFFFFFFFB)
+    let msi ← hwRead32 (pcie0Cfg0Base + epCfgMsiCtrl)
+    if (msi.toUInt64 &&& 0xFF) == 0x05 then
+      hwWrite32 (pcie0Cfg0Base + epCfgMsiCtrl) (msi &&& 0xFFFEFFFF)
+  setGpioOut gpp16ConAddr gpp16DatAddr 0 false -- AP2CP_WAKEUP = 0
+  delayMs 5
+  hwWrite32 (pcie0ElbiBase + elbiAppLtssmEnable) 0x00
+  hwWrite32 (pcie0ElbiBase + elbiAppXferPend)    0x00
+  setGpioOut gph0ConAddr gph0DatAddr 0 false   -- PCIE0_PERST# = 0
+  delayMs 20
+
+/-- Re-asserts `AP2CP_WAKEUP = 1`, re-trains PCIe0 Gen1 x1 into the running PSP bootloader,
+    and programs iATU OB0 (`CFG0`, BDF `1:0.0`). Returns `0x11` (`S_L0`) on success. -/
+private def pcie0LinkOnlyRelink : BaseIO UInt64 := do
+  setGpioOut gpp16ConAddr gpp16DatAddr 0 true -- AP2CP_WAKEUP = 1
+  delayMs 5
+  initPcie0PinsPerstLow
+  delayMs 10
+  let pllOk ← initPcie0PhyGen1
+  setGpioOut gph0ConAddr gph0DatAddr 0 true -- PCIE0_PERST# = HIGH
+  delayMs 20
+
+  let mut ltssm ← setupDwcRcAndTrainGen1X1
+  if ltssm != ltssmStateL0 && pllOk then
+    hwWrite32 (pcie0ElbiBase + elbiAppLtssmEnable) 0x00
+    setGpioOut gph0ConAddr gph0DatAddr 0 false
+    delayMs 20
+    setGpioOut gph0ConAddr gph0DatAddr 0 true
+    delayMs 20
+    ltssm ← setupDwcRcAndTrainGen1X1
+
+  if ltssm != ltssmStateL0 then
+    hwWrite32 (pcie0ElbiBase + elbiAppLtssmEnable) 0x00
+    hwWrite32 (pcie0ElbiBase + elbiAppXferPend)    0x00
+    setGpioOut gph0ConAddr gph0DatAddr 0 false
+    return ltssm
+
+  hwWrite32 (pcie0DbiBase + dbiAtuLoBaseOut0) pcie0Cfg0Base.toUInt32
+  hwWrite32 (pcie0DbiBase + dbiAtuHiBaseOut0) 0
+  hwWrite32 (pcie0DbiBase + dbiAtuLimitOut0)  (pcie0Cfg0Base + 0x1FFF).toUInt32
+  hwWrite32 (pcie0DbiBase + dbiAtuLoTgtOut0)  (encodeIatuBdf 1 0 0)
+  hwWrite32 (pcie0DbiBase + dbiAtuHiTgtOut0)  0
+  hwWrite32 (pcie0DbiBase + dbiAtuCr1Out0)    0x00000004 -- PCIE_ATU_TYPE_CFG0
+  hwWrite32 (pcie0DbiBase + dbiAtuCr2Out0)    0x80000000 -- PCIE_ATU_ENABLE
+  let iatuOk ← pollBitSet (pcie0DbiBase + dbiAtuCr2Out0) 0x80000000 1000
+  if !iatuOk then return 0xEE
+  return ltssmStateL0
+
+/-- Verbatim AOSP Exynos 5400 Stage-2a `PSP` Bootloader Handoff (`modem_ctrl_s5100.c:1954-1997`):
+    1. Streams `PSP` (`0x3D210` B @ `pspPhys`, e.g. `0x84280000`) via `set_cp_rom_boot_img` + DB `1`.
+    2. Polls `boot_stage == 0xFFFF` (`BOOT_STAGE_5400_DONE_MASK`) up to `2.0 s`.
+    3. Clears `boot_stage = 0`, executes PCIe0-only link power-off (`CP_PWR_ON`/`NRESET` stay HIGH).
+    4. Waits up to `3.0 s` for `CP2AP_WAKEUP` (`gpa5-1`) HIGH, drives `AP2CP_WAKEUP = 1`, re-links PCIe0.
+    5. Re-enums BAR0, re-arms inbound SHMEM/MSI, sends `INT_AP2CP_PCIE_LINK_ACK (0x0001000E)`.
+    Returns `(code <<< 48) | meta`:
+      - `0x5420`: Stage-2a PSP re-link & link-ack OK! `[47:40]=gpa5`, `[39:32]=0x11`, `[31:0]=CFG0 ID`
+      - `0x5421/0x5424/0x54EE`: Stalled before `0xFFFF` (`[47:32]=sub_boot_stage`, `[31:0]=boot_stage`)
+      - `0x5422`: Timeout waiting `CP2AP_WAKEUP == 1` (`[47:32]=gpa5`, `[31:0]=0xFFFF`)
+      - `0x5423`: PCIe0 re-link failed (`[47:40]=ltssm`, `[39:32]=gpa5`, `[31:0]=0xFFFF`). -/
+@[export silo_modem_pcie0_boot_stage2_psp]
+def modemPcie0BootStage2Psp (pspPhys : UInt64) (pspSizeFlags : UInt32) : BaseIO UInt64 := do
+  let useDbMask := (pspSizeFlags &&& 0x80000000) != 0
+  let pspSize   := pspSizeFlags &&& 0x7FFFFFFF
+  if !isValidStage1Range pspPhys pspSize then return 0xE1
+  let s2Armed ← checkS2mpuHsi1ArmedForGb (pspPhys >>> 30)
+  if !s2Armed then return 0xE3
+  let okBar ← isBar0MappedL0
+  if !okBar then return 0xE4
+
+  let msiLo ← hwRead32 (pcie0DbiBase + dbiMsiAddrLo)
+  let msiHi ← hwRead32 (pcie0DbiBase + dbiMsiAddrHi)
+  let msiCand : UInt64 := (msiHi.toUInt64 <<< 32) ||| msiLo.toUInt64
+  let msiBase : UInt64 := if isValidModemCage msiCand cageAlign2M then msiCand else modemDefaultDmaBase
+
+  hwWrite32 (msiBase + msiRegOffErrReport) 0x00000000
+  hwWrite32 (msiBase + msiRegOffImgAddrLo) (pspPhys &&& 0xFFFFFFFF).toUInt32
+  hwWrite32 (msiBase + msiRegOffImgAddrHi) (pspPhys >>> 32).toUInt32
+  hwWrite32 (msiBase + msiRegOffImgSize)   pspSize
+
+  let dbVal := if useDbMask then ap2cpDbMsgMask else ap2cpIntMsg
+  let _ ← ringAp2CpDoorbellRetry dbVal 5
+
+  let res ← pollBootStage2PspLoop msiBase 100
+  let bs32 := (res &&& 0xFFFFFFFF).toUInt32
+  let er32 := (res >>> 32).toUInt32
+  if bs32 != 0x0000FFFF || er32 != 0 then
+    let subSt ← hwRead32 (msiBase + msiRegOffSubStage)
+    let stgCode := classifyStage2PspOutcome bs32 er32
+    return (stgCode <<< 48) ||| ((subSt.toUInt64 &&& 0xFFFF) <<< 32) ||| bs32.toUInt64
+
+  hwWrite32 (msiBase + msiRegOffBootStage) 0x00000000
+  let _ ← hwRead32 (msiBase + msiRegOffBootStage)
+
+  pcie0LinkOnlyPowerOff
+
+  let wakeRes ← pollCp2ApWakeupHigh 150
+  if (wakeRes >>> 32) == 0 then
+    return ((0x5422 : UInt64) <<< 48) ||| ((wakeRes &&& 0xFFFF) <<< 32) ||| 0x0000FFFF
+
+  let relinkLtssm ← pcie0LinkOnlyRelink
+  if relinkLtssm != ltssmStateL0 then
+    let gpa5Now ← hwRead32 gpa5DatAddr
+    return ((0x5423 : UInt64) <<< 48) ||| ((relinkLtssm &&& 0xFF) <<< 40) |||
+           ((gpa5Now.toUInt64 &&& 0xFF) <<< 32) ||| 0x0000FFFF
+
+  let _ ← modemPcie0EnumBars
+  let _ ← modemSetupInboundShmem modemDefaultDmaBase modemDefaultDmaBase cageAlign2M
+  let cmd ← hwRead32 (pcie0Cfg0Base + epCfgCommand)
+  if (cmd &&& 0x00000006) != 0x00000006 then
+    hwWrite32 (pcie0Cfg0Base + epCfgCommand) (cmd ||| 0x00000006)
+  let _ ← ringAp2CpDoorbellRetry ap2cpDbLinkAckMask 5
+
+  delayMs 20
+  let idWord  ← hwRead32 pcie0Cfg0Base
+  let gpa5Now ← hwRead32 gpa5DatAddr
+  return ((0x5420 : UInt64) <<< 48) ||| ((gpa5Now.toUInt64 &&& 0xFF) <<< 40) |||
+         (ltssmStateL0 <<< 32) ||| idWord.toUInt64
 
 end SiloModemPcie

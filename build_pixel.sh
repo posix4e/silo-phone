@@ -26,6 +26,7 @@ CFLAGS=(
   -ffreestanding -nostdinc
   -isystem "$TOOLCHAIN/include/clang"
   -O2 -fno-stack-protector -fpie
+  -DSILO_DEBUG_CRASH_GUARD=${SILO_DEBUG_CRASH_GUARD:-1}
   -mstrict-align -fdata-sections -ffunction-sections
 )
 

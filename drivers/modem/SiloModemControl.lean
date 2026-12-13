@@ -68,6 +68,7 @@ abbrev mdCmdSimStatus     : UInt32 := 6    -- Build/query SIT_GET_SIM_STATUS + S
 abbrev mdCmdDial          : UInt32 := 7    -- Build/dispatch SIT_DIAL (payload = ASCII dial digits)
 abbrev mdCmdCallCtrl      : UInt32 := 8    -- Build/dispatch SIT_HANGUP / SIT_ANSWER / CALLS
 abbrev mdCmdSendSms       : UInt32 := 9    -- Build/dispatch 3GPP TS 23.040 SMS-SUBMIT (SIT_SEND_SMS)
+abbrev mdCmdBootStage2    : UInt32 := 10   -- Trigger Exynos 5400 Stage-2a PSP Bootloader handoff + PCIe recycle
 
 /-! ## 3. Pure 3GPP GSM-7, Semi-Octet BCD, `SIT` & CRC-16-CCITT Functions -/
 
@@ -153,11 +154,14 @@ def isValidExtendedSmd1Cmd (cmd plen : UInt64) : Bool :=
   else if cmd == 2 then plen == 4               -- MD_CMD_BAR0_RD
   else if cmd == 3 then plen == 0               -- MD_CMD_TOC_INFO
   else if cmd == 4 then plen == 0               -- MD_CMD_POWER_OFF
-  else if cmd == 5 then plen == 0 || plen == 8  -- MD_CMD_BOOT_STAGE1 (optional phys+size)
+  else if cmd == 5 then plen == 0 || plen == 8 || plen == 12 -- MD_CMD_BOOT_STAGE1 (optional boff, bsize, flags)
   else if cmd == 6 then plen == 0               -- MD_CMD_SIM_STATUS
   else if cmd == 7 then plen >= 1 && plen <= 32 -- MD_CMD_DIAL (ASCII digits)
   else if cmd == 8 then plen == 4 || plen == 8  -- MD_CMD_CALL_CTRL (cmdTag, callId)
   else if cmd == 9 then plen >= 3 && plen <= 200 -- MD_CMD_SEND_SMS (dstLen, msgLen, dst, msg)
+  else if cmd == 10 then plen == 0 || plen == 8 || plen == 12 -- MD_CMD_BOOT_STAGE2 (opt <III boff, bsize, flags)
+  else if cmd == 11 then plen == 0              -- MD_CMD_MSI_DUMP
+  else if cmd == 12 then plen == 8              -- MD_CMD_MODEM_PEEK (<II target_and_off, req_len)
   else false
 
 /-! ## 4. Kernel-Checked `decide` Proof Bundles -/
@@ -224,12 +228,20 @@ theorem sit_call_ctrl_and_classifiers_verified :
 /-- Proof 4: Extended `SMD1` sub-commands (`1..9`) validation & CRC-16-CCITT canonical check. -/
 theorem smd1_extended_operator_cmds_verified :
     isValidExtendedSmd1Cmd 5 0 = true  ∧
+    isValidExtendedSmd1Cmd 5 8 = true  ∧
+    isValidExtendedSmd1Cmd 5 12 = true ∧
     isValidExtendedSmd1Cmd 6 0 = true  ∧
     isValidExtendedSmd1Cmd 7 11 = true ∧
     isValidExtendedSmd1Cmd 7 0 = false ∧
     isValidExtendedSmd1Cmd 8 4 = true  ∧
     isValidExtendedSmd1Cmd 9 16 = true ∧
-    isValidExtendedSmd1Cmd 10 0 = false ∧
+    isValidExtendedSmd1Cmd 10 0 = true ∧
+    isValidExtendedSmd1Cmd 10 8 = true ∧
+    isValidExtendedSmd1Cmd 10 12 = true ∧
+    isValidExtendedSmd1Cmd 11 0 = true ∧
+    isValidExtendedSmd1Cmd 12 8 = true ∧
+    isValidExtendedSmd1Cmd 12 0 = false ∧
+    isValidExtendedSmd1Cmd 13 0 = false ∧
     crc16UpdateByte (crc16UpdateByte 0xFFFF smd1Magic0.toUInt64) smd1Magic1.toUInt64 = 0x6EDF := by
   decide
 

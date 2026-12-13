@@ -11,6 +11,10 @@
 .global el2_smc4_raw
 .global el2_probe_read32
 .global el2_probe_write32
+.global el2_guard_enter
+.global el2_guard_leave
+.global el2_guard_is_active
+.global el2_debug_trigger_udf
 
 /* ============================================================================
  * Standard 64-byte ARM64 Linux Image Header (required by Pixel ABL & QEMU -kernel)
@@ -259,7 +263,60 @@ el2_probe_write32:
 .balign 8
 el2_probe_resume_pc:
     .quad 0
+el2_active_guard_ptr:
+    .quad 0
 .section .text.boot, "ax"
+
+/* int el2_guard_enter(struct el2_guard_ctx *ctx) -> returns 0 on arm, 1 on trapped return! */
+el2_guard_enter:
+    stp x19, x20, [x0, #0]
+    stp x21, x22, [x0, #16]
+    stp x23, x24, [x0, #32]
+    stp x25, x26, [x0, #48]
+    stp x27, x28, [x0, #64]
+    stp x29, x30, [x0, #80]
+    mov x9, sp
+    str x9, [x0, #96]
+    mrs x9, daif
+    str x9, [x0, #104]
+    str xzr, [x0, #112]
+    adrp x9, el2_active_guard_ptr
+    add  x9, x9, :lo12:el2_active_guard_ptr
+    str  x0, [x9]
+    dsb  sy
+    msr  daifclr, #4            /* unmask SError so async aborts trap inside guarded window */
+    isb
+    mov  x0, #0
+    ret
+
+/* void el2_guard_leave(struct el2_guard_ctx *ctx) */
+el2_guard_leave:
+    dsb  sy                     /* drain pending async bus aborts while guard is still armed */
+    isb
+    msr  daifset, #4
+    isb
+    adrp x9, el2_active_guard_ptr
+    add  x9, x9, :lo12:el2_active_guard_ptr
+    str  xzr, [x9]
+    dsb  sy
+    ldr  x9, [x0, #104]
+    msr  daif, x9
+    isb
+    ret
+
+/* uint64_t el2_guard_is_active(void) */
+el2_guard_is_active:
+    adrp x9, el2_active_guard_ptr
+    add  x9, x9, :lo12:el2_active_guard_ptr
+    ldr  x0, [x9]
+    cmp  x0, #0
+    cset x0, ne
+    ret
+
+/* void el2_debug_trigger_udf(void) -> deterministic EL2 Sync trap self-test */
+el2_debug_trigger_udf:
+    .inst 0x00000000
+    ret
 
 /* ============================================================================
  * EL2 Exception Vector Table (2 KiB aligned)
@@ -268,22 +325,22 @@ el2_probe_resume_pc:
 .balign 0x800
 el2_vectors:
     .balign 0x80
-    b el2_curr_fault
+    b el2_curr_sync
     .balign 0x80
-    b el2_unexpected
+    b el2_unexpected_irq
     .balign 0x80
-    b el2_unexpected
+    b el2_unexpected_fiq
     .balign 0x80
-    b el2_curr_fault
+    b el2_curr_serror
 
     .balign 0x80
-    b el2_curr_fault
+    b el2_curr_sync
     .balign 0x80
-    b el2_unexpected
+    b el2_unexpected_irq
     .balign 0x80
-    b el2_unexpected
+    b el2_unexpected_fiq
     .balign 0x80
-    b el2_curr_fault
+    b el2_curr_serror
 
     .balign 0x80
     b el2_lower_sync_entry
@@ -295,30 +352,99 @@ el2_vectors:
     b el2_unexpected
 
     .balign 0x80
-    b el2_curr_fault
+    b el2_curr_sync
     .balign 0x80
-    b el2_unexpected
+    b el2_unexpected_irq
     .balign 0x80
-    b el2_unexpected
+    b el2_unexpected_fiq
     .balign 0x80
-    b el2_curr_fault
+    b el2_curr_serror
 
-el2_curr_fault:
-    /* If inside el2_probe_read32/write32, jump to el2_probe_resume_pc instead of panicking! */
+el2_curr_sync:
+    mov x11, #1
+    b el2_curr_fault_common
+
+el2_curr_serror:
+    mov x11, #2
+
+el2_curr_fault_common:
+    /* Preserve el2_probe_resume_pc fast-path for intentional probe read/write! */
     adrp x9, el2_probe_resume_pc
     add  x9, x9, :lo12:el2_probe_resume_pc
     ldr  x10, [x9]
-    cbz  x10, el2_unexpected
+    cbz  x10, 1f
     str  xzr, [x9]
     msr  elr_el2, x10
     isb
     eret
+1:
+    /* Recoverable debug Crash Guard: unwind cleanly back to el2_guard_enter() caller! */
+    adrp x9, el2_active_guard_ptr
+    add  x9, x9, :lo12:el2_active_guard_ptr
+    ldr  x10, [x9]
+    cbz  x10, el2_unexpected_vec
+    str  xzr, [x9]
+    dsb  sy
+
+    mov  x12, #1
+    str  x12, [x10, #112]           /* trapped = 1 */
+    str  x11, [x10, #120]           /* vec_kind (1=SYNC, 2=SERROR) */
+    mrs  x12, esr_el2
+    str  x12, [x10, #128]
+    mrs  x12, elr_el2
+    str  x12, [x10, #136]
+    mrs  x12, far_el2
+    str  x12, [x10, #144]
+    mrs  x13, spsr_el2
+    str  x13, [x10, #152]
+    str  x30, [x10, #160]
+    mov  x12, sp
+    str  x12, [x10, #168]
+
+    ldr  x12, [x10, #104]           /* saved DAIF */
+    and  x12, x12, #0x3c0
+    bic  x13, x13, #0x3c0
+    orr  x13, x13, x12
+    msr  spsr_el2, x13
+    ldr  x12, [x10, #88]            /* saved x30 */
+    msr  elr_el2, x12
+
+    ldr  x12, [x10, #96]            /* saved sp */
+    tst  x13, #1
+    b.eq 2f
+    mov  sp, x12
+    b    3f
+2:
+    msr  sp_el0, x12
+3:
+    ldp  x19, x20, [x10, #0]
+    ldp  x21, x22, [x10, #16]
+    ldp  x23, x24, [x10, #32]
+    ldp  x25, x26, [x10, #48]
+    ldp  x27, x28, [x10, #64]
+    ldp  x29, x30, [x10, #80]
+    mov  x0, #1
+    isb
+    eret
+
+el2_unexpected_irq:
+    mov x11, #5
+    b el2_unexpected_vec
+
+el2_unexpected_fiq:
+    mov x11, #6
+    b el2_unexpected_vec
 
 el2_unexpected:
+    mov x11, #0
+el2_unexpected_vec:
     mrs x0, esr_el2
     mrs x1, elr_el2
     mrs x2, far_el2
-    bl el2_panic
+    mov x3, x30
+    mov x4, sp
+    mov x5, x11
+    bl el2_panic_ext
     b park_core
 
 el2_lower_sync_entry:

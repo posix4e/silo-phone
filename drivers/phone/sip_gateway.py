@@ -314,6 +314,12 @@ class SiloSipEchoServer:
                     time.sleep(self.ring_ms / 1000.0)
                 sdp = make_sdp_body(local_ip, self.actual_rtp_port)
                 self.sip_sock.sendto(make_sip_response(msg, 200, "OK", local_ip, self.actual_sip_port, sdp_body=sdp), addr)
+                if not peer_rtp[0].startswith("127."):
+                    try:
+                        # Open host firewall stateful UDP pinhole for inbound peer RTP frames
+                        self.rtp_sock.sendto(build_rtp_packet(0, 0, 0x5110EC40, bytes([0xFF]) * 160, pt=0), peer_rtp)
+                    except OSError:
+                        pass
                 self._log(f"[SIP] 200 OK sent (localRTP={local_ip}:{self.actual_rtp_port})")
             elif method == "ACK":
                 if cid in self.active_calls:

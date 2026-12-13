@@ -299,6 +299,7 @@ extern uint64_t silo_cam_csis_wdma_status(uint32_t csisIdx);
 extern uint64_t silo_cam_csis_scan_all9(uint32_t startPort);
 extern uint64_t silo_cam_csis_diag_port(uint32_t csisIdx);
 extern uint64_t silo_cam_csis_dump_ctrl(uint32_t csisIdx);
+extern uint64_t silo_cam_csis_cphy_set_settle(uint32_t csisIdx, uint32_t hsSettle, uint32_t calMode);
 /* Pure-Lean 4 Sony IMX858 & Samsung S5KGNK MCLK + Streaming + SCM1 Codec (drivers/camera/SiloCameraSensor.lean) */
 extern uint64_t silo_cam_sensor_enable_mclk(uint32_t sensorSel);
 extern uint64_t silo_cam_sensor_probe_info(uint32_t sensorSel);
@@ -308,6 +309,8 @@ extern uint32_t silo_cam_sensor_set_pattern(uint32_t sensorSel, uint32_t patMode
 extern uint64_t silo_cam_sensor_read_reg(uint32_t sensorSel, uint32_t reg16, uint32_t widthBytes);
 extern uint32_t silo_cam_sensor_write_reg(uint32_t sensorSel, uint32_t reg16, uint32_t val16, uint32_t widthBytes);
 extern uint64_t silo_cam_sensor_dump_mipi_regs(uint32_t sensorSel);
+extern uint32_t silo_cam_sensor_set_cphy_timing(uint32_t sensorSel, uint32_t autoMode,
+                                                uint32_t t3Prebegin, uint32_t t3Prepare);
 extern uint64_t silo_cam_scm1_build_hdr(uint32_t cmdType, uint32_t seq, uint32_t payloadLen, uint32_t crc16);
 extern uint64_t silo_cam_scm1_parse_hdr(uint64_t hdrWord);
 extern uint64_t silo_cam_scm1_validate_rx(uint32_t frameLen);
@@ -382,6 +385,14 @@ extern uint64_t silo_modem_smd1_toc_ack_begin(uint32_t tocCount, uint32_t validF
 extern uint64_t silo_modem_smd1_toc_ack_push(uint32_t slotIdx, uint32_t tag, uint32_t bOff,
                                              uint32_t mOff, uint32_t size, uint32_t crc);
 extern uint64_t silo_modem_smd1_toc_ack_finish(uint32_t seq, uint32_t numEntries);
+/* Pure-Lean 4 Exynos 5400 Stage-1 BOOT CRC-32 Verifier & Staging Prep (drivers/modem/SiloModemBoot.lean) */
+extern uint32_t silo_modem_boot_crc32_word(uint32_t crcIn, uint32_t wordLE, uint32_t nBytes);
+extern uint32_t silo_modem_boot_crc32_dma(uint32_t crcIn, uint64_t dmaOff, uint32_t byteLen);
+extern uint32_t silo_modem_boot_crc32_match(uint32_t rawSeedFF, uint32_t rawSeed0, uint32_t expectedCrc);
+extern uint32_t silo_modem_boot_stage1_check(uint32_t bootSize, uint64_t stage1Phys,
+                                             uint64_t cageBase, uint64_t cageSize);
+extern uint64_t silo_modem_boot_stage1_desc(uint32_t bootSize, uint64_t stage1Phys, uint32_t bootCmd);
+extern uint32_t silo_modem_boot_classify_boot_hdr(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3);
 /* Pure-Lean 4 Radio & Net Dashboard UI (drivers/ui/SiloRadioUi.lean) */
 extern uint32_t silo_radio_hit_test(uint32_t x, uint32_t y);
 extern uint64_t silo_radio_btn_bounds(uint32_t btnId);
@@ -3603,6 +3614,129 @@ static uint64_t g_modem_toc_dma_off = 0x1000ULL;
 
 /* Walk an ext4 directory (inode `dir_ino`), printing entries and checking every regular file's
  * first block for Samsung "TOC\0" (`silo_modem_toc_validate`). Returns non-zero `tv` if found! */
+static ext4_ctx_t g_modem_ext4;
+static uint32_t   g_modem_bin_ino = 0u;
+
+typedef struct {
+    uint32_t req_off;
+    uint32_t req_len;
+    uint32_t raw_ff;
+    uint32_t raw_00;
+    uint32_t bytes_hashed;
+    uint32_t hdr[4];
+    uint32_t got_hdr;
+} modem_boot_crc_st_t;
+
+static void ext4_crc_leaf_extent(const ext4_ctx_t * fs, uint64_t ufs_dma_phys, uint64_t ext,
+                                 modem_boot_crc_st_t * st) {
+    if (silo_ext4_extent_is_unwritten(ext)) return;
+    uint32_t elen = silo_ext4_extent_unpack_len(ext);
+    uint32_t pblk = silo_ext4_extent_unpack_pblock(ext);
+    uint64_t estart = silo_ext4_extent_byte_offset(ext, 0u);
+    uint64_t eend   = estart + (uint64_t)elen * 4096ULL;
+    uint64_t rstart = (uint64_t)st->req_off;
+    uint64_t rend   = rstart + (uint64_t)st->req_len;
+    if (eend <= rstart || estart >= rend) return;
+    for (uint32_t b = 0u; b < elen; b++) {
+        uint64_t bstart = estart + (uint64_t)b * 4096ULL;
+        uint64_t bend   = bstart + 4096ULL;
+        if (bend <= rstart) continue;
+        if (bstart >= rend) break;
+        if (!ext4_read_blk(fs, ufs_dma_phys, (uint64_t)pblk + b)) return;
+        uint64_t cstart = (bstart > rstart) ? bstart : rstart;
+        uint64_t cend   = (bend < rend) ? bend : rend;
+        uint32_t inblk  = (uint32_t)(cstart - bstart);
+        uint32_t chunk  = (uint32_t)(cend - cstart);
+        if (!st->got_hdr && chunk >= 16u) {
+            for (uint32_t i = 0u; i < 4u; i++) {
+                st->hdr[i] = el2_dma_read32(0x1000ULL + (uint64_t)inblk + (uint64_t)i * 4ULL);
+            }
+            st->got_hdr = 1u;
+        }
+        st->raw_ff = silo_modem_boot_crc32_dma(st->raw_ff, 0x1000ULL + (uint64_t)inblk, chunk);
+        st->raw_00 = silo_modem_boot_crc32_dma(st->raw_00, 0x1000ULL + (uint64_t)inblk, chunk);
+        st->bytes_hashed += chunk;
+    }
+}
+
+static void verify_modem_toc1_boot_ufs(uint64_t ufs_dma_phys, uint32_t boff, uint32_t bsize, uint32_t expected_crc) {
+    if (!g_modem_ext4.valid || !g_modem_bin_ino || bsize == 0u) return;
+    uint32_t ino_off = 0u;
+    if (!ext4_load_inode(&g_modem_ext4, ufs_dma_phys, g_modem_bin_ino, &ino_off)) return;
+    uint64_t info  = silo_ext4_inode_info(0x1000ULL, ino_off);
+    uint32_t depth = (uint32_t)((info >> 56) & 0x7Fu);
+    uint32_t nent  = (uint32_t)((info >> 48) & 0xFFu);
+    if (nent == 0u) return;
+    if (nent > 4u) nent = 4u;
+    uint64_t top_exts[4];
+    for (uint32_t i = 0u; i < nent; i++) top_exts[i] = silo_ext4_inode_extent(0x1000ULL, ino_off, i);
+
+    modem_boot_crc_st_t st;
+    st.req_off = boff; st.req_len = bsize;
+    st.raw_ff = 0xFFFFFFFFu; st.raw_00 = 0u;
+    st.bytes_hashed = 0u; st.got_hdr = 0u;
+    st.hdr[0] = st.hdr[1] = st.hdr[2] = st.hdr[3] = 0u;
+
+    if (depth == 0u) {
+        for (uint32_t i = 0u; i < nent; i++) ext4_crc_leaf_extent(&g_modem_ext4, ufs_dma_phys, top_exts[i], &st);
+    } else if (depth == 1u) {
+        for (uint32_t i = 0u; i < nent && st.bytes_hashed < bsize; i++) {
+            uint32_t leaf_blk = silo_ext4_extent_unpack_pblock(top_exts[i]);
+            if (!ext4_read_blk(&g_modem_ext4, ufs_dma_phys, leaf_blk)) break;
+            uint64_t eh = silo_ext4_extent_block_header(0x1000ULL);
+            if (!silo_ext4_extent_block_is_leaf(eh)) continue;
+            uint32_t le_cnt = (uint32_t)(eh & 0xFFFFu);
+            if (le_cnt > 340u) le_cnt = 340u;
+            for (uint32_t j = 0u; j < le_cnt; j++) g_ext4_leaves[j] = silo_ext4_extent_block_entry(0x1000ULL, j);
+            for (uint32_t j = 0u; j < le_cnt && st.bytes_hashed < bsize; j++) {
+                ext4_crc_leaf_extent(&g_modem_ext4, ufs_dma_phys, g_ext4_leaves[j], &st);
+            }
+        }
+    } else if (depth == 2u) {
+        for (uint32_t i = 0u; i < nent && st.bytes_hashed < bsize; i++) {
+            uint32_t idx_blk = silo_ext4_extent_unpack_pblock(top_exts[i]);
+            if (!ext4_read_blk(&g_modem_ext4, ufs_dma_phys, idx_blk)) break;
+            uint64_t ih = silo_ext4_extent_block_header(0x1000ULL);
+            if (!(ih >> 63) || ((ih >> 32) & 0xFFFFu) != 1u) continue;
+            uint32_t icnt = (uint32_t)(ih & 0xFFFFu);
+            if (icnt > 340u) icnt = 340u;
+            for (uint32_t k = 0u; k < icnt; k++) g_ext4_idx[k] = silo_ext4_extent_block_entry(0x1000ULL, k);
+            for (uint32_t k = 0u; k < icnt && st.bytes_hashed < bsize; k++) {
+                uint32_t leaf_blk = silo_ext4_extent_unpack_pblock(g_ext4_idx[k]);
+                if (!ext4_read_blk(&g_modem_ext4, ufs_dma_phys, leaf_blk)) break;
+                uint64_t eh = silo_ext4_extent_block_header(0x1000ULL);
+                if (!silo_ext4_extent_block_is_leaf(eh)) continue;
+                uint32_t le_cnt = (uint32_t)(eh & 0xFFFFu);
+                if (le_cnt > 340u) le_cnt = 340u;
+                for (uint32_t j = 0u; j < le_cnt; j++) g_ext4_leaves[j] = silo_ext4_extent_block_entry(0x1000ULL, j);
+                for (uint32_t j = 0u; j < le_cnt && st.bytes_hashed < bsize; j++) {
+                    ext4_crc_leaf_extent(&g_modem_ext4, ufs_dma_phys, g_ext4_leaves[j], &st);
+                }
+            }
+        }
+    }
+
+    uint32_t crc_ieee = st.raw_ff ^ 0xFFFFFFFFu;
+    uint32_t crc_kind = silo_modem_boot_crc32_match(st.raw_ff, st.raw_00, expected_crc);
+    uint32_t hdr_cls  = silo_modem_boot_classify_boot_hdr(st.hdr[0], st.hdr[1], st.hdr[2], st.hdr[3]);
+    uint32_t safe     = silo_modem_boot_stage1_check(bsize, 0x84280000ULL, MODEM_DMA_BASE, 0x200000ULL);
+    uint64_t desc     = silo_modem_boot_stage1_desc(bsize, 0x84280000ULL, 1u);
+    con_puts_col(crc_kind ? FB_GREEN : FB_CYAN, "UFS modem_a BOOT   : bytes=");
+    con_putdec(st.bytes_hashed); con_puts("/"); con_putdec(bsize);
+    con_puts(" ieee="); con_puthex((uint64_t)crc_ieee);
+    con_puts(" seed0="); con_puthex((uint64_t)st.raw_00);
+    con_puts(" toc="); con_puthex((uint64_t)expected_crc);
+    con_puts(" match="); con_putdec(crc_kind);
+    con_puts(" cls="); con_putdec(hdr_cls);
+    con_puts(" safe="); con_putdec(safe);
+    con_puts(" desc="); con_puthex(desc); con_puts("\n");
+    con_puts("  BOOT hdr[0..3]   : ");
+    con_puthex((uint64_t)st.hdr[0]); con_puts(" ");
+    con_puthex((uint64_t)st.hdr[1]); con_puts(" ");
+    con_puthex((uint64_t)st.hdr[2]); con_puts(" ");
+    con_puthex((uint64_t)st.hdr[3]); con_puts("\n");
+}
+
 static uint64_t modem_ext4_scan_dir_for_toc(const ext4_ctx_t * fs, uint64_t ufs_dma_phys,
                                             uint32_t dir_ino, int depth_left) {
     uint32_t ino_off = 0u;
@@ -3686,6 +3820,7 @@ static uint64_t modem_ext4_scan_dir_for_toc(const ext4_ctx_t * fs, uint64_t ufs_
                 uint64_t tv = silo_modem_toc_validate(0x1000ULL);
                 if (tv >> 63) {
                     g_modem_toc_dma_off = 0x1000ULL;
+                    g_modem_bin_ino     = sub_inos[k];
                     return tv;
                 }
             }
@@ -3778,6 +3913,8 @@ static void probe_ufs_modem_toc(uint64_t ufs_dma_phys) {
                 mfs.desc_sz     = (uint32_t)((sb >> 48) & 0x7FFFu);
                 mfs.ino_sz      = (uint32_t)((sb >> 32) & 0xFFFFu);
                 mfs.ino_per_grp = (uint32_t)(sb & 0xFFFFFFFFu);
+                g_modem_ext4    = mfs;
+                g_modem_bin_ino = 0u;
                 con_puts("UFS modem_a ext4   : SUPER OK desc="); con_putdec(mfs.desc_sz);
                 con_puts(" inoSz="); con_putdec(mfs.ino_sz);
                 con_puts(" inoGrp="); con_putdec(mfs.ino_per_grp); con_puts("\n");
@@ -3853,6 +3990,14 @@ static void probe_ufs_modem_toc(uint64_t ufs_dma_phys) {
         con_puts(" sz=");   con_puthex((uint64_t)e->size);
         con_puts(" crc=");  con_puthex((uint64_t)e->crc);
         con_puts("\n");
+    }
+    /* Stream & verify TOC[1] BOOT CRC-32 + header class + Stage-1 0x84280000 cage descriptor */
+    for (uint32_t i = 0u; i < cnt; i++) {
+        if (g_modem_toc_entries[i].tag == 1u || (i == 1u && g_modem_toc_entries[i].size > 0u)) {
+            verify_modem_toc1_boot_ufs(ufs_dma_phys, g_modem_toc_entries[i].b_off,
+                                       g_modem_toc_entries[i].size, g_modem_toc_entries[i].crc);
+            break;
+        }
     }
 }
 
@@ -4240,6 +4385,8 @@ static void cam_usb_diag_stream_test(uint64_t * cam_sid_out) {
         uint64_t md = silo_cam_sensor_dump_mipi_regs(1u);
         (void)el2_delay_ms(80ULL);
         uint64_t ct = silo_cam_csis_dump_ctrl(6u);
+        uint32_t dbg5 = silo_cam_csis_read_reg(0x1C1032F0ULL);
+        uint32_t dbg7 = silo_cam_csis_read_reg(0x1C1038F0ULL);
         uint64_t dg = silo_cam_csis_diag_port(6u); /* non-destructive BEFORE poll_frame! */
         uint64_t pf = silo_cam_csis_poll_frame(6u);
         uint64_t wd = silo_cam_csis_wdma_status(6u);
@@ -4248,6 +4395,7 @@ static void cam_usb_diag_stream_test(uint64_t * cam_sid_out) {
         usb_push_str("  CSIS6 "); usb_push_str(mnames[m]);
         usb_push_str(" CI="); usb_push_hex64(ci);
         usb_push_str(" CTRL6="); usb_push_hex64(ct);
+        usb_push_str(" DBG5/7="); usb_push_hex64(((uint64_t)dbg5 << 32) | (uint64_t)dbg7);
         usb_push_str(" ST="); usb_push_hex64(st);
         usb_push_str(" MD="); usb_push_hex64(md);
         usb_push_str(" DIAG6="); usb_push_hex64(dg);
@@ -4361,6 +4509,35 @@ static void cam_scm1_handle_complete(uint32_t flen) {
             for (uint32_t i = 0u; i < clen; i++) (void)el2_net_tx_write8(16u + i, 0u);
         }
         tx_len = silo_cam_scm1_finalize_dump(seq, off, clen, 0u);
+    } else if (cmd == 6u) { /* CM_CMD_SWEEP_CPHY: arg0 = hsSettle | calMode<<8 | autoMode<<16 | t3Prebegin<<24 */
+        static uint32_t s_sw_inited = 0u, s_sw_auto = 0xFFFFFFFFu, s_sw_preb = 0xFFFFFFFFu;
+        uint32_t hs_settle = arg0 & 0xFFu;
+        uint32_t cal_mode  = (arg0 >> 8) & 0xFFu;
+        uint32_t auto_mode = (arg0 >> 16) & 0xFFu;
+        uint32_t prebegin  = (arg0 >> 24) & 0xFFu;
+        if (!g_cam_live_on) s_sw_inited = 0u;
+        cam_scm1_ensure_powered();
+        if (!s_sw_inited) {
+            (void)silo_cam_sensor_enable_mclk(1u);
+            (void)silo_cam_csis_init(0x26u, 640u, 480u, CAM_DMA_BASE);
+            (void)silo_cam_csis_wdma_arm(6u, 640u, 480u, CAM_DMA_BASE);
+            (void)silo_cam_sensor_start_stream(1u, 0x12u | (auto_mode ? 0x20u : 0u));
+            if (!auto_mode && prebegin != 0u) {
+                (void)silo_cam_sensor_set_cphy_timing(1u, 0u, prebegin, 0u);
+            }
+            s_sw_inited = 1u;
+            s_sw_auto = auto_mode;
+            s_sw_preb = prebegin;
+        } else if (auto_mode != s_sw_auto || prebegin != s_sw_preb) {
+            (void)silo_cam_sensor_set_cphy_timing(1u, auto_mode, prebegin, 0u);
+            s_sw_auto = auto_mode;
+            s_sw_preb = prebegin;
+        }
+        uint64_t diag = silo_cam_csis_cphy_set_settle(6u, hs_settle, cal_mode);
+        g_cam_csis_act = diag;
+        g_cam_csis_port = 6u;
+        tx_len = silo_cam_scm1_build_ack8(0x86u, seq, (uint32_t)(diag & 0xFFFFFFFFULL),
+                                          (uint32_t)(diag >> 32));
     }
 
     if (tx_len > 0ULL && tx_len <= 512ULL) {
@@ -4966,6 +5143,8 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                 uint64_t cpon  = silo_cam_csis_power_on();
                 uint64_t cci   = silo_cam_csis_init(0x26u, 640u, 480u, CAM_DMA_BASE);
                 uint64_t cct6  = silo_cam_csis_dump_ctrl(6u);
+                uint64_t csw6  = silo_cam_csis_cphy_set_settle(6u, 0x0Cu, 0u);
+                uint32_t ctim  = silo_cam_sensor_set_cphy_timing(1u, 1u, 0u, 0u);
                 uint64_t cdg6  = silo_cam_csis_diag_port(6u);
                 uint64_t cwd   = silo_cam_csis_wdma_arm(6u, 640u, 480u, CAM_DMA_BASE);
                 uint64_t cws   = silo_cam_csis_wdma_status(6u);
@@ -4985,6 +5164,8 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                 con_puts(" PON2="); con_puthex(cpon2);
                 con_puts(" CI6="); con_puthex(cci);
                 con_puts(" CT6="); con_puthex(cct6);
+                con_puts(" SW6="); con_puthex(csw6 & 0xFFFFULL);
+                con_puts(" TM="); con_putdec(ctim);
                 con_puts(" DG6="); con_puthex(cdg6);
                 con_puts(" WD="); con_puthex(cwd);
                 con_puts(" WS="); con_puthex(cws);
@@ -5072,6 +5253,8 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                 uint64_t mbs  = silo_modem_ipc_decode_boot_stage(0x007Fu);
                 uint64_t msbd = silo_modem_ipc_sbd_layout(MODEM_DMA_BASE, 8u);
                 uint64_t msit = silo_modem_ipc_build_sit_req(0u, 0x42u);
+                uint32_t mb_c = silo_modem_boot_crc32_word(0xFFFFFFFFu, 0x34333231u, 4u);
+                uint64_t mb_d = silo_modem_boot_stage1_desc(0x21C00u, 0x84280000ULL, 1u);
                 uint64_t sh_ok = silo_wifi_parse_shared_hdr(0x00000007u, 0u, 0x00201000u);
                 uint64_t ioctl_l = silo_wifi_build_ioctl_req(262u, 1u, 1u, 64u, 0x90200000u, 0u);
                 uint64_t escan_0 = silo_wifi_parse_escan_bss(0u, 0u);
@@ -5107,7 +5290,9 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                 con_puts(" BR="); con_puthex(mbr);
                 con_puts(" BS7F="); con_puthex(mbs >> 56);
                 con_puts(" SBD8="); con_puthex(msbd);
-                con_puts(" SIT="); con_putdec(msit); con_puts("\n");
+                con_puts(" SIT="); con_putdec(msit);
+                con_puts(" M4="); con_puthex(mb_d);
+                con_puts(" C32="); con_puthex((uint64_t)mb_c); con_puts("\n");
             }
 
             /* Pure-Lean Unified Phone Shell + QWERTY Keyboard + Radio UI Self-Test */

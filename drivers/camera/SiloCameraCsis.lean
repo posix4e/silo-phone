@@ -279,6 +279,42 @@ def packCsisDiagPort (int0 int1 fs fe fcnt phySt : UInt32) : UInt64 :=
   let fsfe := ((fe.toUInt64 &&& 0xFF) <<< 8) ||| (fs.toUInt64 &&& 0xFF)
   (w0 <<< 48) ||| (w1 <<< 32) ||| (fsfe <<< 16) ||| ((fcnt.toUInt64 &&& 0xFF) <<< 8) ||| (phySt.toUInt64 &&& 0xFF)
 
+/-- Pure Exynos v8.0/v8.1 C-PHY `SD_TIME_CON0 (+0x30)` builder for `silo_cam_csis_cphy_set_settle`:
+    `calMode ∈ {0, 2}` -> `settle_clk_sel = 0` (fast settle clock);
+    `calMode ∈ {1, 3}` -> `settle_clk_sel = 1` (low-speed settle clock). -/
+@[inline]
+def buildCphyTimeCon0 (hsSettle calMode : UInt32) : UInt32 :=
+  let m := calMode &&& 0x3
+  let clkSel : UInt32 := if m == 1 || m == 3 then 0x00000100 else 0x00000000
+  clkSel ||| (hsSettle &&& 0x000000FF)
+
+/-- Pure Exynos v8.0/v8.1 C-PHY `SD_TIME_CON1 (+0x34)` builder per `calMode`:
+    `0, 1` -> `0x34` (verbatim `s5e9925`), `2` -> `0x14` (tight), `3` -> `0x74` (wide). -/
+@[inline]
+def buildCphyTimeCon1 (calMode : UInt32) : UInt32 :=
+  let m := calMode &&& 0x3
+  if m == 2 then 0x00000014
+  else if m == 3 then 0x00000074
+  else 0x00000034
+
+/-- Pure Exynos v8.0/v8.1 C-PHY `SD_ANA_CON5 (+0x1C)` builder per `calMode`:
+    `0, 2` -> `0x2200` (standard v8.0), `1, 3` -> `0x2100` (`PABLO_V10_0_0` `[10:8]=1`). -/
+@[inline]
+def buildCphyAnaCon5 (calMode : UInt32) : UInt32 :=
+  let m := calMode &&& 0x3
+  if m == 1 || m == 3 then 0x00002100 else 0x00002200
+
+/-- Pure Exynos v8.0/v8.1 C-PHY `SD_CRC_CON1 (+0x64)` (Clock Recovery Circuit) builder per `calMode`:
+    `2` -> `0x1500` (alternate CDR mode), `0, 1, 3` -> `0x1501` (standard `s5e9925`). -/
+@[inline]
+def buildCphyCrcCon1 (calMode : UInt32) : UInt32 :=
+  if (calMode &&& 0x3) == 2 then 0x00001500 else 0x00001501
+
+/-- Pure `CSIS_CMN_CTRL (+0x04)` builder for C-PHY 3-trio sweep (`calMode = 3` clears `DESKEW_LEVEL` to 0). -/
+@[inline]
+def buildCphyCmnCtrl (calMode : UInt32) : UInt32 :=
+  if (calMode &&& 0x3) == 3 then 0x00200201 else 0x00202201
+
 /-- Division-free, multiplication-free MIPI CSI-2 `RAW10` (`DT = 0x2B`) 16-byte-aligned line stride:
     `ceil(width * 5 / 4)` rounded up to a 16-byte DMA burst boundary! -/
 @[inline]
@@ -515,6 +551,18 @@ theorem csis6_full_lane_diag_and_group2_bounds_verified :
     packCsisDiagPort 0x01340006 0x00000006 0x00000001 0x00000001 0x00000007 0x00000072 = 0x0006863401010772 := by
   decide
 
+theorem csis6_cphy_settle_sweep_profiles_verified :
+    -- All 4 verbatim Exynos v8.1 C-PHY `calMode` profiles (0..3) and `hsSettle` bounds
+    buildCphyTimeCon0 0x0C 0 = 0x0000000C ∧ buildCphyTimeCon1 0 = 0x00000034 ∧
+    buildCphyAnaCon5 0 = 0x00002200 ∧ buildCphyCrcCon1 0 = 0x00001501 ∧ buildCphyCmnCtrl 0 = 0x00202201 ∧
+    buildCphyTimeCon0 0x18 1 = 0x00000118 ∧ buildCphyTimeCon1 1 = 0x00000034 ∧
+    buildCphyAnaCon5 1 = 0x00002100 ∧ buildCphyCrcCon1 1 = 0x00001501 ∧ buildCphyCmnCtrl 1 = 0x00202201 ∧
+    buildCphyTimeCon0 0x08 2 = 0x00000008 ∧ buildCphyTimeCon1 2 = 0x00000014 ∧
+    buildCphyAnaCon5 2 = 0x00002200 ∧ buildCphyCrcCon1 2 = 0x00001500 ∧ buildCphyCmnCtrl 2 = 0x00202201 ∧
+    buildCphyTimeCon0 0x48 3 = 0x00000148 ∧ buildCphyTimeCon1 3 = 0x00000074 ∧
+    buildCphyAnaCon5 3 = 0x00002100 ∧ buildCphyCrcCon1 3 = 0x00001501 ∧ buildCphyCmnCtrl 3 = 0x00200201 := by
+  decide
+
 /-! ## 5. Low-Level Helpers (`PMU_ALIVE` SMC, `CMU_ISPFE`, `S2MPU_ISPFE`, `MIPI DCPHY`) -/
 
 private def pmuPrivWrite (addr : UInt64) (val : UInt32) : BaseIO Unit := do
@@ -617,26 +665,51 @@ private def initMipiDcphyDphyLaneV8 (phyBase laneOff : UInt64) (isCombo highSpee
   hwWrite32 (b + 0x0050) 0x0000081A -- SD_DESKEW_CON4
   hwWrite32 (b + 0x0000) 0x00000001 -- SD_GNR_CON0 = enable (must be LAST)
 
-/-- Exact Exynos CSIS v8.0/v8.1 (`0x08010000`) C-PHY trio lane init (`__set_phy_cfg_0800_0000_cphy`). -/
-private def initMipiDcphyCphyLaneV8 (phyBase laneOff : UInt64) (lowRate : Bool) (hsSettle : UInt32) : BaseIO Unit := do
+/-- Exact Exynos CSIS v8.0/v8.1 (`0x08010000`) C-PHY trio lane init (`__set_phy_cfg_0800_0000_cphy`)
+    parameterized by `(hsSettle, calMode)` so both `camCsisInit` and `silo_cam_csis_cphy_set_settle`
+    share one exact verbatim hardware sequence! -/
+private def initMipiDcphyCphyLaneCalV8 (phyBase laneOff : UInt64) (hsSettle calMode : UInt32) : BaseIO Unit := do
   let b := phyBase + laneOff
-  let time0 : UInt32 := (if lowRate then 0x00000100 else 0x00000000) ||| (hsSettle &&& 0xFF)
-  hwWrite32 (b + 0x0004) 0x00003D40 -- SD_GNR_CON1
-  hwWrite32 (b + 0x0008) 0x00000031 -- SD_ANA_CON0
-  hwWrite32 (b + 0x000C) 0x0000B349 -- SD_ANA_CON1
-  hwWrite32 (b + 0x0010) 0x00000005 -- SD_ANA_CON2
-  hwWrite32 (b + 0x0014) 0x00008600 -- SD_ANA_CON3
-  hwWrite32 (b + 0x0018) 0x00004040 -- SD_ANA_CON4
-  hwWrite32 (b + 0x001C) 0x00002200 -- SD_ANA_CON5
-  hwWrite32 (b + 0x0020) 0x00000E08 -- SD_ANA_CON6
-  hwWrite32 (b + 0x0024) 0x00000040 -- SD_ANA_CON7
-  hwWrite32 (b + 0x0030) time0      -- SD_TIME_CON0 (settle_clk_sel | hs_settle)
-  hwWrite32 (b + 0x0034) 0x00000034 -- SD_TIME_CON1
-  hwWrite32 (b + 0x005C) 0x00001000 -- SD_CRC_DLY_CON0
-  hwWrite32 (b + 0x0064) 0x00001501 -- SD_CRC_CON1
-  hwWrite32 (b + 0x0068) 0x00000023 -- SD_CRC_CON2
-  hwWrite32 (b + 0x009C) 0x00000080 -- SD_CRC_DLY_CON3
-  hwWrite32 (b + 0x0000) 0x00000001 -- SD_GNR_CON0 = enable (must be LAST)
+  let m := calMode &&& 0x3
+  hwWrite32 (b + 0x0004) 0x00003D40                         -- SD_GNR_CON1
+  hwWrite32 (b + 0x0008) 0x00000031                         -- SD_ANA_CON0
+  hwWrite32 (b + 0x000C) 0x0000B349                         -- SD_ANA_CON1
+  hwWrite32 (b + 0x0010) 0x00000005                         -- SD_ANA_CON2
+  hwWrite32 (b + 0x0014) 0x00008600                         -- SD_ANA_CON3
+  hwWrite32 (b + 0x0018) 0x00004040                         -- SD_ANA_CON4
+  hwWrite32 (b + 0x001C) (buildCphyAnaCon5 m)               -- SD_ANA_CON5 (`0x2200` std / `0x2100` PABLO_V10)
+  hwWrite32 (b + 0x0020) 0x00000E08                         -- SD_ANA_CON6
+  hwWrite32 (b + 0x0024) 0x00000040                         -- SD_ANA_CON7
+  hwWrite32 (b + 0x0030) (buildCphyTimeCon0 hsSettle m)     -- SD_TIME_CON0 (`settle_clk_sel | hs_settle`)
+  hwWrite32 (b + 0x0034) (buildCphyTimeCon1 m)              -- SD_TIME_CON1 (`0x34` / `0x14` / `0x74`)
+  if m == 2 then
+    hwWrite32 (b + 0x0040) 0x00000001                       -- SD_DESKEW_CON0 (alt cal/deskew)
+    hwWrite32 (b + 0x0050) 0x0000081A                       -- SD_DESKEW_CON4
+  else
+    hwWrite32 (b + 0x0040) 0x00000000                       -- SD_DESKEW_CON0 (standard C-PHY v1.2)
+  hwWrite32 (b + 0x005C) 0x00001000                         -- SD_CRC_DLY_CON0
+  hwWrite32 (b + 0x0064) (buildCphyCrcCon1 m)               -- SD_CRC_CON1 (`0x1501` std / `0x1500` alt CDR)
+  hwWrite32 (b + 0x0068) 0x00000023                         -- SD_CRC_CON2
+  hwWrite32 (b + 0x009C) 0x00000080                         -- SD_CRC_DLY_CON3
+  hwWrite32 (b + 0x0000) 0x00000001                         -- SD_GNR_CON0 = enable (must be LAST)
+
+/-- Convenience wrapper for `camCsisInit` (`lowRate = false -> calMode 0`, `lowRate = true -> calMode 1`). -/
+private def initMipiDcphyCphyLaneV8 (phyBase laneOff : UInt64) (lowRate : Bool) (hsSettle : UInt32) : BaseIO Unit :=
+  initMipiDcphyCphyLaneCalV8 phyBase laneOff hsSettle (if lowRate then 1 else 0)
+
+/-- Programs one full `0x500`-byte DCPHY block in 3-trio C-PHY mode with explicit `(hsSettle, calMode)`,
+    disabling D-PHY-only `SC (+0x000)` and `SD3 (+0x400)` first! -/
+private def initFullCphyBlockCalV8 (phyBase : UInt64) (hsSettle calMode : UInt32) : BaseIO Unit := do
+  hwWrite32 (phyBase + 0x0000) 0x00000000 -- SC off
+  hwWrite32 (phyBase + 0x0100) 0x00000000 -- SD0 off
+  hwWrite32 (phyBase + 0x0200) 0x00000000 -- SD1 off
+  hwWrite32 (phyBase + 0x0300) 0x00000000 -- SD2 off
+  hwWrite32 (phyBase + 0x0400) 0x00000000 -- SD3 off
+  delayMs 1
+  initMipiDcphyCphyLaneCalV8 phyBase 0x0100 hsSettle calMode
+  initMipiDcphyCphyLaneCalV8 phyBase 0x0200 hsSettle calMode
+  initMipiDcphyCphyLaneCalV8 phyBase 0x0300 hsSettle calMode
+  delayMs 1
 
 /-- Programs one full `0x500`-byte 4-lane D-PHY / 3-trio C-PHY block (`csis0,1,2,3,5,7`).
     In C-PHY mode, explicitly disables D-PHY-only `SC (+0x000)` and `SD3 (+0x400)` so stale D-PHY
@@ -763,7 +836,7 @@ private def scanOneCsisPort (idx : UInt64) : BaseIO UInt64 := do
     else 0
   return (active <<< 8) ||| (st.toUInt64 &&& 0xFF)
 
-/-! ## 6. Exported Bare-Metal Tensor G4 `pd_ispfe` / `CSIS` / `D-PHY` / `S2MPU` API (13 Exports) -/
+/-! ## 6. Exported Bare-Metal Tensor G4 `pd_ispfe` / `CSIS` / `D-PHY` / `S2MPU` API (14 Exports) -/
 
 /-- SError-safe Tensor G4 `pd_ispfe@0x15462480` power-on + EL3 TZPC restore (`0x1C010204`) +
     `CMU_ISPFE` ungate + MIPI PHY isolation bypass (`0x15463EBC`).
@@ -1344,5 +1417,94 @@ def camCsisDumpCtrl (csisIdx : UInt32) : BaseIO UInt64 := do
   let cmnCtrl    ← hwRead32 (b + csisRegCmnCtrl)
   let phyCmnCtrl ← hwRead32 (b + csisRegPhyCmnCtrl)
   return (cmnCtrl.toUInt64 <<< 32) ||| phyCmnCtrl.toUInt64
+
+/-- `pd_ispfe`-guarded live Exynos v8.1 C-PHY `HS_SETTLE` × `calMode` hardware sweep helper for `CSIS[csisIdx]`.
+    Cleanly executes the verbatim `0 -> DCPHY C-PHY (hsSettle, calMode) -> 1` `SYSREG_CSIS_RESET` sequence,
+    re-arms `CSIS[csisIdx]` 3-trio C-PHY (`PHY_SEL = 1`, `LANE_NUMBER = 2`, `PHY_CMN_CTRL = 0x1F`,
+    `UPDATE_SHADOW_CTRL = 0`, `CSIS_UPD_SDW = 0xFFFFFFFF`), clears all W1C `INT0/1`/`FS`/`FE` latches,
+    waits `60 ms` (~2.4 frames at 40 FPS), and returns `silo_cam_csis_diag_port(csisIdx)`!
+    `calMode`:
+      - `0`: standard v8.1 C-PHY v1.2 (`settle_clk_sel = 0`, `SD_TIME_CON1 = 0x34`, `SD_ANA_CON5 = 0x2200`, `SD_CRC_CON1 = 0x1501`)
+      - `1`: low-speed settle clock (`settle_clk_sel = 1`, `PABLO_V10` `SD_ANA_CON5 = 0x2100`, `SD_TIME_CON1 = 0x34`)
+      - `2`: alternate CDR / deskew (`settle_clk_sel = 0`, `SD_TIME_CON1 = 0x14`, `SD_DESKEW_CON0 = 1`, `SD_CRC_CON1 = 0x1500`)
+      - `3`: low-speed settle clock + wide `SD_TIME_CON1 = 0x74` + `DESKEW_LEVEL = 0` (`CSIS_CMN_CTRL = 0x00200201`). -/
+@[export silo_cam_csis_cphy_set_settle]
+def camCsisCphySetSettle (csisIdx hsSettle calMode : UInt32) : BaseIO UInt64 := do
+  let on ← isIspfePoweredOn
+  if !on then return 0
+  let idx := csisIdx.toUInt64
+  if idx > 8 then return 0
+  let csisBase := csisLinkBase idx
+  let phyBase  := mipiPhyBase idx
+  if phyBase == 0 then return 0
+  let m := calMode &&& 0x3
+
+  -- 1. Assert `SYSREG_CSIS_RESET` low (for `CSIS6`, bits 5,6,7 = 0xE0) BEFORE touching DCPHY!
+  let rst0 ← hwRead32 sysregCsisReset
+  let rstMask : UInt32 :=
+    if idx == 6 then 0x000000E0
+    else ((1 : UInt64) <<< idx).toUInt32
+  let rstClrMask : UInt32 := 0xFFFFFFFF - rstMask
+  hwWrite32 sysregCsisReset (rst0 &&& rstClrMask)
+  delayMs 1
+
+  -- 2. Re-program Group BIAS (C-PHY, Group 2 safe!) + DCPHY C-PHY lanes with `(hsSettle, calMode)`
+  let biasBase := mipiPhyBiasBaseFor idx
+  if biasBase != 0 then
+    initMipiDcphyBiasV8 biasBase (mipiPhyGroupHasPll idx) true
+  if idx == 6 then
+    initFullCphyBlockCalV8 (mipiPhyBase 5) hsSettle m
+    hwWrite32 ((mipiPhyBase 6) + 0x0000) 0x00000000
+    delayMs 1
+    initMipiDcphyCphyLaneCalV8 (mipiPhyBase 6) 0x0000 hsSettle m
+    delayMs 1
+    initFullCphyBlockCalV8 (mipiPhyBase 7) hsSettle m
+  else if isFull4LanePhy idx then
+    initFullCphyBlockCalV8 phyBase hsSettle m
+  else
+    hwWrite32 (phyBase + 0x0000) 0x00000000
+    delayMs 1
+    initMipiDcphyCphyLaneCalV8 phyBase 0x0000 hsSettle m
+    delayMs 1
+
+  -- 3. Release `SYSREG_CSIS_RESET` high so digital PPI SOT-sync FSM latches new `HS_SETTLE` / CDR!
+  let rst1 ← hwRead32 sysregCsisReset
+  hwWrite32 sysregCsisReset (rst1 ||| rstMask)
+  delayMs 1
+
+  -- 4. Re-arm `CSIS[csisIdx]` 3-trio C-PHY receiver & latch shadow registers
+  let cmnRun : UInt32 := buildCphyCmnCtrl m
+  hwWrite32 (csisBase + csisRegCmnCtrl)    0x00000002 -- SW_RESET
+  delayMs 1
+  hwWrite32 (csisBase + csisRegCmnCtrl)    0x00000000
+  hwWrite32 (csisBase + csisRegIntMsk0)    0x01FFF1FF
+  hwWrite32 (csisBase + csisRegIntMsk1)    0x0000007F
+  hwWrite32 (csisBase + csisRegFsIntMsk)   0xFFFFFFFF
+  hwWrite32 (csisBase + csisRegFeIntMsk)   0xFFFFFFFF
+  hwWrite32 (csisBase + csisRegDbgIntMsk)  0x0000FF00
+  hwWrite32 (csisBase + csisRegFrmCntCh0)  0x00000000
+  hwWrite32 (csisBase + csisRegIspCfgCh0)  (buildIspConfigCh0 0 csiDtRaw10)
+  hwWrite32 (csisBase + csisRegIspResolCh0) (buildIspResolCh0 640 480)
+  hwWrite32 (csisBase + csisRegUpdSdw)     0xFFFFFFFF
+  hwWrite32 (csisBase + csisRegCmnCtrl)    (cmnRun &&& 0xFFFFFFFE)
+  hwWrite32 (csisBase + csisRegPhyCmnCtrl) 0x0000001F
+  hwWrite32 (csisBase + csisRegCmnCtrl)    cmnRun
+  hwWrite32 (csisBase + csisRegUpdSdw)     0xFFFFFFFF
+
+  -- 5. Clear all W1C latches AFTER re-enable so we capture strictly fresh post-tune frames!
+  hwWrite32 (csisBase + csisRegIntSrc0)    0xFFFFFFFF
+  hwWrite32 (csisBase + csisRegIntSrc1)    0xFFFFFFFF
+  hwWrite32 (csisBase + csisRegFsIntSrc)   0xFFFFFFFF
+  hwWrite32 (csisBase + csisRegFeIntSrc)   0xFFFFFFFF
+  hwWrite32 (csisBase + csisRegErrLostFs)  0xFFFFFFFF
+  hwWrite32 (csisBase + csisRegErrLostFe)  0xFFFFFFFF
+  hwWrite32 (csisBase + csisRegErrVresol)  0xFFFFFFFF
+  hwWrite32 (csisBase + csisRegErrHresol)  0xFFFFFFFF
+  hwWrite32 (csisBase + csisRegLineEnd)    0xFFFFFFFF
+  hwWrite32 (csisBase + csisRegDbgIntSrc)  0xFFFFFFFF
+
+  -- 6. Wait 60 ms (~2.4 full frames at 40 FPS) and return live `silo_cam_csis_diag_port(csisIdx)`!
+  delayMs 60
+  camCsisDiagPort csisIdx
 
 end SiloCameraCsis

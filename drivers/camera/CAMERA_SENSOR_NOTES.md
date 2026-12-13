@@ -26,16 +26,20 @@ Building on Wave 10 (`#142`, where `IMX858` locked and ticked live at ~180–210
 1. **Dual-PLL Mode (`0x0310 = 0x01`, per `imx477.c:634` & `imx708.c:340`) & Empirically Calibrated 30.00 FPS Timing**:
    - **VT PLL:** `pre=4 (0x0305)`, `mpy=96 (0x0306=0x0060)` → `589.824 MHz` VCO; `LINE_LENGTH_PCK (0x0342) = 4800 (0x12C0)`, `FRM_LENGTH_LINES (0x0340) = 4096 (0x1000)` → `589,824,000 / (4800 × 4096) = 30.00 FPS` (calibrated directly from `#142`'s empirical `195 FPS` @ `MPY=64, 1200×1600`!), `COARSE_INTEG_TIME = 0x0C00`.
    - **OP (MIPI TX) PLL:** `pre=4 (0x030D)`, `mpy=120 (0x030E=0x0078)`, `op_pix=10 (0x0309)`, `op_sys=2 (0x030B)` → `737.28 MHz` OP VCO (`~737 Mbps/lane` D-PHY or `~737 Msps/trio` C-PHY, right in Tensor G4 `CSIS v8.1` `HS_SETTLE` sweet spot!).
-2. **MIPI TX PHY Control, Bitrate & Timings (`0x0110/0111/0114`, `0x0808`, `0x080A..0x0819`, `0x0820..0x0823`)**:
+2. **MIPI TX PHY Control, Bitrate & Strict D-PHY vs C-PHY Timing Separation (`ccs-regs.h:272-349`)**:
    - `0x0110` (`CSI_CH_ID`) = `0x00` (VC0), `0x0112..0x0113` = `0x0A0A` (RAW10).
+   - **C-PHY v1.2 (`cphyMode = 1`, Track CAM-8B fix for `#165` `ERR_SOT_SYNC_HS = 0x7`):**
+     - **NEVER writes D-PHY `0x080A..0x0819`!**
+     - Explicitly clears calibration preambles & scrambling for `<= 1.5 Gsps` C-PHY v1.2: `0x0830 = 0` (`PHY_PERIODIC_CALIBRATION_CTRL`), `0x0832 = 0` (`PHY_INIT_CALIBRATION_CTRL`), `0x0834 = 0` (`CPHY_CALIBRATION_MODE = Format 1`), `0x0835 = 0` (`T3_CALPREAMBLE_LENGTH`), `0x0870 = 0` (`SCRAMBLING_CTRL = OFF`).
+     - When `autoPhy = 1`: writes **`0x0808 = 0x00` (`CCS_PHY_CTRL_AUTO`)** WITHOUT touching `0x0841..0x0851` so Sony's internal C-PHY ROM calculates exact silicon timings from `EXCK_FREQ` & `REQ_LINK_RATE`!
+     - When `autoPhy = 0`: writes verbatim CCS C-PHY manual timing registers (`0x0841` `T3_PREBEGIN = 0x1C` / `0x20`, `0x0842` `T3_POST = 0x0A`, `0x084E` `T3_PREPARE = 0x0047` / `0x005F`, `0x0850` `T3_LPX = 0x003F` / `0x005F`) + `0x0808 = 0x02`.
    - `testPattern32` bit flags (100% backward-compatible with `0 = live`, `2 = color bars`):
      - `bits [3:0]`: test pattern (`0=live`, `1=solid`, `2=100% color bars`, `3=fade`, `4=PN9`).
-     - **`bit 4 (0x10)` = `cphyMode`**:
-       - `0` (**D-PHY**): `0x0111 = 0x02`, `0x0114 = 0x03` (4-lane) or `0x01` (2-lane when `bit 6` set).
-       - `1` (**3-trio C-PHY**): `0x0111 = 0x03`, `0x0114 = 0x02`.
-     - **`bit 5 (0x20)` = `autoPhy`**: `0` → `0x0808 = 0x02` (`MANUAL` with scaled `0x080A..0x0819` timings); `1` → `0x0808 = 0x00` (`CCS AUTO`).
+     - **`bit 4 (0x10)` = `cphyMode`**: `0` = D-PHY (`0x0111=0x02`, `0x0114=0x03`/`0x01`); `1` = 3-trio C-PHY (`0x0111=0x03`, `0x0114=0x02`).
+     - **`bit 5 (0x20)` = `autoPhy`**: `0` = `MANUAL (0x0808=0x02)`; `1` = `CCS AUTO (0x0808=0x00)` (leaves timing regs untouched!).
      - **`bit 6 (0x40)` = `twoLane`**: selects **2-lane D-PHY (`0x0114 = 0x01`)** with `REQ_LINK_BIT_RATE_MBPS` scaled cleanly (`1474 Mbps = 0x05C2` normal, `786 Mbps = 0x0312` low-rate).
-     - **`bit 7 (0x80)` = `lowRate`**: selects conservative **`~393 Mbps/lane`** OP PLL (`MPY = 64 = 0x0040`, `393.22 MHz` OP VCO, `REQ_LINK_BIT_RATE_MBPS`: `0x0624` 4L / `0x0312` 2L / `0x049B` 3T C-PHY) + widened `0x080A..0x0819` (`TCLK_POST=0x00BF`, `THS_PREPARE=0x005F`, `THS_ZERO=0x009F`, `THS_TRAIL=0x007F`, `TCLK_TRAIL=0x006F`, `TCLK_PREPARE=0x005F`, `TCLK_ZERO=0x016F`, `TLPX=0x005F`) for maximum `CSIS6` `HS_SETTLE` tolerance!
+     - **`bit 7 (0x80)` = `lowRate`**: selects conservative **`~393 Mbps/lane`** OP PLL (`MPY = 64 = 0x0040`, `393.22 MHz` OP VCO, `REQ_LINK_BIT_RATE_MBPS`: `0x0624` 4L / `0x0312` 2L / `0x049B` 3T C-PHY).
+   - **17th Export `silo_cam_sensor_set_cphy_timing(sensorSel, autoMode, t3Prebegin, t3Prepare) -> uint32_t`**: live stop -> clear cal/scram -> apply `AUTO` (`0x0808=0`) or `MANUAL` (`0x0841`/`0x084E` + `0x0808=2`) -> restart -> verify live `FRAME_COUNT` ticking (`1` = OK)!
 3. **Strict 1:1 `640×480` ROI + Zero Scaling/Binning Mismatch**:
    - `X_ADDR_START=0, X_ADDR_END=639, Y_ADDR_START=0, Y_ADDR_END=479`, `DIG_CROP_X/Y_OFFSET=0, DIG_CROP_W=640, DIG_CROP_H=480`, `X_OUT=640, Y_OUT=480`, `SCALE_MODE (0x0401)=0`, `SCALE_M (0x0404)=0x0010`, `BINNING (0x0900/0901)=0x00/0x11`.
 4. **Live MIPI TX Diagnostic (`silo_cam_sensor_dump_mipi_regs`)**:
@@ -54,14 +58,14 @@ Building on Wave 10 (`#142`, where `IMX858` locked and ticked live at ~180–210
   5. `sensor_bus_and_pattern_invariants_verified`
   6. `imx858_mipi_tx_cphy_and_30fps_verified` (`0x0110/0111/0114/0310/0808/0820..0822`, D-PHY `2948 Mbps` vs C-PHY `2211 Msps`, `589,824,000 == 30 * 4800 * 4096`, `packMipiRegsDump`).
 - **Freestanding AArch64 Link-Audit (`ld64.lld -pie -nostdlib --gc-sections`):**
-  - Linked all **16** exported functions into a **15 KiB** standalone ARM64 ELF using **ONLY** existing externs (`el2_hw_read32`, `el2_hw_write32`, `el2_delay_ms`, `el2_net_rx_read8`, `el2_net_tx_write8`, `el2_net_tx_read8`).
+  - Linked all **17** exported functions into a **15 KiB** standalone ARM64 ELF using **ONLY** existing externs (`el2_hw_read32`, `el2_hw_write32`, `el2_delay_ms`, `el2_net_rx_read8`, `el2_net_tx_write8`, `el2_net_tx_read8`).
   - **0 forbidden symbols** in `.o`; **0 `lean_*` runtime symbols** in linked ELF; **0 `lean.h` changes**; **0 new C externs**; **0 new `mmio_window_allowed()` entries**.
-- **`cam_ctl.py --self-test`:** **6/6 PASS** (including pure-Python `RAW10 -> 640×480 RGB24 PNG`, `decode_mipi_regs_dump`, `decode_csis_diag_port` / `format_csis_diag_port` for `CSIS6` `INT_SRC0`/`INT_SRC1`/`FS`/`FE`/`ERR_SOT_HS`/`ERR_ECC`/`ERR_CRC`/`PHY_STATUS`, and `--2lane`/`--low-rate` flag encoding).
-- **Compiled Lean `.dylib` Mock-HSI2C Suite:** **5/5 PASS** (`DPHY-4L-737M`, `DPHY-2L-737M`, `DPHY-4L-393M`, `DPHY-2L-393M`, `CPHY-3T-393M` verified bit-for-bit against `cam_ctl.decode_mipi_regs_dump`).
+- **`cam_ctl.py --self-test`:** **7/7 PASS** (adds `CM_CMD_SWEEP_CPHY (6)` / `CM_ACK_SWEEP_CPHY (0x86)` framing & `FS/FE/FCNT` lock detection).
+- **Compiled Lean `.dylib` Mock-HSI2C & SCM1 Parity Suite:** **4/4 PASS** (verifies C-PHY AUTO & MANUAL never touch D-PHY `0x080A..0x0819`, zero cal/scram, `silo_cam_sensor_set_cphy_timing`, and bit-for-bit `CM_CMD_SWEEP_CPHY` parity with `cam_ctl.py`).
 
 ---
 
-## 3. Drop-In Integration Prototypes (`pixel_main.c`, All 16 Exports, 0 New C Externs)
+## 3. Drop-In Integration Prototypes (`pixel_main.c`, All 17 Exports, 0 New C Externs)
 
 ```c
 /* Sensor MCLK + CCS/SMIA control (drivers/camera/SiloCameraSensor.lean) */
@@ -73,6 +77,13 @@ extern uint32_t silo_cam_sensor_set_pattern(uint32_t sensorSel, uint32_t patMode
 extern uint64_t silo_cam_sensor_read_reg(uint32_t sensorSel, uint32_t reg16, uint32_t widthBytes);
 extern uint32_t silo_cam_sensor_write_reg(uint32_t sensorSel, uint32_t reg16, uint32_t val16, uint32_t widthBytes);
 extern uint64_t silo_cam_sensor_dump_mipi_regs(uint32_t sensorSel);
+extern uint32_t silo_cam_sensor_set_cphy_timing(uint32_t sensorSel, uint32_t autoMode,
+                                                uint32_t t3Prebegin, uint32_t t3Prepare);
+
+/* SCM1 CM_CMD_SWEEP_CPHY (cmd == 6, 4B arg0 = hsSettle | calMode<<8 | autoMode<<16 | t3Prebegin<<24):
+   (void)silo_cam_sensor_set_cphy_timing(1u, (arg0 >> 16) & 0xFFu, (arg0 >> 24) & 0xFFu, 0u);
+   uint64_t diag = silo_cam_csis_cphy_set_settle(6u, arg0 & 0xFFu, (arg0 >> 8) & 0xFFu);
+   tx_len = silo_cam_scm1_build_ack8(0x86u, seq, (uint32_t)diag, (uint32_t)(diag >> 32)); */
 
 /* SCM1 ("CM") USB-C framing codec (reuses el2_net_rx_read8 / el2_net_tx_write8 / el2_net_tx_read8) */
 extern uint64_t silo_cam_scm1_build_hdr(uint32_t cmdType, uint32_t seq, uint32_t payloadLen, uint32_t crc16);
@@ -100,6 +111,7 @@ python3 drivers/camera/cam_ctl.py --stream front --colorbar --2lane --low-rate #
 python3 drivers/camera/cam_ctl.py --stream front --colorbar --cphy             # 3-trio C-PHY, 2211 Msps
 python3 drivers/camera/cam_ctl.py --stream front --colorbar --cphy --low-rate  # 3-trio C-PHY, 1179 Msps (393M/trio)
 python3 drivers/camera/cam_ctl.py --stream front --cphy --auto-phy             # C-PHY + CCS AUTO PHY_CTRL (0x0808=0)
+python3 drivers/camera/cam_ctl.py --sweep-cphy                               # Live CSIS6 hsSettle x calMode x AUTO/MAN sweep!
 python3 drivers/camera/cam_ctl.py --reg-rd front 0x0820 2               # verify REQ_LINK_BIT_RATE_MBPS
 python3 drivers/camera/cam_ctl.py --dump-frame /tmp/frame.raw --save-png /tmp/frame.png --bayer bggr
 python3 drivers/camera/cam_ctl.py --save-png /tmp/live.png              # direct live capture -> RGB24 PNG

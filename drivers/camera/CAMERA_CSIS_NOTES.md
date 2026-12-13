@@ -1,4 +1,4 @@
-# SiloCameraCsis — Pure-Lean Tensor G4 (`komodo`) `pd_ispfe`, Exynos v8.1 MIPI D/C-PHY, `CSIS6` 3-Trio C-PHY Lock & Warm `K->C->K` Power Management (Track CAM-A..CAM-7)
+# SiloCameraCsis — Pure-Lean Tensor G4 (`komodo`) `pd_ispfe`, Exynos v8.1 MIPI D/C-PHY, `CSIS6` C-PHY `HS_SETTLE` Sweep & Warm `K->C->K` Power Management (Track CAM-A..CAM-8A)
 
 Pure Lean 4 (zero Linux, zero ISP firmware blobs, zero `Nat`/`Int`/`String` runtime symbols, zero heap allocations, zero new C externs, zero changes to `include/lean/lean.h`) bare-metal **Tensor G4 `pd_ispfe` power-domain bring-up**, **EL3 TZPC restore**, **complete `CMU_ISPFE` MIPI PHY APB/PCLK/DCPHY/QCH clock ungate**, **Exynos CSIS v8.0/v8.1 (`0x08010000`) MIPI DCPHY (both 4-lane D-PHY & 3-trio C-PHY + per-group analog bias/PLL)**, **ALL 9 `CSIS0..8` receivers & scanner**, **`ISPFE CSIS_CORE LOCH0..6` WDMA monitor**, and **S2MPU v9 Camera DMA cage (`CAM_DMA_BASE = 0x84600000`, 4 MiB)** driver for **Google Pixel 9 Pro XL (`komodo` / `zumapro`)**.
 
@@ -64,7 +64,19 @@ Live Pixel 9 Pro XL silicon proved Front 42 MP `IMX858` physically lands on **`C
    - **Fixed `CSIS_CMN_CTRL.UPDATE_SHADOW_CTRL = 0` (`is-hw-csi-v8_0.h:517`, `is-hw-csi-v8_0.c:1069-1098`):** previously bit 2 (`UPDATE_SHADOW_CTRL = 1`) told CSIS to wait for an external ISPFE shadow trigger instead of CPU `CSIS_UPD_SDW`, leaving `SDW_CONFIG_CH0.DATAFORMAT_SDW` stuck at reset `0x3F`! Now `buildCsisCmnCtrl` clears bit 2 (`0x00002301` 4L D-PHY, `0x00002101` 2L D-PHY, `0x00202201` 3T C-PHY), follows exact `csi_hw_s_lane` -> `csi_hw_enable` order, latches `CSIS_UPD_SDW = 0xFFFFFFFF` both before and after `CSI_EN = 1`, and unmasks `DBG_INTR_MSK (+0x664) = 0x0000FF00`.
    - **Clean C-PHY Mode Switch:** `initFull4LanePhyBlockV8` now disables ALL 5 lane blocks (`SC + SD0..SD3 = 0`) before programming, so stale D-PHY `SC (+0x000)` and `SD3 (+0x400)` front-ends never interfere with C-PHY trios `SD0..SD2`!
    - **13th Export `silo_cam_csis_dump_ctrl(csisIdx)`:** read-only `pd_ispfe`-guarded live readback returning `(CSIS_CMN_CTRL (+0x04) << 32) | PHY_CMN_CTRL (+0x704)` (e.g. `0x002022010000001F` for `CSIS6` 3-trio C-PHY).
-6. **12th Export `silo_cam_csis_diag_port(csisIdx)` (Non-Destructive Raw Snapshot):**
+6. **Track CAM-8A Verbatim Exynos v8.1 C-PHY `HS_SETTLE` / CDR Audit & 14th Export `silo_cam_csis_cphy_set_settle(csisIdx, hsSettle, calMode)`:**
+   - **Verified v8.1 Register Map (`is-hw-csi-v8_0.h`):** Exynos CSIS v8.0/v8.1 `CSIS_LINK` ends at `PHY_STATUS (+0x700)` and `PHY_CMN_CTRL (+0x704)` (`[4:1]=ENABLE_DAT`, `[0]=ENABLE_CLK` — there are NO legacy v4.x `S_HSSETTLECTL[31:24]` or `+0x708/+0x70C` `SCTRL_L/BCTRL_L` registers!). All C-PHY SOT-sync timing & Clock Recovery Circuit ("CRC" = CDR) registers live directly inside the Group 2 combo DCPHY lane blocks (`0x1C103100` `csis5` / `0x1C103700` `csis7` trios `SD0..SD2` at `+0x100/+0x200/+0x300`):
+     - `SD_TIME_CON0 (+0x30)`: `[8]=settle_clk_sel`, `[7:0]=hs_settle`
+     - `SD_TIME_CON1 (+0x34)`: C-PHY `T3-TERMEN`/`T3-SYNC` window (`0x34` std, `0x14` tight, `0x74` wide)
+     - `SD_ANA_CON5 (+0x1C)`: `0x2200` std v8.0 vs `0x2100` (`PABLO_V10_0_0` `[10:8]=1`)
+     - `SD_CRC_CON1 (+0x64)`: `0x1501` std CDR vs `0x1500` alt CDR; `SD_DESKEW_CON0 (+0x40)`: `0` std vs `1` alt
+     - Live C-PHY hardware debug status registers also readable via `silo_cam_csis_read_reg()` at `+0xF0..+0xFC` (`CPHY_DBG_STAT0/1`, `CPHY_PPI_STAT0`, `CPHY_ADI_STAT0`, e.g. `0x1C1032F0` for `csis5` vs `0x1C1038F0` for `csis7`!).
+   - **`silo_cam_csis_cphy_set_settle(csisIdx, hsSettle, calMode)`** executes `SYSREG_CSIS_RESET` low -> Group 2 C-PHY DCPHY `(hsSettle, calMode)` -> reset high -> `CSIS6` re-arm + `CSIS_UPD_SDW` -> W1C clear -> `delayMs(60)` (~2.4 frames at 40 FPS) -> returns `silo_cam_csis_diag_port(csisIdx)`:
+     - `calMode = 0`: `settle_clk_sel=0`, `SD_TIME_CON1=0x34`, `SD_ANA_CON5=0x2200`, `SD_CRC_CON1=0x1501`, `CMN_CTRL=0x00202201`
+     - `calMode = 1`: `settle_clk_sel=1`, `SD_TIME_CON1=0x34`, `SD_ANA_CON5=0x2100` (`PABLO_V10`), `SD_CRC_CON1=0x1501`, `CMN_CTRL=0x00202201`
+     - `calMode = 2`: `settle_clk_sel=0`, `SD_TIME_CON1=0x14`, `SD_DESKEW_CON0=1`, `SD_CRC_CON1=0x1500` (alt CDR), `CMN_CTRL=0x00202201`
+     - `calMode = 3`: `settle_clk_sel=1`, `SD_TIME_CON1=0x74` (wide), `SD_ANA_CON5=0x2100`, `CMN_CTRL=0x00200201` (`DESKEW_LEVEL=0`).
+7. **12th Export `silo_cam_csis_diag_port(csisIdx)` (Non-Destructive Raw Snapshot):**
    - Strictly `pd_ispfe`-guarded (`0` if OFF or `csisIdx > 8`), read-only (never clears sticky W1C latches!), and bit-exact compatible with `@net`'s `drivers/camera/cam_ctl.py:decode_csis_diag_port()`:
      - `[63:48]` = `INT_SRC0[15:0]` (`ERR_ID`, `ERR_CRC`, `ERR_ECC`, `ERR_WRONG_CFG`, `ERR_OVER`, `ERR_CRC_PH`, `MAL_CRC`, `ERR_SKEW`, `ERR_DESKEW_OVER`, `RX_INVALID_CODE_HS[3:0]`)
      - `[47:32]` = `((INT_SRC1[6:0] | (INT_SRC0[24] << 7)) << 8) | INT_SRC0[23:16]` (`[35:32]=ERR_SOT_HS[3:0]`, `[39:36]=ERR_SOT_SYNC_HS[3:0]`, `[46:40]=INT_SRC1[6:0]`, `[47]=PHY_TIMING_ERR`)
@@ -97,7 +109,7 @@ Live Pixel 9 Pro XL silicon proved Front 42 MP `IMX858` physically lands on **`C
 - **5G Modem Exynos 5400 DMA:** `[0x84200000, 0x84400000)`
 - **OLED Splash Framebuffer:** `[0xFA000000, 0xFC000000)`
 
-All **7 kernel-checked theorems** (1 universal + 6 `decide`) pass with zero `sorry`:
+All **8 kernel-checked theorems** (1 universal + 7 `decide`) pass with zero `sorry`:
 1. **`cam_dma_cage_never_exposes_el2_ram`** (universal proof): for ANY `(dmaBase, dmaSize)` and ANY `pa ∈ [0x80000000, 0x82000000)`, `camDmaPageProt = 0`.
 2. **`ispfe_pmu_csis_dphy_offsets_verified`** (`by decide`): verifies `PMU_ALIVE`, `SMC_CMD_PREPARE_PD_ONOFF`, `0x1C010204`, `SYSREG_CSIS_RESET`, `CSIS0..7`, `MIPI DCPHY`, and `isValidIspfeAddr`.
 3. **`cam_dma_84600000_disjoint_and_smpt_exact`** (`by decide`): proves `[0x84600000, 0x84A00000)` gets `RW (3)` (GB 2, 64K SMPT words `140..147 = 0xDDDDDDDD`), while EL2, Wi-Fi, Modem, OLED FB, and adjacent pages ALL resolve to `NO_ACCESS (0)`.
@@ -105,16 +117,17 @@ All **7 kernel-checked theorems** (1 universal + 6 `decide`) pass with zero `sor
 5. **`csis_v8_dcphy_and_wdma_loch_verified`** (`by decide`): verifies all 3 per-group DCPHY BIAS/PLL bases (`0x1C101000`/`2000`/`3000` for ports `0..8`) and exact `CSIS_CORE LOCH0..6` `IMG_PROC`/`IMG_ERR`/`CMN`/`EBUF` offsets!
 6. **`cmu_ispfe_mipi_clocks_and_all9_ports_verified`** (`by decide`): verifies `CMU_ISPFE` MIPI APB/PCLK/DCPHY/QCH offsets (`0x2000`, `0x205C`, `0x2070`, `0x202C..2054`, `0x3048..3070`) and all 9 `CSIS0..8` / `mipi_phy_csis4/6/8` (`0x100`-byte) bases!
 7. **`csis6_full_lane_diag_and_group2_bounds_verified`** (`by decide`): proves `sensorSel = 1 -> CSIS6`, all 7 `sensorSel` mode bands (`0x10..0x78`), Group 2 `mipiPhyGroupHasPll = false` (protecting `mipi_phy_csis5@0x1C103100`), 2L/4L D-PHY + 3T C-PHY `CSIS_CMN_CTRL` encodings, and bit-exact `packCsisDiagPort` matching `cam_ctl.py:decode_csis_diag_port`!
+8. **`csis6_cphy_settle_sweep_profiles_verified`** (`by decide`): proves all 4 verbatim Exynos v8.1 C-PHY `calMode` profiles (`0..3`: `SD_TIME_CON0/1`, `SD_ANA_CON5`, `SD_CRC_CON1`, `CSIS_CMN_CTRL`)!
 
 ---
 
 ## 3. Integration Guide for `@integrator` (`build_pixel.sh` & `pixel_main.c`)
 
-### All 13 Exported C Prototypes (Zero New C Externs, Zero `lean.h` Changes & Zero New `mmio_window_allowed()` Ranges!)
-Verified with `lean -c`, freestanding AArch64 `clang -DNDEBUG -Werror=implicit-function-declaration`, `ld.lld -pie -nostdlib --no-dynamic-linker --gc-sections` (**19 KiB ARM64 PIE ELF, 0 errors, 0 `lean_*`/`Nat`/`Int`/`String`/`alloc` symbols**), and live-asserted host C smoke test (**`K->C->K->C->K` warm re-entry + `0->DCPHY->1` reset + `dump_ctrl6=0x002022010000001f` ALL PASS**):
+### All 14 Exported C Prototypes (Zero New C Externs, Zero `lean.h` Changes & Zero New `mmio_window_allowed()` Ranges!)
+Verified with `lean -c`, freestanding AArch64 `clang -DNDEBUG -Werror=implicit-function-declaration`, `ld.lld -pie -nostdlib --no-dynamic-linker --gc-sections` (**20 KiB ARM64 PIE ELF, 0 errors, 0 `lean_*`/`Nat`/`Int`/`String`/`alloc` symbols**), and live-asserted host C smoke test (**all 4 `calMode` profiles + `0->DCPHY->1` reset + 60 ms settle capture window + `diag_port` lock return ALL PASS**):
 
 ```c
-/* Exported from drivers/camera/SiloCameraCsis.lean (12 prior + Track CAM-7 dump_ctrl) */
+/* Exported from drivers/camera/SiloCameraCsis.lean (13 prior + Track CAM-8A cphy_set_settle) */
 extern uint64_t silo_cam_csis_power_on(void);
 extern uint32_t silo_cam_csis_power_off(void);
 extern uint64_t silo_cam_csis_build_smpt_word(uint64_t gb, uint64_t wordIdx,
@@ -134,6 +147,8 @@ extern uint64_t silo_cam_csis_scan_all9(uint32_t startPort);
 extern uint64_t silo_cam_csis_diag_port(uint32_t csisIdx);
 /* Track CAM-7: read-only live control readback: (CSIS_CMN_CTRL << 32) | PHY_CMN_CTRL */
 extern uint64_t silo_cam_csis_dump_ctrl(uint32_t csisIdx);
+/* Track CAM-8A: live C-PHY hsSettle x calMode (0..3) sweep -> 60ms capture -> diag_port(csisIdx) */
+extern uint64_t silo_cam_csis_cphy_set_settle(uint32_t csisIdx, uint32_t hsSettle, uint32_t calMode);
 ```
 
 ### Required `mmio_window_allowed()` Additions (`pixel_main.c`)

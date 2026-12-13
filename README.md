@@ -2,7 +2,7 @@
 
 **Zero-Linux, Pure-Lean 4 ARM64 EL2 Unikernel Phone OS for Google Pixel 9 Pro XL (`komodo`, Tensor G4 / `zumapro`).**
 
-Silo EL2 boots directly at ARM64 **EL2** via RAM-only `fastboot boot` (zero flash modification, zero Linux kernel) into a ~479 KiB freestanding image compiled from **33 pure-Lean 4 hardware drivers** with **zero dynamic Lean runtime symbols** and **zero heap allocations** in the driver path.
+Silo EL2 boots directly at ARM64 **EL2** via RAM-only `fastboot boot` (zero flash modification, zero Linux kernel) into a ~487 KiB freestanding image compiled from **34 pure-Lean 4 hardware drivers** with **zero dynamic Lean runtime symbols** and **zero heap allocations** in the driver path.
 
 Security-sensitive state (crypto keys, vault PIN checks, secret handles) uses the `lean4-secret-handles` compiler extensions:
 - **`@[secret]`**: constant-time compilation (`PSTATE.DIT`, no FP/SIMD spills, automatic register & buffer zeroization)
@@ -24,15 +24,15 @@ Security-sensitive state (crypto keys, vault PIN checks, secret handles) uses th
 | **Hardware Crypto Vault** | `SiloVault.lean` | Pure-Lean BLAKE3 + `@*` linear handle + `@[secret]` PIN verification | **Verified** — live GPT LUN0 BLAKE3 digest & constant-time PIN unlock/wipe |
 | **USB-C & Networking** | `SiloUsb.lean`, `SiloNet.lean`, `SiloBeeper.lean`, `SiloXhci.lean` | `DWC_usb31` (`18d1:5110`), TCPC `0x25`, xHCI, Pure-Lean IPv4/UDP/DNS/TCP/HTTP (`SNT1`), Beeper (`SBP1`) | **Verified** — live `example.com` DNS + TCP + `HTTP/1.1 200 OK` & Beeper Messaging bridge |
 | **Wi-Fi 7 (`BCM4390` B1)** | `SiloWifiPcie.lean`, `SiloWifiS2mpu.lean`, `SiloWifiMsgBuf.lean`, `SiloWifiFlow.lean`, `SiloWifiNet.lean` | Tensor G4 PCIe1 RC (`DBI`/`DBI2` + BOOKER NCI), BAR2 TCM, IPC v9 5-ring DMA, CLM, `escan`, WPA2-PSK, Flowring TX/RX, 802.3/ARP/DHCP/ICMP/DNS/TCP/HTTP | **Verified** — 100% UFS `ext4` firmware boot (862 ms), 19/19 CLM chunks, live scan & WPA2-PSK 4-way handshake (`WLC_E_PSK_SUP` keyed + PMK zeroization), live untethered RFC 2131 DHCP lease, ARP, ICMP Ping to gateway & `1.1.1.1` (`4 ms`), **live untethered RFC 1035 DNS (`example.com`, `2 ms`) + active TCP 3-way handshake + `HTTP/1.1 200 OK` (`12 ms`) directly over Wi-Fi 7 with zero USB NAT** |
-| **5G Modem (`Exynos 5400`)** | `SiloModemPcie.lean`, `SiloModemToc.lean`, `SiloModemIpc.lean`, `SiloS2mpu.lean` | PCIe0 RC (`144D:A5A5`), `s5910` SPMI, BAR0/BAR2 + iATU + MSI, `S2MPU v9` 2 MiB cage (`0x84200000`), UFS `modem_a` TOC, SBD/SIT/`SMD1` | **Verified** — live `PCIe0 S_L0` (`144D:A5A5`), BAR0 (`64 KiB @ 0x40000000`, `BAR0+0x9200=0x11020000`) & BAR2 (`1 MiB @ 0x40400000`), 10/10 Samsung `modem.bin` TOC sections (`BOOT`, `PSP`, `MAIN`, `APM`, `VSS`, `DBGCORE`, `RF_CFG`, `NV_*`) parsed live off UFS 4.0, live `SMD1` USB-C inspector, clean `S2MPU` `DENY ALL` power-off |
-| **Camera Subsystem** | `SiloCamera.lean`, `SiloCameraHw.lean`, `SiloCameraCsis.lean`, `SiloCameraSensor.lean`, `SiloCameraDebayer.lean` | `S2MPG15` ACPM, `SLG51002` PMIC (`0x75`), `CMU_TOP` `CIS_CLK1/3` (`VCLK_QCH_DIS=0x06`), `pd_ispfe` + EL3 TZPC, all-9 `CSIS0..8` v8.1 + `S2MPU_ISPFE` (`0x84600000`), `SCM1` USB-C inspector, `RAW10` debayer | **Verified** — live `SLG51002` (`PATN_ID=0xB13103`), Front 42 MP Sony `IMX858` (`0x0858`, live 40 FPS Dual-PLL + 4L/2L/393M/3T-CPHY MIPI TX), **live 3-trio C-PHY digital SOT-sync RX interrupts fired on `CSIS6` (`0x1C0A0000`, `ERR_SOT_SYNC_HS=0x7` across all 3 trios, `CTRL6=0x002022010000001F`), plus verified repeated warm-idle `K -> C -> K -> C -> K` power-cycling**, Rear 50 MP Samsung `S5KGNK` (`0x08EF`, rev `0xA1`), `S2MPU_ISPFE` 4 MiB cage, `cam_ctl.py`, and `RAW10` `1216×912` OLED blitter |
+| **5G Modem (`Exynos 5400`)** | `SiloModemPcie.lean`, `SiloModemToc.lean`, `SiloModemIpc.lean`, `SiloModemBoot.lean`, `SiloS2mpu.lean` | PCIe0 RC (`144D:A5A5`), `s5910` SPMI, BAR0/BAR2 + iATU + MSI, `S2MPU v9` 2 MiB cage (`0x84200000`), UFS `modem_a` TOC + `BOOT` CRC-32, SBD/SIT/`SMD1` | **Verified** — live `PCIe0 S_L0` (`144D:A5A5`), BAR0 (`64 KiB @ 0x40000000`, `BAR0+0x9200=0x11020000`) & BAR2 (`1 MiB @ 0x40400000`), 10/10 Samsung `modem.bin` TOC sections parsed live off UFS 4.0, **all `138,240/138,240 B` of `TOC[1] BOOT` streamed off UFS `ext4` through Pure-Lean CRC-32 + Stage-1 `0x84280000` cage descriptor (`0x8001008000021C00`)**, live `SMD1` USB-C inspector, clean `S2MPU` `DENY ALL` power-off |
+| **Camera Subsystem** | `SiloCamera.lean`, `SiloCameraHw.lean`, `SiloCameraCsis.lean`, `SiloCameraSensor.lean`, `SiloCameraDebayer.lean` | `S2MPG15` ACPM, `SLG51002` PMIC (`0x75`), `CMU_TOP` `CIS_CLK1/3` (`VCLK_QCH_DIS=0x06`), `pd_ispfe` + EL3 TZPC, all-9 `CSIS0..8` v8.1 + `S2MPU_ISPFE` (`0x84600000`), `SCM1` USB-C inspector, `RAW10` debayer | **Verified** — live `SLG51002` (`PATN_ID=0xB13103`), Front 42 MP Sony `IMX858` (`0x0858`, live 3-trio MIPI C-PHY CCS `AUTO`), **100% zero-CRC-error live MIPI C-PHY 3-trio frame lock on `CSIS6` (`0x1C0A0000`: `INT0=0x0000`, `FS_INT=0x01`, `FE_INT=0x01`, `FRM_CNT_CH0=4` in 80 ms, 14/14 `--sweep-cphy` locks across `calMode {0,1} × hsSettle {0x04..0x20}`), plus 6/6 hang-free warm-idle `K -> C -> K` power cycling**, Rear 50 MP Samsung `S5KGNK` (`0x08EF`, rev `0xA1`), `S2MPU_ISPFE` 4 MiB cage, `cam_ctl.py` (`--sweep-cphy`/`--save-png`), and `RAW10` `1216×912` OLED blitter |
 
 ---
 
 ## Repository Layout
 
 - `SiloEl2.lean` — Core EL2 hypervisor policy, HVC IPC dispatcher, and `@[secret]` vault verification
-- `drivers/` — 33 freestanding Pure-Lean 4 drivers and companion hardware bring-up notes:
+- `drivers/` — 34 freestanding Pure-Lean 4 drivers and companion hardware bring-up notes:
   - `audio/`, `beeper/`, `camera/`, `gpio/`, `haptics/`, `io/`, `modem/`, `net/`, `security/`, `touch/`, `ui/`, `usb/`, `vault/`, `wifi/`, `xhci/`
 - `pixel_boot.S`, `pixel_main.c`, `pixel_blob_vm.c`, `pixel.ld` — Position-independent ARM64 EL2 boot entry, MMU/Stage-2 setup, and driver integration harness
 - `el2_boot.S`, `el2_main.c`, `blob_vm.c`, `link.ld` — Standalone QEMU EL2 hypervisor build
@@ -55,7 +55,7 @@ Security-sensitive state (crypto keys, vault PIN checks, secret handles) uses th
 export LEAN_BIN=/path/to/lean4-secret-handles/bin/lean
 ./build_pixel.sh
 ```
-This compiles all 33 Pure-Lean 4 drivers to freestanding ARM64 C, links the position-independent EL2 image, packs `build/silo-pixel-boot.img` (Android Header v4), and boots `build/silo-pixel.Image` under `qemu-system-aarch64 -M virt,virtualization=on,gic-version=3` to verify all 5 EL2 isolation & `@[secret]` vault self-tests.
+This compiles all 34 Pure-Lean 4 drivers to freestanding ARM64 C, links the position-independent EL2 image, packs `build/silo-pixel-boot.img` (Android Header v4), and boots `build/silo-pixel.Image` under `qemu-system-aarch64 -M virt,virtualization=on,gic-version=3` to verify all 5 EL2 isolation & `@[secret]` vault self-tests.
 
 ---
 

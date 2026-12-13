@@ -147,6 +147,16 @@ def regTclkZeroEx16      : UInt64 := 0x0816 -- 16b BE
 def regTlpxEx16          : UInt64 := 0x0818 -- 16b BE
 def regReqLinkBitRateH16 : UInt64 := 0x0820 -- 16b BE integer total Mbps/Msps (16.16 fixed-point)
 def regReqLinkBitRateL16 : UInt64 := 0x0822 -- 16b BE fractional part
+-- Verbatim MIPI CCS 1.1 C-PHY Calibration, Preamble, Timing & Scrambling (`ccs-regs.h:300-349`)
+def regPhyPerCalCtrl8    : UInt64 := 0x0830 -- 8b: 0=periodic cal off (<=1.5 Gsps C-PHY v1.2)
+def regPhyInitCalCtrl8   : UInt64 := 0x0832 -- 8b: 0=init cal preamble off
+def regCphyCalMode8      : UInt64 := 0x0834 -- 8b: 0=Format 1
+def regT3CalPreambleLen8 : UInt64 := 0x0835 -- 8b: 0=no cal preamble
+def regTgrPreambleLen8   : UInt64 := 0x0841 -- 8b: T3_PREBEGIN length (bits[5:0], 7-UI groups; bit7=0 std 3333333)
+def regTgrPostLen8       : UInt64 := 0x0842 -- 8b: T3_POST length (bits[4:0], 7-UI groups)
+def regT3Prepare16       : UInt64 := 0x084E -- 16b BE: CCS_R_T3_PREPARE
+def regT3Lpx16           : UInt64 := 0x0850 -- 16b BE: CCS_R_T3_LPX
+def regScramblingCtrl8   : UInt64 := 0x0870 -- 8b: 0=scrambling disabled
 def regBinningMode8      : UInt64 := 0x0900 -- 8b: 0=off
 def regBinningType8      : UInt64 := 0x0901 -- 8b: 0x11 = 1x1
 
@@ -193,12 +203,14 @@ def cmCmdStream          : UInt64 := 2    -- payload: 4 B (sel u8 | pat u8 | fla
 def cmCmdRegRd           : UInt64 := 3    -- payload: 4 B (sel u8 | width u8 | reg16 u16)
 def cmCmdRegWr           : UInt64 := 4    -- payload: 8 B (sel u8 | width u8 | reg16 u16 | val16 u16 | rsvd u16)
 def cmCmdDumpFrame       : UInt64 := 5    -- payload: 8 B (off u32 | chunkLen u16 | rsvd u16)
+def cmCmdSweepCphy       : UInt64 := 6    -- payload: 4 B (hsSettle u8 | calMode u8 | autoMode u8 | t3Prebegin u8)
 
 def cmAckProbe           : UInt64 := 0x81 -- payload: 48 B (6 * u64)
 def cmAckStream          : UInt64 := 0x82 -- payload: 48 B (6 * u64)
 def cmAckRegRd           : UInt64 := 0x83 -- payload: 8 B  (meta4 | valOrErr4)
 def cmAckRegWr           : UInt64 := 0x84 -- payload: 8 B  (meta4 | okAndReadback4)
 def cmAckDumpFrame       : UInt64 := 0x85 -- payload: 8 + 1..480 B (off4 | len2 | flags2 | raw)
+def cmAckSweepCphy       : UInt64 := 0x86 -- payload: 8 B  (diagLo32 | diagHi32 = silo_cam_csis_diag_port(6))
 
 def cmErrBadMagic        : UInt64 := 1
 def cmErrBadCmd          : UInt64 := 2
@@ -326,10 +338,10 @@ def buildScm1HdrExport (cmdType seq payloadLen crc16 : UInt32) : UInt64 :=
 def validScm1CmdAndLen (cmdType payloadLen : UInt64) : Bool :=
   if payloadLen > scm1MaxPayloadLen then false
   else if cmdType == cmCmdProbe then payloadLen == 0
-  else if cmdType == cmCmdStream || cmdType == cmCmdRegRd then payloadLen == 4
+  else if cmdType == cmCmdStream || cmdType == cmCmdRegRd || cmdType == cmCmdSweepCphy then payloadLen == 4
   else if cmdType == cmCmdRegWr || cmdType == cmCmdDumpFrame then payloadLen == 8
   else if cmdType == cmAckProbe || cmdType == cmAckStream then payloadLen == 48
-  else if cmdType == cmAckRegRd || cmdType == cmAckRegWr then payloadLen == 8
+  else if cmdType == cmAckRegRd || cmdType == cmAckRegWr || cmdType == cmAckSweepCphy then payloadLen == 8
   else if cmdType == cmAckDumpFrame then payloadLen >= 9 && payloadLen <= (8 + scm1MaxDumpChunk)
   else false
 
@@ -344,8 +356,8 @@ def parseScm1Hdr (hdrWord : UInt64) : UInt64 :=
   else if !validScm1CmdAndLen cmd plen then
     let isKnown :=
       cmd == cmCmdProbe || cmd == cmCmdStream || cmd == cmCmdRegRd || cmd == cmCmdRegWr ||
-      cmd == cmCmdDumpFrame || cmd == cmAckProbe || cmd == cmAckStream ||
-      cmd == cmAckRegRd || cmd == cmAckRegWr || cmd == cmAckDumpFrame
+      cmd == cmCmdDumpFrame || cmd == cmCmdSweepCphy || cmd == cmAckProbe || cmd == cmAckStream ||
+      cmd == cmAckRegRd || cmd == cmAckRegWr || cmd == cmAckDumpFrame || cmd == cmAckSweepCphy
     if isKnown then cmErrBadLen else cmErrBadCmd
   else
     okBit ||| (crc <<< 32) ||| (plen <<< 16) ||| (seq <<< 8) ||| cmd
@@ -595,16 +607,31 @@ private def programSensorStrict (bus addr sel patFlags : UInt64) : BaseIO UInt64
     let e11 ← wr8Step  bus addr 11 regSonyOpSysClkDiv8 0x02;   if e11 != 0 then return e11
     let e12 ← wr8Step  bus addr 12 regSonyPrePllOpDiv8 0x04;   if e12 != 0 then return e12
     let e13 ← wr16Step bus addr 13 regSonyPllOpMpy16   opMpy;  if e13 != 0 then return e13
-    -- Dual PLL mode (`0x0310 = 1`) + MIPI TX PHY timing (scaled for lowRate!) & link bitrate
+    -- Dual PLL mode (`0x0310 = 1`) + strict D-PHY vs C-PHY timing separation!
+    -- CRITICAL: NEVER write D-PHY `0x080A..0x0819` in C-PHY mode, and NEVER overwrite manual timings when `autoPhy=true`!
     let _   ← i2cWrite16Val8  bus addr regPllMode8         0x01
-    let _   ← i2cWrite16Val16 bus addr regTclkPostEx16     (if lowRate then 0x00BF else 0x007F)
-    let _   ← i2cWrite16Val16 bus addr regThsPrepareEx16   (if lowRate then 0x005F else 0x004F)
-    let _   ← i2cWrite16Val16 bus addr regThsZeroMinEx16   (if lowRate then 0x009F else 0x0077)
-    let _   ← i2cWrite16Val16 bus addr regThsTrailEx16     (if lowRate then 0x007F else 0x005F)
-    let _   ← i2cWrite16Val16 bus addr regTclkTrailMinEx16 (if lowRate then 0x006F else 0x0057)
-    let _   ← i2cWrite16Val16 bus addr regTclkPrepareEx16  (if lowRate then 0x005F else 0x004F)
-    let _   ← i2cWrite16Val16 bus addr regTclkZeroEx16     (if lowRate then 0x016F else 0x0127)
-    let _   ← i2cWrite16Val16 bus addr regTlpxEx16         (if lowRate then 0x005F else 0x003F)
+    if cphy then
+      -- Standard C-PHY v1.2 (<= 1.5 Gsps): disable cal preamble & scrambling (`ccs-regs.h:300-349`)
+      let _ ← i2cWrite16Val8  bus addr regPhyPerCalCtrl8   0x00
+      let _ ← i2cWrite16Val8  bus addr regPhyInitCalCtrl8  0x00
+      let _ ← i2cWrite16Val8  bus addr regCphyCalMode8     0x00
+      let _ ← i2cWrite16Val8  bus addr regT3CalPreambleLen8 0x00
+      let _ ← i2cWrite16Val8  bus addr regScramblingCtrl8  0x00
+      if !autoPhy then
+        let _ ← i2cWrite16Val8  bus addr regTgrPreambleLen8 (if lowRate then 0x20 else 0x1C)
+        let _ ← i2cWrite16Val8  bus addr regTgrPostLen8     0x0A
+        let _ ← i2cWrite16Val16 bus addr regT3Prepare16     (if lowRate then 0x005F else 0x0047)
+        let _ ← i2cWrite16Val16 bus addr regT3Lpx16         (if lowRate then 0x005F else 0x003F)
+    else
+      if !autoPhy then
+        let _ ← i2cWrite16Val16 bus addr regTclkPostEx16     (if lowRate then 0x00BF else 0x007F)
+        let _ ← i2cWrite16Val16 bus addr regThsPrepareEx16   (if lowRate then 0x005F else 0x004F)
+        let _ ← i2cWrite16Val16 bus addr regThsZeroMinEx16   (if lowRate then 0x009F else 0x0077)
+        let _ ← i2cWrite16Val16 bus addr regThsTrailEx16     (if lowRate then 0x007F else 0x005F)
+        let _ ← i2cWrite16Val16 bus addr regTclkTrailMinEx16 (if lowRate then 0x006F else 0x0057)
+        let _ ← i2cWrite16Val16 bus addr regTclkPrepareEx16  (if lowRate then 0x005F else 0x004F)
+        let _ ← i2cWrite16Val16 bus addr regTclkZeroEx16     (if lowRate then 0x016F else 0x0127)
+        let _ ← i2cWrite16Val16 bus addr regTlpxEx16         (if lowRate then 0x005F else 0x003F)
     let e28 ← wr8Step  bus addr 28 regPhyCtrl8         phyCtrlVal; if e28 != 0 then return e28
     let e29 ← wr16Step bus addr 29 regReqLinkBitRateH16 linkRateH; if e29 != 0 then return e29
     let e30 ← wr16Step bus addr 30 regReqLinkBitRateL16 0x0000;    if e30 != 0 then return e30
@@ -776,6 +803,54 @@ def dumpMipiRegs (sensorSel32 : UInt32) : BaseIO UInt64 := do
   let fc      := if m5 != 0 then rFc   &&& 0xFF else 0xFF
   return packMipiRegsDump okMask fc linkH phyCtrl lane sig modeSel
 
+/-- Live C-PHY timing tuner: stops stream (`0x0100=0`), disables cal preamble/scrambling (`0x0830/0832/0835/0870`),
+    switches `0x0808` (`autoMode!=0 -> AUTO(0)` without clobbering `0x0841..0x0851`; `autoMode==0 -> MANUAL(2)`
+    with `t3Prebegin` at `0x0841` & `t3Prepare` at `0x084E`), restarts stream (`0x0100=1`), and verifies live
+    `FRAME_COUNT (0x0005)` ticking over `60 ms`. Returns `1` on live ticking restart, `0` on failure. -/
+@[export silo_cam_sensor_set_cphy_timing]
+def setCphyTiming (sensorSel32 autoMode32 t3Prebegin32 t3Prepare32 : UInt32) : BaseIO UInt32 := do
+  let sel := sensorSel32.toUInt64
+  if sel > 1 then return 0
+  let bus := sensorBusBasePure sel
+  let addr := sensorI2cAddrPure sel
+  i2cInitBus bus
+  let wStop ←
+    if sel == sensorSelRearGnk then i2cWrite16Val16 bus addr regModeSelect 0x0000
+    else i2cWrite16Val8 bus addr regModeSelect 0x00
+  if wStop == 0 then return 0
+  delayMs 5
+  let _ ← i2cWrite16Val8 bus addr regPhyPerCalCtrl8    0x00
+  let _ ← i2cWrite16Val8 bus addr regPhyInitCalCtrl8   0x00
+  let _ ← i2cWrite16Val8 bus addr regCphyCalMode8      0x00
+  let _ ← i2cWrite16Val8 bus addr regT3CalPreambleLen8 0x00
+  let _ ← i2cWrite16Val8 bus addr regScramblingCtrl8   0x00
+  let phyCtrl : UInt64 := if autoMode32 != 0 then phyCtrlAuto else phyCtrlManual
+  if autoMode32 == 0 then
+    let preb : UInt64 :=
+      let raw := t3Prebegin32.toUInt64 &&& 0x3F
+      if raw == 0 then 0x1C else raw
+    let prep : UInt64 :=
+      let raw := t3Prepare32.toUInt64 &&& 0xFFFF
+      if raw == 0 then 0x0047 else raw
+    let _ ← i2cWrite16Val8  bus addr regTgrPreambleLen8 preb
+    let _ ← i2cWrite16Val8  bus addr regTgrPostLen8     0x0A
+    let _ ← i2cWrite16Val16 bus addr regT3Prepare16     prep
+    let _ ← i2cWrite16Val16 bus addr regT3Lpx16         0x003F
+  let wPhy ← i2cWrite16Val8 bus addr regPhyCtrl8 phyCtrl
+  if wPhy == 0 then return 0
+  let rFc0 ← i2cRead16 bus addr regFrameCount 1
+  let fcBefore := if (rFc0 &&& okBit) != 0 then rFc0 &&& 0xFF else 0xFF
+  let wStart ←
+    if sel == sensorSelRearGnk then i2cWrite16Val16 bus addr regModeSelect 0x0100
+    else i2cWrite16Val8 bus addr regModeSelect 0x01
+  if wStart == 0 then return 0
+  delayMs 60
+  let rFc1 ← i2cRead16 bus addr regFrameCount 1
+  let fcAfter := if (rFc1 &&& okBit) != 0 then rFc1 &&& 0xFF else 0xFF
+  let rMode ← i2cRead16 bus addr regModeSelect 1
+  let modeSel := if (rMode &&& okBit) != 0 then rMode &&& 0xFF else 0
+  return if isRealFrameTicking modeSel fcBefore fcAfter then 1 else 0
+
 /-! ## 6. `SCM1` (`0x43 0x4D`, `"CM"`) USB-C Live Camera Inspector Codec -/
 
 @[inline]
@@ -843,7 +918,7 @@ def validateScm1Rx (frameLen32 : UInt32) : BaseIO UInt64 := do
   let seq   := (parsed >>> 8) &&& 0xFF
   let plen  := (parsed >>> 16) &&& 0xFFFF
   let rxCrc := (parsed >>> 32) &&& 0xFFFF
-  if cmd < cmCmdProbe || cmd > cmCmdDumpFrame then return cmErrBadCmd
+  if cmd < cmCmdProbe || cmd > cmCmdSweepCphy then return cmErrBadCmd
   if scm1HeaderLen + plen != flen then return cmErrBadLen
   let c0 := crc16Scm1Prefix cmd seq plen
   let calcCrc ← crcRxRangeLoop scm1HeaderLen flen c0
@@ -976,6 +1051,11 @@ theorem imx858_mipi_tx_cphy_and_30fps_verified :
     let d := packMipiRegsDump 0x3F 0x12 0x0B84 0x02 0x03 0x02 0x01
     regCsiChannelId == 0x0110 && regPllMode8 == 0x0310 &&
     regPhyCtrl8 == 0x0808 && regReqLinkBitRateH16 == 0x0820 && regReqLinkBitRateL16 == 0x0822 &&
+    regPhyPerCalCtrl8 == 0x0830 && regPhyInitCalCtrl8 == 0x0832 && regCphyCalMode8 == 0x0834 &&
+    regT3CalPreambleLen8 == 0x0835 && regTgrPreambleLen8 == 0x0841 && regTgrPostLen8 == 0x0842 &&
+    regT3Prepare16 == 0x084E && regT3Lpx16 == 0x0850 && regScramblingCtrl8 == 0x0870 &&
+    validScm1CmdAndLen cmCmdSweepCphy 4 && validScm1CmdAndLen cmAckSweepCphy 8 &&
+    !validScm1CmdAndLen cmCmdSweepCphy 8 &&
     csiSigModeFor false == 0x02 && csiLaneModeFor2 false false == 0x03 && csiLaneModeFor2 false true == 0x01 &&
     csiSigModeFor true == 0x03 && csiLaneModeFor2 true false == 0x02 && csiLaneModeFor2 true true == 0x02 &&
     reqLinkBitRateFor2 false false false == 0x0B84 && reqLinkBitRateFor2 false true false == 0x05C2 &&

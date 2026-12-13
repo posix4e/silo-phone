@@ -14,6 +14,7 @@ Usage:
   python3 cam_ctl.py --reg-wr front 0x0600 0x0002 2
   python3 cam_ctl.py --dump-frame out.raw [--save-png out.png] [--bayer bggr]
   python3 cam_ctl.py --save-png out.png [--raw-in in.raw] [--bayer bggr]
+  python3 cam_ctl.py --sweep-cphy [--settles 0x04,0x08,0x0c,0x10,0x18,0x20,0x30] [--cals 0,1,2,3]
 """
 import argparse
 import ctypes
@@ -41,12 +42,14 @@ CM_CMD_STREAM = 2
 CM_CMD_REG_RD = 3
 CM_CMD_REG_WR = 4
 CM_CMD_DUMP_FRAME = 5
+CM_CMD_SWEEP_CPHY = 6
 
 CM_ACK_PROBE = 0x81
 CM_ACK_STREAM = 0x82
 CM_ACK_REG_RD = 0x83
 CM_ACK_REG_WR = 0x84
 CM_ACK_DUMP_FRAME = 0x85
+CM_ACK_SWEEP_CPHY = 0x86
 
 DEFAULT_RAW10_BYTES = 640 * 5 // 4 * 480  # 384,000 B (640x480 RAW10)
 
@@ -91,8 +94,8 @@ def decode_scm1(frame: bytes):
 
 def extract_scm1_from_stream(buf: bytearray):
     valid_cmds = {
-        CM_CMD_PROBE, CM_CMD_STREAM, CM_CMD_REG_RD, CM_CMD_REG_WR, CM_CMD_DUMP_FRAME,
-        CM_ACK_PROBE, CM_ACK_STREAM, CM_ACK_REG_RD, CM_ACK_REG_WR, CM_ACK_DUMP_FRAME,
+        CM_CMD_PROBE, CM_CMD_STREAM, CM_CMD_REG_RD, CM_CMD_REG_WR, CM_CMD_DUMP_FRAME, CM_CMD_SWEEP_CPHY,
+        CM_ACK_PROBE, CM_ACK_STREAM, CM_ACK_REG_RD, CM_ACK_REG_WR, CM_ACK_DUMP_FRAME, CM_ACK_SWEEP_CPHY,
     }
     while True:
         idx = buf.find(SCM1_MAGIC)
@@ -619,6 +622,19 @@ def run_self_test() -> int:
     assert (2 | STREAM_FLAG_2LANE | STREAM_FLAG_LOW_RATE) == 0xC2
     tests.append("CSIS6 diag_port (INT0/INT1/FS/FE/ERR_SOT_HS/ERR_ECC/ERR_CRC/PHY) & --2lane/--low-rate flags")
 
+    # 7. CM_CMD_SWEEP_CPHY (6) / CM_ACK_SWEEP_CPHY (0x86) framing & lock detection
+    sw_req = encode_scm1(CM_CMD_SWEEP_CPHY, 7, struct.pack("<BBBB", 0x10, 1, 1, 0x1C))
+    assert decode_scm1(sw_req) == (CM_CMD_SWEEP_CPHY, 7, struct.pack("<BBBB", 0x10, 1, 1, 0x1C))
+    lock_diag = (0x0000 << 48) | (0x0000 << 32) | (0x0101 << 16) | (0x04 << 8) | 0x11
+    sw_ack = encode_scm1(CM_ACK_SWEEP_CPHY, 7, struct.pack("<II", lock_diag & 0xFFFFFFFF, (lock_diag >> 32) & 0xFFFFFFFF))
+    scmd, sseq, spay = decode_scm1(sw_ack)
+    assert scmd == CM_ACK_SWEEP_CPHY and sseq == 7 and len(spay) == 8
+    dlo, dhi = struct.unpack("<II", spay)
+    dw = dlo | (dhi << 32)
+    assert dw == lock_diag and is_csis_locked(decode_csis_diag_port(dw))
+    assert not is_csis_locked(decode_csis_diag_port((0x0070 << 32) | 0xF1))
+    tests.append("CM_CMD_SWEEP_CPHY / CM_ACK_SWEEP_CPHY framing & FS/FE/FCNT lock detection")
+
     for i, name in enumerate(tests, 1):
         print(f"  [PASS {i}/{len(tests)}] {name}")
     print(f"ALL {len(tests)}/{len(tests)} Silo Camera cam_ctl.py self-tests PASSED!")
@@ -735,6 +751,56 @@ def cmd_dump_frame(
     return 0
 
 
+def is_csis_locked(diag: dict) -> bool:
+    """True when CSIS6 latched live CSI-2 frames (`FS > 0 || FE > 0 || FCNT > 0`)."""
+    return (diag["fs_fe"] != 0) or (diag["frm_cnt"] > 0)
+
+
+def cmd_sweep_cphy(
+    link: SiloUsbCamLink,
+    settles: list[int],
+    cals: list[int],
+    stop_on_lock: bool = True,
+) -> int:
+    print("=== Silo CSIS6 x IMX858 3-Trio C-PHY Live Hardware Sweep (CM_CMD_SWEEP_CPHY) ===")
+    print("  MODE | CAL | SETTLE |  INT0  |  INT1  |  FSFE  | FCNT | PHY  | FLAGS")
+    print("  -----+-----+--------+--------+--------+--------+------+------+-------------------------------")
+    seq = 0x20
+    first_lock = None
+    # Sweep both IMX858 C-PHY AUTO (0x0808=0, untouched timings) and MANUAL (0x0808=2, t3_prebegin=0x1C)
+    for auto_mode, mode_lbl, preb in ((1, "AUTO", 0x00), (0, "MAN ", 0x1C)):
+        for cal in cals:
+            for settle in settles:
+                pay = struct.pack("<BBBB", settle & 0xFF, cal & 0xFF, auto_mode & 0xFF, preb & 0xFF)
+                rcmd, _, rpay, _ = link.exchange_scm1(CM_CMD_SWEEP_CPHY, seq, pay, timeout_s=4.0)
+                seq = (seq + 1) & 0xFF
+                if rcmd != CM_ACK_SWEEP_CPHY or len(rpay) != 8:
+                    print(f"  ERROR: Expected CM_ACK_SWEEP_CPHY (0x86, 8B), got 0x{rcmd:02x}", file=sys.stderr)
+                    return 1
+                dlo, dhi = struct.unpack("<II", rpay)
+                dw = dlo | (dhi << 32)
+                d = decode_csis_diag_port(dw)
+                fstr = ",".join(d["flags"]) if d["flags"] else "none"
+                locked = is_csis_locked(d)
+                mark = "  <-- LOCK!" if locked else ""
+                print(
+                    f"  {mode_lbl} |  {cal:1d}  |  0x{settle:02x}  | 0x{d['int_src0']:04x} | 0x{d['int_src1']:04x} | "
+                    f"0x{d['fs_fe']:04x} | {d['frm_cnt']:4d} | 0x{d['phy_status']:02x} | {fstr}{mark}"
+                )
+                if locked and first_lock is None:
+                    first_lock = (mode_lbl.strip(), cal, settle, d)
+                    if stop_on_lock:
+                        print(f"\n>>> FIRST CSIS6 C-PHY LOCK: mode={mode_lbl.strip()} cal={cal} hsSettle=0x{settle:02x} "
+                              f"FSFE=0x{d['fs_fe']:04x} FCNT={d['frm_cnt']} <<<")
+                        return 0
+    if first_lock:
+        m, c, s, d = first_lock
+        print(f"\n>>> FIRST CSIS6 C-PHY LOCK: mode={m} cal={c} hsSettle=0x{s:02x} FSFE=0x{d['fs_fe']:04x} FCNT={d['frm_cnt']} <<<")
+    else:
+        print("\nSweep finished: no FS/FE/FCNT lock yet (inspect ERR_SOT_SYNC / ERR_ECC / ERR_CRC transition points above).")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Silo EL2 Live Camera Inspector & RAW10 Dumper (SCM1 over USB-C)")
     ap.add_argument("--self-test", action="store_true", help="Run offline SCM1 / telemetry / PNG unit tests")
@@ -754,6 +820,11 @@ def main() -> int:
     ap.add_argument("--width", type=int, default=640, help="Frame width for --save-png (default: 640)")
     ap.add_argument("--height", type=int, default=480, help="Frame height for --save-png (default: 480)")
     ap.add_argument("--size", type=lambda s: int(s, 0), default=DEFAULT_RAW10_BYTES, help="Bytes for --dump-frame")
+    ap.add_argument("--sweep-cphy", action="store_true", help="Sweep CSIS6 hsSettle x calMode x IMX858 C-PHY AUTO/MAN")
+    ap.add_argument("--settles", default="0x02,0x04,0x08,0x0c,0x10,0x14,0x18,0x20,0x28,0x30,0x38,0x44",
+                    help="Comma-separated hsSettle values for --sweep-cphy")
+    ap.add_argument("--cals", default="0,1,2,3", help="Comma-separated calMode values (0..3) for --sweep-cphy")
+    ap.add_argument("--no-stop-on-lock", action="store_true", help="Keep sweeping after first FS/FE/FCNT lock")
     ap.add_argument("--timeout", type=float, default=10.0, help="USB open timeout seconds")
     args = ap.parse_args()
 
@@ -769,7 +840,7 @@ def main() -> int:
         print(f"Converted {args.raw_in} ({len(raw)} B) -> {args.save_png} ({plen} B, {args.width}x{args.height} {args.bayer})")
         return 0
 
-    if not (args.probe or args.stream or args.reg_rd or args.reg_wr or args.dump_frame or args.save_png):
+    if not (args.probe or args.stream or args.reg_rd or args.reg_wr or args.dump_frame or args.save_png or args.sweep_cphy):
         ap.print_help()
         return 1
 
@@ -784,6 +855,10 @@ def main() -> int:
                 link, args.stream, colorbar=args.colorbar, cphy=args.cphy,
                 auto_phy=args.auto_phy, two_lane=args.two_lane, low_rate=args.low_rate,
             )
+        if args.sweep_cphy:
+            settles = [int(x.strip(), 0) for x in args.settles.split(",") if x.strip()]
+            cals = [int(x.strip(), 0) for x in args.cals.split(",") if x.strip()]
+            rc |= cmd_sweep_cphy(link, settles, cals, stop_on_lock=not args.no_stop_on_lock)
         if args.reg_rd:
             if len(args.reg_rd) not in (2, 3):
                 ap.error("--reg-rd expects <rear|front> <regHex> [1|2]")

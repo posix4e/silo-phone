@@ -199,6 +199,24 @@ def tcpSynCsumPure (srcIp dstIp srcPort dstPort iss : UInt64) : UInt64 :=
   let s3 := s2 + 0x5002 + tcpDefaultWindow
   foldCsum16 s3
 
+/-- Pure RFC 793 TCP ACK/FIN|ACK header checksum (20-byte header, `win=4096`). -/
+def tcpAckCsumPure (srcIp dstIp srcPort dstPort seq ack flags : UInt64) : UInt64 :=
+  let s0 := csumAddIp32 (csumAddIp32 0 srcIp) dstIp + ipv4ProtoTcp + tcpMinHdrLen
+  let s1 := s0 + (srcPort &&& 0xFFFF) + (dstPort &&& 0xFFFF)
+  let s2 := s1 + ((seq >>> 16) &&& 0xFFFF) + (seq &&& 0xFFFF)
+  let s3 := s2 + ((ack >>> 16) &&& 0xFFFF) + (ack &&& 0xFFFF)
+  let s4 := s3 + ((0x5000 : UInt64) ||| (flags &&& 0xFF)) + tcpDefaultWindow
+  foldCsum16 s4
+
+/-- Pack `silo_wifinet_parse_tcp_seg` return word:
+    `(1 <<< 63) | (tcpFlags8 <<< 52) | (payLen12 <<< 40) | (payOff8 <<< 32) | segSeq32`. -/
+def packTcpSegResult (tcpFlags payLen payOff segSeq : UInt64) : UInt64 :=
+  okBit |||
+  ((tcpFlags &&& (0xFF : UInt64)) <<< (52 : UInt64)) |||
+  ((payLen &&& (0xFFF : UInt64)) <<< (40 : UInt64)) |||
+  ((payOff &&& (0xFF : UInt64)) <<< (32 : UInt64)) |||
+  (segSeq &&& (0xFFFFFFFF : UInt64))
+
 /-- Pure IPv4 header checksum over the 10 big-endian 16-bit words of a standard 20-byte IPv4 header
     (with checksum field zeroed). Used both by TX builders and kernel `decide` proofs. -/
 def ipv4HdrCsumPure (totalLen idWord flagsFrag ttl proto srcIp dstIp : UInt64) : UInt64 :=
@@ -988,7 +1006,71 @@ def handleTcpRx
   else
     return 0
 
-/-! ## 9. Kernel-Checked `decide` Proof Bundles (5 Suites) -/
+/-- Build a complete `54 B` 802.3 + IPv4 + TCP `ACK` (`isFin=0`, flags=`0x10`) or `FIN|ACK`
+    (`isFin!=0`, flags=`0x11`) in `tx_buf[0..53]` with exact RFC 1071 IPv4 + RFC 793 TCP checksums.
+    Returns `54`. -/
+@[export silo_wifinet_build_tcp_ack]
+def buildTcpAck
+    (isFin32 srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32
+     srcIp dstIp srcPort dstPort seq ack : UInt32) : BaseIO UInt64 :=
+  let fl : UInt64 := if isFin32 != 0 then (tcpFlagFin ||| tcpFlagAck) else tcpFlagAck
+  buildEthIpv4TcpFrame
+    srcMacHi16.toUInt64 srcMacLo32.toUInt64 dstMacHi16.toUInt64 dstMacLo32.toUInt64
+    srcIp.toUInt64 dstIp.toUInt64
+    (srcPort.toUInt64 &&& 0xFFFF) (dstPort.toUInt64 &&& 0xFFFF)
+    seq.toUInt64 ack.toUInt64 fl 0
+
+/-- Validate an incoming 802.3 + IPv4 + TCP segment for multi-segment HTTP/JSON streaming
+    (supports full 1500 B MSS Ethernet frames even when `rx_buf` holds only the first 64..512 B header!).
+    Verifies EthType `0x0800`, IPv4 header checksum `== 0`, `proto=6`, optional `srcIp`/`sport`/`dport` filters,
+    and full RFC 793 TCP checksum when the complete frame fits within `<= 512 B`.
+    Returns `(1 <<< 63) | (tcpFlags8 <<< 52) | (payLen12 <<< 40) | (payOff8 <<< 32) | segSeq32` (or `0`). -/
+@[export silo_wifinet_parse_tcp_seg]
+def parseTcpSeg (ethLen32 expectedSrcIp32 expectedSrcPort32 expectedDstPort32 : UInt32) : BaseIO UInt64 := do
+  let rlen := ethLen32.toUInt64
+  if rlen < tcpSynFrameLen || rlen > ethMaxFrameLen then return 0
+  let etype ← rxReadU16BE 12
+  if etype != ethTypeIpv4 then return 0
+  let verIhl ← rxByte 14
+  if (verIhl >>> 4) != 4 then return 0
+  let ihl := verIhl &&& 0xF
+  if ihl < 5 then return 0
+  let ipHdrLen := ihl <<< 2
+  let ipTotalLen ← rxReadU16BE 16
+  if ipTotalLen < ipHdrLen + tcpMinHdrLen then return 0
+  let proto ← rxByte 23
+  if proto != ipv4ProtoTcp then return 0
+  let ipAcc ← csumRxRangeLoop ethHdrLen (ethHdrLen + ipHdrLen) 0
+  if foldCsum16 ipAcc != 0 then return 0
+  let rxSrcIp ← rxReadU32BE 26
+  let rxDstIp ← rxReadU32BE 30
+  let expSip := expectedSrcIp32.toUInt64
+  if expSip != 0 && rxSrcIp != expSip then return 0
+  let tcpOff := ethHdrLen + ipHdrLen
+  let tcpLen := ipTotalLen - ipHdrLen
+  if tcpOff + tcpMinHdrLen > rlen then return 0
+  let rxSport ← rxReadU16BE tcpOff
+  let rxDport ← rxReadU16BE (tcpOff + 2)
+  let expSp := expectedSrcPort32.toUInt64 &&& 0xFFFF
+  let expDp := expectedDstPort32.toUInt64 &&& 0xFFFF
+  if expSp != 0 && rxSport != expSp then return 0
+  if expDp != 0 && rxDport != expDp then return 0
+  let dataOffByte ← rxByte (tcpOff + 12)
+  let tcpHdrLen := (dataOffByte >>> 4) <<< 2
+  if tcpHdrLen < tcpMinHdrLen || tcpHdrLen > tcpLen then return 0
+  let payOff := tcpOff + tcpHdrLen
+  if payOff > 255 || payOff > rlen then return 0
+  let payLen := tcpLen - tcpHdrLen
+  -- Verify full RFC 793 TCP checksum when complete frame fits strictly inside 512 B staging buffer
+  if ethHdrLen + ipTotalLen <= 512 && ethHdrLen + ipTotalLen <= rlen then
+    let tcpPseudo := csumAddIp32 (csumAddIp32 0 rxSrcIp) rxDstIp + ipv4ProtoTcp + tcpLen
+    let tcpAcc ← csumRxRangeLoop tcpOff (ethHdrLen + ipTotalLen) tcpPseudo
+    if foldCsum16 tcpAcc != 0 then return 0
+  let segSeq ← rxReadU32BE (tcpOff + 4)
+  let tcpFlags ← rxByte (tcpOff + 13)
+  return packTcpSegResult tcpFlags payLen payOff segSeq
+
+/-! ## 9. Kernel-Checked `decide` Proof Bundles (6 Suites) -/
 
 set_option maxRecDepth 16384
 
@@ -1145,6 +1227,26 @@ theorem dns_tcp_http_wifi7_framing_and_checksums_verified :
     ((res >>> 44) &&& 0xFFF) == 200 &&
     ((res >>> 32) &&& 0xFFF) == 54 &&
     (res &&& 0xFFFFFFFF) == 0xAABBCCDD := by
+  decide
+
+/-- Proof 6: Multi-segment TCP `ACK`/`FIN|ACK` (`54 B`) RFC 793 checksum verification (`verify == 0`)
+    and `silo_wifinet_parse_tcp_seg` non-overlapping packed bit layout (`1440 B` full MSS payload at `payOff=54`). -/
+theorem tcp_multi_seg_ack_and_parse_verified :
+    let ackCsum := tcpAckCsumPure 0xC0A8025E 0xC0A80265 53051 23373 0x11223345 0xAABBCCDD tcpFlagAck
+    let ackVerify := foldCsum16 (0xC0A8 + 0x025E + 0xC0A8 + 0x0265 + ipv4ProtoTcp + tcpMinHdrLen +
+                                 53051 + 23373 + 0x1122 + 0x3345 + 0xAABB + 0xCCDD +
+                                 0x5010 + tcpDefaultWindow + ackCsum)
+    let finCsum := tcpAckCsumPure 0xC0A8025E 0xC0A80265 53051 23373 0x11223345 0xAABBCCDD (tcpFlagFin ||| tcpFlagAck)
+    let finVerify := foldCsum16 (0xC0A8 + 0x025E + 0xC0A8 + 0x0265 + ipv4ProtoTcp + tcpMinHdrLen +
+                                 53051 + 23373 + 0x1122 + 0x3345 + 0xAABB + 0xCCDD +
+                                 0x5011 + tcpDefaultWindow + finCsum)
+    let seg := packTcpSegResult (tcpFlagPsh ||| tcpFlagAck) 1440 54 0xAABBCCDD
+    ackVerify == 0 && finVerify == 0 && ackCsum != finCsum &&
+    (seg &&& okBit) != 0 &&
+    ((seg >>> 52) &&& 0xFF) == 0x18 &&
+    ((seg >>> 40) &&& 0xFFF) == 1440 &&
+    ((seg >>> 32) &&& 0xFF) == 54 &&
+    (seg &&& 0xFFFFFFFF) == 0xAABBCCDD := by
   decide
 
 end SiloWifiNet

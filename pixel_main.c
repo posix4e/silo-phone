@@ -107,9 +107,53 @@ extern lean_obj_res silo_kbd_draw(uint32_t mode, uint32_t pressedCode);
 /* Pure-Lean 4 Dual CS35L41 Audio & DTMF Driver (drivers/audio/SiloAudio.lean) */
 extern uint64_t silo_audio_probe(void);
 extern uint64_t silo_audio_init(void);
+extern uint64_t silo_audio_probe_stereo_diag(void);
 extern uint64_t silo_audio_dtmf_freqs(uint64_t key);
 extern uint64_t silo_audio_dtmf_tone(uint64_t key);
 extern uint64_t silo_audio_ringtone(uint64_t pattern);
+/* Pure-Lean 4 Onboard DMIC Rails, SError-Safe AoC Probe & Audio DSP (drivers/audio/SiloMic.lean) */
+extern uint64_t silo_mic_probe_rails(void);
+extern uint64_t silo_mic_enable_rails(uint32_t enable);
+extern uint64_t silo_aoc_power_probe(void);
+extern uint64_t silo_aoc_patch_header(uint64_t ipcPhysBase, uint32_t boardId, uint32_t boardRev,
+                                      uint32_t carveoutAddr, uint32_t carveoutSize);
+extern uint64_t silo_aoc_boot_from_dram(uint64_t dramBase, uint32_t ipcOff);
+extern uint64_t silo_mic_read_pcm_frame(uint64_t ringPhys, uint32_t numSamples);
+extern uint64_t silo_mic_capture_vu(uint64_t ringPhys, uint32_t numSamples);
+extern uint64_t silo_mic_cic_decimate_word(uint32_t pdmWord32, uint64_t prevState);
+extern uint32_t silo_mic_pcm_vu_level(uint32_t peakAbs);
+extern uint32_t silo_mic_pcm16_to_ulaw(uint32_t pcm16);
+extern uint64_t silo_mic_validate_smc1(uint32_t rxLen);
+/* Pure-Lean 4 Broadcom BCM4390 Bluetooth 5.4 HCI UART (drivers/bt/SiloBluetooth.lean) */
+extern uint64_t silo_bt_probe_safe(void);
+extern uint64_t silo_bt_power_and_hci_probe(void);
+extern uint64_t silo_bt_read_bd_addr(void);
+extern lean_obj_res silo_bt_power_off(void);
+/* Pure-Lean 4 ST21NFC NCI 2.0 + ST54L eSE + QFS4008 Ultrasonic FP (drivers/nfc/SiloNfcFp.lean) */
+extern uint64_t silo_nfc_probe_safe(void);
+extern uint64_t silo_nfc_probe_nci(void);
+extern uint64_t silo_ese_probe_safe(void);
+extern uint64_t silo_fp_probe_safe(void);
+/* Pure-Lean 4 Companion & Sensor Chips: MAX77779, RA9530 WLC, QM35 UWB, pd_aoc (drivers/sensors/SiloSensors.lean) */
+extern uint64_t silo_sensors_read_max77779_full(void);
+extern uint64_t silo_sensors_probe_max77779_chips(void);
+extern uint64_t silo_sensors_probe_wlc(void);
+extern uint64_t silo_sensors_probe_uwb(void);
+extern uint64_t silo_sensors_probe_aoc_pd(void);
+extern uint64_t silo_sensors_i2c_bus_probe(uint32_t busSel, uint32_t slaveAddr7,
+                                           uint32_t regAddr, uint32_t regWidth16);
+extern uint64_t silo_sensors_scan_hsi2c6_mask(void);
+extern uint64_t silo_sensors_scale_telemetry(uint32_t vcellRaw, uint32_t currRaw,
+                                             uint32_t tempRaw, uint32_t socRaw);
+/* Pure-Lean 4 Motherboard 14-Chip Matrix OLED Dashboard (drivers/ui/SiloHwDash.lean) */
+extern uint32_t silo_hwdash_hit_test(uint32_t x, uint32_t y);
+extern uint64_t silo_hwdash_btn_bounds(uint32_t btnId);
+extern lean_obj_res silo_hwdash_draw_btn(uint32_t btnId, uint32_t pressed);
+extern lean_obj_res silo_hwdash_draw(uint32_t onlineMask, uint32_t audioMask,
+                                     uint64_t btWord, uint64_t nfcWord,
+                                     uint64_t compWord,
+                                     uint32_t battMv, uint32_t battMaSigned,
+                                     uint32_t tempDeciC, uint32_t pressedBtn);
 /* Pure-Lean 4 Camera Bring-Up & Viewfinder UI (drivers/camera/SiloCamera.lean) */
 extern uint64_t silo_camera_probe_domains(void);
 extern uint64_t silo_camera_probe_sensor_id(uint64_t busBase, uint64_t slaveAddr, uint64_t reg16);
@@ -2977,6 +3021,13 @@ static int mmio_window_allowed(uint64_t addr) {
     if (addr >= 0x1C101000ULL && addr <= 0x1C103FFCULL) return 1; /* MIPI DCPHY bias & csis0..8 */
     if (addr >= 0x1C180000ULL && addr <= 0x1C18FFFCULL) return 1; /* s2mpu_s1_ispfe */
     if (addr >= 0x1C1C0000ULL && addr <= 0x1C1CFFFCULL) return 1; /* s2mpu_s2_ispfe */
+    /* Read-only SYSMMU_S0/S1/S2_ISPFE status windows (SiloCameraCsis isSafeIspfeWriteAddr refuses writes!) */
+    if (addr >= 0x1C110000ULL && addr <= 0x1C110FFCULL) return 1;
+    if (addr >= 0x1C118000ULL && addr <= 0x1C1180FCULL) return 1;
+    if (addr >= 0x1C150000ULL && addr <= 0x1C150FFCULL) return 1;
+    if (addr >= 0x1C158000ULL && addr <= 0x1C1580FCULL) return 1;
+    if (addr >= 0x1C190000ULL && addr <= 0x1C190FFCULL) return 1;
+    if (addr >= 0x1C198000ULL && addr <= 0x1C1980FCULL) return 1;
     if (addr >= 0x1C300000ULL && addr <= 0x1C395FFCULL) return 1; /* ISPFE Top + CSIS_CORE + FC + LMP + PDMA */
     if (addr >= 0x84200000ULL && addr <= 0x84200FFCULL) return 1; /* Modem SHMEM msi_reg_type (Stage-1 BOOT!) */
     /* CMU_PERIC0 (USI4/USI5 clock gate status) & Camera hsi2c_3/4/5 + SYSREG_PERIC0 + CMU_TOP CIS_CLK (always-on!) */
@@ -3010,6 +3061,19 @@ static int mmio_window_allowed(uint64_t addr) {
     if (addr >= 0x12700000ULL && addr <= 0x127005FCULL) return 1; /* PCIE0 iATU OB0/IB0/OB1/OB2 */
     if (addr >= 0x40000000ULL && addr <= 0x40FBFFFCULL) return 1; /* PCIE0 BAR0/BAR2 outbound MEM */
     if (addr >= 0x40FFE000ULL && addr <= 0x40FFEFFCULL) return 1; /* PCIE0 CFG0 */
+    /* Wave 17 Onboard Chips: BT 5.4 serial_18 (BLK_ALIVE), ST21NFC/ST54L, RA9530 WLC, QM35 UWB, pd_aoc */
+    if (addr >= 0x15400000ULL && addr <= 0x15403FFCULL) return 1; /* CMU_APM (always-on BT UART div/gates/QCH) */
+    if (addr >= 0x15420000ULL && addr <= 0x15420FFCULL) return 1; /* SYSREG_APM (serial_18 USI_SW_CONF) */
+    if (addr >= 0x155D0000ULL && addr <= 0x155D0FFCULL) return 1; /* serial_18 (BCM4390 BT 5.4 HCI UART) */
+    if (addr == 0x15463E84ULL) return 1;                          /* PMU_ALIVE ST21NFC pmu_clk_pad */
+    if (addr >= 0x10CE0000ULL && addr <= 0x10CE0FFCULL) return 1; /* spi_15 (ST54L eSE, BLK_PERIC1) */
+    if (addr >= 0x10CA0000ULL && addr <= 0x10CA0FFCULL) return 1; /* hsi2c_10 (RA9530 WLC + m24c08 EEPROM) */
+    if (addr >= 0x111B0000ULL && addr <= 0x111B0FFCULL) return 1; /* spi_18 (Qorvo QM35 UWB, pd_hsi0-guarded) */
+    if (addr == 0x15462280ULL || addr == 0x15462284ULL) return 1; /* PMU_ALIVE pd_aoc CFG/STATUS (read-only) */
+    /* Microphone / AoC Safe Probe (SiloMic.lean): BLK_ALIVE aoc_req, aoc_reserve DRAM, guarded PCU rev */
+    if (addr >= 0x154B0000ULL && addr <= 0x154B0FFCULL) return 1; /* BLK_ALIVE aoc_req */
+    if (addr >= 0x94000000ULL && addr <= 0x96FFFFFCULL) return 1; /* aoc_reserve 48 MiB DRAM carveout */
+    if (addr == 0x1840F000ULL) return 1;                          /* AOC_PCU_REVISION (strictly el2_probe_read32 when pd_aoc ON) */
     return 0;
 }
 
@@ -4925,6 +4989,259 @@ static uint32_t g_call_rtp_seq     = 1u;
 static uint32_t g_call_rtp_ts      = 160u;
 static uint32_t g_call_rtp_pkts    = 0u;
 static uint32_t g_call_vu_level    = 0u;
+
+/* Wave 17 Onboard Motherboard Chip Matrix Telemetry (SiloHwDash + BT + NFC + Sensors + Stereo) */
+static uint32_t g_hw_online_mask   = 0u;
+static uint32_t g_audio_mask       = 0u;
+static uint64_t g_bt_word          = 0ULL;
+static uint64_t g_nfc_word         = 0ULL;
+static uint64_t g_ese_word         = 0ULL;
+static uint64_t g_fp_word          = 0ULL;
+static uint64_t g_comp_word        = 0ULL;
+static uint64_t g_wlc_word         = 0ULL;
+static uint64_t g_uwb_word         = 0ULL;
+static uint64_t g_aoc_pd_word      = 0ULL;
+static uint64_t g_max77779_chips   = 0ULL;
+static uint64_t g_mic_rails_word   = 0ULL;
+static uint64_t g_mic_aoc_word     = 0ULL;
+static uint32_t g_smic_rx_pos      = 0u;
+static uint32_t g_smic_rx_need     = 0u;
+static uint32_t g_batt_mv          = 0u;
+static int32_t  g_batt_ma_signed   = 0;
+static uint32_t g_batt_temp_decic  = 0u;
+static uint32_t g_batt_soc_pct     = 0xFFu;
+
+static void hw_refresh_max77779_telemetry(void) {
+    uint64_t fg = silo_sensors_read_max77779_full();
+    if (fg >> 63) {
+        g_hw_online_mask |= (1u << 1);
+        g_batt_soc_pct    = (uint32_t)((fg >> 56) & 0x7Fu);
+        if (g_batt_soc_pct > 100u) g_batt_soc_pct = 100u;
+        g_batt_mv         = (uint32_t)((fg >> 32) & 0xFFFFu);
+        g_batt_ma_signed  = (int32_t)(int16_t)((fg >> 16) & 0xFFFFu);
+        int16_t td        = (int16_t)(fg & 0xFFFFu);
+        g_batt_temp_decic = (td >= 0) ? (uint32_t)td : 0u;
+    }
+}
+
+static void hw_push_bd_addr(uint64_t bd) {
+    static const char hx[] = "0123456789abcdef";
+    for (int i = 5; i >= 0; i--) {
+        uint8_t b = (uint8_t)((bd >> (i * 8)) & 0xFFULL);
+        usb_ring_push(hx[(b >> 4) & 0xFu]);
+        usb_ring_push(hx[b & 0xFu]);
+        if (i > 0) usb_ring_push(':');
+    }
+}
+
+static void hw_probe_stereo_audio(int log_usb) {
+    uint64_t aud = g_hw.is_qemu_virt ? silo_audio_probe() : silo_audio_init();
+    uint64_t sd  = silo_audio_probe_stereo_diag();
+    g_audio_mask      = (uint32_t)(aud >> 32);
+    if (g_audio_mask != 0u) g_hw_online_mask |= (1u << 4);
+    if (log_usb) {
+        usb_push_str("AUDIO STEREO: MASK="); usb_push_dec((uint64_t)g_audio_mask);
+        usb_push_str(" L="); usb_push_hex64(sd >> 32);
+        usb_push_str(" R="); usb_push_hex64(sd & 0xFFFFFFFFULL);
+        usb_push_str(" raw="); usb_push_hex64(aud); usb_push_str("\n");
+    }
+}
+
+static void hw_probe_bt_live(int log_usb) {
+    uint64_t safe = silo_bt_probe_safe();
+    uint64_t bt   = (!g_hw.is_qemu_virt) ? silo_bt_power_and_hci_probe() : safe;
+    uint64_t bd   = (!g_hw.is_qemu_virt && ((bt >> 61) & 1ULL)) ? silo_bt_read_bd_addr() : 0ULL;
+    g_bt_word    = bt;
+    if (bt >> 63) g_hw_online_mask |= (1u << 9);
+    if (log_usb) {
+        usb_push_str("BT BCM4390: safe="); usb_push_hex64(safe);
+        usb_push_str(" hci="); usb_push_hex64(bt);
+        usb_push_str(" resetOk="); usb_push_dec((bt >> 63) & 1ULL);
+        usb_push_str(" verOk="); usb_push_dec((bt >> 62) & 1ULL);
+        usb_push_str(" bdOk="); usb_push_dec((bt >> 61) & 1ULL);
+        usb_push_str(" mfg="); usb_push_hex64((bt >> 40) & 0xFFFFULL);
+        usb_push_str(" lmpSub="); usb_push_hex64((bt >> 24) & 0xFFFFULL);
+        usb_push_str(" hciVer="); usb_push_hex64((bt >> 16) & 0xFFULL);
+        usb_push_str(" rx="); usb_push_dec(bt & 0xFFFFULL);
+        usb_push_str(" BD_ADDR="); hw_push_bd_addr(bd); usb_push_str("\n");
+    }
+}
+
+static void hw_probe_nfc_ese_fp_live(int log_usb) {
+    uint64_t ns  = silo_nfc_probe_safe();
+    uint64_t nci = (!g_hw.is_qemu_virt) ? silo_nfc_probe_nci() : ns;
+    uint64_t ese = silo_ese_probe_safe();
+    uint64_t fp  = silo_fp_probe_safe();
+    g_nfc_word = nci;
+    g_ese_word = ese;
+    g_fp_word  = fp;
+    if (nci >> 63) g_hw_online_mask |= (1u << 12);
+    if (log_usb) {
+        usb_push_str("NFC ST21NFC: safe="); usb_push_hex64(ns);
+        usb_push_str(" nci="); usb_push_hex64(nci);
+        usb_push_str(" nciOk="); usb_push_dec((nci >> 63) & 1ULL);
+        usb_push_str(" ver="); usb_push_hex64((nci >> 48) & 0xFFULL);
+        usb_push_str(" mfg="); usb_push_hex64((nci >> 40) & 0xFFULL);
+        usb_push_str(" fw="); usb_push_hex64((nci >> 8) & 0xFFFFFFFFULL);
+        usb_push_str(" irq="); usb_push_hex64(nci & 0xFFULL); usb_push_str("\n");
+        usb_push_str("ESE ST54L  : "); usb_push_hex64(ese);
+        usb_push_str("  FP QFS4008: "); usb_push_hex64(fp); usb_push_str("\n");
+    }
+}
+
+static void hw_probe_companions_live(int log_usb) {
+    hw_refresh_max77779_telemetry();
+    g_max77779_chips = silo_sensors_probe_max77779_chips();
+    g_wlc_word       = silo_sensors_probe_wlc();
+    g_uwb_word       = silo_sensors_probe_uwb();
+    g_aoc_pd_word    = silo_sensors_probe_aoc_pd();
+    g_comp_word      = silo_sensors_scan_hsi2c6_mask();
+    if ((g_wlc_word >> 62) != 0ULL || (g_uwb_word >> 61) != 0ULL || (g_comp_word & 0xFFULL) != 0ULL) {
+        g_hw_online_mask |= (1u << 13);
+    }
+    if (log_usb) {
+        usb_push_str("SENSORS MAX77779: soc="); usb_push_dec((uint64_t)g_batt_soc_pct);
+        usb_push_str("% vcell="); usb_push_dec((uint64_t)g_batt_mv); usb_push_str("mV curr=");
+        if (g_batt_ma_signed < 0) { usb_ring_push('-'); usb_push_dec((uint64_t)(-g_batt_ma_signed)); }
+        else { usb_ring_push('+'); usb_push_dec((uint64_t)g_batt_ma_signed); }
+        usb_push_str("mA temp="); usb_push_dec((uint64_t)(g_batt_temp_decic / 10u));
+        usb_ring_push('.'); usb_push_dec((uint64_t)(g_batt_temp_decic % 10u));
+        usb_push_str("C chips="); usb_push_hex64(g_max77779_chips); usb_push_str("\n");
+        usb_push_str("SENSORS WLC/UWB : wlc="); usb_push_hex64(g_wlc_word);
+        usb_push_str(" uwb="); usb_push_hex64(g_uwb_word);
+        usb_push_str(" aocPd="); usb_push_hex64(g_aoc_pd_word);
+        usb_push_str(" comp="); usb_push_hex64(g_comp_word); usb_push_str("\n");
+    }
+}
+
+static void hw_probe_mic_live(int enable_rails, int log_usb) {
+    uint64_t r0 = silo_mic_probe_rails();
+    uint64_t r1 = enable_rails ? silo_mic_enable_rails(1u) : r0;
+    uint64_t aoc = silo_aoc_power_probe();
+    g_mic_rails_word = r1;
+    g_mic_aoc_word   = aoc;
+    if (log_usb) {
+        usb_push_str("MIC DMIC/AoC: rails="); usb_push_hex64(r1);
+        usb_push_str(" ok="); usb_push_dec((r1 >> 63) & 1ULL);
+        usb_push_str(" enMask="); usb_push_hex64((r1 >> 56) & 0x7ULL);
+        usb_push_str(" s2mpg15="); usb_push_hex64((r1 >> 48) & 0xFFULL);
+        usb_push_str(" L20M="); usb_push_hex64(r1 & 0xFFULL);
+        usb_push_str(" L19S="); usb_push_hex64((r1 >> 8) & 0xFFULL);
+        usb_push_str(" L20S="); usb_push_hex64((r1 >> 16) & 0xFFULL);
+        if (enable_rails) { usb_push_str(" pre="); usb_push_hex64(r0); }
+        usb_push_str("\nMIC AoC PD  : aoc="); usb_push_hex64(aoc);
+        usb_push_str(" pdOn="); usb_push_dec((aoc >> 63) & 1ULL);
+        usb_push_str(" pcuOk="); usb_push_dec((aoc >> 62) & 1ULL);
+        usb_push_str(" status="); usb_push_hex64((aoc >> 32) & 0xFFULL);
+        usb_push_str(" req="); usb_push_hex64((aoc >> 40) & 0xFFFFULL);
+        usb_push_str(" pcuRev="); usb_push_hex64(aoc & 0xFFFFFFFFULL);
+        usb_push_str("\n");
+    }
+}
+
+static uint16_t smic_crc16_ccitt(const uint8_t * hdr6, const uint8_t * pay, uint32_t plen) {
+    uint16_t crc = 0xFFFFu;
+    for (uint32_t i = 0u; i < 6u; i++) {
+        crc ^= (uint16_t)hdr6[i] << 8;
+        for (int b = 0; b < 8; b++) crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) : (uint16_t)(crc << 1);
+    }
+    for (uint32_t i = 0u; i < plen; i++) {
+        crc ^= (uint16_t)pay[i] << 8;
+        for (int b = 0; b < 8; b++) crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) : (uint16_t)(crc << 1);
+    }
+    return crc;
+}
+
+static void smic_put_u64_le(uint8_t * dst, uint64_t v) {
+    for (int i = 0; i < 8; i++) dst[i] = (uint8_t)((v >> (i * 8)) & 0xFFULL);
+}
+
+static void handle_smic_frame(uint32_t flen) {
+    uint64_t vr = silo_mic_validate_smc1(flen);
+    if ((vr >> 63) == 0ULL) return;
+    uint32_t cmd  = (uint32_t)((vr >> 32) & 0xFFu);
+    uint32_t seq  = (uint32_t)((vr >> 16) & 0xFFu);
+    uint32_t plen = (uint32_t)(vr & 0xFFFFu);
+    uint8_t ack[512];
+    uint32_t alen = 0u;
+    uint8_t ack_cmd = (uint8_t)(0x80u | (cmd & 0x7Fu));
+
+    if (cmd == 1u) { /* MC_CMD_PROBE */
+        uint64_t r = silo_mic_probe_rails();
+        uint64_t a = silo_aoc_power_probe();
+        g_mic_rails_word = r;
+        g_mic_aoc_word   = a;
+        smic_put_u64_le(&ack[8], r);
+        smic_put_u64_le(&ack[16], a);
+        alen = 16u;
+    } else if (cmd == 2u) { /* MC_CMD_RAILS_ON */
+        uint64_t r = silo_mic_enable_rails(1u);
+        uint64_t a = silo_aoc_power_probe();
+        g_mic_rails_word = r;
+        g_mic_aoc_word   = a;
+        smic_put_u64_le(&ack[8], r);
+        smic_put_u64_le(&ack[16], a);
+        alen = 16u;
+    } else if (cmd == 3u) { /* MC_CMD_RAILS_OFF */
+        uint64_t r = silo_mic_enable_rails(0u);
+        uint64_t a = silo_aoc_power_probe();
+        g_mic_rails_word = r;
+        g_mic_aoc_word   = a;
+        smic_put_u64_le(&ack[8], r);
+        smic_put_u64_le(&ack[16], a);
+        alen = 16u;
+    } else if (cmd == 4u) { /* MC_CMD_CAPTURE_PCM */
+        uint32_t want = (uint32_t)g_net_rx_buf[8] | ((uint32_t)g_net_rx_buf[9] << 8) |
+                        ((uint32_t)g_net_rx_buf[10] << 16) | ((uint32_t)g_net_rx_buf[11] << 24);
+        if (want > 240u) want = 240u;
+        uint64_t ring_pa = 0x94000000ULL;
+        if (plen == 8u) {
+            uint32_t rp = (uint32_t)g_net_rx_buf[12] | ((uint32_t)g_net_rx_buf[13] << 8) |
+                          ((uint32_t)g_net_rx_buf[14] << 16) | ((uint32_t)g_net_rx_buf[15] << 24);
+            ring_pa = (uint64_t)rp;
+        }
+        uint64_t r = silo_mic_read_pcm_frame(ring_pa, want);
+        if (r >> 63) {
+            alen = (uint32_t)((r >> 16) & 0xFFFFu);
+            if (alen > 480u) alen = 480u;
+            for (uint32_t i = 0u; i < alen; i++) ack[8u + i] = g_net_tx_buf[i];
+        } else {
+            alen = 0u;
+        }
+    } else if (cmd == 5u) { /* MC_CMD_TEST_DSP */
+        uint32_t pdm = (uint32_t)g_net_rx_buf[8] | ((uint32_t)g_net_rx_buf[9] << 8) |
+                       ((uint32_t)g_net_rx_buf[10] << 16) | ((uint32_t)g_net_rx_buf[11] << 24);
+        uint64_t c = silo_mic_cic_decimate_word(pdm, 0ULL);
+        uint32_t pcm16 = (uint32_t)(c & 0xFFFFu);
+        uint32_t mag = (pcm16 & 0x8000u) ? ((0x10000u - pcm16) & 0xFFFFu) : pcm16;
+        uint32_t vu = silo_mic_pcm_vu_level(mag);
+        uint32_t ul = silo_mic_pcm16_to_ulaw(pcm16);
+        smic_put_u64_le(&ack[8], c);
+        smic_put_u64_le(&ack[16], ((uint64_t)vu << 32) | (uint64_t)ul);
+        alen = 16u;
+    } else {
+        return;
+    }
+
+    ack[0] = 0x4Du; ack[1] = 0x43u; ack[2] = ack_cmd; ack[3] = (uint8_t)seq;
+    ack[4] = (uint8_t)(alen & 0xFFu); ack[5] = (uint8_t)((alen >> 8) & 0xFFu);
+    uint16_t crc = smic_crc16_ccitt(ack, &ack[8], alen);
+    ack[6] = (uint8_t)(crc & 0xFFu); ack[7] = (uint8_t)((crc >> 8) & 0xFFu);
+    for (uint32_t i = 0u; i < 8u + alen; i++) usb_ring_push((char)ack[i]);
+}
+
+static void hw_probe_all_chips(int log_usb) {
+    hw_probe_stereo_audio(log_usb);
+    (void)silo_usb_poll(); usb_tx_drain_chunk();
+    hw_probe_bt_live(log_usb);
+    (void)silo_usb_poll(); usb_tx_drain_chunk();
+    hw_probe_nfc_ese_fp_live(log_usb);
+    (void)silo_usb_poll(); usb_tx_drain_chunk();
+    hw_probe_companions_live(log_usb);
+    (void)silo_usb_poll(); usb_tx_drain_chunk();
+    hw_probe_mic_live(0, log_usb);
+    (void)silo_usb_poll(); usb_tx_drain_chunk();
+}
 static uint32_t g_call_elapsed_sec = 0u;
 static uint32_t g_call_dtmf_tone   = 0u;
 static uint32_t g_prev_call_btn    = 0xFFu;
@@ -5286,7 +5603,10 @@ static void cam_live_render_frame(int do_flush) {
     if (!g_cam_live_on) return;
     uint64_t sinfo = silo_cam_sensor_probe_info(g_cam_sensor_sel);
     uint32_t hw_fc = (uint32_t)((sinfo >> 40) & 0xFFu);
+    g_el2_safe_probe = 1u;
     uint64_t pf    = silo_cam_csis_poll_frame(g_cam_csis_port);
+    g_el2_safe_probe = 0u;
+    (void)silo_usb_poll(); usb_tx_drain_chunk();
     g_cam_csis_stat = (uint32_t)((pf >> 32) & 0xFFFFFFFFu);
     if (hw_fc != 0u) g_cam_frame_cnt = hw_fc;
     else             g_cam_frame_cnt++;
@@ -5372,20 +5692,46 @@ static void cam_usb_diag_stream_test(uint64_t * cam_sid_out) {
     g_cam_live_on = 1u;
 }
 
+static uint32_t g_cam_last_stage = 0u;
+
 static void cam_scm1_ensure_powered(void) {
     if (!g_cam_live_on) {
+        g_cam_last_stage = 1u;
         g_cam_pmic_r    = silo_cam_hw_acpm_enable_rails();
+        (void)silo_usb_poll(); usb_tx_drain_chunk();
+        g_cam_last_stage = 2u;
         g_cam_slg_r     = silo_cam_hw_slg51002_init();
+        (void)silo_usb_poll(); usb_tx_drain_chunk();
+        g_cam_last_stage = 3u;
         uint64_t sens_r = silo_cam_hw_probe_sensors();
         g_cam_pmic_id   = (uint32_t)((g_cam_slg_r >> 32) & 0xFFFFFFu);
         g_cam_front_id  = (uint32_t)((sens_r >> 20) & 0xFFFFu);
         g_cam_rear_id   = (uint32_t)(sens_r & 0xFFFFu);
+        (void)silo_usb_poll(); usb_tx_drain_chunk();
+        g_cam_last_stage = 4u;
         (void)silo_cam_sensor_enable_mclk(0u);
         (void)silo_cam_sensor_enable_mclk(1u);
+        (void)silo_usb_poll(); usb_tx_drain_chunk();
+        g_cam_last_stage = 5u;
+        g_el2_safe_probe = 1u;
         g_cam_csis_pon  = silo_cam_csis_power_on();
+        g_el2_safe_probe = 0u;
+        (void)silo_usb_poll(); usb_tx_drain_chunk();
+        g_cam_last_stage = 6u;
+        g_el2_safe_probe = 1u;
         cam_live_arm_s2mpu();
+        g_el2_safe_probe = 0u;
+        (void)silo_usb_poll(); usb_tx_drain_chunk();
+        g_cam_last_stage = 7u;
+        g_el2_safe_probe = 1u;
         g_cam_csis_init = cam_init_all_csis_ports(0u, 0u);
+        g_el2_safe_probe = 0u;
+        (void)silo_usb_poll(); usb_tx_drain_chunk();
+        g_cam_last_stage = 8u;
+        g_el2_safe_probe = 1u;
         g_cam_wdma_arm  = silo_cam_csis_wdma_arm(0u, 640u, 480u, CAM_DMA_BASE);
+        g_el2_safe_probe = 0u;
+        (void)silo_usb_poll(); usb_tx_drain_chunk();
         g_cam_live_on   = 1u;
     }
 }
@@ -5403,7 +5749,9 @@ static void cam_scm1_handle_complete(uint32_t flen) {
         cam_scm1_ensure_powered();
         uint64_t r_w = silo_cam_sensor_probe_info(0u);
         uint64_t f_w = silo_cam_sensor_probe_info(1u);
+        g_el2_safe_probe = 1u;
         uint64_t dg6 = silo_cam_csis_diag_port(6u);
+        g_el2_safe_probe = 0u;
         tx_len = silo_cam_scm1_build_ack48(0x81u, seq, g_cam_pmic_r, g_cam_slg_r,
                                            g_cam_csis_pon, r_w, f_w, dg6);
     } else if (cmd == 2u) { /* CM_CMD_STREAM -> (mclk, stream_w, csis_init, csis_poll, diag_port, wdma_bytes) */
@@ -5416,22 +5764,37 @@ static void cam_scm1_handle_complete(uint32_t flen) {
             tx_len = silo_cam_scm1_build_ack48(0x82u, seq, 0ULL, (uint64_t)ok, 0ULL, 0ULL, 0ULL, 0ULL);
         } else {
             uint32_t p_use = sel ? 6u : 0u; /* Front IMX858 -> CSIS6 (0x1C0A0000) live-verified! */
+            g_cam_last_stage = 9u;
             uint64_t mclk = silo_cam_sensor_enable_mclk(sel);
+            (void)silo_usb_poll(); usb_tx_drain_chunk();
             g_cam_sensor_sel = sel;
             g_cam_test_pat   = pat;
+            g_cam_last_stage = 10u;
+            g_el2_safe_probe = 1u;
             uint64_t ci = silo_cam_csis_init(cam_csis_mode_sel(p_use, pat), 640u, 480u, CAM_DMA_BASE);
+            g_el2_safe_probe = 0u;
+            (void)silo_usb_poll(); usb_tx_drain_chunk();
+            g_el2_safe_probe = 1u;
             g_cam_wdma_arm = silo_cam_csis_wdma_arm(p_use, 640u, 480u, CAM_DMA_BASE);
+            g_el2_safe_probe = 0u;
+            (void)silo_usb_poll(); usb_tx_drain_chunk();
             if (!g_hw.is_qemu_virt) {
                 volatile uint32_t * p = (volatile uint32_t *)(uintptr_t)CAM_DMA_BASE;
                 for (uint32_t i = 0u; i < 96000u; i++) p[i] = 0u;
                 el2_dcache_clean_range(CAM_DMA_BASE, 384000ULL);
             }
+            g_cam_last_stage = 11u;
             uint64_t st  = silo_cam_sensor_start_stream(sel, pat);
+            (void)silo_usb_poll(); usb_tx_drain_chunk();
             g_cam_mipi_dump = silo_cam_sensor_dump_mipi_regs(sel);
             (void)el2_delay_ms(80ULL);
+            (void)silo_usb_poll(); usb_tx_drain_chunk();
+            g_cam_last_stage = 12u;
+            g_el2_safe_probe = 1u;
             uint64_t dg  = silo_cam_csis_diag_port(p_use); /* non-destructive BEFORE poll_frame! */
             uint64_t pf  = silo_cam_csis_poll_frame(p_use);
             g_cam_wdma_st = silo_cam_csis_wdma_status(p_use);
+            g_el2_safe_probe = 0u;
             uint64_t nzb = (uint64_t)cam_count_dma_nonzero() * 4ULL;
             g_cam_csis_init  = ci;
             g_cam_csis_act   = dg;
@@ -5484,8 +5847,10 @@ static void cam_scm1_handle_complete(uint32_t flen) {
         cam_scm1_ensure_powered();
         if (!s_sw_inited) {
             (void)silo_cam_sensor_enable_mclk(1u);
+            g_el2_safe_probe = 1u;
             (void)silo_cam_csis_init(0x26u, 640u, 480u, CAM_DMA_BASE);
             (void)silo_cam_csis_wdma_arm(6u, 640u, 480u, CAM_DMA_BASE);
+            g_el2_safe_probe = 0u;
             (void)silo_cam_sensor_start_stream(1u, 0x12u | (auto_mode ? 0x20u : 0u));
             if (!auto_mode && prebegin != 0u) {
                 (void)silo_cam_sensor_set_cphy_timing(1u, 0u, prebegin, 0u);
@@ -5498,7 +5863,9 @@ static void cam_scm1_handle_complete(uint32_t flen) {
             s_sw_auto = auto_mode;
             s_sw_preb = prebegin;
         }
+        g_el2_safe_probe = 1u;
         uint64_t diag = silo_cam_csis_cphy_set_settle(6u, hs_settle, cal_mode);
+        g_el2_safe_probe = 0u;
         g_cam_csis_act = diag;
         g_cam_csis_port = 6u;
         tx_len = silo_cam_scm1_build_ack8(0x86u, seq, (uint32_t)(diag & 0xFFFFFFFFULL),
@@ -5644,7 +6011,11 @@ uint32_t el2_hw_read32(uint64_t addr) {
         if (g_el2_safe_probe) return 0xDEADFA17u;
         con_puts_col(FB_RED, "[EL2/SILO] MMIO VIOLATION read32 addr=");
         con_puthex(addr); con_puts("\n");
+        con_puts_col(FB_AMBER, "[EL2/SILO] Auto-recovering to Fastboot in 2.5s...\n");
         fb_flush();
+        (void)el2_delay_ms(2500ULL);
+        (void)silo_reboot_to_fastboot();
+        (void)el2_smc4_raw(0x84000009ULL, 0ULL, 0ULL, 0ULL);
         for (;;) __asm__ __volatile__("wfe");
     }
     if (g_el2_safe_probe) return el2_probe_read32(addr);
@@ -5669,7 +6040,11 @@ lean_obj_res el2_hw_write32(uint64_t addr, uint32_t val) {
         if (g_el2_safe_probe) return lean_box(0);
         con_puts_col(FB_RED, "[EL2/SILO] MMIO VIOLATION write32 addr=");
         con_puthex(addr); con_puts("\n");
+        con_puts_col(FB_AMBER, "[EL2/SILO] Auto-recovering to Fastboot in 2.5s...\n");
         fb_flush();
+        (void)el2_delay_ms(2500ULL);
+        (void)silo_reboot_to_fastboot();
+        (void)el2_smc4_raw(0x84000009ULL, 0ULL, 0ULL, 0ULL);
         for (;;) __asm__ __volatile__("wfe");
     }
     if (g_el2_safe_probe) { (void)el2_probe_write32(addr, val); return lean_box(0); }
@@ -6108,18 +6483,69 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
 
             /* Pure-Lean Dual CS35L41 Smart Speaker Amps (after haptics init so gph2-3 is set!) */
             uint64_t aud = g_hw.is_qemu_virt ? silo_audio_probe() : silo_audio_init();
+            uint64_t aud_sd = silo_audio_probe_stereo_diag();
+            g_audio_mask      = (uint32_t)(aud >> 32);
             uint64_t dtmf1 = silo_audio_dtmf_freqs(1ULL);
             con_puts("Audio CS35L41 L/R  : ");
             if (aud >> 32) {
                 con_puts_col(FB_GREEN, "ONLINE MASK=");
                 con_putdec(aud >> 32);
-                con_puts(" ID="); con_puthex(aud & 0xFFFFFFFFULL);
+                con_puts(" L="); con_puthex(aud_sd >> 32);
+                con_puts(" R="); con_puthex(aud_sd & 0xFFFFFFFFULL);
                 con_puts(" dtmf1="); con_putdec(dtmf1 >> 16); con_puts("/"); con_putdec(dtmf1 & 0xFFFFULL);
                 con_puts("Hz\n");
             } else {
                 con_puts_col(FB_AMBER, "ERR="); con_puthex(aud);
-                con_puts(" dtmf1="); con_putdec(dtmf1 >> 16); con_puts("/"); con_putdec(dtmf1 & 0xFFFFULL);
-                con_puts("Hz\n");
+                con_puts(" L="); con_puthex(aud_sd >> 32);
+                con_puts(" R="); con_puthex(aud_sd & 0xFFFFFFFFULL);
+                con_puts("\n");
+            }
+
+            /* Wave 17 Boot-Safe Read-Only Onboard Chip Probes (BT, NFC/eSE/FP, MAX77779/pd_aoc) */
+            g_bt_word        = silo_bt_probe_safe();
+            g_nfc_word       = silo_nfc_probe_safe();
+            g_ese_word       = silo_ese_probe_safe();
+            g_fp_word        = silo_fp_probe_safe();
+            hw_refresh_max77779_telemetry();
+            g_max77779_chips = silo_sensors_probe_max77779_chips();
+            g_aoc_pd_word    = silo_sensors_probe_aoc_pd();
+            g_comp_word      = silo_sensors_scan_hsi2c6_mask();
+            if ((acpm_id >> 32) == 1ULL) g_hw_online_mask |= (1u << 0);
+            if (touch_p == 1 || touch_p == 2) g_hw_online_mask |= (1u << 2);
+            if (g_hapt_online)       g_hw_online_mask |= (1u << 3);
+            if (g_audio_mask != 0u)  g_hw_online_mask |= (1u << 4);
+            if (!g_hw.is_qemu_virt)  g_hw_online_mask |= (1u << 5) | (1u << 7);
+            if (g_max77779_chips >> 56) g_hw_online_mask |= (1u << 1);
+            con_puts("Onboard Safe Probe : BT="); con_puthex(g_bt_word);
+            con_puts(" NFC="); con_puthex(g_nfc_word);
+            con_puts(" ESE="); con_puthex(g_ese_word);
+            con_puts(" FP="); con_puthex(g_fp_word); con_puts("\n");
+            con_puts("Companion MAX/AoC  : CHIPS="); con_puthex(g_max77779_chips);
+            con_puts(" AOC="); con_puthex(g_aoc_pd_word);
+            con_puts(" COMP="); con_puthex(g_comp_word); con_puts("\n");
+            if (!g_hw.is_qemu_virt) {
+                g_mic_rails_word = silo_mic_probe_rails();
+                g_mic_aoc_word   = silo_aoc_power_probe();
+                con_puts("Mic DMIC/AoC       : RAILS="); con_puthex(g_mic_rails_word);
+                con_puts(" AOC="); con_puthex(g_mic_aoc_word); con_puts("\n");
+            }
+            if (g_hw.is_qemu_virt) {
+                uint32_t hd_b0 = silo_hwdash_hit_test(672u, 2388u); /* PROBE CHIPS -> 0 */
+                uint32_t hd_b1 = silo_hwdash_hit_test(300u, 2590u); /* < RADIO/NET -> 1 */
+                uint32_t hd_b2 = silo_hwdash_hit_test(950u, 2590u); /* < BOOT LOG  -> 2 */
+                (void)silo_hwdash_draw(0x01553FFFu, 3u, g_bt_word, g_nfc_word, g_comp_word,
+                                       4180u, (uint32_t)(-250), 294u, 0xFFu);
+                con_puts("QEMU HwDash (44th) : b0="); con_putdec(hd_b0);
+                con_puts(" b1="); con_putdec(hd_b1);
+                con_puts(" b2="); con_putdec(hd_b2); con_puts("\n");
+                uint64_t mc1 = silo_mic_cic_decimate_word(0xFFFFFFFFu, 0ULL);
+                uint64_t mc2 = silo_mic_cic_decimate_word(0xFFFFFFFFu, mc1 >> 16);
+                uint64_t mc3 = silo_mic_cic_decimate_word(0xFFFFFFFFu, mc2 >> 16);
+                uint32_t mvu = silo_mic_pcm_vu_level(16000u);
+                uint32_t mul = silo_mic_pcm16_to_ulaw(0x1000u);
+                con_puts("QEMU Mic DSP (45th): cic="); con_putdec(mc3 & 0xFFFFULL);
+                con_puts(" vu="); con_putdec(mvu);
+                con_puts(" ulaw="); con_puthex((uint64_t)mul); con_puts("\n");
             }
             fb_flush();
 
@@ -6485,8 +6911,9 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
             uint32_t vault_fp32      = 0u;
             uint32_t vault_pressed   = 0xFFu;
 
-            uint32_t sys_subtab      = 1u; /* Inside SYS tab: 1 = RADIO & NET (default), 0 = BOOT LOG */
+            uint32_t sys_subtab      = 1u; /* Inside SYS tab: 0 = BOOT LOG, 1 = RADIO & NET, 2 = HW CHIPS */
             uint32_t prev_radio_btn  = 0xFFu;
+            uint32_t prev_hwdash_btn = 0xFFu;
             uint32_t s2mpu_mode      = 0u; /* 0 = LOCKED (DENY ALL), 1 = CAGED 2MB */
 
             uint32_t bat_pct      = 0xFFu;
@@ -6511,6 +6938,8 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                 if (r_soc0 >> 32) {
                     uint32_t pct0 = (uint32_t)((r_soc0 & 0xFFFFULL) >> 8);
                     bat_pct = (pct0 > 100u) ? 100u : pct0;
+                } else if (g_batt_soc_pct <= 100u) {
+                    bat_pct = g_batt_soc_pct;
                 }
             }
             fb_clear(FB_BG);
@@ -6613,6 +7042,21 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                             }
                             continue;
                         }
+                        if (g_smic_rx_pos > 0u) {
+                            if (g_smic_rx_pos < 512u) g_net_rx_buf[g_smic_rx_pos++] = (uint8_t)b;
+                            if (g_smic_rx_pos == 6u) {
+                                uint32_t plen = (uint32_t)g_net_rx_buf[4] | ((uint32_t)g_net_rx_buf[5] << 8);
+                                if (plen > 504u) { g_smic_rx_pos = 0u; g_smic_rx_need = 0u; continue; }
+                                g_smic_rx_need = 8u + plen;
+                            }
+                            if (g_smic_rx_pos >= g_smic_rx_need) {
+                                uint32_t flen = g_smic_rx_pos;
+                                g_smic_rx_pos = 0u; g_smic_rx_need = 0u;
+                                handle_smic_frame(flen);
+                                if (active_app == 4u && sys_subtab == 2u) ui_need_redraw = 1;
+                            }
+                            continue;
+                        }
                         if (g_swf_rx_pos > 0u) {
                             if (g_swf_rx_pos < 512u) g_net_rx_buf[g_swf_rx_pos++] = (uint8_t)b;
                             if (g_swf_rx_pos == 6u) {
@@ -6657,8 +7101,9 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                 }
                                 usb_push_str("\n");
                             }
-                            if (g_cam_live_on) {
-                                usb_push_str("[CAM-LIVE] sel="); usb_push_dec(g_cam_sensor_sel);
+                            if (g_cam_live_on || g_cam_last_stage != 0u) {
+                                usb_push_str("[CAM-LIVE] stg="); usb_push_dec(g_cam_last_stage);
+                                usb_push_str(" sel="); usb_push_dec(g_cam_sensor_sel);
                                 usb_push_str(" pat="); usb_push_dec(g_cam_test_pat);
                                 usb_push_str(" pon="); usb_push_hex64(g_cam_csis_pon);
                                 usb_push_str(" s2="); usb_push_hex64(g_cam_s2mpu_res);
@@ -7051,13 +7496,18 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                             wifi_run_dhcp_and_ping();
                             if (active_app == 4u && sys_subtab == 1u) ui_need_redraw = 1;
                         } else if (b == 'M') {
-                            /* Disambiguate 1-byte 'M' (Modem wake) vs >=8-byte "MD..." (SMD1)! */
+                            /* Disambiguate 1-byte 'M' (Modem wake) vs "MD..." (SMD1) vs "MC..." (SMIC)! */
                             uint64_t next_rx = silo_usb_rx_byte();
                             if ((next_rx & 0x100ULL) && ((next_rx & 0xFFULL) == 0x44ULL)) {
                                 g_net_rx_buf[0] = 0x4Du;
                                 g_net_rx_buf[1] = 0x44u;
                                 g_smd_rx_pos  = 2u;
                                 g_smd_rx_need = 8u;
+                            } else if ((next_rx & 0x100ULL) && ((next_rx & 0xFFULL) == 0x43ULL)) {
+                                g_net_rx_buf[0] = 0x4Du;
+                                g_net_rx_buf[1] = 0x43u;
+                                g_smic_rx_pos  = 2u;
+                                g_smic_rx_need = 8u;
                             } else {
                                 modem_wake_and_probe(1u, &s2mpu_mode, &modem_word);
                                 if (active_app == 4u && sys_subtab == 1u) ui_need_redraw = 1;
@@ -7107,6 +7557,39 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                         } else if (b == 'y') {
                             /* Direct Zero-Proxy Wi-Fi 7 Beeper Client API v5.0.0 sync (Vault Slot 0/1) */
                             (void)beeper_wifi_direct_sync(&ui_need_redraw, 1);
+                        } else if (b == 'h') {
+                            /* Wave 17/18: Switch UI to HW CHIPS Dashboard IMMEDIATELY using cached telemetry (zero USB block!) */
+                            if (usb_online) g_hw_online_mask |= (1u << 6);
+                            if (g_wifi_booted) g_hw_online_mask |= (1u << 8);
+                            if (g_modem_pcie_word >> 56 == 6ULL) g_hw_online_mask |= (1u << 10);
+                            if (g_cam_pmic_id != 0u) g_hw_online_mask |= (1u << 11);
+                            if (g_batt_soc_pct <= 100u) bat_pct = g_batt_soc_pct;
+                            active_app = 4u; sys_subtab = 2u; kbd_open = 0u;
+                            prev_hwdash_btn = 0xFFu; ui_need_redraw = 1; sys_need_full = 1;
+                            usb_push_str("HW CHIPS CACHED: mask="); usb_push_hex64((uint64_t)g_hw_online_mask);
+                            usb_push_str(" aud="); usb_push_dec((uint64_t)g_audio_mask);
+                            usb_push_str(" bt="); usb_push_hex64(g_bt_word);
+                            usb_push_str(" nfc="); usb_push_hex64(g_nfc_word);
+                            usb_push_str(" comp="); usb_push_hex64(g_comp_word);
+                            usb_push_str(" mic="); usb_push_hex64(g_mic_rails_word);
+                            usb_push_str(" aoc="); usb_push_hex64(g_mic_aoc_word);
+                            usb_push_str(" soc="); usb_push_dec((uint64_t)bat_pct); usb_push_str("%\n");
+                        } else if (b == 'A') {
+                            hw_probe_stereo_audio(1);
+                            if (active_app == 4u && sys_subtab == 2u) ui_need_redraw = 1;
+                        } else if (b == 'z') {
+                            hw_probe_bt_live(1);
+                            if (active_app == 4u && sys_subtab == 2u) ui_need_redraw = 1;
+                        } else if (b == 'N') {
+                            hw_probe_nfc_ese_fp_live(1);
+                            if (active_app == 4u && sys_subtab == 2u) ui_need_redraw = 1;
+                        } else if (b == 'Q') {
+                            hw_probe_companions_live(1);
+                            if (g_batt_soc_pct <= 100u) bat_pct = g_batt_soc_pct;
+                            if (active_app == 4u && sys_subtab == 2u) ui_need_redraw = 1;
+                        } else if (b == 'G') {
+                            hw_probe_mic_live(1, 1);
+                            if (active_app == 4u && sys_subtab == 2u) ui_need_redraw = 1;
                         } else if (b == 'J') {
                             /* Trigger live untethered Wi-Fi 7 SIP call to auto-learned SIP gateway */
                             uint64_t d911 = silo_ui_dial_step(silo_ui_dial_step(silo_ui_dial_step(0ULL, 5u), 5u), 5u);
@@ -7411,36 +7894,61 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                 ui_need_redraw = 1;
                             }
                         } else if (active_app == 4u) {
-                            /* SYS Tab: Toggleable [RADIO & NET (1) | BOOT LOG (0)] */
-                            if (sys_subtab == 1u) {
-                                uint32_t rb = silo_radio_hit_test(tx, ty);
-                                if (rb != 0xFFu) {
+                            /* SYS Tab: 3-Way Sub-Tab [0 = BOOT LOG | 1 = RADIO & NET | 2 = HW CHIPS] */
+                            if (sys_subtab == 2u) {
+                                uint32_t hb = silo_hwdash_hit_test(tx, ty);
+                                if (hb != 0xFFu) {
                                     if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
-                                    prev_radio_btn = rb;
-                                    uint64_t b = silo_radio_btn_bounds(rb);
-                                    (void)silo_radio_draw_btn(rb, 1u);
+                                    prev_hwdash_btn = hb;
+                                    uint64_t b = silo_hwdash_btn_bounds(hb);
+                                    (void)silo_hwdash_draw_btn(hb, 1u);
                                     if (b) fb_flush_rows((uint32_t)((b >> 32) & 0xFFFFu), (uint32_t)(b & 0xFFFFu));
-                                    if (rb == 0u) {
-                                        net_start_web_fetch(0u);
+                                    if (hb == 0u) {
+                                        hw_probe_all_chips(0);
+                                        if (usb_online) g_hw_online_mask |= (1u << 6);
+                                        if (g_wifi_booted) g_hw_online_mask |= (1u << 8);
+                                        if (g_batt_soc_pct <= 100u) bat_pct = g_batt_soc_pct;
                                         ui_need_redraw = 1;
-                                    } else if (rb == 1u) {
-                                        wifi_word = wifi_powerup_and_discover();
-                                        ui_need_redraw = 1;
-                                    } else if (rb == 2u) {
-                                        modem_wake_and_probe(1u, &s2mpu_mode, &modem_word);
-                                        ui_need_redraw = 1;
-                                    } else if (rb == 3u) {
-                                        (void)silo_modem_power_off_s5400();
-                                        g_modem_s2mpu_word = silo_modem_s2mpu_cage(MODEM_DMA_BASE, 0x00200000ULL, 0u);
-                                        g_modem_pcie_word  = silo_modem_probe_safe();
-                                        modem_word         = g_modem_pcie_word;
-                                        s2mpu_mode = 0u;
-                                        ui_need_redraw = 1;
-                                    } else if (rb == 4u) {
-                                        sys_subtab = 0u;
-                                        prev_radio_btn = 0xFFu;
-                                        sys_need_full = 1;
-                                        ui_need_redraw = 1;
+                                    } else if (hb == 1u) {
+                                        sys_subtab = 1u; prev_hwdash_btn = 0xFFu; ui_need_redraw = 1;
+                                    } else if (hb == 2u) {
+                                        sys_subtab = 0u; prev_hwdash_btn = 0xFFu; sys_need_full = 1; ui_need_redraw = 1;
+                                    }
+                                }
+                            } else if (sys_subtab == 1u) {
+                                if (tx >= 960u && tx < 1304u && ty >= 286u && ty < 364u) {
+                                    if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                    sys_subtab = 2u; prev_radio_btn = 0xFFu; prev_hwdash_btn = 0xFFu; ui_need_redraw = 1;
+                                } else {
+                                    uint32_t rb = silo_radio_hit_test(tx, ty);
+                                    if (rb != 0xFFu) {
+                                        if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                        prev_radio_btn = rb;
+                                        uint64_t b = silo_radio_btn_bounds(rb);
+                                        (void)silo_radio_draw_btn(rb, 1u);
+                                        if (b) fb_flush_rows((uint32_t)((b >> 32) & 0xFFFFu), (uint32_t)(b & 0xFFFFu));
+                                        if (rb == 0u) {
+                                            net_start_web_fetch(0u);
+                                            ui_need_redraw = 1;
+                                        } else if (rb == 1u) {
+                                            wifi_word = wifi_powerup_and_discover();
+                                            ui_need_redraw = 1;
+                                        } else if (rb == 2u) {
+                                            modem_wake_and_probe(1u, &s2mpu_mode, &modem_word);
+                                            ui_need_redraw = 1;
+                                        } else if (rb == 3u) {
+                                            (void)silo_modem_power_off_s5400();
+                                            g_modem_s2mpu_word = silo_modem_s2mpu_cage(MODEM_DMA_BASE, 0x00200000ULL, 0u);
+                                            g_modem_pcie_word  = silo_modem_probe_safe();
+                                            modem_word         = g_modem_pcie_word;
+                                            s2mpu_mode = 0u;
+                                            ui_need_redraw = 1;
+                                        } else if (rb == 4u) {
+                                            sys_subtab = 0u;
+                                            prev_radio_btn = 0xFFu;
+                                            sys_need_full = 1;
+                                            ui_need_redraw = 1;
+                                        }
                                     }
                                 }
                             } else if (tx >= 920u && tx < 1304u && ty >= 294u && ty < 378u) {
@@ -7448,6 +7956,12 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                 if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
                                 sys_subtab = 1u;
                                 prev_radio_btn = 0xFFu;
+                                ui_need_redraw = 1;
+                            } else if (tx >= 520u && tx < 904u && ty >= 294u && ty < 378u) {
+                                /* Top-center "HW CHIPS >" button inside BOOT LOG view */
+                                if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                sys_subtab = 2u;
+                                prev_hwdash_btn = 0xFFu;
                                 ui_need_redraw = 1;
                             }
                         }
@@ -7489,6 +8003,12 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                         uint64_t b = silo_radio_btn_bounds(prev_radio_btn);
                         (void)silo_radio_draw_btn(prev_radio_btn, 0u);
                         prev_radio_btn = 0xFFu;
+                        if (b) fb_flush_rows((uint32_t)((b >> 32) & 0xFFFFu), (uint32_t)(b & 0xFFFFu));
+                    }
+                    if (active_app == 4u && sys_subtab == 2u && prev_hwdash_btn != 0xFFu) {
+                        uint64_t b = silo_hwdash_btn_bounds(prev_hwdash_btn);
+                        (void)silo_hwdash_draw_btn(prev_hwdash_btn, 0u);
+                        prev_hwdash_btn = 0xFFu;
                         if (b) fb_flush_rows((uint32_t)((b >> 32) & 0xFFFFu), (uint32_t)(b & 0xFFFFu));
                     }
                 }
@@ -7550,15 +8070,48 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                               (uint32_t)((vault_pin_state >> 32) & 0xFULL),
                                               vault_fp32, g_vault_gpt_b3,
                                               (uint32_t)total_secret_wipes, vault_pressed);
+                    } else if (sys_subtab == 2u) {
+                        /* Tab 4 (HW CHIPS sub-tab): SiloHwDash 14-chip Motherboard Matrix */
+                        (void)silo_shell_draw_app_bg();
+                        uint32_t om = g_hw_online_mask;
+                        if (usb_online) om |= (1u << 6);
+                        if (g_wifi_booted) om |= (1u << 8);
+                        if (g_batt_soc_pct <= 100u) bat_pct = g_batt_soc_pct;
+                        if (bat_pct <= 100u) om |= (1u << 24) | ((bat_pct & 0xFFu) << 16);
+                        (void)silo_hwdash_draw(om, g_audio_mask, g_bt_word, g_nfc_word, g_comp_word,
+                                               g_batt_mv, (uint32_t)g_batt_ma_signed, g_batt_temp_decic,
+                                               prev_hwdash_btn);
+                        fb_fill_rect(36u, 2688u, 1272u, 36u, 0xFF0A141Cu);
+                        fb_draw_str_scaled(52u, 2698u,
+                                           ((g_mic_rails_word >> 63) && (((g_mic_rails_word >> 56) & 7ULL) == 7ULL))
+                                               ? "MIC DMIC1/2/3: ON (3/3)"
+                                               : "MIC DMIC1/2/3: PROBE",
+                                           2u, ((g_mic_rails_word >> 63) ? FB_GREEN : FB_AMBER), 0xFF0A141Cu);
+                        fb_draw_str_scaled(480u, 2698u,
+                                           (g_mic_aoc_word >> 63) ? "AOC PD: ON" : "AOC PD: OFF",
+                                           2u, ((g_mic_aoc_word >> 63) ? FB_CYAN : FB_AMBER), 0xFF0A141Cu);
+                        fb_draw_str_scaled(740u, 2698u, "45 PURE-LEAN4 DRIVERS", 2u, FB_CYAN, 0xFF0A141Cu);
                     } else if (sys_subtab == 1u) {
-                        /* Tab 4 (RADIO & NET default sub-tab): SiloRadioUi dashboard */
+                        /* Tab 4 (RADIO & NET default sub-tab): SiloRadioUi dashboard + HW CHIPS pill */
                         (void)silo_shell_draw_app_bg();
                         (void)silo_radio_draw(g_net_resolved_ip, g_net_http_status,
                                               g_net_rx_pkts + g_net_tx_pkts,
                                               wifi_word, modem_word, s2mpu_mode, prev_radio_btn);
+                        fb_fill_rect(960u, 286u, 344u, 78u, 0xFF0E2A20u);
+                        fb_fill_rect(960u, 286u, 344u, 3u, FB_GREEN);
+                        fb_fill_rect(960u, 361u, 344u, 3u, FB_GREEN);
+                        fb_fill_rect(960u, 286u, 3u, 78u, FB_GREEN);
+                        fb_fill_rect(1301u, 286u, 3u, 78u, FB_GREEN);
+                        fb_draw_str_scaled(994u, 314u, "HW CHIPS >", 3u, FB_GREEN, 0xFF0E2A20u);
                     } else {
-                        /* Tab 4 (BOOT LOG sub-tab): boot log tail + top-right "RADIO & NET >" pill */
+                        /* Tab 4 (BOOT LOG sub-tab): boot log tail + "HW CHIPS >" & "RADIO & NET >" pills */
                         (void)silo_shell_draw_app_bg();
+                        fb_fill_rect(520u, 294u, 384u, 84u, 0xFF0E2A20u);
+                        fb_fill_rect(520u, 294u, 384u, 3u, FB_GREEN);
+                        fb_fill_rect(520u, 375u, 384u, 3u, FB_GREEN);
+                        fb_fill_rect(520u, 294u, 3u, 84u, FB_GREEN);
+                        fb_fill_rect(901u, 294u, 3u, 84u, FB_GREEN);
+                        fb_draw_str_scaled(584u, 324u, "HW CHIPS >", 3u, FB_GREEN, 0xFF0E2A20u);
                         fb_fill_rect(920u, 294u, 384u, 84u, 0xFF0D2E38u);
                         fb_fill_rect(920u, 294u, 384u, 3u, FB_CYAN);
                         fb_fill_rect(920u, 375u, 384u, 3u, FB_CYAN);

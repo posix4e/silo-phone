@@ -65,7 +65,7 @@ def spi19Base           : UInt64 := 0x111C0000
 /-- Exynos S3C64xx / USI-SPI register offsets (`drivers/spi/spi-s3c64xx.c`, matches `SiloTouch.lean`). -/
 def regChCfg            : UInt64 := 0x00 -- CH_CFG: HS_EN(6) SW_RST(5) SLAVE(4) CPOL_L(3) CPHA_B(2) RXCH_ON(1) TXCH_ON(0)
 def regModeCfg          : UInt64 := 0x08 -- MODE_CFG: CH_TSZ(30:29) TRAILCNT(28:19) BUS_TSZ(18:17) DMA(2:1)
-def regSlaveSel         : UInt64 := 0x0C -- SLAVE_SEL: AUTO(1) SIG_INACT(0) -> CS0 for cs35l41_1
+def regSlaveSel         : UInt64 := 0x0C -- SLAVE_SEL: NSC_CNT(9:4) AUTO(1) SIG_INACT(0)
 def regIntEn            : UInt64 := 0x10 -- INT_EN
 def regStatus           : UInt64 := 0x14 -- STATUS: TX_DONE(25) RX_FIFO_LVL(21:15) TX_FIFO_LVL(12:6)
 def regTxData           : UInt64 := 0x18 -- TX_DATA
@@ -77,16 +77,29 @@ def regFbClk            : UInt64 := 0x2C -- FB_CLK (`samsung,spi-feedback-delay 
 def regUsiCon           : UInt64 := 0xC4 -- USI_CON: bit 0 = active-high USI_RESET
 def regUsiOption        : UInt64 := 0xC8 -- USI_OPTION
 
-/-- CS35L41 GPIOs (`zuma-caimito-audio.dtsi` + `pinctrl-gs.c`):
-    - `cs35l41_1_rst` = `gpp6-3` (`pinctrl_11@10840000` `GPIO_PERIC0` + `0xC0`, ACTIVE_HIGH)
-    - `cs35l41_2_rst` = `gph2-1` (`pinctrl_8@12040000` `GPIO_HSI1` + `0x40`, ACTIVE_HIGH; bit 3 is CS40L26A!)
-    - `cs35l41_cs2`   = `gpn1-0` (`pinctrl_1@15060000` `GPIO_CUSTOM_ALIVE` + `0x20`, ACTIVE_LOW) -/
+/-- Exact `S3C64XX_SPI_SLAVE_SEL` (`0x0C`) modes (`spi-s3c64xx.c:79-82,664-676,767-772`):
+    - `cs35l41_1@0` (`MANUAL_CS_MODE = 0`): active=`0x00`, idle=`0x01`
+    - `cs35l41_2@1` (`AUTO_CS_MODE_FORCE_QUIESCE = 2` + GPIO CS1 `gpn1-0` LOW):
+      active=`NSC_CNT_2 (0x20) | AUTO (0x02) | SIG_INACT (0x01) = 0x23`, idle=`0x01`. -/
+def slaveSelManualActive     : UInt64 := 0x00000000
+def slaveSelQuiesce          : UInt64 := 0x00000001
+def slaveSelAutoForceQuiesce : UInt64 := 0x00000023
+
+/-- CS35L41 GPIOs (`zuma-caimito-audio.dtsi` + `pinctrl-gs.c` + `dt-bindings/pinctrl/zuma.h`):
+    - `cs35l41_1_rst` = `gpp6-3` (`pinctrl_11@10840000` `GPIO_PERIC0` + `0xC0`, ACTIVE_HIGH, PULL_NONE)
+    - `cs35l41_2_rst` = `gph2-1` (`pinctrl_8@12040000` `GPIO_HSI1` + `0x40`, ACTIVE_HIGH, PULL_NONE; bit 3 is CS40L26A!)
+    - `cs35l41_cs2`   = `gpn1-0` (`pinctrl_1@15060000` `GPIO_CUSTOM_ALIVE` + `0x20`, ACTIVE_LOW, PULL_NONE, DRV_X2=1) -/
 def gpioGpp6Con         : UInt64 := 0x108400C0
 def gpioGpp6Dat         : UInt64 := 0x108400C4
+def gpioGpp6Pud         : UInt64 := 0x108400C8
 def gpioGph2Con         : UInt64 := 0x12040040
 def gpioGph2Dat         : UInt64 := 0x12040044
+def gpioGph2Pud         : UInt64 := 0x12040048
 def gpioGpn1Con         : UInt64 := 0x15060020
 def gpioGpn1Dat         : UInt64 := 0x15060024
+def gpioGpn1Pud         : UInt64 := 0x15060028
+def gpioGpn1Drv         : UInt64 := 0x1506002C
+def zumaPinDrvX2        : UInt64 := 0x00000001
 
 /-- `hsi2c_9@10C90000` (`CS40L26A@0x43`) for immediate zero-AoC acoustic DTMF & ringtone cues. -/
 def hsi2c9Base          : UInt64 := 0x10C90000
@@ -285,6 +298,20 @@ theorem dtmf_all_12_keys_valid_and_distinct :
       (i ≠ j → dtmfFreqs (UInt64.ofNat i.val) ≠ dtmfFreqs (UInt64.ofNat j.val)) := by
   decide
 
+/-- DAC PCM1 source selector: `0x08` (`ASPRX1`) for Left (`ampIdx = 0`), `0x09` (`ASPRX2`) for Right (`ampIdx = 1`). -/
+def dacPcm1SrcForAmp (ampIdx : UInt64) : UInt64 :=
+  if ampIdx == 0 then 0x00000008 else 0x00000009
+
+/-- Packs `(leftId32 <<< 32) | rightId32` for `silo_audio_probe_stereo_diag`. -/
+def stereoDiagPack (leftWord rightWord : UInt64) : UInt64 :=
+  ((leftWord &&& 0xFFFFFFFF) <<< 32) ||| (rightWord &&& 0xFFFFFFFF)
+
+/-- Pure RMW helpers for `gph2-1` (`cs35l41_2_rst`) proving `gph2-3` (`CS40L26A` haptics reset) is never touched. -/
+def rmwGph2Pin1Con (con : UInt64) : UInt64 := (con &&& 0xFFFFFF0F) ||| 0x00000010
+def rmwGph2Pin1Pud (pud : UInt64) : UInt64 := pud &&& 0xFFFFFF0F
+def rmwGph2Pin1Dat (dat high : UInt64) : UInt64 :=
+  if high != 0 then dat ||| 0x00000002 else dat &&& 0xFFFFFFFD
+
 theorem dtmf_standard_reference_pairs :
     dtmfFreqs 1 = ((1209 : UInt64) <<< 16) ||| 697 ∧
     dtmfFreqs 5 = ((1336 : UInt64) <<< 16) ||| 770 ∧
@@ -293,6 +320,27 @@ theorem dtmf_standard_reference_pairs :
     dtmfFreqs 10 = ((1209 : UInt64) <<< 16) ||| 941 ∧
     dtmfFreqs 11 = ((1477 : UInt64) <<< 16) ||| 941 ∧
     dtmfFreqs 12 = 0 := by
+  decide
+
+theorem cs35_stereo_cs_modes_and_rmw_safe :
+    slaveSelManualActive = 0x00 ∧
+    slaveSelQuiesce = 0x01 ∧
+    slaveSelAutoForceQuiesce = 0x23 ∧
+    ((slaveSelAutoForceQuiesce &&& 0x02) != 0) = true ∧
+    ((slaveSelAutoForceQuiesce &&& 0x20) != 0) = true ∧
+    ((slaveSelQuiesce &&& 0x02) == 0) = true ∧
+    dacPcm1SrcForAmp 0 = 0x08 ∧
+    dacPcm1SrcForAmp 1 = 0x09 ∧
+    stereoDiagPack 0x00000001035A40B2 0x00000001035A40B2 = 0x035A40B2035A40B2 ∧
+    -- Strictly verify gph2-1 RMW preserves gph2-3 (bits [15:12] in CON/PUD, bit 3 in DAT)
+    ((rmwGph2Pin1Con 0x00001000 >>> 12) &&& 0xF) = 1 ∧
+    ((rmwGph2Pin1Con 0x00001000 >>> 4) &&& 0xF) = 1 ∧
+    ((rmwGph2Pin1Pud 0x00003030 >>> 12) &&& 0xF) = 3 ∧
+    ((rmwGph2Pin1Pud 0x00003030 >>> 4) &&& 0xF) = 0 ∧
+    ((rmwGph2Pin1Dat 0x00000008 0 >>> 3) &&& 1) = 1 ∧
+    ((rmwGph2Pin1Dat 0x00000008 0 >>> 1) &&& 1) = 0 ∧
+    ((rmwGph2Pin1Dat 0x00000008 1 >>> 3) &&& 1) = 1 ∧
+    ((rmwGph2Pin1Dat 0x00000008 1 >>> 1) &&& 1) = 1 := by
   decide
 
 /-! ## 5. `CMU_HSI0 USI1`, `SYSREG_HSI0`, GPIOs & Polled `spi_19@111C0000` Master -/
@@ -329,12 +377,18 @@ private def enableSpi19ClocksAndMux : BaseIO Unit := do
   hwWrite32 (spi19Base + regUsiCon) 0
   hwWrite32 sysregHsi0Usi1 (base ||| 0x2)
 
-/-- Configures `gpn1-0` (`cs35l41_2` CS1, ACTIVE_LOW) as output HIGH (deasserted). -/
+/-- Configures `gpn1-0` (`cs35l41_2` CS1, ACTIVE_LOW) glitch-free as output HIGH (deasserted),
+    `PULL_NONE`, `ZUMA_PIN_DRV_X2` (`zuma-caimito-audio.dtsi:135-140`, `zuma.h`). -/
 private def initCs1GpioHigh : BaseIO Unit := do
-  let con ← hwRead32 gpioGpn1Con
-  hwWrite32 gpioGpn1Con ((con &&& 0xFFFFFFF0) ||| 0x00000001)
+  -- Pre-load DAT=1 before switching CON to OUTPUT so CS1 never glitches LOW during init
   let dat ← hwRead32 gpioGpn1Dat
   hwWrite32 gpioGpn1Dat (dat ||| 0x00000001)
+  let pud ← hwRead32 gpioGpn1Pud
+  hwWrite32 gpioGpn1Pud (pud &&& 0xFFFFFFF0)
+  let drv ← hwRead32 gpioGpn1Drv
+  hwWrite32 gpioGpn1Drv ((drv &&& 0xFFFFFFF0) ||| zumaPinDrvX2.toUInt32)
+  let con ← hwRead32 gpioGpn1Con
+  hwWrite32 gpioGpn1Con ((con &&& 0xFFFFFFF0) ||| 0x00000001)
 
 private def cs1GpioAssertLow : BaseIO Unit := do
   let dat ← hwRead32 gpioGpn1Dat
@@ -344,9 +398,12 @@ private def cs1GpioDeassertHigh : BaseIO Unit := do
   let dat ← hwRead32 gpioGpn1Dat
   hwWrite32 gpioGpn1Dat (dat ||| 0x00000001)
 
-/-- Drives Left (`ampIdx=0`, `gpp6-3`) or Right (`ampIdx=1`, `gph2-1`, RMW-safe!) reset GPIO. -/
+/-- Drives Left (`ampIdx=0`, `gpp6-3`) or Right (`ampIdx=1`, `gph2-1`, RMW-safe!) reset GPIO
+    with `EXYNOS_PIN_PULL_NONE` (`zuma-caimito-audio.dtsi:113-131`). -/
 private def setAmpResetLevel (ampIdx high : UInt64) : BaseIO Unit := do
   if ampIdx == 0 then
+    let pud ← hwRead32 gpioGpp6Pud
+    hwWrite32 gpioGpp6Pud (pud &&& 0xFFFF0FFF)
     let con ← hwRead32 gpioGpp6Con
     -- gpp6-3 is bits [15:12] in CON, bit 3 (0x08) in DAT
     hwWrite32 gpioGpp6Con ((con &&& 0xFFFF0FFF) ||| 0x00001000)
@@ -354,12 +411,13 @@ private def setAmpResetLevel (ampIdx high : UInt64) : BaseIO Unit := do
     if high != 0 then hwWrite32 gpioGpp6Dat (dat ||| 0x00000008)
     else hwWrite32 gpioGpp6Dat (dat &&& 0xFFFFFFF7)
   else
+    let pud ← hwRead32 gpioGph2Pud
+    hwWrite32 gpioGph2Pud (rmwGph2Pin1Pud pud.toUInt64).toUInt32
     let con ← hwRead32 gpioGph2Con
     -- gph2-1 is bits [7:4] in CON, bit 1 (0x02) in DAT (strictly preserves gph2-3 haptics reset!)
-    hwWrite32 gpioGph2Con ((con &&& 0xFFFFFF0F) ||| 0x00000010)
+    hwWrite32 gpioGph2Con (rmwGph2Pin1Con con.toUInt64).toUInt32
     let dat ← hwRead32 gpioGph2Dat
-    if high != 0 then hwWrite32 gpioGph2Dat (dat ||| 0x00000002)
-    else hwWrite32 gpioGph2Dat (dat &&& 0xFFFFFFFD)
+    hwWrite32 gpioGph2Dat (rmwGph2Pin1Dat dat.toUInt64 high).toUInt32
 
 private partial def spinDelay (iters : UInt32) : BaseIO Unit := do
   if iters == 0 then return ()
@@ -415,20 +473,30 @@ private def spi19Init : BaseIO Unit := do
   hwWrite32 (spi19Base + regModeCfg) 0x1FF80000
   spi19FlushFifo
 
+/-- Asserts CS for `ampIdx = 0` (`MANUAL_CS_MODE`: `SLAVE_SEL = 0x00`, `gpn1-0 = HIGH`) or
+    `ampIdx = 1` (`AUTO_CS_MODE_FORCE_QUIESCE`: `gpn1-0 = LOW`, `SLAVE_SEL = 0x23 = NSC_CNT_2 | AUTO | SIG_INACT`
+    per `zuma-caimito-audio.dtsi:191,233` + `spi-s3c64xx.c:658-676`).
+    Un-quiesces Exynos SPI SCLK for `ampIdx = 1` while 1-byte FIFO bursts ensure Left `@0` never completes a
+    10-byte CS35L41 frame or drives MISO. -/
 private def spi19CsAssert (ampIdx : UInt64) : BaseIO Unit := do
   if ampIdx == 0 then
     cs1GpioDeassertHigh
-    hwWrite32 (spi19Base + regSlaveSel) 0x00000000
+    hwWrite32 (spi19Base + regSlaveSel) slaveSelManualActive.toUInt32
   else
-    hwWrite32 (spi19Base + regSlaveSel) 0x00000001
+    hwWrite32 (spi19Base + regSlaveSel) slaveSelQuiesce.toUInt32
     cs1GpioAssertLow
+    spinDelay 16
+    hwWrite32 (spi19Base + regSlaveSel) slaveSelAutoForceQuiesce.toUInt32
   spinDelay 32
 
+/-- Deasserts CS and forces `SLAVE_SEL = 0x01` (`SIG_INACT`, clearing `AUTO` per `AUTO_CS_MODE_FORCE_QUIESCE`
+    `spi-s3c64xx.c:764-772`) so the next transfer on either channel begins cleanly quiesced. -/
 private def spi19CsDeassert (ampIdx : UInt64) : BaseIO Unit := do
   if ampIdx == 0 then
-    hwWrite32 (spi19Base + regSlaveSel) 0x00000001
+    hwWrite32 (spi19Base + regSlaveSel) slaveSelQuiesce.toUInt32
   else
     cs1GpioDeassertHigh
+    hwWrite32 (spi19Base + regSlaveSel) slaveSelQuiesce.toUInt32
   spinDelay 32
 
 private def spi19XferByte (tx : UInt64) : BaseIO UInt64 := do
@@ -522,12 +590,12 @@ def probeAmp (ampIdx : UInt64) : BaseIO UInt64 := do
     let rev8 := if (rv >>> 32) == 1 then rv &&& 0xFF else 0
     return ((1 : UInt64) <<< 32) ||| (d0 <<< 8) ||| rev8
 
-  -- 2. Release reset cleanly (2 ms LOW -> 3 ms HIGH per cs35l41.c:4210-4228)
+  -- 2. Release reset cleanly (2 ms LOW -> 5 ms HIGH per cs35l41.c:4210-4228)
   setAmpResetLevel ampIdx 0
   delayMs 2
   setAmpResetLevel ampIdx 1
-  delayMs 3
-  let _ ← waitOtpBootDone ampIdx 20
+  delayMs 5
+  let _ ← waitOtpBootDone ampIdx 25
 
   let r1 ← cs35Read32 ampIdx cs35RegDevid
   if (r1 >>> 32) == 0 then
@@ -559,16 +627,31 @@ def audioProbe : BaseIO UInt64 := do
   let idWord := if lOk != 0 then pL &&& 0xFFFFFFFF else pR &&& 0xFFFFFFFF
   return (mask <<< 32) ||| idWord
 
+/-- Diagnostic stereo probe returning `(leftId32 <<< 32) | rightId32` directly:
+    - Each 32-bit lane is `(devId24 <<< 8) | revId8` (e.g. `0x035A40B2`) on success,
+      or the exact per-channel error code (`0x20xxxxxx`/`0x21xxxxxx` SPI timeout,
+      `0x50xxxxxx`/`0x51xxxxxx` observed raw DEVID) on failure!
+    - Dual Rev B2 online -> `0x035A40B2035A40B2`. -/
+@[export silo_audio_probe_stereo_diag]
+def audioProbeStereoDiag : BaseIO UInt64 := do
+  spi19Init
+  let pL ← probeAmp 0
+  let pR ← probeAmp 1
+  return stereoDiagPack pL pR
+
 /-- Configures one CS35L41 amp with verified `komodo` boost parameters (`1.0 uH`, `4 uF`, `3.5 A`),
-    self-clocked open-loop PLL (`PLLSRC_SELF = 3`, `48 kHz`), and safe output mute (no DC pop without AoC). -/
+    self-clocked open-loop PLL (`PLLSRC_SELF = 3`, `48 kHz`), per-channel ASP RX routing
+    (`ASPRX1` Left / `ASPRX2` Right), and safe output mute (`GLOBAL_EN = 0`, no DC pop without AoC). -/
 private def initOneAmp (ampIdx : UInt64) : BaseIO UInt64 := do
   let p ← probeAmp ampIdx
   if (p >>> 32) == 0 then return 0
-  -- Verify zero OTP_BOOT_ERR
+  -- Verify zero OTP_BOOT_ERR and read back PWR_CTRL1 cleanly
   let s3 ← cs35Read32 ampIdx cs35RegIrq1Status3
   if (s3 >>> 32) == 1 && ((s3 &&& cs35OtpBootErrBit) != 0) then
     return 0
-  -- Keep amplifier muted while configuring boost & self-clocked PLL
+  let _ ← cs35Read32 ampIdx cs35RegPwrCtrl1
+  -- Keep amplifier in safe muted standby (GLOBAL_EN = 0) while configuring boost & self-clocked PLL
+  let _ ← cs35Write32 ampIdx cs35RegPwrCtrl1 0x00000000
   let _ ← cs35Write32 ampIdx cs35RegAmpDigVol 0x00000200
   let _ ← cs35Write32 ampIdx cs35RegAmpOutMute 0x00000010
   -- Exact `komodo` boost parameters (`zuma-caimito-audio.dtsi` + `cs35l41_boost_config`)
@@ -578,8 +661,8 @@ private def initOneAmp (ampIdx : UInt64) : BaseIO UInt64 := do
   -- Configure internal self-clocked open-loop PLL (`PLLSRC_SELF = 3`, 48 kHz global FS)
   let _ ← cs35Write32 ampIdx cs35RegGlobalClkCtrl 0x00000003
   let _ ← cs35Write32 ampIdx cs35RegPllClkCtrl cs35PllSelfOpenLoop
-  -- Route DAC PCM1 to ASPRX1 ready for AoC TDM handoff
-  let _ ← cs35Write32 ampIdx cs35RegDacPcm1Src 0x00000008
+  -- Route DAC PCM1 to ASPRX1 (Left) or ASPRX2 (Right) ready for AoC TDM handoff
+  let _ ← cs35Write32 ampIdx cs35RegDacPcm1Src (dacPcm1SrcForAmp ampIdx)
   return p
 
 /-- Probes & safely initializes both Pixel 9 Pro XL CS35L41 speaker amplifiers (`komodo` boost +

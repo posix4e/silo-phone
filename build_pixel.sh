@@ -29,7 +29,7 @@ CFLAGS=(
   -mstrict-align -fdata-sections -ffunction-sections
 )
 
-echo "1. Compiling Pure-Lean 4 drivers with lean4-secret-handles (40 drivers: SiloEl2, SiloGpio, SiloUfs, SiloUfsRead, SiloUfsScan, SiloExt4, SiloTouch, SiloAcpm, SiloUsb, SiloS2mpu, SiloPhoneUi, SiloShell, SiloKeyboard, SiloRadioUi, SiloCallUi, SiloHaptics, SiloAudio, SiloBeeper, SiloBeeperHttp, SiloXhci, SiloCamera, SiloCameraHw, SiloCameraCsis, SiloCameraSensor, SiloCameraDebayer, SiloCameraOps, SiloVault, SiloSecretStore, SiloNet, SiloSipPhone, SiloWifiPcie, SiloWifiS2mpu, SiloWifiMsgBuf, SiloWifiFlow, SiloWifiNet, SiloModemPcie, SiloModemToc, SiloModemIpc, SiloModemBoot, SiloModemControl)..."
+echo "1. Compiling Pure-Lean 4 drivers with lean4-secret-handles (45 drivers: SiloEl2, SiloGpio, SiloUfs, SiloUfsRead, SiloUfsScan, SiloExt4, SiloTouch, SiloAcpm, SiloUsb, SiloS2mpu, SiloPhoneUi, SiloShell, SiloKeyboard, SiloRadioUi, SiloCallUi, SiloHwDash, SiloHaptics, SiloAudio, SiloMic, SiloBeeper, SiloBeeperHttp, SiloXhci, SiloCamera, SiloCameraHw, SiloCameraCsis, SiloCameraSensor, SiloCameraDebayer, SiloCameraOps, SiloVault, SiloSecretStore, SiloNet, SiloSipPhone, SiloBluetooth, SiloNfcFp, SiloSensors, SiloWifiPcie, SiloWifiS2mpu, SiloWifiMsgBuf, SiloWifiFlow, SiloWifiNet, SiloModemPcie, SiloModemToc, SiloModemIpc, SiloModemBoot, SiloModemControl)..."
 "$LEAN_UNIFIED" -c build/SiloEl2.c SiloEl2.lean
 "$LEAN_UNIFIED" -c build/SiloGpio.c drivers/gpio/SiloGpio.lean
 "$LEAN_UNIFIED" -c build/SiloUfs.c drivers/io/SiloUfs.lean
@@ -45,8 +45,10 @@ echo "1. Compiling Pure-Lean 4 drivers with lean4-secret-handles (40 drivers: Si
 "$LEAN_UNIFIED" -c build/SiloKeyboard.c drivers/ui/SiloKeyboard.lean
 "$LEAN_UNIFIED" -c build/SiloRadioUi.c drivers/ui/SiloRadioUi.lean
 "$LEAN_UNIFIED" -c build/SiloCallUi.c drivers/ui/SiloCallUi.lean
+"$LEAN_UNIFIED" -c build/SiloHwDash.c drivers/ui/SiloHwDash.lean
 "$LEAN_UNIFIED" -c build/SiloHaptics.c drivers/haptics/SiloHaptics.lean
 "$LEAN_UNIFIED" -c build/SiloAudio.c drivers/audio/SiloAudio.lean
+"$LEAN_UNIFIED" -c build/SiloMic.c drivers/audio/SiloMic.lean
 "$LEAN_UNIFIED" -c build/SiloBeeper.c drivers/beeper/SiloBeeper.lean
 "$LEAN_UNIFIED" -c build/SiloBeeperHttp.c drivers/beeper/SiloBeeperHttp.lean
 "$LEAN_UNIFIED" -c build/SiloXhci.c drivers/xhci/SiloXhci.lean
@@ -60,6 +62,9 @@ echo "1. Compiling Pure-Lean 4 drivers with lean4-secret-handles (40 drivers: Si
 "$LEAN_UNIFIED" -c build/SiloSecretStore.c drivers/vault/SiloSecretStore.lean
 "$LEAN_UNIFIED" -c build/SiloNet.c drivers/net/SiloNet.lean
 "$LEAN_UNIFIED" -c build/SiloSipPhone.c drivers/phone/SiloSipPhone.lean
+"$LEAN_UNIFIED" -c build/SiloBluetooth.c drivers/bt/SiloBluetooth.lean
+"$LEAN_UNIFIED" -c build/SiloNfcFp.c drivers/nfc/SiloNfcFp.lean
+"$LEAN_UNIFIED" -c build/SiloSensors.c drivers/sensors/SiloSensors.lean
 "$LEAN_UNIFIED" -c build/SiloWifiPcie.c drivers/wifi/SiloWifiPcie.lean
 "$LEAN_UNIFIED" -c build/SiloWifiS2mpu.c drivers/wifi/SiloWifiS2mpu.lean
 "$LEAN_UNIFIED" -c build/SiloWifiMsgBuf.c drivers/wifi/SiloWifiMsgBuf.lean
@@ -94,8 +99,10 @@ echo "3. Building position-independent ARM64 EL2 Silo Image..."
 "$CC" -c "${CFLAGS[@]}" -I include -DNDEBUG -w -o build/SiloKeyboard.o build/SiloKeyboard.c
 "$CC" -c "${CFLAGS[@]}" -I include -DNDEBUG -w -o build/SiloRadioUi.o build/SiloRadioUi.c
 "$CC" -c "${CFLAGS[@]}" -I include -DNDEBUG -w -o build/SiloCallUi.o build/SiloCallUi.c
+"$CC" -c "${CFLAGS[@]}" -I include -DNDEBUG -w -o build/SiloHwDash.o build/SiloHwDash.c
 "$CC" -c "${CFLAGS[@]}" -I include -DNDEBUG -w -o build/SiloHaptics.o build/SiloHaptics.c
 "$CC" -c "${CFLAGS[@]}" -I include -DNDEBUG -w -o build/SiloAudio.o build/SiloAudio.c
+"$CC" -c "${CFLAGS[@]}" -I include -DNDEBUG -w -o build/SiloMic.o build/SiloMic.c
 "$CC" -c "${CFLAGS[@]}" -I include -DNDEBUG -w -o build/SiloBeeper.o build/SiloBeeper.c
 "$CC" -c "${CFLAGS[@]}" -I include -DNDEBUG -w -o build/SiloBeeperHttp.o build/SiloBeeperHttp.c
 "$CC" -c "${CFLAGS[@]}" -I include -DNDEBUG -w -o build/SiloXhci.o build/SiloXhci.c
@@ -109,6 +116,9 @@ echo "3. Building position-independent ARM64 EL2 Silo Image..."
 "$CC" -c "${CFLAGS[@]}" -I include -DNDEBUG -w -o build/SiloSecretStore.o build/SiloSecretStore.c
 "$CC" -c "${CFLAGS[@]}" -I include -DNDEBUG -w -o build/SiloNet.o build/SiloNet.c
 "$CC" -c "${CFLAGS[@]}" -I include -DNDEBUG -w -o build/SiloSipPhone.o build/SiloSipPhone.c
+"$CC" -c "${CFLAGS[@]}" -I include -DNDEBUG -w -o build/SiloBluetooth.o build/SiloBluetooth.c
+"$CC" -c "${CFLAGS[@]}" -I include -DNDEBUG -w -o build/SiloNfcFp.o build/SiloNfcFp.c
+"$CC" -c "${CFLAGS[@]}" -I include -DNDEBUG -w -o build/SiloSensors.o build/SiloSensors.c
 "$CC" -c "${CFLAGS[@]}" -I include -DNDEBUG -w -o build/SiloWifiPcie.o build/SiloWifiPcie.c
 "$CC" -c "${CFLAGS[@]}" -I include -DNDEBUG -w -o build/SiloWifiS2mpu.o build/SiloWifiS2mpu.c
 "$CC" -c "${CFLAGS[@]}" -I include -DNDEBUG -w -o build/SiloWifiMsgBuf.o build/SiloWifiMsgBuf.c
@@ -126,8 +136,8 @@ echo "3. Building position-independent ARM64 EL2 Silo Image..."
   build/pixel_boot.o build/fdt.o build/pixel_main.o \
   build/SiloEl2.o build/SiloGpio.o build/SiloUfs.o build/SiloUfsRead.o build/SiloUfsScan.o build/SiloExt4.o build/SiloTouch.o \
   build/SiloAcpm.o build/SiloUsb.o build/SiloS2mpu.o build/SiloPhoneUi.o \
-  build/SiloShell.o build/SiloKeyboard.o build/SiloRadioUi.o build/SiloCallUi.o build/SiloHaptics.o build/SiloAudio.o \
-  build/SiloBeeper.o build/SiloBeeperHttp.o build/SiloXhci.o build/SiloCamera.o build/SiloCameraHw.o build/SiloCameraCsis.o build/SiloCameraSensor.o build/SiloCameraDebayer.o build/SiloCameraOps.o build/SiloVault.o build/SiloSecretStore.o build/SiloNet.o build/SiloSipPhone.o \
+  build/SiloShell.o build/SiloKeyboard.o build/SiloRadioUi.o build/SiloCallUi.o build/SiloHwDash.o build/SiloHaptics.o build/SiloAudio.o build/SiloMic.o \
+  build/SiloBeeper.o build/SiloBeeperHttp.o build/SiloXhci.o build/SiloCamera.o build/SiloCameraHw.o build/SiloCameraCsis.o build/SiloCameraSensor.o build/SiloCameraDebayer.o build/SiloCameraOps.o build/SiloVault.o build/SiloSecretStore.o build/SiloNet.o build/SiloSipPhone.o build/SiloBluetooth.o build/SiloNfcFp.o build/SiloSensors.o \
   build/SiloWifiPcie.o build/SiloWifiS2mpu.o build/SiloWifiMsgBuf.o build/SiloWifiFlow.o build/SiloWifiNet.o build/SiloModemPcie.o build/SiloModemToc.o build/SiloModemIpc.o build/SiloModemBoot.o build/SiloModemControl.o build/blob_vm_embed.o
 
 echo "4. Packing Android Header v4 boot.img..."

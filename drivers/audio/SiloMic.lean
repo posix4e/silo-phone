@@ -473,25 +473,18 @@ def micEnableRails (enable : UInt32) : BaseIO UInt64 := do
   delayMs 2
   micProbeRails
 
-/-- 100% SError-safe `AoC` power-domain & PCU revision probe:
-    - Reads `PMU_ALIVE pd_aoc` (`0x15462280`/`0x15462284`) + `aoc_req` (`0x154B0000`) via `el2_probe_read32`.
-    - ONLY touches `AOC_PCU_REVISION` (`0x1840F000`) when `(pd_aoc STATUS & 0xF) == 0xF` (and via `el2_probe_read32`)!
-    Returns `(aocOn <<< 63) | (pcuOk <<< 62) | (aocReq16 <<< 40) | (pdStatus8 <<< 32) | pcuRev32`. -/
+/-- 100% SError-safe `AoC` power-domain & `aoc_req` probe:
+    - Reads ONLY always-on `PMU_ALIVE pd_aoc` (`0x15462284`) + `BLK_ALIVE aoc_req` (`0x154B0000`)
+      via `el2_probe_read32` (NEVER pokes GSA/Trusty-locked `0x1840F000`, preventing downstream TZPC bus poison!).
+    Returns `(aocOn <<< 63) | (aocReq16 <<< 40) | (pdStatus8 <<< 32)`. -/
 @[export silo_aoc_power_probe]
 def aocPowerProbe : BaseIO UInt64 := do
   let pdSt  ← probeRead32 pmuPdAocStatus
   let aReq  ← probeRead32 aocReqBase
   let aocOn := pdSt != faultSentinel && isPdAocOn pdSt
-  let mut pcuRev : UInt64 := 0
-  let mut pcuOk  : UInt64 := 0
-  if aocOn then
-    let r ← probeRead32 aocPcuRevAddr
-    if r != faultSentinel then
-      pcuRev := r.toUInt64
-      pcuOk  := (1 : UInt64) <<< 62
   let fOn : UInt64 := if aocOn then okBit else 0
   let req16 : UInt64 := if aReq != faultSentinel then (aReq.toUInt64 &&& (0xFFFF : UInt64)) else 0xFFFF
-  return fOn ||| pcuOk ||| (req16 <<< 40) ||| ((pdSt.toUInt64 &&& (0xFF : UInt64)) <<< 32) ||| pcuRev
+  return fOn ||| (req16 <<< 40) ||| ((pdSt.toUInt64 &&& (0xFF : UInt64)) <<< 32)
 
 private def writeAocTlvEntry (addr : UInt64) (key val : UInt32) : BaseIO Bool := do
   let f0 ← probeWrite32 (addr + 0) key

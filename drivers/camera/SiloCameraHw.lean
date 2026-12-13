@@ -392,7 +392,7 @@ private partial def waitCmuNotBusy (addr : UInt64) (fuel : UInt32) : BaseIO Unit
 
 private def cmuUngate (addr : UInt64) : BaseIO Unit := do
   let v ← hwRead32 addr
-  hwWrite32 addr ((v &&& 0xEFFFFFFF) ||| 0x00200000)
+  hwWrite32 addr ((v &&& 0xEFFFFFFF) ||| 0x00300000)
 
 private def enablePeric0UsiI2c (muxReg divReg ipReg pReg rstReg qchReg sysregReg busBase : UInt64) : BaseIO Unit := do
   -- Route USI user mux to always-on OSCCLK_PERIC0 (24.576 MHz, MUX_SEL[4] = 0), DIV /1

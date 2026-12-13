@@ -38,7 +38,7 @@ opaque hwRead32 (addr : UInt64) : BaseIO UInt32
 opaque hwWrite32 (addr : UInt64) (val : UInt32) : BaseIO Unit
 
 @[extern "el2_delay_ms"]
-opaque delayMs (ms : UInt32) : BaseIO Unit
+opaque delayMs (ms : UInt64) : BaseIO Unit
 
 @[extern "el2_net_rx_read8"]
 opaque cmRxRead8 (idx : UInt32) : BaseIO UInt32

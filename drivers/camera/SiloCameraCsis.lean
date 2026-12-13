@@ -1043,7 +1043,8 @@ def camCsisPowerOn : BaseIO UInt64 := do
 
   -- 5. Release PMU_ALIVE MIPI CSIS PHY isolation (`0x15463EBC` bit 0 = 1, `zuma-isp.dtsi:25`)
   let iso0 ← hwRead32 pmuMipiPhyIso
-  pmuPrivWrite pmuMipiPhyIso (iso0 ||| 0x1)
+  if (iso0 &&& 0x1) == 0 then
+    pmuPrivWrite pmuMipiPhyIso (iso0 ||| 0x1)
 
   -- 6. Read live CSIS0_VERSION & S2MPU_S0_ISPFE PROT_EN to confirm live NS EL2 access
   let stNow  ← hwRead32 pmuIspfeStatus

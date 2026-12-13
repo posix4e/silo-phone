@@ -33,7 +33,7 @@ opaque hwRead32 (addr : UInt64) : BaseIO UInt32
 opaque hwWrite32 (addr : UInt64) (val : UInt32) : BaseIO Unit
 
 @[extern "el2_delay_ms"]
-opaque delayMs (ms : UInt32) : BaseIO Unit
+opaque delayMs (ms : UInt64) : BaseIO Unit
 
 /-! ## 2. Verified `komodo` (`zumapro`) Always-On `BLK_ALIVE` Bluetooth Hardware Map -/
 

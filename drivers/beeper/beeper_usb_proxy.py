@@ -24,6 +24,7 @@ import json
 import os
 import queue
 import select
+import socket
 import struct
 import sys
 import threading
@@ -59,6 +60,10 @@ MSG_COMPOSE_REPLY = 4  # Silo -> Mac (2..50 B payload)
 MSG_READ_RECEIPT = 5   # Silo -> Mac (2 B payload)
 MSG_ACK = 6            # Bidirectional (4 B payload)
 MSG_PING = 7           # Bidirectional (0 or 4 B payload)
+MSG_TEXT_REPLY = 8     # Silo -> Mac: QWERTY free-text reply ([slot, textLen(1..48), ascii...])
+
+BEEPER_UDP_PORT = 5110
+DEFAULT_BEEPER_LOCAL_URL = "http://127.0.0.1:23373"
 
 ITEM_FLAG_ALERT_BEEP = 0x01
 ITEM_FLAG_E2EE = 0x02
@@ -173,6 +178,8 @@ def valid_payload_len(msg_type: int, payload_len: int) -> bool:
         return payload_len == 4
     if msg_type == MSG_PING:
         return payload_len in (0, 4)
+    if msg_type == MSG_TEXT_REPLY:
+        return 3 <= payload_len <= 50
     return False
 
 
@@ -296,6 +303,15 @@ def encode_quick_reply(slot: int, reply_id: int, seq: int) -> bytes:
 def encode_read_receipt(slot: int, seq: int) -> bytes:
     payload = struct.pack("<BB", slot & 0x03, 0)
     return encode_frame(MSG_READ_RECEIPT, 0, seq, payload)
+
+
+def encode_text_reply(slot: int, text: str, seq: int) -> bytes:
+    """Encodes a QWERTY free-text MSG_TEXT_REPLY (0x08) frame (1..48 ASCII chars)."""
+    raw_bytes = sanitize_ascii(text, 48).rstrip(b"\x00")
+    if not raw_bytes:
+        raise ValueError("MSG_TEXT_REPLY text must contain at least 1 ASCII character")
+    payload = struct.pack("<BB", slot & 0x03, len(raw_bytes)) + raw_bytes
+    return encode_frame(MSG_TEXT_REPLY, 0, seq, payload)
 
 
 def encode_ack(ack_type: int, ack_seq: int, status: int, seq: int) -> bytes:
@@ -487,6 +503,53 @@ class BeeperBackend:
         return True
 
 
+class UdpWifiTransport:
+    """Wireless Wi-Fi 7 UDP transport for untethered SBP1 messaging (zero USB cable!).
+
+    Talks directly to Silo EL2's BCM4390 Wi-Fi 7 UDP port (default 5110) over standard
+    IPv4/UDP sockets (stdlib only, zero pip deps).
+    """
+
+    def __init__(self, pixel_ip: str, wifi_port: int = BEEPER_UDP_PORT, bind_port: Optional[int] = None) -> None:
+        self.pixel_ip = pixel_ip
+        self.wifi_port = wifi_port
+        self.bind_port = wifi_port if bind_port is None else bind_port
+        self.sock: Optional[socket.socket] = None
+
+    def connect(self, timeout_s: float = 5.0) -> float:
+        del timeout_s
+        t0 = time.monotonic()
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("0.0.0.0", self.bind_port))
+        self.bind_port = s.getsockname()[1]
+        self.sock = s
+        return time.monotonic() - t0
+
+    def send(self, data: bytes, timeout_ms: int = 1000) -> int:
+        del timeout_ms
+        assert self.sock is not None
+        return self.sock.sendto(data, (self.pixel_ip, self.wifi_port))
+
+    def recv(self, max_bytes: int = 512, timeout_ms: int = 100) -> bytes:
+        assert self.sock is not None
+        self.sock.settimeout(max(0.005, timeout_ms / 1000.0))
+        try:
+            data, peer = self.sock.recvfrom(max_bytes)
+            if not self.pixel_ip:
+                self.pixel_ip = peer[0]
+            return data
+        except socket.timeout:
+            return b""
+
+    def close(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            finally:
+                self.sock = None
+
+
 class DemoBackend(BeeperBackend):
     """Interactive demo backend with 4 realistic multi-network Beeper threads."""
 
@@ -585,6 +648,60 @@ class DemoBackend(BeeperBackend):
         return True
 
 
+def probe_beeper_local_api(base_url: str = DEFAULT_BEEPER_LOCAL_URL, token: str = "") -> Dict[str, object]:
+    """Probes local Beeper Desktop API health, OpenAPI version, and token auth status."""
+    base = base_url.rstrip("/")
+    info: Dict[str, object] = {
+        "url": base,
+        "reachable": False,
+        "api_title": "",
+        "api_version": "",
+        "chats_endpoint": "/v1/chats",
+        "auth_ok": False,
+        "http_status": 0,
+    }
+    try:
+        with urllib.request.urlopen(f"{base}/v1/spec", timeout=2.0) as resp:
+            info["reachable"] = resp.status == 200
+            raw = resp.read().decode("utf-8", "replace")
+            if raw.strip():
+                spec = json.loads(raw)
+                meta = spec.get("info", {})
+                info["api_title"] = str(meta.get("title", ""))
+                info["api_version"] = str(meta.get("version", ""))
+                paths = spec.get("paths", {})
+                if "/v1/chats" in paths:
+                    info["chats_endpoint"] = "/v1/chats"
+                elif "/v0/search-chats" in paths:
+                    info["chats_endpoint"] = "/v0/search-chats"
+    except Exception:
+        # Fallback to /health probe
+        try:
+            with urllib.request.urlopen(f"{base}/health", timeout=2.0) as resp:
+                info["reachable"] = resp.status == 200
+        except Exception:
+            return info
+
+    if not info["reachable"]:
+        return info
+
+    req = urllib.request.Request(f"{base}{info['chats_endpoint']}?limit=1", method="GET")
+    req.add_header("Accept", "application/json")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            info["http_status"] = resp.status
+            info["auth_ok"] = resp.status == 200
+    except urllib.error.HTTPError as exc:
+        info["http_status"] = exc.code
+        info["auth_ok"] = False
+    except Exception:
+        info["http_status"] = 0
+        info["auth_ok"] = False
+    return info
+
+
 class BeeperDesktopLocalBackend(BeeperBackend):
     """Connects to Beeper Desktop v4 Local API (default http://127.0.0.1:23373).
 
@@ -655,6 +772,21 @@ class BeeperDesktopLocalBackend(BeeperBackend):
         threads = self.parse_chats_response(data)
         alerts: List[int] = []
         for t in threads:
+            # Beeper Client API v5 /v1/chats omits inline preview on some chats; fetch latest message if empty
+            if t.preview == "(no preview)":
+                try:
+                    chat_enc = urllib.parse.quote(t.room_id, safe="")
+                    msgs = self._request("GET", f"/v1/chats/{chat_enc}/messages?limit=1")
+                    mitems = msgs.get("items") or msgs.get("messages") or msgs.get("data") or []
+                    if mitems and isinstance(mitems[0], dict):
+                        m0 = mitems[0]
+                        txt = str(m0.get("text") or m0.get("body") or "(media)")
+                        t.preview = txt
+                        mid = str(m0.get("id") or m0.get("sortKey") or "")
+                        if mid:
+                            t.last_event_id = mid
+                except Exception:
+                    pass
             prev_id = self._last_msg_ids.get(t.room_id)
             if prev_id is not None and t.last_event_id and t.last_event_id != prev_id and t.unread > 0:
                 alerts.append(t.slot)
@@ -964,20 +1096,31 @@ class BeeperProxyEngine:
             if ok:
                 self.push_sync(force_all=False)
 
-        elif frame.msg_type == MSG_COMPOSE_REPLY:
+        elif frame.msg_type in (MSG_COMPOSE_REPLY, MSG_TEXT_REPLY):
             slot, text_len = frame.payload[0], frame.payload[1]
-            if slot not in self.slot_map or text_len == 0 or 2 + text_len > len(frame.payload):
-                self.send_fn(encode_ack(MSG_COMPOSE_REPLY, frame.seq, ACK_ERR_BOUNDS, self._next_seq()))
+            if slot not in self.slot_map or text_len == 0 or text_len > 48 or 2 + text_len > len(frame.payload):
+                self.send_fn(encode_ack(frame.msg_type, frame.seq, ACK_ERR_BOUNDS, self._next_seq()))
                 return
             thread = self.slot_map[slot]
             text = frame.payload[2 : 2 + text_len].decode("utf-8", "replace")
             ok = self.backend.send_reply(thread, text)
             status = ACK_OK if ok else ACK_ERR_NOT_SENT
-            self.send_fn(encode_ack(MSG_COMPOSE_REPLY, frame.seq, status, self._next_seq()))
+            self.send_fn(encode_ack(frame.msg_type, frame.seq, status, self._next_seq()))
+            label = "QWERTY text reply" if frame.msg_type == MSG_TEXT_REPLY else "Composed reply"
             print(
-                f"[SILO -> BEEPER] Composed reply to [{NET_NAMES.get(thread.network)}] "
+                f"[SILO -> BEEPER] {label} to [{NET_NAMES.get(thread.network)}] "
                 f"{thread.sender}: {text!r} -> {'OK' if ok else 'ERR'}",
                 flush=True,
+            )
+            self._log_jsonl(
+                {
+                    "dir": "rx",
+                    "type": "text_reply" if frame.msg_type == MSG_TEXT_REPLY else "compose_reply",
+                    "slot": slot,
+                    "room_id": thread.room_id,
+                    "text": text,
+                    "ok": ok,
+                }
             )
             if ok:
                 self.push_sync(force_all=False)
@@ -1161,6 +1304,68 @@ def run_self_test() -> int:
             self.assertEqual(threads[0].unread, 5)
             self.assertEqual(threads[0].preview, "Deploy looks green")
 
+        def test_msg_text_reply_qwerty_roundtrip_and_dispatch(self) -> None:
+            raw = encode_text_reply(slot=2, text="See you at 8pm!", seq=0x33)
+            self.assertEqual(len(raw), 10 + 15)  # 8 B hdr + 2 B meta + 15 B ASCII
+            self.assertEqual(raw[2], MSG_TEXT_REPLY)
+            f = decode_frame(raw)
+            self.assertEqual(f.msg_type, MSG_TEXT_REPLY)
+            self.assertEqual(f.payload[0], 2)
+            self.assertEqual(f.payload[1], 15)
+            self.assertEqual(f.payload[2:], b"See you at 8pm!")
+
+            sent_to_pixel: List[bytes] = []
+            backend = DemoBackend()
+            engine = BeeperProxyEngine(
+                send_fn=lambda b: (sent_to_pixel.append(b) or len(b)),
+                backend=backend,
+            )
+            engine.push_sync(force_all=True)
+            sent_to_pixel.clear()
+            engine.handle_rx_bytes(raw)
+            self.assertEqual(backend.sent_log, [("!demo_sgnl:beeper.local", "See you at 8pm!")])
+            ack = decode_frame(sent_to_pixel[0])
+            self.assertEqual(ack.msg_type, MSG_ACK)
+            self.assertEqual(ack.payload[:3], bytes([MSG_TEXT_REPLY, 0x33, ACK_OK]))
+
+        def test_udp_wifi7_sbp1_loopback(self) -> None:
+            # Simulates Pixel 9 Pro XL (Wi-Fi 7 UDP) <-> Mac BeeperProxyEngine over localhost UDP
+            pixel_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            pixel_sock.bind(("127.0.0.1", 0))
+            pixel_port = pixel_sock.getsockname()[1]
+            transport = UdpWifiTransport(pixel_ip="127.0.0.1", wifi_port=pixel_port, bind_port=0)
+            transport.connect()
+            try:
+                backend = DemoBackend()
+                engine = BeeperProxyEngine(send_fn=transport.send, backend=backend)
+                pushed = engine.push_sync(force_all=True)
+                self.assertEqual(pushed, 5)
+
+                # Pixel receives all 5 SBP1 datagrams wirelessly over UDP
+                pixel_sock.settimeout(1.0)
+                rx_frames = [decode_frame(pixel_sock.recvfrom(512)[0]) for _ in range(5)]
+                self.assertEqual([f.msg_type for f in rx_frames[:4]], [MSG_INBOX_ITEM] * 4)
+                self.assertEqual(rx_frames[4].msg_type, MSG_SYNC_STATUS)
+
+                # Pixel sends QWERTY MSG_TEXT_REPLY wirelessly back to proxy over UDP
+                reply_pkt = encode_text_reply(slot=0, text="Wireless Wi-Fi 7!", seq=0x5A)
+                pixel_sock.sendto(reply_pkt, ("127.0.0.1", transport.bind_port))
+                rx = transport.recv(512, timeout_ms=500)
+                self.assertEqual(rx, reply_pkt)
+                engine.handle_rx_bytes(rx)
+                self.assertEqual(backend.sent_log, [("!demo_imsg:beeper.local", "Wireless Wi-Fi 7!")])
+                ack = decode_frame(pixel_sock.recvfrom(512)[0])
+                self.assertEqual(ack.msg_type, MSG_ACK)
+                self.assertEqual(ack.payload[:3], bytes([MSG_TEXT_REPLY, 0x5A, ACK_OK]))
+            finally:
+                transport.close()
+                pixel_sock.close()
+
+        def test_probe_beeper_local_api_unreachable_graceful(self) -> None:
+            res = probe_beeper_local_api("http://127.0.0.1:1", "")
+            self.assertFalse(res["reachable"])
+            self.assertFalse(res["auth_ok"])
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestSiloBeeperProxy)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if result.wasSuccessful() else 1
@@ -1208,10 +1413,15 @@ def _demo_stdin_loop(backend: DemoBackend, stop_evt: threading.Event, wake_q: qu
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Silo EL2 <-> Beeper USB-C Host Proxy (18d1:5110)")
+    ap = argparse.ArgumentParser(description="Silo EL2 <-> Beeper USB-C / Wi-Fi 7 Host Proxy")
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--self-test", action="store_true", help="Run offline protocol & proxy self-tests")
-    mode.add_argument("--demo", action="store_true", help="Run live USB-C interactive demo inbox")
+    mode.add_argument("--demo", action="store_true", help="Run live interactive demo inbox")
+    mode.add_argument(
+        "--auto-beeper",
+        action="store_true",
+        help="Auto-detect live Beeper Desktop Local API (127.0.0.1:23373) with BEEPER_TOKEN",
+    )
     mode.add_argument(
         "--beeper-local-url",
         help="Beeper Desktop v4 Local API URL (e.g. http://127.0.0.1:23373)",
@@ -1225,6 +1435,17 @@ def main() -> int:
         default=os.environ.get("BEEPER_TOKEN") or os.environ.get("MATRIX_ACCESS_TOKEN", ""),
         help="Bearer access token (or set BEEPER_TOKEN / MATRIX_ACCESS_TOKEN env var)",
     )
+    ap.add_argument(
+        "--pixel-ip",
+        default="",
+        help="Use wireless Wi-Fi 7 UDP transport to Pixel IP (e.g. 192.168.2.94) instead of USB-C",
+    )
+    ap.add_argument(
+        "--wifi-port",
+        type=int,
+        default=BEEPER_UDP_PORT,
+        help=f"UDP port for wireless Wi-Fi 7 SBP1 transport (default: {BEEPER_UDP_PORT})",
+    )
     ap.add_argument("--poll-sec", type=float, default=2.5, help="Backend poll interval in seconds")
     ap.add_argument("--no-switch", action="store_true", help="Do not send 'B' to open Beeper UI on connect")
     ap.add_argument("--jsonl", help="Optional path to write JSONL protocol audit log")
@@ -1235,6 +1456,29 @@ def main() -> int:
 
     if args.demo:
         backend: BeeperBackend = DemoBackend()
+    elif args.auto_beeper:
+        probe = probe_beeper_local_api(DEFAULT_BEEPER_LOCAL_URL, args.beeper_token)
+        if not probe["reachable"]:
+            print(
+                f"ERROR: Beeper Desktop Local API not reachable at {DEFAULT_BEEPER_LOCAL_URL}. "
+                "Open Beeper Desktop -> Settings -> Developers -> Enable Local API (port 23373).",
+                file=sys.stderr,
+            )
+            return 2
+        api_desc = f"{probe['api_title']} {probe['api_version']}".strip() or "Beeper Local API"
+        print(
+            f"[AUTO-BEEPER] Detected {api_desc} at {DEFAULT_BEEPER_LOCAL_URL} "
+            f"(endpoint={probe['chats_endpoint']}, HTTP {probe['http_status']})",
+            flush=True,
+        )
+        if not args.beeper_token or not probe["auth_ok"]:
+            print(
+                "[AUTO-BEEPER] Auth token required: open Beeper Desktop -> Settings -> Developers -> "
+                "Create Token, then run: BEEPER_TOKEN=<token> python3 drivers/beeper/beeper_usb_proxy.py --auto-beeper",
+                file=sys.stderr,
+            )
+            return 2
+        backend = BeeperDesktopLocalBackend(DEFAULT_BEEPER_LOCAL_URL, args.beeper_token)
     elif args.beeper_local_url:
         if not args.beeper_token:
             print("ERROR: --beeper-token (or BEEPER_TOKEN env var) required", file=sys.stderr)
@@ -1246,15 +1490,29 @@ def main() -> int:
             return 2
         backend = MatrixClientBackend(args.matrix_url, args.beeper_token)
 
-    usb = UsbTransport()
+    use_wifi = bool(args.pixel_ip)
+    transport: object = (
+        UdpWifiTransport(pixel_ip=args.pixel_ip, wifi_port=args.wifi_port)
+        if use_wifi
+        else UsbTransport()
+    )
     try:
-        dt = usb.connect(timeout_s=20.0)
-        print(f"=== Connected to Silo EL2 (18d1:5110) in {dt:.2f}s [{backend.mode_name}] ===", flush=True)
-        if not args.no_switch:
-            usb.send(b"B")
+        dt = transport.connect(timeout_s=20.0)  # type: ignore[attr-defined]
+        link_desc = (
+            f"Wi-Fi 7 UDP {args.pixel_ip}:{args.wifi_port}"
+            if use_wifi
+            else "USB-C 18d1:5110"
+        )
+        print(f"=== Connected to Silo EL2 ({link_desc}) in {dt:.2f}s [{backend.mode_name}] ===", flush=True)
+        if not use_wifi and not args.no_switch:
+            transport.send(b"B")  # type: ignore[attr-defined]
             time.sleep(0.05)
 
-        engine = BeeperProxyEngine(send_fn=usb.send, backend=backend, jsonl_log=args.jsonl)
+        engine = BeeperProxyEngine(
+            send_fn=transport.send,  # type: ignore[attr-defined]
+            backend=backend,
+            jsonl_log=args.jsonl,
+        )
         pushed = engine.push_sync(force_all=True)
         print(f"[PROXY] Initial sync pushed {pushed} SBP1 frames to Pixel 9 Pro XL OLED.", flush=True)
 
@@ -1267,7 +1525,7 @@ def main() -> int:
 
         last_poll = time.monotonic()
         while not stop_evt.is_set():
-            rx = usb.recv(512, timeout_ms=80)
+            rx = transport.recv(512, timeout_ms=80)  # type: ignore[attr-defined]
             if rx:
                 engine.handle_rx_bytes(rx)
 
@@ -1286,7 +1544,7 @@ def main() -> int:
     except KeyboardInterrupt:
         print("\n[PROXY] Disconnecting cleanly...", flush=True)
     finally:
-        usb.close()
+        transport.close()  # type: ignore[attr-defined]
     return 0
 
 

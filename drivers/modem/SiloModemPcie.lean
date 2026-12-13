@@ -1726,4 +1726,103 @@ def modemSetupInboundShmem (shmemPhys pciBase sizeBytes : UInt64) : BaseIO UInt6
          (pages64k <<< 32) |||
          (shmemPhys &&& 0xFFFFFFFF)
 
+/-- Validates a Stage-1 `BOOT` image staging buffer `[stage1Phys, stage1Phys + stage1Size)`:
+    4 KiB-aligned, `4 <= stage1Size <= 256 KiB`, strictly inside `S2MPU_HSI1` `[0x84201000, 0x84400000)`
+    (strictly above the 4 KiB `struct msi_reg_type` SHMEM header at `0x84200000..0x84200FFF` and strictly
+    disjoint from EL2 RAM, Wi-Fi 7 DMA, Camera DMA, and OLED FB!). -/
+def isValidStage1Range (stage1Phys : UInt64) (stage1Size : UInt32) : Bool :=
+  let sz := stage1Size.toUInt64
+  let okSz := sz >= 4 && sz <= 0x00040000
+  let aligned := (stage1Phys &&& 0xFFF) == 0
+  let noWrap := stage1Phys < stage1Phys + sz
+  let inCage := stage1Phys >= (modemDefaultDmaBase + 0x1000) &&
+                (stage1Phys + sz) <= (modemDefaultDmaBase + cageAlign2M)
+  okSz && aligned && noWrap && inCage
+
+/-- Classifies Exynos 5400 Stage-1 handoff outcome into 16-bit `stageCode`:
+    `0x54EE`=CP err_report, `0x5402`=DONE (0xFFFF), `0x5401`=BL1_DONE (0x3FFF),
+    `0x5403`=IN_PROGRESS (non-zero), `0x5404`=POLL_TIMEOUT (doorbell rung, stage 0). -/
+def classifyStage1Outcome (bootStage errRep : UInt32) : UInt64 :=
+  if errRep != 0 then 0x54EE
+  else if bootStage == 0x0000FFFF then 0x5402
+  else if bootStage == 0x00003FFF then 0x5401
+  else if bootStage != 0 then 0x5403
+  else 0x5404
+
+theorem modem_stage1_handoff_bounds_verified :
+    isValidStage1Range 0x84280000 0x00021C00 = true ∧  -- Live TOC[1] BOOT (138,240 B)
+    isValidStage1Range 0x84200000 0x00021C00 = false ∧ -- Refuses MSI reg page overlap!
+    isValidStage1Range 0x80080000 0x00021C00 = false ∧ -- Refuses EL2 RAM!
+    isValidStage1Range 0x84000000 0x00021C00 = false ∧ -- Refuses Wi-Fi DMA!
+    isValidStage1Range 0x843E0000 0x00021C00 = false ∧ -- Refuses cage overflow!
+    isValidStage1Range 0x84280000 0x00050000 = false ∧ -- Refuses > 256 KiB!
+    isValidStage1Range 0x84280100 0x00021C00 = false ∧ -- Refuses non-4K aligned!
+    classifyStage1Outcome 0x3FFF 0 = 0x5401 ∧
+    classifyStage1Outcome 0xFFFF 0 = 0x5402 ∧
+    classifyStage1Outcome 0x007F 0 = 0x5403 ∧
+    classifyStage1Outcome 0x0000 0 = 0x5404 ∧
+    classifyStage1Outcome 0x007F 1 = 0x54EE := by
+  decide
+
+private partial def ringAp2CpDoorbellRetry (intVal : UInt32) (fuel : UInt32) : BaseIO Bool := do
+  hwWrite32 (pcie0Bar0Default + modemBar0DbOff) intVal
+  let rb ← hwRead32 (pcie0Bar0Default + modemBar0DbOff)
+  if rb != 0xFFFFFFFF then return true
+  if fuel == 0 then return false
+  delayMs 1
+  ringAp2CpDoorbellRetry intVal (fuel - 1)
+
+private partial def pollBootStage1Loop (msiRegBase : UInt64) (fuel : UInt32) : BaseIO UInt64 := do
+  delayMs 20
+  let bs ← hwRead32 (msiRegBase + msiRegOffBootStage)
+  let er ← hwRead32 (msiRegBase + msiRegOffErrReport)
+  let done := (bs == 0x00003FFF) || (bs == 0x0000FFFF) || (er != 0)
+  if done || fuel == 0 then
+    return (er.toUInt64 <<< 32) ||| bs.toUInt64
+  pollBootStage1Loop msiRegBase (fuel - 1)
+
+/-- Verbatim Exynos 5400 Stage-1 `BOOT` PCIe BootROM handoff (`s5400_modem_ctrl_s5100.c:1635-1713`,
+    `s51xx_pcie.c:54-144`). Strictly guarded by `isValidStage1Range` (`0xE1`), active `S2MPU_HSI1`
+    (`PROT_EN == 0xFF`, `0xE3`), and live PCIe0 `S_L0` + `BAR0 == 0x40000000` (`0xE4`).
+    Writes `img_addr_lo` (`+0x14`), `img_addr_hi` (`+0x18`), `img_size` (`+0x1C`) into `struct msi_reg_type`
+    at `SHMEM_MSI` (`0x84200000`), rings `BAR0 + 0x0000` AP2CP Doorbell (`INT_AP2CP_MSG = 1`), polls
+    `boot_stage` (`+0x10`) / `err_report` (`+0x08`) up to `500 ms` (`25 × 20 ms`), reads `BAR0 + 0x9200`
+    diag word, and returns packed:
+      `(stageCode <<< 48) | (diag0Lo16 <<< 32) | bootStage32`. -/
+@[export silo_modem_pcie0_boot_stage1]
+def modemPcie0BootStage1 (stage1Phys : UInt64) (stage1Size : UInt32) : BaseIO UInt64 := do
+  if !isValidStage1Range stage1Phys stage1Size then return 0xE1
+  let s2Prot ← hwRead32 (s2mpuHsi1Base + s2RegV9ProtEnSet)
+  if (s2Prot &&& 0xFF) != 0xFF then return 0xE3
+  let okBar ← isBar0MappedL0
+  if !okBar then return 0xE4
+
+  -- Ensure EP PCI_COMMAND has MEM_SPACE | BUS_MASTER (0x0006) (`s51xx_pcie.c:79-96`)
+  let cmd ← hwRead32 (pcie0Cfg0Base + epCfgCommand)
+  if (cmd &&& 0x00000006) != 0x00000006 then
+    hwWrite32 (pcie0Cfg0Base + epCfgCommand) (cmd ||| 0x00000006)
+
+  -- Resolve SHMEM_MSI (`struct msi_reg_type`) base from RC DBI MSI target (fallback `0x84200000`)
+  let msiLo ← hwRead32 (pcie0DbiBase + dbiMsiAddrLo)
+  let msiHi ← hwRead32 (pcie0DbiBase + dbiMsiAddrHi)
+  let msiCand : UInt64 := (msiHi.toUInt64 <<< 32) ||| msiLo.toUInt64
+  let msiBase : UInt64 := if isValidModemCage msiCand cageAlign2M then msiCand else modemDefaultDmaBase
+
+  -- Write verbatim `set_cp_rom_boot_img` descriptor fields (`+0x08`, `+0x14`, `+0x18`, `+0x1C`)
+  hwWrite32 (msiBase + msiRegOffErrReport) 0x00000000
+  hwWrite32 (msiBase + msiRegOffImgAddrLo) (stage1Phys &&& 0xFFFFFFFF).toUInt32
+  hwWrite32 (msiBase + msiRegOffImgAddrHi) (stage1Phys >>> 32).toUInt32
+  hwWrite32 (msiBase + msiRegOffImgSize)   stage1Size
+
+  -- Ring Exynos 5400 AP2CP Doorbell (`BAR0 + 0x0000` <- `INT_AP2CP_MSG = 1`)
+  let _ ← ringAp2CpDoorbellRetry ap2cpIntMsg 5
+
+  -- Bounded poll `boot_stage` (`+0x10`) & `err_report` (`+0x08`) (`25 × 20 ms = 500 ms`)
+  let res ← pollBootStage1Loop msiBase 24
+  let bs32 := (res &&& 0xFFFFFFFF).toUInt32
+  let er32 := (res >>> 32).toUInt32
+  let diag0 ← hwRead32 (pcie0Bar0Default + modemBar0Diag0Off)
+  let stageCode := classifyStage1Outcome bs32 er32
+  return (stageCode <<< 48) ||| ((diag0.toUInt64 &&& 0xFFFF) <<< 32) ||| bs32.toUInt64
+
 end SiloModemPcie

@@ -8,8 +8,8 @@ Pure-Lean 4 Beeper messaging driver (`drivers/beeper/SiloBeeper.lean`) and macOS
   - Already in `pixel_main.c`: `el2_fb_fill_rect`, `el2_fb_draw_char`, `el2_record_secret_wipe`, `lean_alloc_ctor`, `lean_dec_ref`, `lean_free_small_object`.
   - New narrow Beeper callbacks (3 tiny functions below): `el2_beeper_rx_read8`, `el2_beeper_slot_meta`, `el2_beeper_slot_char`.
 - **`@[secret]` Hardening**: `BeeperSessionKey.ctEq` & `checkSessionWords` verified in generated C with `LEAN_SECRET_FN_ATTR`, `lean_ct_barrier_u64`, and `lean_wipe_free_ctor(..., 0, 32)` on both key objects.
-- **Kernel-Checked Proofs (`decide`)**: 12 theorems verified by Lean's kernel (`crc16_ccitt_standard_vector`, `quick_reply_roundtrip_all_slots_and_replies`, `read_receipt_roundtrip_all_slots`, `ack_and_ping_headers_valid`, `bad_magic_type_and_len_rejected`, `inbox_meta_bounds_enforced`, `all_beeper_centers_hit_exact_btn`, `all_beeper_corners_hit_exact_btn`, `beeper_buttons_never_overlap`, `all_beeper_buttons_in_safe_oled_bounds`, `beeper_punch_hole_and_gaps_miss`, `quick_reply_button_mapping`).
-- **Wire Parity**: Python `beeper_usb_proxy.py` and Lean `SiloBeeper.lean` cross-checked bit-for-bit (`QR_HDR=0x25b20442000350be`, `RR_HDR=0x6e070219000550be`, `AK_HDR=0x2f4e0409000650be`, `PG_HDR=0x64530003000750be`), plus `py_compile` & 7/7 `--self-test` unit tests PASS.
+- **Kernel-Checked Proofs (`decide`)**: 14 theorems verified by Lean's kernel (12 original + 2 new: `text_reply_framing_and_crc_exact`, `wifi7_udp_sbp1_wrap_unwrap_and_csum_exact`).
+- **Wire Parity**: Compiled Lean `.dylib` and Python `beeper_usb_proxy.py` cross-checked bit-for-bit across `MSG_QUICK_REPLY`, `MSG_READ_RECEIPT`, `MSG_ACK`, `MSG_PING`, `MSG_TEXT_REPLY (0x08)`, and 802.3+IPv4+UDP (`sport/dport 5110`) RFC 1071/768 checksums (`0x0000`), plus `py_compile` & **10/10** `--self-test` unit tests PASS.
 
 ---
 
@@ -49,6 +49,13 @@ extern lean_obj_res silo_beeper_draw_inbox(uint32_t batteryPct, uint32_t uiFlags
                                            uint32_t selectedSlot, uint32_t pressedBtn,
                                            uint32_t totalUnread, uint32_t lastReplyId,
                                            uint32_t touchX, uint32_t touchY);
+/* GOAL Track 5: Free-Text QWERTY MSG_TEXT_REPLY (0x08) & Untethered Wi-Fi 7 UDP/5110 SBP1 */
+extern uint64_t silo_beeper_encode_text_reply(uint32_t slot, uint32_t textLen, uint32_t seq);
+extern uint64_t silo_beeper_build_udp_sbp1(uint32_t srcMacHi16, uint32_t srcMacLo32,
+                                           uint32_t dstMacHi16, uint32_t dstMacLo32,
+                                           uint32_t srcIp, uint32_t dstIp,
+                                           uint32_t dstPort, uint32_t sbpLen);
+extern uint64_t silo_beeper_unwrap_udp_sbp1(uint32_t ethLen);
 ```
 
 ### B. Static Beeper State & 3 Narrow C Callbacks (Zero Heap Allocation)
@@ -203,11 +210,61 @@ python3 drivers/beeper/beeper_usb_proxy.py --self-test
 # 2. Live interactive demo over USB-C 18d1:5110:
 python3 drivers/beeper/beeper_usb_proxy.py --demo
 
-# 3. Real Beeper Desktop v4 Local API (recommended — E2EE already decrypted):
-BEEPER_TOKEN="<local_api_token>" python3 drivers/beeper/beeper_usb_proxy.py \
-  --beeper-local-url http://127.0.0.1:23373
+# 3. Auto-detect live Beeper Desktop v4/v5 Local API (127.0.0.1:23373, E2EE decrypted locally):
+BEEPER_TOKEN="<local_api_token>" python3 drivers/beeper/beeper_usb_proxy.py --auto-beeper
 
-# 4. Real Matrix Client-Server v3 (matrix.beeper.com or local Pantalaimon):
+# 4. Untethered Wi-Fi 7 UDP transport (ZERO USB cable! Uses Pixel DHCP IP + UDP port 5110):
+BEEPER_TOKEN="<local_api_token>" python3 drivers/beeper/beeper_usb_proxy.py \
+  --auto-beeper --pixel-ip 192.168.2.94 --wifi-port 5110
+# (or with --demo for wireless demo testing: --demo --pixel-ip 192.168.2.94)
+
+# 5. Real Matrix Client-Server v3 (matrix.beeper.com or local Pantalaimon):
 MATRIX_ACCESS_TOKEN="<matrix_token>" python3 drivers/beeper/beeper_usb_proxy.py \
   --matrix-url https://matrix.beeper.com
+```
+
+---
+
+## 4. GOAL Track 5: Wiring `SiloKeyboard` `SEND` & Untethered Wi-Fi 7 UDP (`pixel_main.c`)
+
+```c
+/* A. Send free-text QWERTY message (from SiloKeyboard buffer) over USB-C AND Wi-Fi 7 UDP/5110: */
+static void beeper_send_qwerty_reply(uint32_t slot, const char * text, uint32_t text_len) {
+    if (text_len == 0u || text_len > 48u) return;
+    for (uint32_t i = 0u; i < text_len; i++) g_net_rx_buf[i] = (uint8_t)text[i];
+    uint64_t sbp_len = silo_beeper_encode_text_reply(slot, text_len, g_beeper_tx_seq++);
+    if (sbp_len == 0ULL) return;
+
+    /* 1. Always emit over USB-C EP1 IN if connected: */
+    for (uint32_t i = 0u; i < (uint32_t)sbp_len; i++) usb_ring_push((char)g_net_tx_buf[i]);
+
+    /* 2. If Wi-Fi 7 DHCP + gateway MAC + Mac proxy IP are live, ALSO transmit wirelessly over UDP/5110! */
+    if (g_wifi_ip != 0u && g_beeper_proxy_ip != 0u && g_wifi_gw_mac_valid) {
+        for (uint32_t i = 0u; i < (uint32_t)sbp_len; i++) g_net_rx_buf[i] = g_net_tx_buf[i];
+        uint64_t eth_len = silo_beeper_build_udp_sbp1(
+            g_wifi_mac_hi16, g_wifi_mac_lo32,
+            g_wifi_gw_mac_hi16, g_wifi_gw_mac_lo32,
+            g_wifi_ip, g_beeper_proxy_ip, 5110u, (uint32_t)sbp_len);
+        if (eth_len >= 50ULL) {
+            (void)wifi_flow_tx_eth_frame(2u, g_net_tx_buf, (uint32_t)eth_len);
+        }
+    }
+}
+
+/* B. In Wi-Fi 7 RX Ethernet dispatch (`wifi_flow_poll_rx_eth`): unwrap incoming UDP/5110 SBP1! */
+static int beeper_try_rx_wifi_udp(const uint8_t * eth_frame, uint32_t eth_len, int * ui_need_redraw) {
+    if (eth_len < 50u || eth_len > 512u) return 0;
+    for (uint32_t i = 0u; i < eth_len; i++) g_net_rx_buf[i] = eth_frame[i];
+    uint64_t r = silo_beeper_unwrap_udp_sbp1(eth_len);
+    if ((r >> 63) == 0ULL) return 0;
+    uint32_t sbp_len = (uint32_t)((r >> 32) & 0xFFFFu);
+    /* Remember sender IP (eth_frame[26..29]) for wireless replies! */
+    g_beeper_proxy_ip = ((uint32_t)eth_frame[26] << 24) | ((uint32_t)eth_frame[27] << 16) |
+                        ((uint32_t)eth_frame[28] << 8)  | (uint32_t)eth_frame[29];
+    /* Feed unwrapped SBP1 bytes (already copied to g_net_tx_buf[0..sbp_len-1]) into beeper_rx_feed_byte(): */
+    for (uint32_t i = 0u; i < sbp_len; i++) {
+        (void)beeper_rx_feed_byte(g_net_tx_buf[i], ui_need_redraw);
+    }
+    return 1;
+}
 ```

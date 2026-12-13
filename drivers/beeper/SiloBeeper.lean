@@ -55,6 +55,17 @@ opaque slotMeta (slot : UInt32) : BaseIO UInt64
 @[extern "el2_beeper_slot_char"]
 opaque slotChar (slot field idx : UInt32) : BaseIO UInt32
 
+/-- Reuses existing `pixel_main.c` 512 B staging buffers (0 new C externs!) for free-text
+    `MSG_TEXT_REPLY` encoding & Wi-Fi 7 UDP/5110 `SBP1` framing. -/
+@[extern "el2_net_rx_read8"]
+opaque netRxRead8 (idx : UInt32) : BaseIO UInt32
+
+@[extern "el2_net_tx_write8"]
+opaque netTxWrite8 (idx val : UInt32) : BaseIO Unit
+
+@[extern "el2_net_tx_read8"]
+opaque netTxRead8 (idx : UInt32) : BaseIO UInt32
+
 /-! ## 2. Silo Beeper Protocol v1 (`SBP1`) Constants -/
 
 -- Framing magic: `0xBE 0x50` (0xBE is non-ASCII, never collides with 'F','P','U','B' console bytes)
@@ -65,7 +76,7 @@ def headerLen     : UInt64 := 8
 def maxPayloadLen : UInt64 := 56
 def maxFrameLen   : UInt64 := 64
 
--- Message types (`1..7`)
+-- Message types (`1..8`)
 def msgInboxItem    : UInt64 := 1  -- Mac -> Silo: upsert thread slot (54 B payload)
 def msgSyncStatus   : UInt64 := 2  -- Mac -> Silo: bridge/unread sync status (6 B payload)
 def msgQuickReply   : UInt64 := 3  -- Silo -> Mac: quick reply (4 B payload)
@@ -73,6 +84,11 @@ def msgComposeReply : UInt64 := 4  -- Silo -> Mac: custom text reply (2..50 B pa
 def msgReadReceipt  : UInt64 := 5  -- Silo -> Mac: mark slot read (2 B payload)
 def msgAck          : UInt64 := 6  -- Bidirectional: ACK/NACK (4 B payload)
 def msgPing         : UInt64 := 7  -- Bidirectional: heartbeat (0 or 4 B payload)
+def msgTextReply    : UInt64 := 8  -- Silo -> Mac: QWERTY free-text reply ([slot, textLen(1..48), ascii...])
+
+-- Wireless Wi-Fi 7 UDP transport constants
+def beeperUdpPort   : UInt64 := 5110 -- 0x13F6 (matches USB PID 0x5110!)
+def maxTextReplyLen : UInt64 := 48   -- max 48 ASCII chars -> 50 B payload -> 58 B SBP1 frame <= 64 B
 
 -- Payload lengths
 def inboxPayloadLen   : UInt64 := 54
@@ -164,6 +180,7 @@ def validPayloadLenForType (msgType payloadLen : UInt64) : Bool :=
   else if msgType == msgReadReceipt then payloadLen == readReceiptPayLen
   else if msgType == msgAck then payloadLen == ackPayloadLen
   else if msgType == msgPing then payloadLen == 0 || payloadLen == 4
+  else if msgType == msgTextReply then payloadLen >= 3 && payloadLen <= 50
   else false
 
 /-- Parses and validates an 8-byte little-endian `SBP1` frame header packed in `hdrWord`.
@@ -181,7 +198,7 @@ def parseHeader (hdrWord : UInt64) : UInt64 :=
   let crc16 := (hdrWord >>> 48) &&& 0xFFFF
   if b0 != magic0 || b1 != magic1 then
     errBadMagic
-  else if msgType < msgInboxItem || msgType > msgPing then
+  else if msgType < msgInboxItem || msgType > msgTextReply then
     errBadType
   else if !validPayloadLenForType msgType payloadLen then
     errBadLen
@@ -594,7 +611,9 @@ theorem bad_magic_type_and_len_rejected :
     parseHeader 0x0000000000000055 = errBadMagic ∧ -- 'U'
     parseHeader 0x0000000000000042 = errBadMagic ∧ -- 'B'
     parseHeader (packHeaderPrefix 0 0 1 4) = errBadType ∧
-    parseHeader (packHeaderPrefix 8 0 1 4) = errBadType ∧
+    parseHeader (packHeaderPrefix 9 0 1 4) = errBadType ∧
+    parseHeader (packHeaderPrefix msgTextReply 0 1 2) = errBadLen ∧
+    parseHeader (packHeaderPrefix msgTextReply 0 1 51) = errBadLen ∧
     parseHeader (packHeaderPrefix msgInboxItem 0 1 57) = errBadLen ∧
     parseHeader (packHeaderPrefix msgInboxItem 0 1 10) = errBadLen ∧
     parseHeader (packHeaderPrefix msgQuickReply 0 1 5) = errBadLen := by
@@ -1104,5 +1123,255 @@ def drawInbox
   drawFooter
   if (uiFlags.toUInt64 &&& uiFlagTouchPressed) != 0 then
     drawCrosshair touchX.toUInt64 touchY.toUInt64
+
+/-! ## 9. Free-Text QWERTY `MSG_TEXT_REPLY (0x08)` & Untethered Wi-Fi 7 UDP `SBP1` Transport -/
+
+/-- Sanitizes an input byte into printable ASCII (`0x20..0x7E`), mapping non-printable to `'?' (0x3F)`. -/
+@[inline]
+def sanitizeAsciiByte (b : UInt64) : UInt64 :=
+  let v := b &&& 0xFF
+  if v >= 0x20 && v <= 0x7E then v else 0x3F
+
+/-- Folds a 32-bit one's-complement sum into a 16-bit RFC 1071 checksum (`~sum16 & 0xFFFF`). -/
+def foldCsum16 (acc : UInt64) : UInt64 :=
+  let s1 := (acc &&& (0xFFFF : UInt64)) + (acc >>> (16 : UInt64))
+  let s2 := (s1 &&& (0xFFFF : UInt64)) + (s1 >>> (16 : UInt64))
+  (s2 ^^^ (0xFFFF : UInt64)) &&& (0xFFFF : UInt64)
+
+/-- RFC 768 UDP checksum finalizer: maps `0x0000` to `0xFFFF`. -/
+def finalizeUdpCsum (acc : UInt64) : UInt64 :=
+  let c := foldCsum16 acc
+  if c == 0 then 0xFFFF else c
+
+/-- Extracts wire-order MAC byte `idx ∈ 0..5` from `(macHi16, macLo32)`. -/
+def macWireByte (macHi16 macLo32 idx : UInt64) : UInt64 :=
+  if idx == 0 then (macHi16 >>> 8) &&& 0xFF
+  else if idx == 1 then macHi16 &&& 0xFF
+  else if idx == 2 then (macLo32 >>> 24) &&& 0xFF
+  else if idx == 3 then (macLo32 >>> 16) &&& 0xFF
+  else if idx == 4 then (macLo32 >>> 8) &&& 0xFF
+  else macLo32 &&& 0xFF
+
+/-- Extracts big-endian IPv4 byte `idx ∈ 0..3` from `ip32`. -/
+def ipWireByte (ip32 idx : UInt64) : UInt64 :=
+  if idx == 0 then (ip32 >>> 24) &&& 0xFF
+  else if idx == 1 then (ip32 >>> 16) &&& 0xFF
+  else if idx == 2 then (ip32 >>> 8) &&& 0xFF
+  else ip32 &&& 0xFF
+
+/-- Computes exact 16-bit IPv4 header checksum for our fixed 20-byte UDP/SBP1 IPv4 header:
+    `45 00 | ipTotalLen | 51 10 | 40 00 | 40 11 | 00 00 | srcIp | dstIp`. -/
+def calcIpv4UdpHdrCsum (ipTotalLen srcIp dstIp : UInt64) : UInt64 :=
+  let sum : UInt64 :=
+    (0x4500 : UInt64) + (ipTotalLen &&& (0xFFFF : UInt64)) + (0x5110 : UInt64) + (0x4000 : UInt64) + (0x4011 : UInt64) +
+    ((srcIp >>> (16 : UInt64)) &&& (0xFFFF : UInt64)) + (srcIp &&& (0xFFFF : UInt64)) +
+    ((dstIp >>> (16 : UInt64)) &&& (0xFFFF : UInt64)) + (dstIp &&& (0xFFFF : UInt64))
+  foldCsum16 sum
+
+/-- Pure reference CRC-16 for a 2-char `MSG_TEXT_REPLY` (`slot`, `c0`, `c1`, `seq`) for kernel proof. -/
+def textReply2Hdr (slot c0 c1 seq : UInt64) : UInt64 :=
+  let pfx := packHeaderPrefix msgTextReply 0 seq 4
+  let crc0 := crc16Word6 crc16Init pfx
+  let crc1 := crc16Byte crc0 (slot &&& 3)
+  let crc2 := crc16Byte crc1 2
+  let crc3 := crc16Byte crc2 (sanitizeAsciiByte c0)
+  let crc4 := crc16Byte crc3 (sanitizeAsciiByte c1)
+  pfx ||| (crc4 <<< 48)
+
+section Track5Proofs
+set_option maxRecDepth 16384
+
+theorem text_reply_framing_and_crc_exact :
+    let hdr := textReply2Hdr 1 0x48 0x49 0x15 -- slot=1, "HI", seq=0x15
+    let parsed := parseHeader hdr
+    (parsed &&& okFlagBit) = okFlagBit ∧
+    (parsed &&& 0xFF) = msgTextReply ∧
+    ((parsed >>> 16) &&& 0xFF) = 0x15 ∧
+    ((parsed >>> 24) &&& 0xFF) = 4 ∧
+    headerLen + 2 + maxTextReplyLen = 58 ∧
+    headerLen + 2 + maxTextReplyLen <= maxFrameLen ∧
+    validPayloadLenForType msgTextReply 3 = true ∧
+    validPayloadLenForType msgTextReply 50 = true ∧
+    validPayloadLenForType msgTextReply 2 = false ∧
+    validPayloadLenForType msgTextReply 51 = false ∧
+    sanitizeAsciiByte 0x41 = 0x41 ∧
+    sanitizeAsciiByte 0x0A = 0x3F := by
+  decide
+
+theorem wifi7_udp_sbp1_wrap_unwrap_and_csum_exact :
+    let srcIp : UInt64 := 0xC0A8025E -- 192.168.2.94
+    let dstIp : UInt64 := 0xC0A80201 -- 192.168.2.1
+    let ipLen : UInt64 := 28 + 12    -- 40 B IPv4 for 12 B MSG_QUICK_REPLY
+    let csum := calcIpv4UdpHdrCsum ipLen srcIp dstIp
+    -- Verify RFC 1071 checksum self-check folds to 0x0000 when added back!
+    foldCsum16 ((0x4500 : UInt64) + ipLen + (0x5110 : UInt64) + (0x4000 : UInt64) + (0x4011 : UInt64) + csum +
+      ((srcIp >>> (16 : UInt64)) &&& (0xFFFF : UInt64)) + (srcIp &&& (0xFFFF : UInt64)) +
+      ((dstIp >>> (16 : UInt64)) &&& (0xFFFF : UInt64)) + (dstIp &&& (0xFFFF : UInt64))) = 0 ∧
+    finalizeUdpCsum 0xFFFF = 0xFFFF ∧
+    beeperUdpPort = 5110 ∧
+    42 + maxFrameLen = 106 ∧
+    42 + maxFrameLen <= 512 ∧
+    macWireByte 0x0090 0x4C12D001 0 = 0x00 ∧
+    macWireByte 0x0090 0x4C12D001 1 = 0x90 ∧
+    macWireByte 0x0090 0x4C12D001 5 = 0x01 ∧
+    ipWireByte srcIp 0 = 192 ∧
+    ipWireByte srcIp 3 = 94 := by
+  decide
+
+end Track5Proofs
+
+private def netPut8 (off v : UInt64) : BaseIO Unit :=
+  netTxWrite8 off.toUInt32 (v &&& 0xFF).toUInt32
+
+private def netPut16Be (off v : UInt64) : BaseIO Unit := do
+  netPut8 off (v >>> 8)
+  netPut8 (off + 1) v
+
+private def netGetRx8 (off : UInt64) : BaseIO UInt64 := do
+  return (← netRxRead8 off.toUInt32).toUInt64 &&& 0xFF
+
+private def netGetRx16Be (off : UInt64) : BaseIO UInt64 := do
+  let hi ← netGetRx8 off
+  let lo ← netGetRx8 (off + 1)
+  return (hi <<< 8) ||| lo
+
+private partial def encodeTextBodyLoop (idx textLen crc : UInt64) : BaseIO UInt64 := do
+  if idx >= textLen then return crc
+  let ch := sanitizeAsciiByte (← netGetRx8 idx)
+  netPut8 (10 + idx) ch
+  encodeTextBodyLoop (idx + 1) textLen (crc16Byte crc ch)
+
+/-- Encodes a free-text QWERTY **`MSG_TEXT_REPLY (0x08)`** `SBP1` frame into `tx_buf[0 .. 9 + textLen]`:
+      - Reads `textLen` (`1..48`) ASCII bytes from `rx_buf[0 .. textLen - 1]` (via `el2_net_rx_read8`).
+      - Writes `[0xBE, 0x50, 0x08, 0x00, seq, 2 + textLen, crcLo, crcHi, slot, textLen, ascii...]`.
+    Returns total frame length (`10 + textLen`, `11..58` B), or `0` if `textLen == 0 || textLen > 48`. -/
+@[export silo_beeper_encode_text_reply]
+def encodeTextReply (slot textLen seq : UInt32) : BaseIO UInt64 := do
+  let tlen := textLen.toUInt64
+  if tlen == 0 || tlen > maxTextReplyLen then return 0
+  let s := if slot.toUInt64 < maxSlots then slot.toUInt64 else 0
+  let payLen := 2 + tlen
+  let pfx := packHeaderPrefix msgTextReply 0 seq.toUInt64 payLen
+  netPut8 0 magic0
+  netPut8 1 magic1
+  netPut8 2 msgTextReply
+  netPut8 3 0
+  netPut8 4 (seq.toUInt64 &&& 0xFF)
+  netPut8 5 payLen
+  netPut8 8 s
+  netPut8 9 tlen
+  let crc0 := crc16Byte (crc16Byte (crc16Word6 crc16Init pfx) s) tlen
+  let crcFinal ← encodeTextBodyLoop 0 tlen crc0
+  netPut8 6 (crcFinal &&& 0xFF)
+  netPut8 7 ((crcFinal >>> 8) &&& 0xFF)
+  return headerLen + payLen
+
+private partial def writeMacNetLoop (dstOff hi16 lo32 idx : UInt64) : BaseIO Unit := do
+  if idx >= 6 then return ()
+  netPut8 (dstOff + idx) (macWireByte hi16 lo32 idx)
+  writeMacNetLoop dstOff hi16 lo32 (idx + 1)
+
+private partial def writeIpNetLoop (dstOff ip32 idx : UInt64) : BaseIO Unit := do
+  if idx >= 4 then return ()
+  netPut8 (dstOff + idx) (ipWireByte ip32 idx)
+  writeIpNetLoop dstOff ip32 (idx + 1)
+
+private partial def copySbpAndSumUdpLoop (idx sbpLen acc : UInt64) : BaseIO UInt64 := do
+  if idx >= sbpLen then return acc
+  let b0 ← netGetRx8 idx
+  netPut8 (42 + idx) b0
+  if idx + 1 < sbpLen then
+    let b1 ← netGetRx8 (idx + 1)
+    netPut8 (42 + idx + 1) b1
+    copySbpAndSumUdpLoop (idx + 2) sbpLen (acc + ((b0 <<< 8) ||| b1))
+  else
+    return acc + (b0 <<< 8)
+
+/-- Wraps an `SBP1` frame (staged in `rx_buf[0 .. sbpLen - 1]`, `8..64` B) inside a complete
+    802.3 Ethernet II + IPv4 + UDP (`sport 5110 -> dstPort`) frame in `tx_buf[0 .. 41 + sbpLen]`
+    with valid RFC 1071 IPv4 and RFC 768 UDP checksums for untethered Wi-Fi 7 (`BCM4390`) transport!
+    Returns total Ethernet frame length (`42 + sbpLen`, `50..106` B), or `0` on invalid `sbpLen`. -/
+@[export silo_beeper_build_udp_sbp1]
+def buildUdpSbp1
+    (srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp dstIp dstPort sbpLen : UInt32) :
+    BaseIO UInt64 := do
+  let slen := sbpLen.toUInt64
+  if slen < headerLen || slen > maxFrameLen then return 0
+  let sIp := srcIp.toUInt64
+  let dIp := dstIp.toUInt64
+  let dPort := dstPort.toUInt64 &&& 0xFFFF
+  let ipTotalLen := 28 + slen
+  let udpLen := 8 + slen
+
+  -- 1. 802.3 Ethernet II header (14 B)
+  writeMacNetLoop 0 dstMacHi16.toUInt64 dstMacLo32.toUInt64 0
+  writeMacNetLoop 6 srcMacHi16.toUInt64 srcMacLo32.toUInt64 0
+  netPut16Be 12 0x0800 -- EtherType IPv4
+
+  -- 2. IPv4 header (20 B @ 14..33)
+  netPut8 14 0x45
+  netPut8 15 0x00
+  netPut16Be 16 ipTotalLen
+  netPut16Be 18 0x5110
+  netPut16Be 20 0x4000 -- DF
+  netPut8 22 64        -- TTL
+  netPut8 23 17        -- UDP
+  let ipCsum := calcIpv4UdpHdrCsum ipTotalLen sIp dIp
+  netPut16Be 24 ipCsum
+  writeIpNetLoop 26 sIp 0
+  writeIpNetLoop 30 dIp 0
+
+  -- 3. UDP header (8 B @ 34..41) + SBP1 payload (@ 42..42+slen-1)
+  netPut16Be 34 beeperUdpPort
+  netPut16Be 36 dPort
+  netPut16Be 38 udpLen
+  netPut16Be 40 0
+
+  -- RFC 768 UDP pseudo-header + UDP header + payload sum
+  let udpPseudo : UInt64 :=
+    ((sIp >>> (16 : UInt64)) &&& (0xFFFF : UInt64)) + (sIp &&& (0xFFFF : UInt64)) +
+    ((dIp >>> (16 : UInt64)) &&& (0xFFFF : UInt64)) + (dIp &&& (0xFFFF : UInt64)) +
+    (17 : UInt64) + udpLen +
+    beeperUdpPort + dPort + udpLen
+  let udpSum ← copySbpAndSumUdpLoop 0 slen udpPseudo
+  netPut16Be 40 (finalizeUdpCsum udpSum)
+  return 42 + slen
+
+private partial def copyRxRangeToTxLoop (srcOff idx count : UInt64) : BaseIO Unit := do
+  if idx >= count then return ()
+  let b ← netGetRx8 (srcOff + idx)
+  netPut8 idx b
+  copyRxRangeToTxLoop srcOff (idx + 1) count
+
+/-- Validates an incoming Wi-Fi 7 802.3 + IPv4 + UDP (`dport 5110`) packet in `rx_buf[0 .. ethLen - 1]`
+    carrying an `SBP1` (`0xBE 0x50`) frame, copies the unwrapped `SBP1` bytes into `tx_buf[0 .. sbpLen - 1]`,
+    and returns `(1 <<< 63) | ((sbpLen &&& 0xFFFF) <<< 32) | (sbpOff &&& 0xFFFFFFFF)` (or `0` if not UDP/5110 SBP1). -/
+@[export silo_beeper_unwrap_udp_sbp1]
+def unwrapUdpSbp1 (ethLen : UInt32) : BaseIO UInt64 := do
+  let elen := ethLen.toUInt64
+  if elen < 50 || elen > 512 then return 0
+  let ethType ← netGetRx16Be 12
+  if ethType != 0x0800 then return 0
+  let vihl ← netGetRx8 14
+  if (vihl >>> 4) != 4 then return 0
+  let ihl := vihl &&& 0xF
+  if ihl < 5 then return 0
+  let ipHdrLen := ihl <<< 2
+  let udpOff := 14 + ipHdrLen
+  if udpOff + 8 > elen then return 0
+  let proto ← netGetRx8 23
+  if proto != 17 then return 0
+  let dport ← netGetRx16Be (udpOff + 2)
+  if dport != beeperUdpPort then return 0
+  let udpLen ← netGetRx16Be (udpOff + 4)
+  if udpLen < 8 + headerLen then return 0
+  let sbpLen := udpLen - 8
+  let sbpOff := udpOff + 8
+  if sbpLen > maxFrameLen || sbpOff + sbpLen > elen then return 0
+  let m0 ← netGetRx8 sbpOff
+  let m1 ← netGetRx8 (sbpOff + 1)
+  if m0 != magic0 || m1 != magic1 then return 0
+  copyRxRangeToTxLoop sbpOff 0 sbpLen
+  return okFlagBit ||| ((sbpLen &&& 0xFFFF) <<< 32) ||| (sbpOff &&& 0xFFFFFFFF)
 
 end SiloBeeper

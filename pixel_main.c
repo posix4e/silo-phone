@@ -75,6 +75,12 @@ extern lean_obj_res silo_beeper_draw_inbox(uint32_t batteryPct, uint32_t uiFlags
                                            uint32_t selectedSlot, uint32_t pressedBtn,
                                            uint32_t totalUnread, uint32_t lastReplyId,
                                            uint32_t touchX, uint32_t touchY);
+extern uint64_t silo_beeper_encode_text_reply(uint32_t slot, uint32_t textLen, uint32_t seq);
+extern uint64_t silo_beeper_build_udp_sbp1(uint32_t srcMacHi16, uint32_t srcMacLo32,
+                                           uint32_t dstMacHi16, uint32_t dstMacLo32,
+                                           uint32_t srcIp, uint32_t dstIp,
+                                           uint32_t dstPort, uint32_t sbpLen);
+extern uint64_t silo_beeper_unwrap_udp_sbp1(uint32_t ethLen);
 /* Pure-Lean 4 USB-C Host xHCI + max77759tcpc@0x25 (drivers/xhci/SiloXhci.lean) */
 extern uint64_t silo_tcpc_probe(void);
 extern uint64_t silo_tcpc_read_vbus_mv(void);
@@ -395,6 +401,58 @@ extern uint32_t silo_modem_boot_stage1_check(uint32_t bootSize, uint64_t stage1P
                                              uint64_t cageBase, uint64_t cageSize);
 extern uint64_t silo_modem_boot_stage1_desc(uint32_t bootSize, uint64_t stage1Phys, uint32_t bootCmd);
 extern uint32_t silo_modem_boot_classify_boot_hdr(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3);
+extern uint64_t silo_modem_pcie0_boot_stage1(uint64_t stage1Phys, uint32_t stage1Size);
+/* Pure-Lean 4 Pixel SIT Modem Operator & 3GPP SMS-SUBMIT / GSM-7 (drivers/modem/SiloModemControl.lean) */
+extern uint64_t silo_modem_sit_build_dial(uint32_t token, uint32_t numLen);
+extern uint64_t silo_modem_sit_build_call_ctrl(uint32_t cmdTag, uint32_t token, uint32_t callId);
+extern uint64_t silo_modem_sit_build_sms_submit(uint32_t token, uint32_t dstLen, uint32_t msgLen);
+extern uint32_t silo_modem_gsm7_unpack(uint32_t rxOff, uint32_t septetCount, uint32_t dstOff);
+extern uint64_t silo_modem_sit_parse_sim_and_reg(uint32_t rxLen);
+extern uint64_t silo_modem_ctl_validate_smd1(uint32_t rxLen);
+/* Pure-Lean 4 Authenticated Encrypted Secret Store (@[secret] + @* + BLAKE3 AEAD + SVL1, drivers/vault/SiloSecretStore.lean) */
+extern uint64_t silo_secret_kdf_fingerprint(uint64_t pinPacked, uint64_t pinLen);
+extern uint64_t silo_secret_seal_slot(uint64_t pinPacked, uint64_t pinLen,
+                                      uint64_t slotId, uint64_t ptLen, uint64_t nonce);
+extern uint64_t silo_secret_open_slot(uint64_t pinPacked, uint64_t pinLen, uint64_t expectedSlot);
+extern uint32_t silo_secret_zeroize_buf(uint32_t startOff, uint32_t byteLen);
+extern uint64_t silo_secret_svl1_validate_rx(uint32_t frameLen);
+extern uint32_t silo_secret_svl1_finish_tx(uint32_t cmdType, uint32_t seq, uint32_t payloadLen);
+extern uint32_t silo_secret_svl1_build_ack8(uint32_t ackType, uint32_t seq, uint32_t w0, uint32_t w1);
+extern uint32_t silo_secret_svl1_build_status_ack(uint32_t seq, uint32_t unlocked,
+                                                  uint32_t occupiedMask, uint32_t wipeCount,
+                                                  uint32_t keyFp32);
+/* Pure-Lean 4 RFC 3261 SIP + SDP + RFC 3550 RTP PCMU VoIP Phone (drivers/phone/SiloSipPhone.lean) */
+extern uint32_t silo_sip_ulaw_encode(uint32_t pcm16);
+extern uint32_t silo_sip_ulaw_decode(uint32_t ulaw);
+extern uint32_t silo_sip_synth_pcm_sample(uint32_t phase, uint32_t freqStep);
+extern uint64_t silo_sip_build_invite(uint32_t srcMacHi16, uint32_t srcMacLo32,
+                                      uint32_t dstMacHi16, uint32_t dstMacLo32,
+                                      uint32_t srcIp, uint32_t dstIp,
+                                      uint32_t callId, uint32_t cseq, uint32_t numLen);
+extern uint64_t silo_sip_build_ack_or_bye(uint32_t isBye,
+                                          uint32_t srcMacHi16, uint32_t srcMacLo32,
+                                          uint32_t dstMacHi16, uint32_t dstMacLo32,
+                                          uint32_t srcIp, uint32_t dstIp,
+                                          uint32_t callId, uint32_t cseq, uint32_t numLen);
+extern uint64_t silo_sip_parse_response(uint32_t ethLen, uint32_t expectedCallId);
+extern uint64_t silo_sip_build_rtp_pcmu(uint32_t srcMacHi16, uint32_t srcMacLo32,
+                                        uint32_t dstMacHi16, uint32_t dstMacLo32,
+                                        uint32_t srcIp, uint32_t dstIp, uint32_t dstPort,
+                                        uint32_t seq, uint32_t ts, uint32_t ssrc, uint32_t toneCode);
+extern uint64_t silo_sip_parse_rtp_pcmu(uint32_t ethLen, uint32_t expectedDstPort);
+/* Pure-Lean 4 Camera Operations State Machine & Live In-Call OLED UI */
+extern uint64_t silo_cam_ops_init(void);
+extern uint64_t silo_cam_ops_step(uint64_t state, uint32_t btnId);
+extern uint64_t silo_cam_ops_set_status(uint64_t state, uint32_t streamActive, uint32_t csisLock);
+extern uint32_t silo_cam_ops_get_field(uint64_t state, uint32_t fieldId);
+extern uint32_t silo_call_ui_hit_test(uint32_t x, uint32_t y);
+extern uint64_t silo_call_ui_btn_bounds(uint32_t btnId);
+extern lean_obj_res silo_call_ui_draw_btn(uint32_t btnId, uint32_t pressed, uint32_t active);
+extern lean_obj_res silo_call_ui_draw(uint32_t callState, uint32_t routeMode,
+                                      uint64_t dialBuf, uint32_t dialLen,
+                                      uint32_t elapsedSec, uint32_t rtpPkts,
+                                      uint32_t vuLevel, uint32_t flags,
+                                      uint32_t pressedBtn);
 /* Pure-Lean 4 Radio & Net Dashboard UI (drivers/ui/SiloRadioUi.lean) */
 extern uint32_t silo_radio_hit_test(uint32_t x, uint32_t y);
 extern uint64_t silo_radio_btn_bounds(uint32_t btnId);
@@ -893,24 +951,8 @@ static void beeper_draw_compose_bar(uint32_t slot, const char * buf, uint32_t le
     }
 }
 
-static void beeper_send_composed_reply(uint32_t slot, const char * text, uint32_t len) {
-    if (len == 0u) return;
-    if (len > 48u) len = 48u;
-    uint32_t plen = 2u + len;
-    uint8_t seq = (uint8_t)(g_beeper_tx_seq++);
-    uint8_t hdr[6] = { 0xBEu, 0x50u, 4u, 0u, seq, (uint8_t)plen };
-    uint32_t crc = 0xFFFFu;
-    for (uint32_t i = 0; i < 6u; i++) crc = silo_net_crc16_byte(crc, hdr[i]);
-    crc = silo_net_crc16_byte(crc, slot & 3u);
-    crc = silo_net_crc16_byte(crc, len & 0xFFu);
-    for (uint32_t i = 0; i < len; i++) crc = silo_net_crc16_byte(crc, (uint8_t)text[i]);
-    for (uint32_t i = 0; i < 6u; i++) usb_ring_push((char)hdr[i]);
-    usb_ring_push((char)(crc & 0xFFu));
-    usb_ring_push((char)((crc >> 8) & 0xFFu));
-    usb_ring_push((char)(slot & 3u));
-    usb_ring_push((char)(len & 0xFFu));
-    for (uint32_t i = 0; i < len; i++) usb_ring_push(text[i]);
-}
+/* Forward declaration — implemented below after Wi-Fi 7 & SVL1 buffers */
+static void beeper_send_composed_reply(uint32_t slot, const char * text, uint32_t len);
 
 /* ============================================================================
  * Pure-Lean Networking Stack (SNT1 0x53 0x4E + Active DNS/TCP/HTTP Client)
@@ -1136,8 +1178,12 @@ static uint32_t g_wifi_tx_slot         = 0u;
 static uint32_t g_wifi_dhcp_ip         = 0u;
 static uint32_t g_wifi_gw_ip           = 0u;
 static uint32_t g_wifi_dns_ip          = 0u;
+static uint32_t g_wifi_my_mac_hi       = 0u;
+static uint32_t g_wifi_my_mac_lo       = 0u;
 static uint32_t g_wifi_gw_mac_hi       = 0u;
 static uint32_t g_wifi_gw_mac_lo       = 0u;
+static uint32_t g_beeper_proxy_ip      = 0u;
+static uint32_t g_sip_server_ip        = 0u;
 static uint32_t g_wifi_join_ev[8]      = { 0 };
 static uint32_t g_wifi_join_ev_cnt     = 0u;
 static uint32_t g_wifi_cons_addr       = 0u;
@@ -2403,6 +2449,7 @@ static void wifi_run_dhcp_and_ping(void) {
     usb_push_str(" etype="); usb_push_hex64((uint64_t)last_etype);
     if (dhcp_stage == 2u) {
         g_wifi_dhcp_ip = my_ip; g_wifi_gw_ip = gw_ip; g_wifi_dns_ip = dns_ip;
+        g_wifi_my_mac_hi = my_mac_hi; g_wifi_my_mac_lo = my_mac_lo;
         g_net_resolved_ip = my_ip;
         usb_push_str(" IP="); usb_push_ipv4(my_ip);
         usb_push_str(" MASK="); usb_push_ipv4(mask_ip);
@@ -2887,6 +2934,7 @@ static int mmio_window_allowed(uint64_t addr) {
     if (addr >= 0x1C180000ULL && addr <= 0x1C18FFFCULL) return 1; /* s2mpu_s1_ispfe */
     if (addr >= 0x1C1C0000ULL && addr <= 0x1C1CFFFCULL) return 1; /* s2mpu_s2_ispfe */
     if (addr >= 0x1C300000ULL && addr <= 0x1C395FFCULL) return 1; /* ISPFE Top + CSIS_CORE + FC + LMP + PDMA */
+    if (addr >= 0x84200000ULL && addr <= 0x84200FFCULL) return 1; /* Modem SHMEM msi_reg_type (Stage-1 BOOT!) */
     /* CMU_PERIC0 (USI4/USI5 clock gate status) & Camera hsi2c_3/4/5 + SYSREG_PERIC0 + CMU_TOP CIS_CLK (always-on!) */
     if (addr >= 0x10800000ULL && addr <= 0x10803FFCULL) return 1;
     if (addr >= 0x10821000ULL && addr <= 0x10821FFCULL) return 1;
@@ -4083,11 +4131,12 @@ static void modem_wake_and_probe(uint32_t pulse, uint32_t * s2mpu_mode_out, uint
 }
 
 static void modem_smd1_handle_complete(uint32_t flen, uint32_t * s2mpu_mode_out, uint64_t * modem_word_out) {
-    uint64_t vr = silo_modem_smd1_validate_rx(flen);
+    uint64_t vr = silo_modem_ctl_validate_smd1(flen);
     if (!(vr >> 63)) return;
-    uint32_t cmd  = (uint32_t)(vr & 0xFFu);
-    uint32_t seq  = (uint32_t)((vr >> 8) & 0xFFu);
-    uint32_t arg0 = silo_modem_smd1_rx_arg0(flen);
+    uint32_t cmd  = (uint32_t)((vr >> 32) & 0xFFu);
+    uint32_t seq  = (uint32_t)((vr >> 16) & 0xFFu);
+    uint32_t plen = (uint32_t)(vr & 0xFFFFu);
+    uint32_t arg0 = (plen >= 4u) ? silo_modem_smd1_rx_arg0(flen) : 0u;
     uint64_t tx_len = 0ULL;
 
     if (cmd == 1u) { /* MD_CMD_INFO */
@@ -4122,10 +4171,359 @@ static void modem_smd1_handle_complete(uint32_t flen, uint32_t * s2mpu_mode_out,
         if (s2mpu_mode_out) *s2mpu_mode_out = 0u;
         if (modem_word_out) *modem_word_out = g_modem_pcie_word;
         tx_len = silo_modem_smd1_build_ack8(0x84u, seq, 0u, (uint32_t)((lk >> 32) & 0xFFFFFFFFu));
+    } else if (cmd == 5u) { /* MD_CMD_BOOT_STAGE1 */
+        uint64_t st1 = silo_modem_pcie0_boot_stage1(0x84280000ULL, 0x21C00u);
+        modem_refresh_msi_dram();
+        tx_len = silo_modem_smd1_build_ack8(0x85u, seq, (uint32_t)(st1 & 0xFFFFFFFFULL),
+                                            (uint32_t)(st1 >> 32));
+    } else if (cmd == 6u) { /* MD_CMD_SIM_STATUS */
+        g_modem_sim_word = silo_modem_probe_sim_det();
+        (void)silo_modem_sit_build_call_ctrl(3u, seq, 0u);
+        tx_len = silo_modem_smd1_build_ack8(0x86u, seq, (uint32_t)(g_modem_sim_word & 0xFFFFFFFFULL),
+                                            (uint32_t)(g_modem_sim_word >> 32));
+    } else if (cmd == 7u) { /* MD_CMD_DIAL: payload = ASCII digits at rx[8..8+plen-1] */
+        uint32_t nlen = (plen <= 32u) ? plen : 32u;
+        uint8_t num[32];
+        for (uint32_t i = 0u; i < nlen; i++) num[i] = g_net_rx_buf[8u + i];
+        for (uint32_t i = 0u; i < nlen; i++) g_net_rx_buf[i] = num[i];
+        uint64_t r = silo_modem_sit_build_dial(seq, nlen);
+        tx_len = silo_modem_smd1_build_ack8(0x87u, seq, (uint32_t)(r & 0xFFFFu), (r >> 63) ? 0u : 1u);
+    } else if (cmd == 8u) { /* MD_CMD_CALL_CTRL: <II cmd_tag, call_id at rx[8..15] */
+        uint32_t ctag = (plen >= 4u) ? le32_read(&g_net_rx_buf[8]) : 0u;
+        uint32_t cid  = (plen >= 8u) ? le32_read(&g_net_rx_buf[12]) : 1u;
+        uint64_t r = silo_modem_sit_build_call_ctrl(ctag, seq, cid);
+        tx_len = silo_modem_smd1_build_ack8(0x88u, seq, (uint32_t)(r & 0xFFFFu), (r >> 63) ? 0u : 1u);
+    } else if (cmd == 9u) { /* MD_CMD_SEND_SMS: <BB nlen, tlen + nb + tb at rx[8..] */
+        uint32_t nlen = (plen >= 2u) ? g_net_rx_buf[8] : 0u;
+        uint32_t tlen = (plen >= 2u) ? g_net_rx_buf[9] : 0u;
+        if (nlen > 20u) nlen = 20u;
+        if (tlen > 160u) tlen = 160u;
+        uint8_t nb[20], tb[160];
+        if (2u + nlen + tlen <= plen) {
+            for (uint32_t i = 0u; i < nlen; i++) nb[i] = g_net_rx_buf[10u + i];
+            for (uint32_t i = 0u; i < tlen; i++) tb[i] = g_net_rx_buf[10u + nlen + i];
+            for (uint32_t i = 0u; i < nlen; i++) g_net_rx_buf[i] = nb[i];
+            for (uint32_t i = 0u; i < tlen; i++) g_net_rx_buf[32u + i] = tb[i];
+            uint64_t r = silo_modem_sit_build_sms_submit(seq, nlen, tlen);
+            uint32_t tpdu = (uint32_t)((r >> 16) & 0xFFFFu);
+            uint32_t sitl = (uint32_t)(r & 0xFFFFu);
+            tx_len = silo_modem_smd1_build_ack8(0x89u, seq, tpdu | (sitl << 16), (r >> 63) ? 0u : 1u);
+        } else {
+            tx_len = silo_modem_smd1_build_ack8(0x89u, seq, 0u, 1u);
+        }
     }
 
     if (tx_len > 0ULL && tx_len <= 512ULL) {
         for (uint32_t i = 0u; i < (uint32_t)tx_len; i++) usb_ring_push((char)g_net_tx_buf[i]);
+    }
+}
+
+/* ============================================================================
+ * GOAL Track 3, 4 & 5: Encrypted Secret Store (SVL1), Wi-Fi 7 SIP/RTP Phone,
+ *                      Beeper Free-Text QWERTY + UDP/5110 & Camera Ops State
+ * ============================================================================ */
+static uint8_t  g_secret_slots[8][92];
+static uint8_t  g_secret_occ_mask   = 0u;
+static uint64_t g_secret_pin_packed = 0ULL;
+static uint64_t g_secret_pin_len    = 0ULL;
+static uint32_t g_secret_unlocked   = 0u;
+static uint32_t g_secret_fp32       = 0u;
+static uint64_t g_secret_nonce_ctr  = 0x53494C4F00000001ULL;
+static uint32_t g_svl_rx_pos        = 0u;
+static uint32_t g_svl_rx_need       = 0u;
+
+static void silo_zero_volatile(volatile uint8_t * p, uint32_t n) {
+    for (uint32_t i = 0u; i < n; i++) p[i] = 0u;
+}
+
+static void handle_svl1_frame(uint32_t flen) {
+    uint64_t vr = silo_secret_svl1_validate_rx(flen);
+    if (!(vr >> 63)) return;
+    uint32_t cmd  = (uint32_t)(vr & 0xFFu);
+    uint32_t seq  = (uint32_t)((vr >> 8) & 0xFFu);
+    uint32_t tx_n = 0u;
+
+    if (cmd == 1u) { /* VL_CMD_STATUS */
+        tx_n = silo_secret_svl1_build_status_ack(seq, g_secret_unlocked, g_secret_occ_mask,
+                                                 (uint32_t)total_secret_wipes, g_secret_fp32);
+    } else if (cmd == 2u) { /* VL_CMD_UNLOCK: [pinPacked u64, pinLen u32] at rx[8..19] */
+        uint64_t pp = (uint64_t)le32_read(&g_net_rx_buf[8]) | ((uint64_t)le32_read(&g_net_rx_buf[12]) << 32);
+        uint32_t pl = le32_read(&g_net_rx_buf[16]);
+        uint64_t fp = silo_secret_kdf_fingerprint(pp, pl);
+        if ((fp >> 32) == 1ULL) {
+            g_secret_pin_packed = pp;
+            g_secret_pin_len    = pl;
+            g_secret_unlocked   = 1u;
+            g_secret_fp32       = (uint32_t)(fp & 0xFFFFFFFFULL);
+            tx_n = silo_secret_svl1_build_ack8(0x82u, seq, 1u, g_secret_fp32);
+        } else {
+            tx_n = silo_secret_svl1_build_ack8(0x82u, seq, 0u, 0u);
+        }
+    } else if (cmd == 3u) { /* VL_CMD_LOCK */
+        g_secret_pin_packed = 0ULL;
+        g_secret_pin_len    = 0ULL;
+        g_secret_unlocked   = 0u;
+        g_secret_fp32       = 0u;
+        silo_zero_volatile(g_net_rx_buf, 512u);
+        (void)silo_secret_zeroize_buf(0u, 512u);
+        tx_n = silo_secret_svl1_build_ack8(0x83u, seq, 1u, (uint32_t)total_secret_wipes);
+    } else if (cmd == 4u) { /* VL_CMD_PUT: [slot, ptLen, label(16), pt(ptLen)] at rx[8..] */
+        uint32_t slot = g_net_rx_buf[8], ptlen = g_net_rx_buf[9];
+        if (g_secret_unlocked && slot < 8u && ptlen <= 48u) {
+            uint8_t tmp[64];
+            for (uint32_t i = 0u; i < 16u + ptlen; i++) tmp[i] = g_net_rx_buf[10u + i];
+            for (uint32_t i = 0u; i < 16u + ptlen; i++) g_net_rx_buf[i] = tmp[i];
+            uint64_t cnt = 0ULL;
+            __asm__ volatile("mrs %0, cntpct_el0" : "=r"(cnt));
+            uint64_t nonce = (g_secret_nonce_ctr++) ^ (cnt << 16);
+            uint64_t sr = silo_secret_seal_slot(g_secret_pin_packed, g_secret_pin_len,
+                                                slot, ptlen, nonce);
+            silo_zero_volatile(tmp, sizeof(tmp));
+            silo_zero_volatile(g_net_rx_buf, 64u);
+            if (sr >> 63) {
+                for (uint32_t i = 0u; i < 92u; i++) g_secret_slots[slot][i] = g_net_tx_buf[i];
+                g_secret_occ_mask |= (uint8_t)(1u << slot);
+                tx_n = silo_secret_svl1_build_ack8(0x84u, seq, 1u, slot | (ptlen << 8));
+            } else {
+                tx_n = silo_secret_svl1_build_ack8(0x84u, seq, 0u, 2u);
+            }
+        } else {
+            tx_n = silo_secret_svl1_build_ack8(0x84u, seq, 0u, 1u);
+        }
+    } else if (cmd == 5u) { /* VL_CMD_GET: [slot] at rx[8] */
+        uint32_t slot = g_net_rx_buf[8];
+        if (g_secret_unlocked && slot < 8u && (g_secret_occ_mask & (1u << slot))) {
+            for (uint32_t i = 0u; i < 92u; i++) g_net_rx_buf[i] = g_secret_slots[slot][i];
+            uint64_t op = silo_secret_open_slot(g_secret_pin_packed, g_secret_pin_len, slot);
+            if (op >> 63) {
+                uint32_t ptlen = (uint32_t)(op & 0x3Fu);
+                uint8_t dec[64];
+                for (uint32_t i = 0u; i < 16u + ptlen; i++) dec[i] = g_net_tx_buf[i];
+                g_net_tx_buf[8] = (uint8_t)slot;
+                g_net_tx_buf[9] = (uint8_t)ptlen;
+                for (uint32_t i = 0u; i < 16u + ptlen; i++) g_net_tx_buf[10u + i] = dec[i];
+                silo_zero_volatile(dec, sizeof(dec));
+                tx_n = silo_secret_svl1_finish_tx(0x85u, seq, 18u + ptlen);
+            } else {
+                g_net_tx_buf[8] = 0xFFu; g_net_tx_buf[9] = 3u;
+                tx_n = silo_secret_svl1_finish_tx(0x85u, seq, 2u);
+            }
+        } else {
+            g_net_tx_buf[8] = 0xFFu; g_net_tx_buf[9] = g_secret_unlocked ? 2u : 1u;
+            tx_n = silo_secret_svl1_finish_tx(0x85u, seq, 2u);
+        }
+    } else if (cmd == 6u) { /* VL_CMD_DELETE */
+        uint32_t slot = g_net_rx_buf[8];
+        if (slot < 8u) {
+            silo_zero_volatile(g_secret_slots[slot], 92u);
+            g_secret_occ_mask &= (uint8_t)~(1u << slot);
+            tx_n = silo_secret_svl1_build_ack8(0x86u, seq, 1u, g_secret_occ_mask);
+        } else {
+            tx_n = silo_secret_svl1_build_ack8(0x86u, seq, 0u, g_secret_occ_mask);
+        }
+    } else if (cmd == 7u) { /* VL_CMD_LIST (164 B payload) */
+        g_net_tx_buf[8] = (uint8_t)g_secret_unlocked;
+        g_net_tx_buf[9] = g_secret_occ_mask;
+        g_net_tx_buf[10] = 8u; g_net_tx_buf[11] = 0u;
+        for (uint32_t s = 0u; s < 8u; s++) {
+            uint32_t off = 12u + s * 20u;
+            g_net_tx_buf[off + 0u] = (uint8_t)s;
+            g_net_tx_buf[off + 1u] = (g_secret_occ_mask & (1u << s)) ? g_secret_slots[s][3] : 0u;
+            g_net_tx_buf[off + 2u] = 0u; g_net_tx_buf[off + 3u] = 0u;
+            for (uint32_t c = 0u; c < 16u; c++) {
+                g_net_tx_buf[off + 4u + c] = (g_secret_occ_mask & (1u << s)) ? g_secret_slots[s][12u + c] : 0u;
+            }
+        }
+        tx_n = silo_secret_svl1_finish_tx(0x87u, seq, 164u);
+    } else if (cmd == 8u) { /* VL_CMD_EXPORT */
+        uint32_t slot = g_net_rx_buf[8];
+        if (slot < 8u && (g_secret_occ_mask & (1u << slot))) {
+            for (uint32_t i = 0u; i < 92u; i++) g_net_tx_buf[8u + i] = g_secret_slots[slot][i];
+            tx_n = silo_secret_svl1_finish_tx(0x88u, seq, 92u);
+        } else {
+            for (uint32_t i = 0u; i < 4u; i++) g_net_tx_buf[8u + i] = 0u;
+            tx_n = silo_secret_svl1_finish_tx(0x88u, seq, 4u);
+        }
+    } else if (cmd == 9u) { /* VL_CMD_IMPORT (92 B sealed record at rx[8..99]) */
+        uint32_t magic = (uint32_t)g_net_rx_buf[8] | ((uint32_t)g_net_rx_buf[9] << 8);
+        uint32_t slot  = g_net_rx_buf[10], flags = g_net_rx_buf[11];
+        if (magic == 0x534Cu && slot < 8u && (flags & 0x80u) && (flags & 0x3Fu) <= 48u) {
+            for (uint32_t i = 0u; i < 92u; i++) g_secret_slots[slot][i] = g_net_rx_buf[8u + i];
+            g_secret_occ_mask |= (uint8_t)(1u << slot);
+            tx_n = silo_secret_svl1_build_ack8(0x89u, seq, 1u, slot | (flags << 8));
+        } else {
+            tx_n = silo_secret_svl1_build_ack8(0x89u, seq, 0u, 0u);
+        }
+    }
+    if (tx_n > 0u && tx_n <= 512u) {
+        for (uint32_t i = 0u; i < tx_n; i++) usb_ring_push((char)g_net_tx_buf[i]);
+        if (cmd == 5u) (void)silo_secret_zeroize_buf(0u, tx_n);
+    }
+}
+
+/* GOAL Track 5: Free-text QWERTY MSG_TEXT_REPLY (0x08) over USB-C AND Wi-Fi 7 UDP/5110! */
+static void beeper_send_composed_reply(uint32_t slot, const char * text, uint32_t len) {
+    if (len == 0u) return;
+    if (len > 48u) len = 48u;
+    for (uint32_t i = 0u; i < len; i++) g_net_rx_buf[i] = (uint8_t)text[i];
+    uint64_t sbp_len = silo_beeper_encode_text_reply(slot, len, g_beeper_tx_seq++);
+    if (sbp_len == 0ULL || sbp_len > 64ULL) return;
+    for (uint32_t i = 0u; i < (uint32_t)sbp_len; i++) usb_ring_push((char)g_net_tx_buf[i]);
+    if (g_wifi_dhcp_ip != 0u && g_beeper_proxy_ip != 0u && (g_wifi_gw_mac_hi | g_wifi_gw_mac_lo) != 0u && g_wifi_flow_created[0]) {
+        for (uint32_t i = 0u; i < (uint32_t)sbp_len; i++) g_net_rx_buf[i] = g_net_tx_buf[i];
+        uint64_t eth_len = silo_beeper_build_udp_sbp1(
+            g_wifi_my_mac_hi, g_wifi_my_mac_lo, g_wifi_gw_mac_hi, g_wifi_gw_mac_lo,
+            g_wifi_dhcp_ip, g_beeper_proxy_ip, 5110u, (uint32_t)sbp_len);
+        if (eth_len >= 50ULL && eth_len <= 512ULL) {
+            (void)wifi_flow_tx_eth_frame(2u, g_net_tx_buf, (uint32_t)eth_len);
+        }
+    }
+}
+
+static int beeper_try_rx_wifi_udp(const uint8_t * eth_frame, uint32_t eth_len, int * ui_need_redraw) {
+    if (eth_len < 50u || eth_len > 512u) return 0;
+    for (uint32_t i = 0u; i < eth_len; i++) g_net_rx_buf[i] = eth_frame[i];
+    uint64_t r = silo_beeper_unwrap_udp_sbp1(eth_len);
+    if ((r >> 63) == 0ULL) return 0;
+    uint32_t sbp_len = (uint32_t)((r >> 32) & 0xFFFFu);
+    g_beeper_proxy_ip = ((uint32_t)eth_frame[26] << 24) | ((uint32_t)eth_frame[27] << 16)
+                      | ((uint32_t)eth_frame[28] << 8)  | (uint32_t)eth_frame[29];
+    for (uint32_t i = 0u; i < sbp_len; i++) {
+        (void)beeper_rx_feed_byte(g_net_tx_buf[i], ui_need_redraw);
+    }
+    return 1;
+}
+
+/* GOAL Track 4: Live Wi-Fi 7 SIP/RTP + 5G Modem SIT Voice Call State */
+static uint32_t g_call_state       = 0u; /* 0=IDLE, 1=DIALING, 2=RINGING, 3=IN_CALL, 4=ENDED */
+static uint32_t g_call_route       = 0u; /* 0=WI-FI 7 SIP/RTP, 1=5G MODEM SIT */
+static uint32_t g_call_flags       = 0u; /* bit0=MUTE, bit1=SPEAKER, bit2=DTMF */
+static uint32_t g_call_id          = 0x51100001u;
+static uint32_t g_call_rtp_port    = 5062u;
+static uint32_t g_call_rtp_seq     = 1u;
+static uint32_t g_call_rtp_ts      = 160u;
+static uint32_t g_call_rtp_pkts    = 0u;
+static uint32_t g_call_vu_level    = 0u;
+static uint32_t g_call_elapsed_sec = 0u;
+static uint32_t g_call_dtmf_tone   = 0u;
+static uint32_t g_prev_call_btn    = 0xFFu;
+static uint32_t g_call_num_len     = 0u;
+static char     g_call_num_ascii[16];
+static uint64_t g_cam_ops          = 0ULL;
+
+static void call_unpack_bcd_dial(uint64_t dbuf, uint32_t dlen) {
+    static const char lut[17] = "0123456789*#0000";
+    if (dlen > 15u) dlen = 15u;
+    g_call_num_len = dlen;
+    for (uint32_t i = 0u; i < dlen; i++) {
+        uint32_t nib = (uint32_t)((dbuf >> ((dlen - 1u - i) * 4u)) & 0xFu);
+        g_call_num_ascii[i] = lut[nib];
+    }
+    g_call_num_ascii[dlen] = '\0';
+}
+
+static void call_start_from_dialer(uint64_t dial_state) {
+    uint32_t dlen = silo_ui_dial_state_len(dial_state);
+    if (dlen == 0u) return;
+    call_unpack_bcd_dial(silo_ui_dial_state_buf(dial_state), dlen);
+    g_call_state       = 1u; /* DIALING */
+    g_call_flags       = 0u;
+    g_call_rtp_pkts    = 0u;
+    g_call_vu_level    = 2u;
+    g_call_elapsed_sec = 0u;
+    g_call_dtmf_tone   = 0u;
+    g_call_id++;
+    for (uint32_t i = 0u; i < g_call_num_len; i++) g_net_rx_buf[i] = (uint8_t)g_call_num_ascii[i];
+    if (g_wifi_dhcp_ip != 0u && g_wifi_flow_created[0] && (g_wifi_gw_mac_hi | g_wifi_gw_mac_lo) != 0u) {
+        g_call_route = 0u; /* WI-FI 7 SIP/RTP */
+        uint32_t dst_ip = g_sip_server_ip ? g_sip_server_ip : g_wifi_gw_ip;
+        uint64_t ilen = silo_sip_build_invite(
+            g_wifi_my_mac_hi, g_wifi_my_mac_lo, g_wifi_gw_mac_hi, g_wifi_gw_mac_lo,
+            g_wifi_dhcp_ip, dst_ip, g_call_id, 1u, g_call_num_len);
+        if (ilen >= 100ULL && ilen <= 512ULL) {
+            (void)wifi_flow_tx_eth_frame(2u, g_net_tx_buf, (uint32_t)ilen);
+        }
+    } else {
+        g_call_route = 1u; /* 5G MODEM SIT */
+        (void)silo_modem_sit_build_dial(g_call_id & 0xFFu, g_call_num_len);
+    }
+}
+
+static void call_hangup_active(void) {
+    if (g_call_route == 0u && g_wifi_dhcp_ip != 0u && g_wifi_flow_created[0]) {
+        uint32_t dst_ip = g_sip_server_ip ? g_sip_server_ip : g_wifi_gw_ip;
+        for (uint32_t i = 0u; i < g_call_num_len; i++) g_net_rx_buf[i] = (uint8_t)g_call_num_ascii[i];
+        uint64_t blen = silo_sip_build_ack_or_bye(
+            1u, g_wifi_my_mac_hi, g_wifi_my_mac_lo, g_wifi_gw_mac_hi, g_wifi_gw_mac_lo,
+            g_wifi_dhcp_ip, dst_ip, g_call_id, 2u, g_call_num_len);
+        if (blen >= 80ULL && blen <= 512ULL) {
+            (void)wifi_flow_tx_eth_frame(2u, g_net_tx_buf, (uint32_t)blen);
+        }
+    } else if (g_call_route == 1u) {
+        (void)silo_modem_sit_build_call_ctrl(0u, g_call_id & 0xFFu, 1u);
+    }
+    g_call_state    = 0u;
+    g_call_flags    = 0u;
+    g_prev_call_btn = 0xFFu;
+}
+
+static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
+    if (!g_wifi_booted || !g_wifi_flow_created[0] || g_wifi_dhcp_ip == 0u) return;
+    static uint8_t bg_eth[512];
+    static uint64_t s_last_rtp_tx = 0ULL;
+    (void)wifi_flow_drain_tx_cmpl();
+    if (g_call_state == 3u && g_call_route == 0u && !(g_call_flags & 1u)) {
+        uint64_t cnt = 0ULL, frq = 24576000ULL;
+        __asm__ volatile("mrs %0, cntpct_el0" : "=r"(cnt));
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+        if (frq == 0ULL) frq = 24576000ULL;
+        if (cnt - s_last_rtp_tx >= frq / 50ULL) { /* 20 ms RTP PCMU pacing */
+            s_last_rtp_tx = cnt;
+            uint32_t dst_ip = g_sip_server_ip ? g_sip_server_ip : g_wifi_gw_ip;
+            uint64_t rtp_len = silo_sip_build_rtp_pcmu(
+                g_wifi_my_mac_hi, g_wifi_my_mac_lo, g_wifi_gw_mac_hi, g_wifi_gw_mac_lo,
+                g_wifi_dhcp_ip, dst_ip, g_call_rtp_port,
+                g_call_rtp_seq++, g_call_rtp_ts, 0x5110BEEFu, g_call_dtmf_tone);
+            g_call_rtp_ts += 160u;
+            if (rtp_len == 214ULL) (void)wifi_flow_tx_eth_frame(2u, g_net_tx_buf, 214u);
+        }
+    }
+    uint32_t rlen = wifi_flow_poll_rx_eth(bg_eth, sizeof(bg_eth));
+    if (rlen < 50u || rlen > 512u) return;
+    if (beeper_try_rx_wifi_udp(bg_eth, rlen, ui_need_redraw)) return;
+    if (g_call_state != 0u && g_call_route == 0u) {
+        for (uint32_t i = 0u; i < rlen; i++) g_net_rx_buf[i] = bg_eth[i];
+        uint64_t sr = silo_sip_parse_response(rlen, g_call_id);
+        if (sr >> 63) {
+            uint32_t is_bye = (uint32_t)((sr >> 48) & 1u);
+            uint32_t st     = (uint32_t)((sr >> 32) & 0xFFFFu);
+            uint32_t rport  = (uint32_t)(sr & 0xFFFFu);
+            if (is_bye) {
+                g_call_state = 0u; g_call_flags = 0u; *ui_need_redraw = 1;
+            } else if (st == 180u) {
+                g_call_state = 2u; *ui_need_redraw = 1;
+            } else if (st == 200u) {
+                g_call_rtp_port = rport ? rport : 5062u;
+                g_call_state = 3u;
+                uint32_t dst_ip = g_sip_server_ip ? g_sip_server_ip : g_wifi_gw_ip;
+                for (uint32_t i = 0u; i < g_call_num_len; i++) g_net_rx_buf[i] = (uint8_t)g_call_num_ascii[i];
+                uint64_t alen = silo_sip_build_ack_or_bye(
+                    0u, g_wifi_my_mac_hi, g_wifi_my_mac_lo, g_wifi_gw_mac_hi, g_wifi_gw_mac_lo,
+                    g_wifi_dhcp_ip, dst_ip, g_call_id, 1u, g_call_num_len);
+                if (alen >= 80ULL && alen <= 512ULL) {
+                    (void)wifi_flow_tx_eth_frame(2u, g_net_tx_buf, (uint32_t)alen);
+                }
+                *ui_need_redraw = 1;
+            }
+            return;
+        }
+        uint64_t rr = silo_sip_parse_rtp_pcmu(rlen, 5062u);
+        if (rr >> 63) {
+            uint32_t peak = (uint32_t)((rr >> 48) & 0x7FFFu);
+            g_call_vu_level = (peak * 15u) / 32767u;
+            g_call_rtp_pkts++;
+            *ui_need_redraw = 1;
+        }
     }
 }
 
@@ -5319,6 +5717,62 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                 con_puts(" SIT="); con_putdec(msit);
                 con_puts(" M4="); con_puthex(mb_d);
                 con_puts(" C32="); con_puthex((uint64_t)mb_c); con_puts("\n");
+
+                /* GOAL 5-Pillar EL2 Pre-Flight Verification (Secrets, Modem, SIP/RTP, Beeper, CamOps) */
+                /* 1. Secret Store AEAD round-trip + 1-bit tamper reject */
+                const char * slbl = "wifi_psk\0\0\0\0\0\0\0\0";
+                const char * spt  = "super_secret_key";
+                for (uint32_t i = 0u; i < 16u; i++) { g_net_rx_buf[i] = (uint8_t)slbl[i]; g_net_rx_buf[16u + i] = (uint8_t)spt[i]; }
+                uint64_t sec_s = silo_secret_seal_slot(0x1337ULL, 4ULL, 0ULL, 16ULL, 0xCAFEBABE00000001ULL);
+                for (uint32_t i = 0u; i < 92u; i++) g_net_rx_buf[i] = g_net_tx_buf[i];
+                uint64_t sec_o = silo_secret_open_slot(0x1337ULL, 4ULL, 0ULL);
+                g_net_rx_buf[40] ^= 0x01u; /* 1-bit tamper */
+                uint64_t sec_t = silo_secret_open_slot(0x1337ULL, 4ULL, 0ULL);
+                /* 2. Modem Stage-1 + SIT Dial + 3GPP SMS-SUBMIT + GSM-7 unpack */
+                uint64_t mst1  = silo_modem_pcie0_boot_stage1(0x84280000ULL, 0x21C00u);
+                const char * dnum = "+15551234567";
+                const char * smst = "hellohello";
+                for (uint32_t i = 0u; i < 12u; i++) g_net_rx_buf[i] = (uint8_t)dnum[i];
+                uint64_t mdial = silo_modem_sit_build_dial(1u, 12u);
+                for (uint32_t i = 0u; i < 10u; i++) g_net_rx_buf[32u + i] = (uint8_t)smst[i];
+                uint64_t msms  = silo_modem_sit_build_sms_submit(2u, 12u, 10u);
+                /* 3. SIP/RTP PCMU + Call UI */
+                uint32_t ul_e  = silo_sip_ulaw_encode(0u);
+                uint32_t ul_d  = silo_sip_ulaw_decode(ul_e);
+                for (uint32_t i = 0u; i < 3u; i++) g_net_rx_buf[i] = (uint8_t)("911"[i]);
+                uint64_t sinv  = silo_sip_build_invite(0x0090u, 0x4C12D001u, 0xAABB, 0xCCDDEEFFu,
+                                                       0xC0A8025Eu, 0xC0A80201u, 1u, 1u, 3u);
+                uint64_t srtp  = silo_sip_build_rtp_pcmu(0x0090u, 0x4C12D001u, 0xAABB, 0xCCDDEEFFu,
+                                                         0xC0A8025Eu, 0xC0A80201u, 5062u, 1u, 160u, 0x5110BEEFu, 0u);
+                uint32_t cui_h = silo_call_ui_hit_test(672u, 2490u); /* END CALL -> 3 */
+                /* 4. Beeper MSG_TEXT_REPLY + Wi-Fi 7 UDP/5110 wrap/unwrap */
+                const char * btxt = "Hello from Silo!";
+                for (uint32_t i = 0u; i < 16u; i++) g_net_rx_buf[i] = (uint8_t)btxt[i];
+                uint64_t btr   = silo_beeper_encode_text_reply(0u, 16u, 7u);
+                for (uint32_t i = 0u; i < (uint32_t)btr; i++) g_net_rx_buf[i] = g_net_tx_buf[i];
+                uint64_t budp  = silo_beeper_build_udp_sbp1(0x0090u, 0x4C12D001u, 0xAABB, 0xCCDDEEFFu,
+                                                            0xC0A8025Eu, 0xC0A80201u, 5110u, (uint32_t)btr);
+                for (uint32_t i = 0u; i < (uint32_t)budp; i++) g_net_rx_buf[i] = g_net_tx_buf[i];
+                uint64_t bunw  = silo_beeper_unwrap_udp_sbp1((uint32_t)budp);
+                /* 5. Camera Ops state machine */
+                uint64_t cops  = silo_cam_ops_step(silo_cam_ops_init(), 3u); /* SHUTTER -> shotCount=1 */
+                uint32_t cpat  = silo_cam_ops_get_field(cops, 5u); /* 0xB0 or 0xB2 */
+                uint32_t csh   = silo_cam_ops_get_field(cops, 3u); /* 1 */
+                con_puts("QEMU Goal 5-Pillar : SEC="); con_putdec((sec_s >> 63) & 1ULL);
+                con_puts("/"); con_putdec((sec_o >> 63) & 1ULL);
+                con_puts("/"); con_putdec((sec_t >> 63) & 1ULL);
+                con_puts(" MDM="); con_puthex(mst1 >> 48);
+                con_puts("/"); con_putdec(mdial & 0xFFFFULL);
+                con_puts("/"); con_putdec(msms & 0xFFFFULL);
+                con_puts(" SIP="); con_putdec(sinv);
+                con_puts("/"); con_putdec(srtp);
+                con_puts("/"); con_putdec(ul_d);
+                con_puts("/cui"); con_putdec(cui_h);
+                con_puts(" BP="); con_putdec(btr);
+                con_puts("/"); con_putdec(budp);
+                con_puts("/"); con_putdec((bunw >> 32) & 0xFFFFULL);
+                con_puts(" CAM="); con_puthex((uint64_t)cpat);
+                con_puts("/s"); con_putdec(csh); con_puts("\n");
             }
 
             /* Pure-Lean Unified Phone Shell + QWERTY Keyboard + Radio UI Self-Test */
@@ -5445,6 +5899,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
             uint64_t last_sec        = ~0ULL;
             uint64_t last_cam_tick   = 0ULL;
             uint32_t prev_active_app = active_app;
+            g_cam_ops = silo_cam_ops_init();
             uint64_t prev_btns       = btns0;
             uint64_t last_touch      = 0ULL;
             uint64_t last_touch_tick = 0ULL;
@@ -5499,6 +5954,21 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                         if (!(rx & 0x100ULL)) break;
                         uint64_t b = rx & 0xFFULL;
                         usb_rx_total++;
+                        if (g_svl_rx_pos > 0u) {
+                            if (g_svl_rx_pos < 512u) g_net_rx_buf[g_svl_rx_pos++] = (uint8_t)b;
+                            if (g_svl_rx_pos == 6u) {
+                                uint32_t plen = (uint32_t)g_net_rx_buf[4] | ((uint32_t)g_net_rx_buf[5] << 8);
+                                if (plen > 504u) { g_svl_rx_pos = 0u; g_svl_rx_need = 0u; continue; }
+                                g_svl_rx_need = 8u + plen;
+                            }
+                            if (g_svl_rx_pos >= g_svl_rx_need) {
+                                uint32_t flen = g_svl_rx_pos;
+                                g_svl_rx_pos = 0u; g_svl_rx_need = 0u;
+                                handle_svl1_frame(flen);
+                                if (active_app == 3u) ui_need_redraw = 1;
+                            }
+                            continue;
+                        }
                         if (g_scm_rx_pos > 0u) {
                             if (g_scm_rx_pos < 512u) g_net_rx_buf[g_scm_rx_pos++] = (uint8_t)b;
                             if (g_scm_rx_pos == 6u) {
@@ -5994,7 +6464,16 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                         } else if (b == 'B') {
                             active_app = 1u; ui_need_redraw = 1;
                         } else if (b == 'V') {
-                            active_app = 3u; kbd_open = 0u; ui_need_redraw = 1;
+                            /* Disambiguate 1-byte 'V' (VAULT tab) vs >=8-byte "VL..." (SVL1 Secret Store)! */
+                            uint64_t next_rx = silo_usb_rx_byte();
+                            if ((next_rx & 0x100ULL) && ((next_rx & 0xFFULL) == 0x4CULL)) {
+                                g_net_rx_buf[0] = 0x56u;
+                                g_net_rx_buf[1] = 0x4Cu;
+                                g_svl_rx_pos  = 2u;
+                                g_svl_rx_need = 8u;
+                            } else {
+                                active_app = 3u; kbd_open = 0u; ui_need_redraw = 1;
+                            }
                         } else if (b == 'T') {
                             active_app = 4u; kbd_open = 0u; ui_need_redraw = 1; sys_need_full = 1;
                         } else if (b == 'H') {
@@ -6057,42 +6536,62 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                         }
                     } else if (is_fresh_down && ty >= 276u && ty < 2740u) {
                         if (active_app == 0u) {
-                            /* PHONE (Dialer + DTMF/Ringtone) */
-                            uint32_t key = silo_ui_hit_test(tx, ty);
-                            if (key != 0xFFu) {
-                                if (key <= 11u) {
-                                    if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_audio_dtmf_tone((uint64_t)key);
-                                    dial_flags &= ~0x08u;
-                                    dial_state = silo_ui_dial_step(dial_state, key);
-                                    dial_pressed = key;
-                                    ui_need_redraw = 1;
-                                } else if (key == 13u) {
+                            /* PHONE (Live In-Call SiloCallUi OR Dialer + DTMF/SIP/SIT Call) */
+                            if (g_call_state != 0u) {
+                                uint32_t cb = silo_call_ui_hit_test(tx, ty);
+                                if (cb != 0xFFu) {
                                     if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
-                                    dial_flags &= ~0x08u;
-                                    dial_state = silo_ui_dial_step(dial_state, key);
-                                    dial_pressed = key;
-                                    ui_need_redraw = 1;
-                                } else if (key == 12u) {
-                                    if (silo_ui_dial_state_len(dial_state) > 0u) {
-                                        dial_flags ^= 0x08u;
-                                        if ((dial_flags & 0x08u) && g_hapt_online && !g_hw.is_qemu_virt) {
-                                            (void)silo_audio_ringtone(0ULL);
-                                        }
-                                    } else if (g_hapt_online && !g_hw.is_qemu_virt) {
-                                        (void)silo_haptics_click();
+                                    g_prev_call_btn = cb;
+                                    if (cb == 0u) {
+                                        g_call_flags ^= 0x01u; /* MUTE */
+                                    } else if (cb == 1u) {
+                                        g_call_flags ^= 0x02u; /* SPEAKER */
+                                    } else if (cb == 2u) {
+                                        g_call_flags ^= 0x04u; /* DTMF */
+                                        g_call_dtmf_tone = (g_call_flags & 0x04u) ? 5u : 0u;
+                                        if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_audio_dtmf_tone(5u);
+                                    } else if (cb == 3u) {
+                                        call_hangup_active();
+                                        dial_flags &= ~0x08u;
                                     }
-                                    dial_pressed = key;
                                     ui_need_redraw = 1;
-                                } else if (key == 14u) {
-                                    if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
-                                    active_app = 3u; /* Jump straight to VAULT tab! */
-                                    dial_pressed = 0xFFu;
-                                    ui_need_redraw = 1;
-                                } else if (key == 15u) {
-                                    if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
-                                    (void)silo_ui_draw_key(15u, 1u);
-                                    fb_flush_rows(2456u, 260u);
-                                    (void)silo_reboot_to_fastboot();
+                                }
+                            } else {
+                                uint32_t key = silo_ui_hit_test(tx, ty);
+                                if (key != 0xFFu) {
+                                    if (key <= 11u) {
+                                        if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_audio_dtmf_tone((uint64_t)key);
+                                        dial_flags &= ~0x08u;
+                                        dial_state = silo_ui_dial_step(dial_state, key);
+                                        dial_pressed = key;
+                                        ui_need_redraw = 1;
+                                    } else if (key == 13u) {
+                                        if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                        dial_flags &= ~0x08u;
+                                        dial_state = silo_ui_dial_step(dial_state, key);
+                                        dial_pressed = key;
+                                        ui_need_redraw = 1;
+                                    } else if (key == 12u) {
+                                        if (silo_ui_dial_state_len(dial_state) > 0u) {
+                                            dial_flags |= 0x08u;
+                                            call_start_from_dialer(dial_state);
+                                            if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_audio_ringtone(0ULL);
+                                        } else if (g_hapt_online && !g_hw.is_qemu_virt) {
+                                            (void)silo_haptics_click();
+                                        }
+                                        dial_pressed = key;
+                                        ui_need_redraw = 1;
+                                    } else if (key == 14u) {
+                                        if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                        active_app = 3u; /* Jump straight to VAULT tab! */
+                                        dial_pressed = 0xFFu;
+                                        ui_need_redraw = 1;
+                                    } else if (key == 15u) {
+                                        if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                        (void)silo_ui_draw_key(15u, 1u);
+                                        fb_flush_rows(2456u, 260u);
+                                        (void)silo_reboot_to_fastboot();
+                                    }
                                 }
                             }
                         } else if (active_app == 1u) {
@@ -6197,47 +6696,33 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                 }
                             }
                         } else if (active_app == 2u) {
-                            /* CAM (Live Pure-Lean Camera: LENS=REAR/FRONT, FLASH=LIVE/COLORBAR, SHUTTER) */
+                            /* CAM (SiloCameraOps 6-button state machine: LENS, LIVE/BAR, EV+, SHUTTER, EV-, RE-LOCK CSIS6) */
                             uint32_t ck = silo_camera_hit_test(tx, ty);
-                            if (ck != 0xFFu) {
+                            if (ck <= 5u) {
                                 if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
-                                if (ck == 0u) {
-                                    /* Switch Rear 50MP S5KGNK (0) <-> Front 42MP IMX858 (1) */
-                                    uint32_t old_sel = g_cam_sensor_sel;
-                                    g_cam_sensor_sel = old_sel ? 0u : 1u;
-                                    cam_mode = (uint64_t)g_cam_sensor_sel;
-                                    if (g_cam_live_on) {
-                                        (void)silo_cam_sensor_stop_stream(old_sel);
-                                        g_cam_stream_res = silo_cam_sensor_start_stream(g_cam_sensor_sel, g_cam_test_pat);
-                                        g_cam_csis_act   = silo_cam_csis_scan_activity();
-                                        uint32_t dp      = (uint32_t)((g_cam_csis_act >> 48) & 0xFFu);
-                                        g_cam_csis_init  = silo_cam_csis_init((dp <= 8u) ? (0x10u + dp) : g_cam_sensor_sel,
-                                                                              640u, 480u, CAM_DMA_BASE);
-                                        g_cam_csis_port  = (uint32_t)((g_cam_csis_init >> 48) & 0xFu);
-                                    }
-                                    ui_need_redraw = 1;
-                                } else if (ck == 1u) {
-                                    /* Toggle Color Bars (2) <-> Live scene light (0) */
-                                    g_cam_test_pat ^= 2u;
-                                    if (g_cam_live_on) (void)silo_cam_sensor_set_pattern(g_cam_sensor_sel, g_cam_test_pat & 0xFu);
-                                    ui_need_redraw = 1;
-                                } else if (ck == 2u) {
+                                uint32_t old_sel = g_cam_sensor_sel;
+                                g_cam_ops = silo_cam_ops_step(g_cam_ops, ck);
+                                uint32_t ops_lens = silo_cam_ops_get_field(g_cam_ops, 0u);
+                                uint32_t ops_pat  = silo_cam_ops_get_field(g_cam_ops, 5u);
+                                uint32_t ops_act  = silo_cam_ops_get_field(g_cam_ops, 8u);
+                                g_cam_sensor_sel  = ops_lens ? 0u : 1u; /* ops 0=FRONT IMX858(1), 1=REAR S5KGNK(0) */
+                                g_cam_test_pat    = ops_pat;
+                                cam_mode          = (uint64_t)g_cam_sensor_sel;
+                                cam_shots         = (uint64_t)silo_cam_ops_get_field(g_cam_ops, 3u);
+                                if (ops_act & 0x04u) {
                                     cam_dom = silo_camera_probe_domains();
                                     cam_live_enter(g_cam_sensor_sel, g_cam_test_pat, &cam_sid);
-                                    ui_need_redraw = 1;
-                                } else if (ck == 3u) {
-                                    cam_shots++;
+                                    g_cam_ops = silo_cam_ops_set_status(g_cam_ops, 1u, (g_cam_csis_stat & 0xFFu) ? 1u : 0u);
+                                } else if ((ops_act & 0x01u) && g_cam_live_on) {
+                                    if (old_sel != g_cam_sensor_sel) (void)silo_cam_sensor_stop_stream(old_sel);
+                                    g_cam_stream_res = silo_cam_sensor_start_stream(g_cam_sensor_sel, g_cam_test_pat);
+                                }
+                                if (ops_act & 0x02u) {
                                     cam_shutter_down = 1;
                                     fb_fill_rect(64u, 472u, 1216u, 1216u, FB_WHITE);
                                     (void)silo_camera_draw_shutter(1ULL);
                                     fb_flush_rows(472u, 2248u);
-                                } else if (ck == 4u) {
-                                    cam_flags ^= 1ULL;
-                                    ui_need_redraw = 1;
-                                } else if (ck == 5u) {
-                                    cam_flags ^= 4ULL;
-                                    g_cam_test_pat ^= 2u;
-                                    if (g_cam_live_on) (void)silo_cam_sensor_set_pattern(g_cam_sensor_sel, g_cam_test_pat & 0xFu);
+                                } else {
                                     ui_need_redraw = 1;
                                 }
                             }
@@ -6372,12 +6857,23 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                     prev_active_app = active_app;
                 }
 
+                /* 3c. Poll untethered Wi-Fi 7 background UDP/5110 Beeper & SIP/RTP frames */
+                wifi_poll_bg_udp_and_sip(&ui_need_redraw);
+
                 /* 4. Full active-app redraw when needed (tab switch, state change, incoming SBP1/SNT1) */
                 if (ui_need_redraw) {
                     if (active_app == 0u) {
-                        (void)silo_ui_draw_dialer(bat_pct, dial_flags,
-                            silo_ui_dial_state_buf(dial_state), silo_ui_dial_state_len(dial_state),
-                            dial_pressed, last_tx, last_ty);
+                        if (g_call_state != 0u) {
+                            (void)silo_shell_draw_app_bg();
+                            (void)silo_call_ui_draw(g_call_state, g_call_route,
+                                silo_ui_dial_state_buf(dial_state), silo_ui_dial_state_len(dial_state),
+                                g_call_elapsed_sec, g_call_rtp_pkts, g_call_vu_level,
+                                g_call_flags, g_prev_call_btn);
+                        } else {
+                            (void)silo_ui_draw_dialer(bat_pct, dial_flags,
+                                silo_ui_dial_state_buf(dial_state), silo_ui_dial_state_len(dial_state),
+                                dial_pressed, last_tx, last_ty);
+                        }
                     } else if (active_app == 1u) {
                         (void)silo_beeper_draw_inbox(bat_pct, g_beeper_flags, g_beeper_sel_slot,
                             g_beeper_pressed, g_beeper_total_unread,

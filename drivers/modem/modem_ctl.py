@@ -11,6 +11,12 @@ Usage:
   python3 modem_ctl.py --toc
   python3 modem_ctl.py --bar0-read 0x10
   python3 modem_ctl.py --dump-bar0 17
+  python3 modem_ctl.py --boot-stage1
+  python3 modem_ctl.py --sim-status
+  python3 modem_ctl.py --dial +17875551234
+  python3 modem_ctl.py --answer
+  python3 modem_ctl.py --hangup
+  python3 modem_ctl.py --send-sms +17875551234 "hellohello"
   python3 modem_ctl.py --power-off
 """
 import argparse
@@ -36,11 +42,21 @@ MD_CMD_INFO = 1
 MD_CMD_BAR0_RD = 2
 MD_CMD_TOC_INFO = 3
 MD_CMD_POWER_OFF = 4
+MD_CMD_BOOT_STAGE1 = 5
+MD_CMD_SIM_STATUS = 6
+MD_CMD_DIAL = 7
+MD_CMD_CALL_CTRL = 8
+MD_CMD_SEND_SMS = 9
 
 MD_ACK_INFO = 0x81
 MD_ACK_BAR0_RD = 0x82
 MD_ACK_TOC_INFO = 0x83
 MD_ACK_POWER_OFF = 0x84
+MD_ACK_BOOT_STAGE1 = 0x85
+MD_ACK_SIM_STATUS = 0x86
+MD_ACK_DIAL = 0x87
+MD_ACK_CALL_CTRL = 0x88
+MD_ACK_SEND_SMS = 0x89
 
 # Verbatim AOSP s5400 constants (modem_ctrl.h / sbd.h / exynos_ipc.h / sipc5.h)
 MODEM_DMA_BASE = 0x84200000
@@ -104,10 +120,24 @@ EXYNOS_CH_ID_FMT_0 = 245
 SIPC5_START_MASK = 0xF8
 SIPC5_CH_ID_FMT_0 = 235
 
+SIT_DIAL = 0x0001
+SIT_HANGUP = 0x0002
+SIT_ANSWER = 0x0003
+SIT_GET_CURRENT_CALLS = 0x0004
+SIT_IND_CALL_STATE = 0x0005
 SIT_GET_BASEBAND_VERSION = 0x0013
 SIT_GET_SIM_STATUS = 0x0020
 SIT_GET_NET_REG_STATE = 0x0031
 SIT_GET_SIGNAL_STRENGTH = 0x0032
+SIT_SEND_SMS = 0x0040
+
+STAGE1_CODE_NAMES = {
+    0x5401: "BL1_DOWNLOAD_DONE",
+    0x5402: "BOOT_STAGE_5400_DONE",
+    0x5403: "IN_PROGRESS",
+    0x5404: "POLL_TIMEOUT",
+    0x54EE: "CP_ERR_REPORT",
+}
 
 
 # ============================================================================
@@ -151,7 +181,9 @@ def decode_smd1(frame: bytes):
 def extract_smd1_from_stream(buf: bytearray):
     valid_cmds = {
         MD_CMD_INFO, MD_CMD_BAR0_RD, MD_CMD_TOC_INFO, MD_CMD_POWER_OFF,
+        MD_CMD_BOOT_STAGE1, MD_CMD_SIM_STATUS, MD_CMD_DIAL, MD_CMD_CALL_CTRL, MD_CMD_SEND_SMS,
         MD_ACK_INFO, MD_ACK_BAR0_RD, MD_ACK_TOC_INFO, MD_ACK_POWER_OFF,
+        MD_ACK_BOOT_STAGE1, MD_ACK_SIM_STATUS, MD_ACK_DIAL, MD_ACK_CALL_CTRL, MD_ACK_SEND_SMS,
     }
     while True:
         idx = buf.find(SMD1_MAGIC)
@@ -262,6 +294,97 @@ def build_sit_resp(msg_id: int, token: int, err_code: int = 0, payload: bytes = 
         EXYNOS_CH_ID_FMT_0, token & 0xFF, 0,
         msg_id & 0xFFFF, 1, err_code & 0xFF, token & 0xFFFF, len(payload),
     ) + payload
+
+
+def gsm7_pack(text: str) -> bytes:
+    """3GPP TS 23.038 §6.1.2.1 GSM-7 septet packer (bit-identical to SiloModemControl.lean)."""
+    septets = [ord(c) & 0x7F for c in text]
+    out = bytearray()
+    shift = 0
+    for i, cur in enumerate(septets):
+        if shift == 7:
+            shift = 0
+            continue
+        nxt = septets[i + 1] if (i + 1) < len(septets) else 0
+        oct_val = ((cur >> shift) | ((nxt << (7 - shift)) & 0xFF)) & 0xFF
+        out.append(oct_val)
+        shift += 1
+    return bytes(out)
+
+
+def gsm7_unpack(data: bytes, septet_count: int) -> str:
+    """3GPP TS 23.038 GSM-7 septet unpacker (bit-identical to SiloModemControl.lean)."""
+    chars = []
+    for k in range(septet_count):
+        bit_pos = k * 7
+        byte_idx = bit_pos >> 3
+        bit_off = bit_pos & 7
+        b0 = data[byte_idx]
+        b1 = data[byte_idx + 1] if (bit_off > 1 and byte_idx + 1 < len(data)) else 0
+        ch = ((b0 >> bit_off) | ((b1 << (8 - bit_off)) if bit_off > 1 else 0)) & 0x7F
+        chars.append(chr(ch))
+    return "".join(chars)
+
+
+def encode_bcd_phone(number: str):
+    """3GPP TS 23.040 semi-octet swapped BCD phone number encoder."""
+    is_intl = number.startswith("+")
+    digits = number[1:] if is_intl else number
+    toa = 0x91 if is_intl else 0x81
+    nib_map = {"*": 0x0A, "#": 0x0B}
+    nibs = []
+    for ch in digits:
+        if "0" <= ch <= "9":
+            nibs.append(ord(ch) - 0x30)
+        elif ch in nib_map:
+            nibs.append(nib_map[ch])
+        else:
+            raise ValueError(f"Invalid dial char {ch!r}")
+    out = bytearray()
+    for i in range(0, len(nibs), 2):
+        d0 = nibs[i]
+        d1 = nibs[i + 1] if (i + 1) < len(nibs) else 0x0F
+        out.append(((d1 & 0x0F) << 4) | (d0 & 0x0F))
+    return len(nibs), toa, bytes(out)
+
+
+def build_sit_dial(number: str, token: int = 1) -> bytes:
+    nb = number.encode("ascii")
+    pay = struct.pack("<BBBB", 0, 0, len(nb), 0) + nb
+    flen = 20 + len(pay)
+    return struct.pack(
+        "<HHHHBBH HBBHH",
+        EXYNOS_START_MASK, token & 0xFFFF, EXYNOS_SINGLE_CFG, flen,
+        EXYNOS_CH_ID_FMT_0, token & 0xFF, 0,
+        SIT_DIAL, 0, 0, token & 0xFFFF, len(pay),
+    ) + pay
+
+
+def build_sit_sms_submit(number: str, text: str, token: int = 1) -> bytes:
+    num_dig, toa, bcd = encode_bcd_phone(number)
+    ud = gsm7_pack(text)
+    tpdu = struct.pack("<BBBBB", 0x00, 0x01, token & 0xFF, num_dig, toa) + bcd + struct.pack("<BBB", 0x00, 0x00, len(text)) + ud
+    flen = 20 + len(tpdu)
+    return struct.pack(
+        "<HHHHBBH HBBHH",
+        EXYNOS_START_MASK, token & 0xFFFF, EXYNOS_SINGLE_CFG, flen,
+        EXYNOS_CH_ID_FMT_0, token & 0xFF, 0,
+        SIT_SEND_SMS, 0, 0, token & 0xFFFF, len(tpdu),
+    ) + tpdu
+
+
+def decode_stage1_ack(w64: int) -> dict:
+    code = (w64 >> 48) & 0xFFFF
+    diag0 = (w64 >> 32) & 0xFFFF
+    bs = w64 & 0xFFFFFFFF
+    return {
+        "raw": w64,
+        "stage_code": code,
+        "stage_name": STAGE1_CODE_NAMES.get(code, f"ERR_0x{w64 & 0xFF:02x}" if code == 0 else f"0x{code:04x}"),
+        "diag0_lo16": diag0,
+        "boot_stage": bs,
+        "boot_decoded": decode_boot_stage(bs),
+    }
 
 
 def decode_md_info_ack(payload: bytes) -> dict:
@@ -519,6 +642,22 @@ def run_self_test() -> int:
     assert "MAIN" in format_toc_table(toc)
     tests.append("SMD1 MD_ACK_INFO (56B) & MD_ACK_TOC_INFO decode + table format")
 
+    # 7. 3GPP TS 23.038 GSM-7 canonical "hellohello", semi-octet BCD, SIT_DIAL, SIT_SEND_SMS & Stage-1 handoff
+    packed = gsm7_pack("hellohello")
+    assert packed == bytes.fromhex("E8329BFD4697D9EC37")
+    assert gsm7_unpack(packed, 10) == "hellohello"
+    ndig, toa, bcd = encode_bcd_phone("+17875551234")
+    assert (ndig, toa, bcd) == (11, 0x91, bytes.fromhex("7178551532F4"))
+    dial_f = build_sit_dial("+17875551234", token=0x42)
+    assert len(dial_f) == 36 and dial_f[24:] == b"+17875551234"
+    sms_f = build_sit_sms_submit("+17875551234", "hellohello", token=9)
+    assert len(sms_f) == 43 and sms_f[34:] == bytes.fromhex("E8329BFD4697D9EC37")
+    st1 = decode_stage1_ack(0x5401A5A500003FFF)
+    assert st1["stage_name"] == "BL1_DOWNLOAD_DONE" and st1["diag0_lo16"] == 0xA5A5
+    smd_dial = encode_smd1(MD_CMD_DIAL, 21, b"+17875551234")
+    assert decode_smd1(smd_dial) == (MD_CMD_DIAL, 21, b"+17875551234")
+    tests.append("3GPP GSM-7 ('hellohello'==E8329BFD4697D9EC37), BCD, SIT_DIAL/SMS & Stage-1 handoff")
+
     for i, name in enumerate(tests, 1):
         print(f"  [PASS {i}/{len(tests)}] {name}")
     print(f"ALL {len(tests)}/{len(tests)} Silo Modem modem_ctl.py self-tests PASSED!")
@@ -581,14 +720,85 @@ def cmd_power_off(link: SiloUsbModemLink) -> int:
     return 0 if status == 0 else 1
 
 
+def cmd_boot_stage1(link: SiloUsbModemLink) -> int:
+    rcmd, _, rpay, rtt_ms = link.exchange_smd1(MD_CMD_BOOT_STAGE1, 0x20, b"", timeout_s=5.0)
+    if rcmd != MD_ACK_BOOT_STAGE1 or len(rpay) != 8:
+        print(f"ERROR: Expected MD_ACK_BOOT_STAGE1 (0x85, 8B), got 0x{rcmd:02x} ({len(rpay)}B)", file=sys.stderr)
+        return 1
+    (w64,) = struct.unpack("<Q", rpay)
+    d = decode_stage1_ack(w64)
+    print(
+        f"STAGE-1 BOOT HANDOFF ({rtt_ms:.2f} ms): {d['stage_name']} "
+        f"(raw=0x{w64:016x} diag0=0x{d['diag0_lo16']:04x} boot_stage=0x{d['boot_stage']:08x} [{d['boot_decoded']['class_name']}])"
+    )
+    return 0 if d["stage_code"] in (0x5401, 0x5402, 0x5403) else 1
+
+
+def cmd_sim_status(link: SiloUsbModemLink) -> int:
+    rcmd, _, rpay, rtt_ms = link.exchange_smd1(MD_CMD_SIM_STATUS, 0x21, b"")
+    if rcmd != MD_ACK_SIM_STATUS or len(rpay) < 8:
+        print(f"ERROR: Expected MD_ACK_SIM_STATUS (0x86), got 0x{rcmd:02x} ({len(rpay)}B)", file=sys.stderr)
+        return 1
+    sim_det = struct.unpack_from("<Q", rpay, 0)[0]
+    sit_w = struct.unpack_from("<Q", rpay, 8)[0] if len(rpay) >= 16 else 0
+    ese_en = sim_det & 1
+    ese_rst = (sim_det >> 1) & 1
+    print(f"SIM / eSIM STATUS ({rtt_ms:.2f} ms): sim_probe=0x{sim_det:016x} (eSE_EN={ese_en} eSE_RST={ese_rst}) sit=0x{sit_w:016x}")
+    return 0
+
+
+def cmd_dial(link: SiloUsbModemLink, number: str) -> int:
+    nb = number.encode("ascii")
+    rcmd, _, rpay, rtt_ms = link.exchange_smd1(MD_CMD_DIAL, 0x22, nb)
+    if rcmd != MD_ACK_DIAL or len(rpay) != 8:
+        print(f"ERROR: Expected MD_ACK_DIAL (0x87, 8B), got 0x{rcmd:02x} ({len(rpay)}B)", file=sys.stderr)
+        return 1
+    sit_len, status = struct.unpack("<II", rpay)
+    print(f"SIT_DIAL '{number}' ({rtt_ms:.2f} ms): sit_frame={sit_len} B status=0x{status:08x}")
+    return 0 if status == 0 else 1
+
+
+def cmd_call_ctrl(link: SiloUsbModemLink, cmd_tag: int, call_id: int = 1, label: str = "CALL_CTRL") -> int:
+    pay = struct.pack("<II", cmd_tag & 0xFFFFFFFF, call_id & 0xFFFFFFFF)
+    rcmd, _, rpay, rtt_ms = link.exchange_smd1(MD_CMD_CALL_CTRL, 0x23, pay)
+    if rcmd != MD_ACK_CALL_CTRL or len(rpay) != 8:
+        print(f"ERROR: Expected MD_ACK_CALL_CTRL (0x88, 8B), got 0x{rcmd:02x} ({len(rpay)}B)", file=sys.stderr)
+        return 1
+    sit_len, status = struct.unpack("<II", rpay)
+    print(f"{label} ({rtt_ms:.2f} ms): sit_frame={sit_len} B status=0x{status:08x}")
+    return 0 if status == 0 else 1
+
+
+def cmd_send_sms(link: SiloUsbModemLink, number: str, text: str) -> int:
+    nb = number.encode("ascii")
+    tb = text.encode("ascii")
+    pay = struct.pack("<BB", len(nb), len(tb)) + nb + tb
+    rcmd, _, rpay, rtt_ms = link.exchange_smd1(MD_CMD_SEND_SMS, 0x24, pay)
+    if rcmd != MD_ACK_SEND_SMS or len(rpay) != 8:
+        print(f"ERROR: Expected MD_ACK_SEND_SMS (0x89, 8B), got 0x{rcmd:02x} ({len(rpay)}B)", file=sys.stderr)
+        return 1
+    tpdu_sit, status = struct.unpack("<II", rpay)
+    print(
+        f"SIT_SEND_SMS '{number}' ({len(tb)} chars, {rtt_ms:.2f} ms): "
+        f"tpdu={tpdu_sit & 0xFFFF} B sit_frame={(tpdu_sit >> 16) & 0xFFFF} B status=0x{status:08x}"
+    )
+    return 0 if status == 0 else 1
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Silo EL2 Exynos 5400 5G Modem Inspector (SMD1 over USB-C)")
-    ap.add_argument("--self-test", action="store_true", help="Run offline SMD1 / Boot Stage / SBD / SIT unit tests")
+    ap = argparse.ArgumentParser(description="Silo EL2 Exynos 5400 5G Modem Operator (SMD1 over USB-C)")
+    ap.add_argument("--self-test", action="store_true", help="Run offline SMD1 / Boot Stage / SBD / SIT / 3GPP SMS unit tests")
     ap.add_argument("--info", action="store_true", help="Query Exynos 5400 SPMI/SIM/PCIe0/BAR/boot_stage/S2MPU/TOC info")
     ap.add_argument("--wake", action="store_true", help="Send 'M' to wake Exynos 5400 PCIe0 before --info")
     ap.add_argument("--toc", action="store_true", help="Fetch parsed modem_a Samsung TOC entries")
     ap.add_argument("--bar0-read", metavar="OFF_HEX", help="Peek single 32-bit Exynos 5400 BAR0 register")
     ap.add_argument("--dump-bar0", type=int, metavar="COUNT", help="Dump COUNT consecutive 32-bit BAR0 registers")
+    ap.add_argument("--boot-stage1", action="store_true", help="Trigger Exynos 5400 Stage-1 BOOT PCIe BootROM handoff")
+    ap.add_argument("--sim-status", action="store_true", help="Query SIM/eSIM & baseband registration status")
+    ap.add_argument("--dial", metavar="NUMBER", help="Build & send SIT_DIAL outgoing cellular voice call")
+    ap.add_argument("--hangup", action="store_true", help="Send SIT_HANGUP call release")
+    ap.add_argument("--answer", action="store_true", help="Send SIT_ANSWER call accept")
+    ap.add_argument("--send-sms", nargs=2, metavar=("NUMBER", "TEXT"), help="Build & send 3GPP TS 23.040 SMS-SUBMIT (GSM-7)")
     ap.add_argument("--power-off", action="store_true", help="Cleanly power off Exynos 5400 & lock S2MPU_HSI1 DENY ALL")
     ap.add_argument("--timeout", type=float, default=10.0, help="USB open timeout seconds")
     args = ap.parse_args()
@@ -596,7 +806,12 @@ def main() -> int:
     if args.self_test:
         return run_self_test()
 
-    if not (args.info or args.toc or args.bar0_read is not None or args.dump_bar0 is not None or args.power_off):
+    any_op = any([
+        args.info, args.toc, args.bar0_read is not None, args.dump_bar0 is not None,
+        args.boot_stage1, args.sim_status, args.dial is not None, args.hangup,
+        args.answer, args.send_sms is not None, args.power_off,
+    ])
+    if not any_op:
         ap.print_help()
         return 1
 
@@ -612,6 +827,18 @@ def main() -> int:
             rc |= cmd_bar0_read(link, int(args.bar0_read, 0))
         if args.dump_bar0 is not None:
             rc |= cmd_dump_bar0(link, args.dump_bar0)
+        if args.boot_stage1:
+            rc |= cmd_boot_stage1(link)
+        if args.sim_status:
+            rc |= cmd_sim_status(link)
+        if args.dial is not None:
+            rc |= cmd_dial(link, args.dial)
+        if args.answer:
+            rc |= cmd_call_ctrl(link, 1, 0, "SIT_ANSWER")
+        if args.hangup:
+            rc |= cmd_call_ctrl(link, 0, 1, "SIT_HANGUP")
+        if args.send_sms is not None:
+            rc |= cmd_send_sms(link, args.send_sms[0], args.send_sms[1])
         if args.power_off:
             rc |= cmd_power_off(link)
         return rc

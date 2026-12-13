@@ -482,6 +482,11 @@ extern uint32_t silo_modem_boot_stage1_check(uint32_t bootSize, uint64_t stage1P
                                              uint64_t cageBase, uint64_t cageSize);
 extern uint64_t silo_modem_boot_stage1_desc(uint32_t bootSize, uint64_t stage1Phys, uint32_t bootCmd);
 extern uint32_t silo_modem_boot_classify_boot_hdr(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3);
+extern uint32_t silo_modem_udl_pad8(uint32_t len);
+extern uint64_t silo_modem_udl_cmd_pair(uint32_t opKind, uint32_t stageId, uint32_t isBoot);
+extern uint32_t silo_modem_udl_circ_space(uint32_t qsize, uint32_t head, uint32_t tail);
+extern uint32_t silo_modem_udl_circ_usage(uint32_t qsize, uint32_t head, uint32_t tail);
+extern uint32_t silo_modem_udl_circ_advance(uint32_t qsize, uint32_t ptr, uint32_t delta);
 extern uint64_t silo_modem_pcie0_boot_stage1(uint64_t stage1Phys, uint32_t stage1Size);
 extern uint64_t silo_modem_pcie0_boot_stage2_psp(uint64_t pspPhys, uint32_t pspSize);
 /* Pure-Lean 4 Pixel SIT Modem Operator & 3GPP SMS-SUBMIT / GSM-7 (drivers/modem/SiloModemControl.lean) */
@@ -3846,7 +3851,8 @@ static void ext4_copy_from_leaf_extent(const ext4_ctx_t * fs, uint64_t ufs_dma_p
     uint64_t rstart = (uint64_t)req_off;
     uint64_t rend   = rstart + (uint64_t)req_len;
     if (eend <= rstart || estart >= rend) return;
-    for (uint32_t b = 0u; b < elen; b++) {
+    uint32_t b_start = (rstart > estart) ? (uint32_t)((rstart - estart) >> 12) : 0u;
+    for (uint32_t b = b_start; b < elen; b++) {
         uint64_t bstart = estart + (uint64_t)b * 4096ULL;
         uint64_t bend   = bstart + 4096ULL;
         if (bend <= rstart) continue;
@@ -4024,9 +4030,17 @@ static void probe_ufs_super_wifi_fw(uint64_t ufs_dma_phys) {
 /* ============================================================================
  * Wave 8: Exynos 5400 5G Modem Telemetry, UFS modem_a TOC & SMD1 USB-C Handler
  * ============================================================================ */
-#define MODEM_DMA_BASE 0x84200000ULL /* 2 MiB aligned, strictly disjoint from EL2/Wi-Fi/FB */
-#define MODEM_IPC_BASE 0xEA400000ULL /* 12 MiB `cp_rmem` (`SHMEM_IPC`) in GB 3, disjoint from OLED FB */
-#define MODEM_IPC_SIZE 0x00C00000ULL
+#define MODEM_DMA_BASE     0x84200000ULL /* 2 MiB aligned, strictly disjoint from EL2/Wi-Fi/FB */
+#define MODEM_IPC_BASE     0xEA400000ULL /* 12 MiB `cp_rmem` (`SHMEM_IPC`) in GB 3, disjoint from OLED FB */
+#define MODEM_IPC_SIZE     0x00C00000ULL
+#define MODEM_RAW_TXQ_HEAD (MODEM_IPC_BASE + 0x18ULL)
+#define MODEM_RAW_TXQ_TAIL (MODEM_IPC_BASE + 0x1CULL)
+#define MODEM_RAW_RXQ_HEAD (MODEM_IPC_BASE + 0x20ULL)
+#define MODEM_RAW_RXQ_TAIL (MODEM_IPC_BASE + 0x24ULL)
+#define MODEM_RAW_TXQ_BUFF (MODEM_IPC_BASE + 0x3000ULL)
+#define MODEM_RAW_TXQ_SIZE 0x1FD000u
+#define MODEM_RAW_RXQ_BUFF (MODEM_IPC_BASE + 0x200000ULL)
+#define MODEM_RAW_RXQ_SIZE 0x200000u
 
 typedef struct {
     uint32_t tag;
@@ -4060,6 +4074,9 @@ static uint32_t           g_modem_msi_cafe     = 0u;
 static uint32_t           g_modem_msi_otp      = 0u;
 static uint32_t           g_smd_rx_pos         = 0u;
 static uint32_t           g_smd_rx_need        = 0u;
+static uint8_t            g_modem_udl_frame[0xC040u] __attribute__((aligned(64)));
+static uint16_t           g_modem_udl_frame_seq = 0u;
+static uint8_t            g_modem_udl_ch_seq    = 0u;
 
 static uint64_t g_modem_toc_dma_off = 0x1000ULL;
 
@@ -4088,7 +4105,8 @@ static void ext4_crc_leaf_extent(const ext4_ctx_t * fs, uint64_t ufs_dma_phys, u
     uint64_t rstart = (uint64_t)st->req_off;
     uint64_t rend   = rstart + (uint64_t)st->req_len;
     if (eend <= rstart || estart >= rend) return;
-    for (uint32_t b = 0u; b < elen; b++) {
+    uint32_t b_start = (rstart > estart) ? (uint32_t)((rstart - estart) >> 12) : 0u;
+    for (uint32_t b = b_start; b < elen; b++) {
         uint64_t bstart = estart + (uint64_t)b * 4096ULL;
         uint64_t bend   = bstart + 4096ULL;
         if (bend <= rstart) continue;
@@ -4464,6 +4482,8 @@ static void modem_refresh_msi_dram(void) {
 }
 
 static void modem_init_shmem_ipc(void) {
+    g_modem_udl_frame_seq = 0u;
+    g_modem_udl_ch_seq    = 0u;
     if (g_hw.is_qemu_virt) return;
     volatile uint32_t * ipc = (volatile uint32_t *)(uintptr_t)MODEM_IPC_BASE;
     for (uint32_t i = 0u; i < 4096u; i++) ipc[i] = 0u; /* 16 KiB: header, legacy H/T, cmsg, start */
@@ -4473,6 +4493,7 @@ static void modem_init_shmem_ipc(void) {
     ipc[0x0070u / 4u] = 0x000000A0u; /* capability_offset */
     ipc[0x0808u / 4u] = (1u << 5) | (1u << 14); /* ap2cp_united_status: PDA_ACTIVE=1 | ds_det=1 */
     el2_dcache_clean_range(MODEM_IPC_BASE, 0x4000ULL);
+    __asm__ __volatile__("dsb sy" ::: "memory");
 }
 
 static void modem_wake_and_probe(uint32_t pulse, uint32_t * s2mpu_mode_out, uint64_t * modem_word_out) {
@@ -4732,6 +4753,319 @@ static uint64_t modem_exec_staged_handoff(uint32_t op, uint32_t boff, uint32_t b
     return res;
 }
 
+static inline uint64_t modem_cntpct_now(void) {
+    uint64_t v = 0ULL;
+    __asm__ __volatile__("mrs %0, cntpct_el0" : "=r"(v));
+    return v;
+}
+
+static inline uint64_t modem_cntfrq_hz(void) {
+    uint64_t f = 0ULL;
+    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(f));
+    return f ? f : 24576000ULL;
+}
+
+static void u32_write_le(uint8_t * p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void u16_write_le(uint8_t * p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static void modem_udl_read_ht(uint32_t * tx_h, uint32_t * tx_t, uint32_t * rx_h, uint32_t * rx_t) {
+    el2_dcache_civac_range(MODEM_IPC_BASE, 0x40ULL);
+    const volatile uint32_t * ipc = (const volatile uint32_t *)(uintptr_t)MODEM_IPC_BASE;
+    *tx_h = ipc[0x18u / 4u];
+    *tx_t = ipc[0x1Cu / 4u];
+    *rx_h = ipc[0x20u / 4u];
+    *rx_t = ipc[0x24u / 4u];
+}
+
+static void modem_udl_ring_copy_in(uint64_t base, uint32_t qsize, uint32_t head,
+                                   const uint8_t * src, uint32_t len)
+{
+    uint32_t first = qsize - head;
+    if (first > len) first = len;
+    uint32_t second = len - first;
+    volatile uint8_t * dst1 = (volatile uint8_t *)(uintptr_t)(base + (uint64_t)head);
+    for (uint32_t i = 0u; i < first; i++) dst1[i] = src[i];
+    el2_dcache_clean_range(base + (uint64_t)head, (uint64_t)first);
+    if (second > 0u) {
+        volatile uint8_t * dst2 = (volatile uint8_t *)(uintptr_t)base;
+        for (uint32_t i = 0u; i < second; i++) dst2[i] = src[first + i];
+        el2_dcache_clean_range(base, (uint64_t)second);
+    }
+}
+
+static void modem_udl_ring_copy_out(uint64_t base, uint32_t qsize, uint32_t tail,
+                                    uint8_t * dst, uint32_t len)
+{
+    uint32_t first = qsize - tail;
+    if (first > len) first = len;
+    uint32_t second = len - first;
+    el2_dcache_civac_range(base + (uint64_t)tail, (uint64_t)first);
+    const volatile uint8_t * src1 = (const volatile uint8_t *)(uintptr_t)(base + (uint64_t)tail);
+    for (uint32_t i = 0u; i < first; i++) dst[i] = src1[i];
+    if (second > 0u) {
+        el2_dcache_civac_range(base, (uint64_t)second);
+        const volatile uint8_t * src2 = (const volatile uint8_t *)(uintptr_t)base;
+        for (uint32_t i = 0u; i < second; i++) dst[first + i] = src2[i];
+    }
+}
+
+/* Transmit one EXYNOS_CH_ID_BOOT frame via SHMEM_IPC RAW_TXQ (payload already at g_modem_udl_frame[12] or copied). */
+static uint32_t modem_udl_tx_frame(const uint8_t * payload, uint32_t pay_len, uint32_t timeout_ms) {
+    if (pay_len > (sizeof(g_modem_udl_frame) - 24u)) return 0u;
+    uint16_t fseq  = ++g_modem_udl_frame_seq;
+    uint8_t  cseq  = ++g_modem_udl_ch_seq;
+    uint32_t flen  = 12u + pay_len;
+    uint32_t pad   = silo_modem_udl_pad8(flen);
+    uint32_t total = flen + pad;
+
+    u16_write_le(&g_modem_udl_frame[0], 0xABCDu);
+    u16_write_le(&g_modem_udl_frame[2], fseq);
+    u16_write_le(&g_modem_udl_frame[4], 0xC000u);
+    u16_write_le(&g_modem_udl_frame[6], (uint16_t)flen);
+    g_modem_udl_frame[8]  = 241u; /* EXYNOS_CH_ID_BOOT */
+    g_modem_udl_frame[9]  = cseq;
+    g_modem_udl_frame[10] = 0u;
+    g_modem_udl_frame[11] = 0u;
+    if (payload != &g_modem_udl_frame[12]) {
+        for (uint32_t i = 0u; i < pay_len; i++) g_modem_udl_frame[12u + i] = payload[i];
+    }
+    for (uint32_t i = 0u; i < pad; i++) g_modem_udl_frame[flen + i] = 0u;
+
+    uint64_t ticks = (modem_cntfrq_hz() / 1000ULL) * (uint64_t)(timeout_ms ? timeout_ms : 3000u);
+    uint64_t t0    = modem_cntpct_now();
+    uint32_t tx_h = 0u, tx_t = 0u, rx_h = 0u, rx_t = 0u;
+    while (1) {
+        modem_udl_read_ht(&tx_h, &tx_t, &rx_h, &rx_t);
+        if (silo_modem_udl_circ_space(MODEM_RAW_TXQ_SIZE, tx_h, tx_t) >= total) break;
+        if ((modem_cntpct_now() - t0) >= ticks) return 0u;
+        __asm__ __volatile__("yield");
+    }
+
+    modem_udl_ring_copy_in(MODEM_RAW_TXQ_BUFF, MODEM_RAW_TXQ_SIZE, tx_h, g_modem_udl_frame, total);
+    __asm__ __volatile__("dsb sy" ::: "memory");
+    uint32_t new_head = silo_modem_udl_circ_advance(MODEM_RAW_TXQ_SIZE, tx_h, total);
+    *(volatile uint32_t *)(uintptr_t)MODEM_RAW_TXQ_HEAD = new_head;
+    el2_dcache_civac_range(MODEM_IPC_BASE, 0x40ULL);
+    __asm__ __volatile__("dsb sy" ::: "memory");
+    return 1u;
+}
+
+/* Receive one 4-byte LE STD_UDL response inside an EXYNOS_CH_ID_BOOT frame from RAW_RXQ.
+ * Returns 1 on valid frame, 0 on timeout, 2 on malformed header (`out_resp` holds raw header word). */
+static uint32_t modem_udl_rx_u32(uint32_t * out_resp, uint32_t timeout_ms) {
+    uint64_t ticks = (modem_cntfrq_hz() / 1000ULL) * (uint64_t)(timeout_ms ? timeout_ms : 3000u);
+    uint64_t t0    = modem_cntpct_now();
+    uint32_t tx_h = 0u, tx_t = 0u, rx_h = 0u, rx_t = 0u;
+    uint32_t usage = 0u;
+    while (1) {
+        modem_udl_read_ht(&tx_h, &tx_t, &rx_h, &rx_t);
+        usage = silo_modem_udl_circ_usage(MODEM_RAW_RXQ_SIZE, rx_h, rx_t);
+        if (usage >= 16u) break;
+        if ((modem_cntpct_now() - t0) >= ticks) {
+            *out_resp = 0xFFFFFFFFu;
+            return 0u;
+        }
+        __asm__ __volatile__("yield");
+    }
+
+    uint8_t hdr[16];
+    modem_udl_ring_copy_out(MODEM_RAW_RXQ_BUFF, MODEM_RAW_RXQ_SIZE, rx_t, hdr, 16u);
+    uint16_t sync = (uint16_t)hdr[0] | ((uint16_t)hdr[1] << 8);
+    uint16_t flen = (uint16_t)hdr[6] | ((uint16_t)hdr[7] << 8);
+    if (sync != 0xABCDu || flen < 16u || flen > 0x1000u) {
+        *out_resp = le32_read(&hdr[0]);
+        return 2u;
+    }
+    uint32_t pad   = silo_modem_udl_pad8((uint32_t)flen);
+    uint32_t total = (uint32_t)flen + pad;
+    while (usage < total) {
+        if ((modem_cntpct_now() - t0) >= ticks) {
+            *out_resp = 0xFFFFFFFEu;
+            return 0u;
+        }
+        __asm__ __volatile__("yield");
+        modem_udl_read_ht(&tx_h, &tx_t, &rx_h, &rx_t);
+        usage = silo_modem_udl_circ_usage(MODEM_RAW_RXQ_SIZE, rx_h, rx_t);
+    }
+
+    *out_resp = le32_read(&hdr[12]);
+    uint32_t new_tail = silo_modem_udl_circ_advance(MODEM_RAW_RXQ_SIZE, rx_t, total);
+    *(volatile uint32_t *)(uintptr_t)MODEM_RAW_RXQ_TAIL = new_tail;
+    el2_dcache_civac_range(MODEM_IPC_BASE, 0x40ULL);
+    __asm__ __volatile__("dsb sy" ::: "memory");
+    return 1u;
+}
+
+static uint32_t modem_udl_send_ctrl_step(uint32_t op_kind, uint32_t stage_id, uint32_t is_boot,
+                                         uint32_t has_arg, uint32_t arg_u32, uint32_t timeout_ms,
+                                         uint32_t * out_req, uint32_t * out_exp, uint32_t * out_rx)
+{
+    uint64_t pair = silo_modem_udl_cmd_pair(op_kind, stage_id, is_boot);
+    uint32_t req  = (uint32_t)(pair & 0xFFFFFFFFULL);
+    uint32_t exp  = (uint32_t)(pair >> 32);
+    *out_req = req;
+    *out_exp = exp;
+    *out_rx  = 0xFFFFFFFFu;
+    u32_write_le(&g_modem_udl_frame[12], req);
+    uint32_t plen = 4u;
+    if (has_arg) {
+        u32_write_le(&g_modem_udl_frame[16], arg_u32);
+        plen = 8u;
+    }
+    if (!modem_udl_tx_frame(&g_modem_udl_frame[12], plen, timeout_ms)) return 4u; /* TXQ full timeout */
+    uint32_t rr = modem_udl_rx_u32(out_rx, timeout_ms);
+    if (rr == 0u) return 1u; /* RX timeout */
+    if (rr != 1u || *out_rx != exp) return 2u; /* Bad response */
+    return 0u;
+}
+
+static uint32_t modem_udl_lookup_toc(uint32_t stage_id, uint32_t * out_boff,
+                                     uint32_t * out_size, uint32_t * out_crc)
+{
+    uint32_t toc_idx = (stage_id == 1u) ? 0u : ((stage_id == 0u) ? 1u : stage_id);
+    if (toc_idx < g_modem_toc_count && toc_idx < 16u) {
+        *out_boff = g_modem_toc_entries[toc_idx].b_off;
+        *out_size = g_modem_toc_entries[toc_idx].size;
+        *out_crc  = g_modem_toc_entries[toc_idx].crc;
+        return 1u;
+    }
+    if (!g_hw.is_qemu_virt && g_modem_ext4.valid && g_modem_bin_ino != 0u && toc_idx < 16u) {
+        uint8_t ent[32];
+        if (ext4_read_file_bytes(&g_modem_ext4, (uint64_t)(uintptr_t)g_ufs_dma_buf,
+                                 g_modem_bin_ino, toc_idx * 32u, ent, 32u) == 32u)
+        {
+            *out_boff = le32_read(&ent[12]);
+            *out_size = le32_read(&ent[20]);
+            *out_crc  = le32_read(&ent[24]);
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
+static void modem_udl_run_stage(uint32_t stage_id, uint32_t flags, uint32_t src_kind, uint32_t timeout_ms) {
+    g_guard_subsys = 3u; /* MODEM */
+    g_guard_op     = 14u;
+    if (timeout_ms == 0u) timeout_ms = 3000u;
+
+    uint32_t status = 0u, chunks = 0u, bytes = 0u;
+    uint32_t last_req = 0u, last_exp = 0u, last_rx = 0u;
+    uint32_t tx_h = 0u, tx_t = 0u, rx_h = 0u, rx_t = 0u;
+    uint64_t frq  = modem_cntfrq_hz();
+    uint64_t t0   = modem_cntpct_now();
+
+    if (g_hw.is_qemu_virt) {
+        uint32_t op = (flags & 0x08u) ? 3u : ((flags & 0x04u) ? 2u : ((flags & 0x02u) ? 1u : 0u));
+        uint64_t p  = silo_modem_udl_cmd_pair(op, stage_id, (flags >> 4) & 1u);
+        last_req = (uint32_t)(p & 0xFFFFFFFFULL);
+        last_exp = (uint32_t)(p >> 32);
+        last_rx  = last_exp;
+        chunks   = (flags & 0x02u) ? 1u : 0u;
+        bytes    = (flags & 0x02u) ? 1040u : 0u;
+    } else {
+        uint32_t boff = 0u, total_sz = 0u, crc = 0u;
+        if ((flags & 0x06u) != 0u) {
+            if (src_kind > 1u || !modem_udl_lookup_toc(stage_id, &boff, &total_sz, &crc)) {
+                status = 1u;
+                goto done;
+            }
+            if ((flags & 0x02u) && total_sz == 0u) {
+                status = 1u;
+                goto done;
+            }
+        }
+
+        if (flags & 0x01u) { /* START */
+            uint32_t r = modem_udl_send_ctrl_step(0u, stage_id, 0u, 0u, 0u, timeout_ms,
+                                                  &last_req, &last_exp, &last_rx);
+            if (r == 4u) { status = 4u; goto done; }
+            if (r == 1u) { status = 2u; goto done; }
+            if (r != 0u) { status = 3u; goto done; }
+        }
+
+        if (flags & 0x02u) { /* SEND_BIN */
+            uint64_t cpair = silo_modem_udl_cmd_pair(1u, stage_id, 0u);
+            uint32_t creq  = (uint32_t)(cpair & 0xFFFFFFFFULL);
+            uint32_t cexp  = (uint32_t)(cpair >> 32);
+            uint32_t mss   = (flags & 0x20u) ? 0x7D00u : 0xC000u;
+            uint64_t ufs_dma = (uint64_t)(uintptr_t)g_ufs_dma_buf;
+
+            uint32_t off = 0u;
+            while (off < total_sz) {
+                uint32_t chunk = total_sz - off;
+                if (chunk > mss) chunk = mss;
+                last_req = creq;
+                last_exp = cexp;
+                last_rx  = 0xFFFFFFFFu;
+
+                u16_write_le(&g_modem_udl_frame[12], (uint16_t)creq);
+                u16_write_le(&g_modem_udl_frame[14], (uint16_t)(chunk + 8u));
+                u32_write_le(&g_modem_udl_frame[16], total_sz);
+                u32_write_le(&g_modem_udl_frame[20], off);
+
+                if (src_kind == 0u) {
+                    if (!g_modem_ext4.valid || g_modem_bin_ino == 0u ||
+                        ext4_read_file_bytes(&g_modem_ext4, ufs_dma, g_modem_bin_ino,
+                                             boff + off, &g_modem_udl_frame[24], chunk) != chunk)
+                    {
+                        status = 12u;
+                        goto done;
+                    }
+                } else {
+                    memset(&g_modem_udl_frame[24], 0, chunk);
+                }
+
+                if (!modem_udl_tx_frame(&g_modem_udl_frame[12], 12u + chunk, timeout_ms)) {
+                    status = 4u;
+                    goto done;
+                }
+                uint32_t rr = modem_udl_rx_u32(&last_rx, timeout_ms);
+                if (rr == 0u) { status = 5u; goto done; }
+                if (rr != 1u || last_rx != cexp) { status = 6u; goto done; }
+                chunks++;
+                bytes += chunk;
+                off   += chunk;
+            }
+        }
+
+        if (flags & 0x04u) { /* SEND_CRC */
+            uint32_t crc_tmo = (timeout_ms < 8000u) ? 8000u : timeout_ms;
+            uint32_t r = modem_udl_send_ctrl_step(2u, stage_id, 0u, 1u, crc, crc_tmo,
+                                                  &last_req, &last_exp, &last_rx);
+            if (r == 4u) { status = 4u; goto done; }
+            if (r == 1u) { status = 7u; goto done; }
+            if (r != 0u) { status = 8u; goto done; }
+        }
+
+        if (flags & 0x08u) { /* DONE */
+            uint32_t is_boot = (flags >> 4) & 1u;
+            uint32_t r = modem_udl_send_ctrl_step(3u, stage_id, is_boot, 0u, 0u, timeout_ms,
+                                                  &last_req, &last_exp, &last_rx);
+            if (r == 4u) { status = 4u; goto done; }
+            if (r == 1u) { status = 9u; goto done; }
+            if (r != 0u) { status = 10u; goto done; }
+        }
+    }
+
+done:
+    if (!g_hw.is_qemu_virt) modem_udl_read_ht(&tx_h, &tx_t, &rx_h, &rx_t);
+    uint64_t elapsed_ms = ((modem_cntpct_now() - t0) * 1000ULL) / frq;
+    uint32_t reply[12] = {
+        status, stage_id, chunks, bytes, last_req, last_exp, last_rx,
+        (uint32_t)elapsed_ms, tx_h, tx_t, rx_h, rx_t
+    };
+    for (uint32_t i = 0u; i < 12u; i++) u32_write_le(&g_net_tx_buf[8u + i * 4u], reply[i]);
+}
+
 static void modem_smd1_handle_complete(uint32_t flen, uint32_t * s2mpu_mode_out, uint64_t * modem_word_out) {
     uint64_t vr = silo_modem_ctl_validate_smd1(flen);
     if (!(vr >> 63)) return;
@@ -4763,6 +5097,8 @@ static void modem_smd1_handle_complete(uint32_t flen, uint32_t * s2mpu_mode_out,
         }
         tx_len = silo_modem_smd1_toc_ack_finish(seq, n);
     } else if (cmd == 4u) { /* MD_CMD_POWER_OFF */
+        g_modem_udl_frame_seq = 0u;
+        g_modem_udl_ch_seq    = 0u;
         (void)silo_modem_power_off_s5400();
         uint64_t lk = silo_modem_s2mpu_cage(MODEM_DMA_BASE, 0x00200000ULL, 0u);
         g_modem_s2mpu_word   = lk;
@@ -4952,6 +5288,13 @@ static void modem_smd1_handle_complete(uint32_t flen, uint32_t * s2mpu_mode_out,
             g_net_tx_buf[8u + i * 4u + 3u] = (uint8_t)((v >> 24) & 0xFFu);
         }
         tx_len = modem_smd1_build_raw_ack(0x8Du, seq, 192u);
+    } else if (cmd == 14u) { /* MD_CMD_UDL_STAGE: <IIII stage_id, flags, src_kind, timeout_ms -> 48B ACK 0x8E */
+        uint32_t stage_id   = le32_read(&g_net_rx_buf[8]);
+        uint32_t flags      = le32_read(&g_net_rx_buf[12]);
+        uint32_t src_kind   = le32_read(&g_net_rx_buf[16]);
+        uint32_t timeout_ms = le32_read(&g_net_rx_buf[20]);
+        modem_udl_run_stage(stage_id, flags, src_kind, timeout_ms);
+        tx_len = modem_smd1_build_raw_ack(0x8Eu, seq, 48u);
     } else if (cmd == 6u) { /* MD_CMD_SIM_STATUS */
         g_modem_sim_word = silo_modem_probe_sim_det();
         (void)silo_modem_sit_build_call_ctrl(3u, seq, 0u);

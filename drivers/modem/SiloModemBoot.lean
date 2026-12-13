@@ -73,6 +73,18 @@ abbrev cmdPhoneStart      : UInt64 := 0x0008
 abbrev cmdPifInitDone     : UInt64 := 0x000D
 abbrev cmdNormalPowerOff  : UInt64 := 0x000F
 
+-- Exynos 5400 `SHMEM_IPC` (`0xEA400000`) legacy RAW queues & `STD_UDL` framing constants
+abbrev shmRawTxqOff       : UInt64 := 0x003000
+abbrev shmRawTxqSize      : UInt64 := 0x1FD000
+abbrev shmRawRxqOff       : UInt64 := 0x200000
+abbrev shmRawRxqSize      : UInt64 := 0x200000
+abbrev stdUdlMss48k       : UInt64 := 0xC000
+abbrev stdUdlMss32k       : UInt64 := 0x7D00
+abbrev exynosBootSync     : UInt64 := 0xABCD
+abbrev exynosBootCfgSingle: UInt64 := 0xC000
+abbrev exynosBootChId     : UInt64 := 241 -- EXYNOS_CH_ID_BOOT
+abbrev exynosHdrBytes     : UInt64 := 12
+
 -- `TOC[1] BOOT` header classification codes returned by `silo_modem_boot_classify_boot_hdr`
 abbrev bootHdrUnknown     : UInt64 := 0
 abbrev bootHdrArm32Vec    : UInt64 := 1 -- ARM32 branch / LDR PC vector table (0xEAxxxxxx / 0xE59FFxxx)
@@ -231,6 +243,88 @@ def classifyBootHdrPure (w0 w1 w2 w3 : UInt64) : UInt64 :=
   else
     bootHdrUnknown
 
+/-! ### 3b. Pure `STD_UDL` Protocol Codec & Legacy SHMEM Ring Arithmetic -/
+
+/-- Exynos IPC 8-byte alignment tail padding (`exynos_calc_padding_size` in `exynos_ipc.h`). -/
+@[inline]
+def exynosPad8Pure (len : UInt64) : UInt64 :=
+  let r := len &&& 7
+  if r == 0 then 0 else 8 - r
+
+@[inline]
+private def udlStageNib (stageId : UInt64) : UInt64 :=
+  (stageId <<< 4) &&& 0xFFF0
+
+/-- `STD_UDL` Stage Start request (`0xA100 | (stage<<4)`, or `0xA400` for END stage `0xF`). -/
+def stdUdlStartReqPure (stageId : UInt64) : UInt64 :=
+  if (stageId &&& 0xFFFFFFFF) == 0xF then 0xA400
+  else 0xA100 ||| udlStageNib stageId
+
+/-- `STD_UDL` Stage Start expected CP reply (`0xC100 | (stage<<4)`, or `0xC400` for END stage `0xF`). -/
+def stdUdlStartExpPure (stageId : UInt64) : UInt64 :=
+  if (stageId &&& 0xFFFFFFFF) == 0xF then 0xC400
+  else 0xC100 ||| udlStageNib stageId
+
+/-- `STD_UDL` binary chunk header `dl_cmd` (`0xA10B | (stage<<4)`). -/
+def stdUdlChunkCmdPure (stageId : UInt64) : UInt64 :=
+  0xA10B ||| udlStageNib stageId
+
+/-- `STD_UDL` binary chunk ACK expected from CP (`0xC10B | (stage<<4)`). -/
+def stdUdlChunkExpPure (stageId : UInt64) : UInt64 :=
+  0xC10B ||| udlStageNib stageId
+
+/-- `STD_UDL` Send-CRC command (`0xA301 | (stage<<4)`). -/
+def stdUdlCrcCmdPure (stageId : UInt64) : UInt64 :=
+  0xA301 ||| udlStageNib stageId
+
+/-- `STD_UDL` Send-CRC expected CP reply (`0xC300 | (stage<<4)`). -/
+def stdUdlCrcExpPure (stageId : UInt64) : UInt64 :=
+  0xC300 ||| udlStageNib stageId
+
+/-- `STD_UDL` Stage Done request (`0xA00B | ((stage<<4)&0x5FF0)` if `isBoot != 0`, else `0xA10D | ((stage<<4)&0x5EF0)`). -/
+def stdUdlDoneReqPure (stageId isBoot : UInt64) : UInt64 :=
+  let s4 := (stageId <<< 4) &&& 0xFFFFFFFF
+  if isBoot != 0 then 0xA00B ||| (s4 &&& 0x5FF0)
+  else 0xA10D ||| (s4 &&& 0x5EF0)
+
+/-- `STD_UDL` Stage Done expected CP reply (`0xC00B | ((stage<<4)&0x3FF0)` if `isBoot != 0`, else `0xC10D | ((stage<<4)&0x3EF0)`). -/
+def stdUdlDoneExpPure (stageId isBoot : UInt64) : UInt64 :=
+  let s4 := (stageId <<< 4) &&& 0xFFFFFFFF
+  if isBoot != 0 then 0xC00B ||| (s4 &&& 0x3FF0)
+  else 0xC10D ||| (s4 &&& 0x3EF0)
+
+/-- Packed `(exp << 32) | req` for `opKind`: `0=START`, `1=CHUNK`, `2=CRC`, `3=DONE` (else `0`). -/
+def stdUdlCmdPairPure (opKind stageId isBoot : UInt64) : UInt64 :=
+  if opKind == 0 then
+    ((stdUdlStartExpPure stageId &&& 0xFFFFFFFF) <<< 32) ||| (stdUdlStartReqPure stageId &&& 0xFFFFFFFF)
+  else if opKind == 1 then
+    ((stdUdlChunkExpPure stageId &&& 0xFFFFFFFF) <<< 32) ||| (stdUdlChunkCmdPure stageId &&& 0xFFFFFFFF)
+  else if opKind == 2 then
+    ((stdUdlCrcExpPure stageId &&& 0xFFFFFFFF) <<< 32) ||| (stdUdlCrcCmdPure stageId &&& 0xFFFFFFFF)
+  else if opKind == 3 then
+    ((stdUdlDoneExpPure stageId isBoot &&& 0xFFFFFFFF) <<< 32) ||| (stdUdlDoneReqPure stageId isBoot &&& 0xFFFFFFFF)
+  else 0
+
+/-- Circular buffer available TX write space (`circ_get_space`: leaves 1 sentinel byte). Returns `0` on invalid pointers. -/
+def circSpacePure (qsize head tail : UInt64) : UInt64 :=
+  if qsize == 0 || head >= qsize || tail >= qsize then 0
+  else
+    let used := if head >= tail then head - tail else (qsize - tail) + head
+    if used + 1 >= qsize then 0 else qsize - used - 1
+
+/-- Circular buffer readable RX byte count (`circ_get_usage`). Returns `0` on invalid pointers. -/
+def circUsagePure (qsize head tail : UInt64) : UInt64 :=
+  if qsize == 0 || head >= qsize || tail >= qsize then 0
+  else if head >= tail then head - tail
+  else (qsize - tail) + head
+
+/-- Advance circular buffer pointer `ptr` by `delta` modulo `qsize` (`circ_new_ptr`). -/
+def circAdvancePure (qsize ptr delta : UInt64) : UInt64 :=
+  if qsize == 0 || ptr >= qsize || delta >= qsize then 0
+  else
+    let s := ptr + delta
+    if s >= qsize then s - qsize else s
+
 /-! ## 4. Runtime Exports (`el2_dma_read32` Only — 0 New C Externs, 0 Heap Allocs) -/
 
 @[export silo_modem_boot_crc32_word]
@@ -286,6 +380,26 @@ def stage1DescExport (bootSize : UInt32) (stage1Phys : UInt64) (bootCmd : UInt32
 @[export silo_modem_boot_classify_boot_hdr]
 def classifyBootHdrExport (w0 w1 w2 w3 : UInt32) : UInt32 :=
   (classifyBootHdrPure w0.toUInt64 w1.toUInt64 w2.toUInt64 w3.toUInt64).toUInt32
+
+@[export silo_modem_udl_pad8]
+def udlPad8Export (len : UInt32) : UInt32 :=
+  (exynosPad8Pure len.toUInt64).toUInt32
+
+@[export silo_modem_udl_cmd_pair]
+def udlCmdPairExport (opKind stageId isBoot : UInt32) : UInt64 :=
+  stdUdlCmdPairPure opKind.toUInt64 stageId.toUInt64 isBoot.toUInt64
+
+@[export silo_modem_udl_circ_space]
+def udlCircSpaceExport (qsize head tail : UInt32) : UInt32 :=
+  (circSpacePure qsize.toUInt64 head.toUInt64 tail.toUInt64).toUInt32
+
+@[export silo_modem_udl_circ_usage]
+def udlCircUsageExport (qsize head tail : UInt32) : UInt32 :=
+  (circUsagePure qsize.toUInt64 head.toUInt64 tail.toUInt64).toUInt32
+
+@[export silo_modem_udl_circ_advance]
+def udlCircAdvanceExport (qsize ptr delta : UInt32) : UInt32 :=
+  (circAdvancePure qsize.toUInt64 ptr.toUInt64 delta.toUInt64).toUInt32
 
 /-! ## 5. Kernel-Checked `decide` Proof Bundles -/
 
@@ -361,5 +475,43 @@ theorem modem_boot_hdr_classifier_proofs :
     classifyBootHdrPure 0x00000000 0x00000000 0x00000000 0x00000000 = bootHdrAllZero ∧
     classifyBootHdrPure 0xFFFFFFFF 0xFFFFFFFF 0xFFFFFFFF 0xFFFFFFFF = bootHdrErasedFF ∧
     classifyBootHdrPure 0x12345678 0x9ABCDEF0 0x0FEDCBA9 0x87654321 = bootHdrUnknown := by decide
+
+/-- Verifies exact `STD_UDL` stage commands (`0=BOOT`, `1=TOC`, `2=PSP`, `3=MAIN`, `0xF=END`),
+    8-byte Exynos IPC padding, and circular ring buffer space/usage/wraparound for `RAW_TXQ`/`RAW_RXQ`. -/
+theorem modem_boot_std_udl_protocol_verified :
+    -- Stage 0 (BOOT, isBoot=1): DONE (plus START/CHUNK/DONE invariants)
+    stdUdlCmdPairPure 3 0 1 = ((0xC00B : UInt64) <<< 32 ||| 0xA00B) ∧
+    stdUdlCmdPairPure 0 0 0 = ((0xC100 : UInt64) <<< 32 ||| 0xA100) ∧
+    stdUdlCmdPairPure 1 0 0 = ((0xC10B : UInt64) <<< 32 ||| 0xA10B) ∧
+    stdUdlCmdPairPure 3 0 0 = ((0xC10D : UInt64) <<< 32 ||| 0xA10D) ∧
+    -- Stage 1 (TOC on PCIe STD_UDL): START / CHUNK / DONE + (isBoot=1 variant)
+    stdUdlCmdPairPure 0 1 0 = ((0xC110 : UInt64) <<< 32 ||| 0xA110) ∧
+    stdUdlCmdPairPure 1 1 0 = ((0xC11B : UInt64) <<< 32 ||| 0xA11B) ∧
+    stdUdlCmdPairPure 3 1 0 = ((0xC11D : UInt64) <<< 32 ||| 0xA11D) ∧
+    stdUdlCmdPairPure 3 1 1 = ((0xC01B : UInt64) <<< 32 ||| 0xA01B) ∧
+    -- Stage 2 (PSP): START / CHUNK / DONE
+    stdUdlCmdPairPure 0 2 0 = ((0xC120 : UInt64) <<< 32 ||| 0xA120) ∧
+    stdUdlCmdPairPure 1 2 0 = ((0xC12B : UInt64) <<< 32 ||| 0xA12B) ∧
+    stdUdlCmdPairPure 3 2 0 = ((0xC12D : UInt64) <<< 32 ||| 0xA12D) ∧
+    -- Stage 3 (MAIN): START / CHUNK / CRC / DONE
+    stdUdlCmdPairPure 0 3 0 = ((0xC130 : UInt64) <<< 32 ||| 0xA130) ∧
+    stdUdlCmdPairPure 1 3 0 = ((0xC13B : UInt64) <<< 32 ||| 0xA13B) ∧
+    stdUdlCmdPairPure 2 3 0 = ((0xC330 : UInt64) <<< 32 ||| 0xA331) ∧
+    stdUdlCmdPairPure 3 3 0 = ((0xC13D : UInt64) <<< 32 ||| 0xA13D) ∧
+    -- Stage 0xF (END) & invalid opKind
+    stdUdlCmdPairPure 0 0xF 0 = ((0xC400 : UInt64) <<< 32 ||| 0xA400) ∧
+    stdUdlCmdPairPure 4 0   0 = 0 ∧
+    -- Exynos 8-byte alignment padding
+    exynosPad8Pure 16 = 0 ∧
+    exynosPad8Pure 20 = 4 ∧
+    exynosPad8Pure 0xC018 = 0 ∧
+    exynosPad8Pure 0xC019 = 7 ∧
+    -- Circular queue space / usage / wraparound for RAW_TXQ (0x1FD000) and RAW_RXQ (0x200000)
+    circSpacePure shmRawTxqSize 0 0 = shmRawTxqSize - 1 ∧
+    circSpacePure shmRawTxqSize 0x1FC000 0x1000 = 0x1FFF ∧
+    circUsagePure shmRawRxqSize 0x10 0x1FFFF0 = 0x20 ∧
+    circAdvancePure shmRawTxqSize 0x1FCFF0 0x20 = 0x10 ∧
+    circAdvancePure shmRawRxqSize 0x1FFFF0 0x10 = 0 ∧
+    circSpacePure shmRawTxqSize shmRawTxqSize 0 = 0 := by decide
 
 end SiloModemBoot

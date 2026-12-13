@@ -56,6 +56,7 @@ MD_CMD_BOOT_STAGE2 = 10
 MD_CMD_MSI_DUMP = 11
 MD_CMD_MODEM_PEEK = 12
 MD_CMD_IPC_DUMP = 13
+MD_CMD_UDL_STAGE = 14
 
 MD_ACK_INFO = 0x81
 MD_ACK_BAR0_RD = 0x82
@@ -70,6 +71,44 @@ MD_ACK_BOOT_STAGE2 = 0x8A
 MD_ACK_MSI_DUMP = 0x8B
 MD_ACK_MODEM_PEEK = 0x8C
 MD_ACK_IPC_DUMP = 0x8D
+MD_ACK_UDL_STAGE = 0x8E
+
+UDL_FLAG_START = 0x01
+UDL_FLAG_BIN = 0x02
+UDL_FLAG_CRC = 0x04
+UDL_FLAG_DONE = 0x08
+UDL_FLAG_BOOT = 0x10
+UDL_FLAG_32K = 0x20
+
+UDL_STAGE_NAMES = {
+    0: "BOOT", 1: "TOC", 2: "PSP", 3: "MAIN", 4: "APM", 5: "VSS",
+    6: "DBGCORE", 7: "RF_CFG", 8: "NV_NORM", 9: "NV_PROT", 10: "REPLAY", 15: "END",
+}
+UDL_STAGE_DEFAULT_FLAGS = {
+    0: UDL_FLAG_DONE | UDL_FLAG_BOOT,                                 # 0x18
+    1: UDL_FLAG_START | UDL_FLAG_BIN | UDL_FLAG_DONE,                 # 0x0B
+    2: UDL_FLAG_START | UDL_FLAG_BIN | UDL_FLAG_DONE,                 # 0x0B
+    3: UDL_FLAG_START | UDL_FLAG_BIN | UDL_FLAG_CRC | UDL_FLAG_DONE,  # 0x0F
+    4: UDL_FLAG_START | UDL_FLAG_BIN | UDL_FLAG_DONE,                 # 0x0B
+    5: UDL_FLAG_START | UDL_FLAG_BIN | UDL_FLAG_DONE,                 # 0x0B
+    6: UDL_FLAG_START | UDL_FLAG_BIN | UDL_FLAG_DONE,                 # 0x0B
+    15: UDL_FLAG_START,                                               # 0x01
+}
+UDL_STATUS_NAMES = {
+    0: "OK",
+    1: "BAD_STATE_OR_ARG",
+    2: "START_TMO",
+    3: "START_BAD_RESP",
+    4: "TXQ_FULL_TMO",
+    5: "CHUNK_TMO",
+    6: "CHUNK_BAD_RESP",
+    7: "CRC_TMO",
+    8: "CRC_BAD_RESP",
+    9: "DONE_TMO",
+    10: "DONE_BAD_RESP",
+    11: "RX_BAD_FRAME",
+    12: "UFS_READ_ERR",
+}
 
 PEEK_TARGETS = {"modem": 0, "staged": 1, "cbd": 2}
 
@@ -208,10 +247,10 @@ def extract_smd1_from_stream(buf: bytearray):
     valid_cmds = {
         MD_CMD_INFO, MD_CMD_BAR0_RD, MD_CMD_TOC_INFO, MD_CMD_POWER_OFF,
         MD_CMD_BOOT_STAGE1, MD_CMD_SIM_STATUS, MD_CMD_DIAL, MD_CMD_CALL_CTRL, MD_CMD_SEND_SMS,
-        MD_CMD_BOOT_STAGE2, MD_CMD_MSI_DUMP, MD_CMD_MODEM_PEEK, MD_CMD_IPC_DUMP,
+        MD_CMD_BOOT_STAGE2, MD_CMD_MSI_DUMP, MD_CMD_MODEM_PEEK, MD_CMD_IPC_DUMP, MD_CMD_UDL_STAGE,
         MD_ACK_INFO, MD_ACK_BAR0_RD, MD_ACK_TOC_INFO, MD_ACK_POWER_OFF,
         MD_ACK_BOOT_STAGE1, MD_ACK_SIM_STATUS, MD_ACK_DIAL, MD_ACK_CALL_CTRL, MD_ACK_SEND_SMS,
-        MD_ACK_BOOT_STAGE2, MD_ACK_MSI_DUMP, MD_ACK_MODEM_PEEK, MD_ACK_IPC_DUMP,
+        MD_ACK_BOOT_STAGE2, MD_ACK_MSI_DUMP, MD_ACK_MODEM_PEEK, MD_ACK_IPC_DUMP, MD_ACK_UDL_STAGE,
     }
     while True:
         idx = buf.find(SMD1_MAGIC)
@@ -714,6 +753,15 @@ def run_self_test() -> int:
     assert decode_smd1(smd_dial) == (MD_CMD_DIAL, 21, b"+17875551234")
     tests.append("3GPP GSM-7 ('hellohello'==E8329BFD4697D9EC37), BCD, SIT_DIAL/SMS & Stage-1/2 handoff")
 
+    udl_req = struct.pack("<IIII", 3, UDL_FLAG_START | UDL_FLAG_BIN | UDL_FLAG_CRC | UDL_FLAG_DONE, 0, 10000)
+    assert decode_smd1(encode_smd1(MD_CMD_UDL_STAGE, 31, udl_req)) == (MD_CMD_UDL_STAGE, 31, udl_req)
+    udl_ack = struct.pack("<12I", 0, 3, 1756, 0x524E694, 0xA13D, 0xC13D, 0xC13D, 4200, 0x5000, 0x5000, 0x700, 0x700)
+    assert decode_smd1(encode_smd1(MD_ACK_UDL_STAGE, 31, udl_ack)) == (MD_ACK_UDL_STAGE, 31, udl_ack)
+    assert UDL_STATUS_NAMES[0] == "OK"
+    assert UDL_STAGE_DEFAULT_FLAGS[0] == (UDL_FLAG_DONE | UDL_FLAG_BOOT)
+    assert UDL_STAGE_DEFAULT_FLAGS[1] == (UDL_FLAG_START | UDL_FLAG_BIN | UDL_FLAG_DONE)
+    tests.append("STD_UDL (MD_CMD_UDL_STAGE / 0x8E) framing, stage flags & status codec")
+
     for i, name in enumerate(tests, 1):
         print(f"  [PASS {i}/{len(tests)}] {name}")
     print(f"ALL {len(tests)}/{len(tests)} Silo Modem modem_ctl.py self-tests PASSED!")
@@ -888,6 +936,53 @@ def cmd_dump_ipc(link: SiloUsbModemLink) -> int:
     return 0
 
 
+def cmd_udl_stage(
+    link: SiloUsbModemLink,
+    stage_id: int,
+    flags: int,
+    src_kind: int = 0,
+    timeout_ms: int = 3000,
+) -> int:
+    usb_tmo = max(120.0 if stage_id == 3 else 20.0, (timeout_ms / 1000.0) + 15.0)
+    pay = struct.pack("<IIII", stage_id & 0xFFFFFFFF, flags & 0xFFFFFFFF, src_kind & 0xFFFFFFFF, timeout_ms & 0xFFFFFFFF)
+    sname = UDL_STAGE_NAMES.get(stage_id, f"STAGE_{stage_id}")
+    print(f"Sending STD_UDL stage={stage_id} ({sname}) flags=0x{flags:02x} src={src_kind} tmo={timeout_ms}ms...", flush=True)
+    rcmd, _, rpay, rtt_ms = link.exchange_smd1(MD_CMD_UDL_STAGE, (0x40 + stage_id) & 0xFF, pay, timeout_s=usb_tmo)
+    if rcmd != MD_ACK_UDL_STAGE or len(rpay) != 48:
+        print(f"ERROR: Expected MD_ACK_UDL_STAGE (0x8E, 48B), got 0x{rcmd:02x} ({len(rpay)}B)", file=sys.stderr)
+        return 1
+    (status, st_id, chunks, nbytes, last_req, last_exp, last_rx, elapsed_ms,
+     tx_h, tx_t, rx_h, rx_t) = struct.unpack("<12I", rpay)
+    st_name = UDL_STATUS_NAMES.get(status, f"ERR_{status}")
+    mbps = (nbytes / (1024.0 * 1024.0)) / (max(elapsed_ms, 1) / 1000.0) if nbytes > 0 else 0.0
+    print(
+        f"STD_UDL Stage {st_id} ({sname}): status={status} [{st_name}] "
+        f"chunks={chunks} bytes={nbytes} (0x{nbytes:x}) elapsed={elapsed_ms} ms "
+        f"({mbps:.2f} MiB/s, USB RTT={rtt_ms:.2f} ms)"
+    )
+    print(
+        f"  last_req=0x{last_req:04x} exp=0x{last_exp:04x} rx=0x{last_rx:08x} "
+        f"RAW_TXQ(h=0x{tx_h:x},t=0x{tx_t:x}) RAW_RXQ(h=0x{rx_h:x},t=0x{rx_t:x})"
+    )
+    return 0 if status == 0 else 1
+
+
+def cmd_boot_udl(link: SiloUsbModemLink, timeout_ms: int = 3000) -> int:
+    seq_stages = [
+        (1, UDL_STAGE_DEFAULT_FLAGS[1], 0, timeout_ms),
+        (2, UDL_STAGE_DEFAULT_FLAGS[2], 0, timeout_ms),
+        (3, UDL_STAGE_DEFAULT_FLAGS[3], 0, max(timeout_ms, 10000)),
+        (4, UDL_STAGE_DEFAULT_FLAGS[4], 0, timeout_ms),
+        (5, UDL_STAGE_DEFAULT_FLAGS[5], 0, timeout_ms),
+        (6, UDL_STAGE_DEFAULT_FLAGS[6], 0, timeout_ms),
+    ]
+    for st_id, fl, sk, tmo in seq_stages:
+        rc = cmd_udl_stage(link, st_id, fl, src_kind=sk, timeout_ms=tmo)
+        if rc != 0:
+            return rc
+    return 0
+
+
 def cmd_peek_meta(link: SiloUsbModemLink) -> int:
     pay = struct.pack("<II", 3 << 28, 0)
     rcmd, _, rpay, rtt_ms = link.exchange_smd1(MD_CMD_MODEM_PEEK, 0x30, pay, timeout_s=3.0)
@@ -1022,6 +1117,11 @@ def main() -> int:
     ap.add_argument("--db-mask", action="store_true", help="Use DOORBELL_INT_MASK(0) = 0x00010000 for --boot-stage2")
     ap.add_argument("--dump-msi", action="store_true", help="Dump SHMEM msi_reg_type, staged[0..7], GPIOs & BAR0 diag")
     ap.add_argument("--dump-ipc", action="store_true", help="Dump SHMEM_IPC (0xEA400000) header & control messages")
+    ap.add_argument("--udl-stage", type=lambda s: int(s, 0), metavar="STAGE", help="Stream STD_UDL stage via SHMEM_IPC RAW_TXQ/RXQ")
+    ap.add_argument("--udl-flags", type=lambda s: int(s, 0), default=None, metavar="HEX", help="STD_UDL bitmask (1=START,2=BIN,4=CRC,8=DONE,16=BOOT,32=32K)")
+    ap.add_argument("--udl-src", type=int, default=0, metavar="KIND", help="STD_UDL payload source (0=modem.bin TOC, 1=zero-filled)")
+    ap.add_argument("--udl-timeout", type=lambda s: int(s, 0), default=3000, metavar="MS", help="STD_UDL per-step timeout ms (default 3000)")
+    ap.add_argument("--boot-udl", action="store_true", help="Run Stage-2b STD_UDL stages 0..6 (TOC, BOOT, PSP, MAIN, APM, VSS, DBGCORE)")
     ap.add_argument("--peek-meta", action="store_true", help="Read modem.bin and vendor_a/bin/cbd inode metadata")
     ap.add_argument("--peek", nargs=3, metavar=("TARGET", "OFF", "LEN"), help="Read bytes from modem|staged|cbd")
     ap.add_argument("--out", metavar="FILE", help="Write --peek raw bytes to FILE instead of hex dump")
@@ -1040,6 +1140,7 @@ def main() -> int:
     any_op = any([
         args.info, args.toc, args.bar0_read is not None, args.dump_bar0 is not None,
         args.boot_stage1, args.boot_stage2, args.dump_msi, args.dump_ipc,
+        args.udl_stage is not None, args.boot_udl,
         args.peek_meta, args.peek is not None, args.sim_status,
         args.dial is not None, args.hangup, args.answer,
         args.send_sms is not None, args.power_off,
@@ -1072,6 +1173,13 @@ def main() -> int:
             rc |= cmd_dump_msi(link)
         if args.dump_ipc:
             rc |= cmd_dump_ipc(link)
+        if args.udl_stage is not None:
+            ufl = args.udl_flags
+            if ufl is None:
+                ufl = UDL_STAGE_DEFAULT_FLAGS.get(args.udl_stage, UDL_FLAG_START | UDL_FLAG_BIN | UDL_FLAG_DONE)
+            rc |= cmd_udl_stage(link, args.udl_stage, ufl, src_kind=args.udl_src, timeout_ms=args.udl_timeout)
+        if args.boot_udl:
+            rc |= cmd_boot_udl(link, timeout_ms=args.udl_timeout)
         if args.peek_meta:
             rc |= cmd_peek_meta(link)
         if args.peek is not None:

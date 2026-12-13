@@ -8,8 +8,8 @@ cleanly disjoint from `SBP1` (`0xBE 0x50`), `SNT1` (`0x53 0x4E`), `SWF1` (`0x57 
 Usage:
   python3 cam_ctl.py --self-test
   python3 cam_ctl.py --probe
-  python3 cam_ctl.py --stream rear [--colorbar] [--cphy] [--auto-phy]
-  python3 cam_ctl.py --stream front [--colorbar] [--cphy] [--auto-phy]
+  python3 cam_ctl.py --stream rear [--colorbar] [--cphy] [--auto-phy] [--2lane] [--low-rate]
+  python3 cam_ctl.py --stream front [--colorbar] [--cphy] [--auto-phy] [--2lane] [--low-rate]
   python3 cam_ctl.py --reg-rd rear 0x0000 2
   python3 cam_ctl.py --reg-wr front 0x0600 0x0002 2
   python3 cam_ctl.py --dump-frame out.raw [--save-png out.png] [--bayer bggr]
@@ -167,10 +167,76 @@ def decode_stream_word(w: int) -> dict:
     }
 
 
+def decode_phy_status_bits(phy: int) -> str:
+    """Pretty-print Exynos CSIS v8.1 PHY_STATUS[7:0]: bit0=CLK_STOP(LP11), bits[7:4]=DAT3..0_STOP(LP11)."""
+    clk = "LP11" if (phy & 0x01) else "HS"
+    lanes = "".join(str(i) for i in range(4) if ((phy >> (4 + i)) & 1) == 0)
+    return f"0x{phy:02x}(CLK={clk},DAT_HS=[{lanes or 'none'}])"
+
+
+def decode_csis_diag_port(w: int) -> dict:
+    """Decode `silo_cam_csis_diag_port(csisIdx)` packed u64:
+    `(intSrc0_lo16 << 48) | (intSrc1_lo16 << 32) | (fsFe_lo16 << 16) | (frmCnt8 << 8) | phyStatus8`.
+    """
+    int_src0 = (w >> 48) & 0xFFFF
+    int_src1 = (w >> 32) & 0xFFFF
+    fs_fe = (w >> 16) & 0xFFFF
+    frm_cnt = (w >> 8) & 0xFF
+    phy = w & 0xFF
+    flags = []
+    if fs_fe & 0x00FF:
+        flags.append(f"FS=0x{fs_fe & 0xFF:02x}")
+    if (fs_fe >> 8) & 0xFF:
+        flags.append(f"FE=0x{(fs_fe >> 8) & 0xFF:02x}")
+    if int_src0 & 0x0001:
+        flags.append("ERR_ID")
+    if int_src0 & 0x0002:
+        flags.append("ERR_CRC")
+    if int_src0 & 0x0004:
+        flags.append("ERR_ECC")
+    if int_src0 & 0x0008:
+        flags.append("ERR_WRONG_CFG")
+    if int_src0 & 0x0010:
+        flags.append("ERR_OVER")
+    if int_src0 & 0x0F00:
+        flags.append(f"ERR_LOST_FE(0x{(int_src0 >> 8) & 0xF:x})")
+    if int_src0 & 0xF000:
+        flags.append(f"ERR_LOST_FS(0x{(int_src0 >> 12) & 0xF:x})")
+    if int_src1 & 0x000F:
+        flags.append(f"ERR_SOT_HS(0x{int_src1 & 0xF:x})")
+    if int_src1 & 0x00F0:
+        flags.append(f"ERR_SOT_SYNC(0x{(int_src1 >> 4) & 0xF:x})")
+    if int_src1 & 0x0F00:
+        flags.append(f"ERR_ESC(0x{(int_src1 >> 8) & 0xF:x})")
+    if int_src1 & 0xF000:
+        flags.append(f"ERR_CTRL(0x{(int_src1 >> 12) & 0xF:x})")
+    return {
+        "raw": w,
+        "int_src0": int_src0,
+        "int_src1": int_src1,
+        "fs_fe": fs_fe,
+        "frm_cnt": frm_cnt,
+        "phy_status": phy,
+        "clk_hs": (phy & 0x01) == 0,
+        "dat_hs_mask": (~(phy >> 4)) & 0x0F,
+        "flags": flags,
+    }
+
+
+def format_csis_diag_port(w: int) -> str:
+    d = decode_csis_diag_port(w)
+    fstr = ",".join(d["flags"]) if d["flags"] else "none"
+    return (
+        f"INT0=0x{d['int_src0']:04x} INT1=0x{d['int_src1']:04x} FSFE=0x{d['fs_fe']:04x} "
+        f"FCNT={d['frm_cnt']} PHY={decode_phy_status_bits(d['phy_status'])} [{fstr}]"
+    )
+
+
 def decode_csis_activity(w: int) -> dict:
     ports = (0, 1, 2, 3, 5, 7)
     phy = {p: (w >> (i * 8)) & 0xFF for i, p in enumerate(ports)}
     return {
+        "raw": w,
         "active_port": (w >> 56) & 0xFF,
         "active_mask": (w >> 48) & 0xFF,
         "phy_status": phy,
@@ -188,6 +254,7 @@ def decode_ack_probe(payload: bytes) -> dict:
         "rear": decode_sensor_probe_word(rear_w),
         "front": decode_sensor_probe_word(front_w),
         "csis_act": decode_csis_activity(csis_act),
+        "csis_diag": decode_csis_diag_port(csis_act),
     }
 
 
@@ -201,6 +268,7 @@ def decode_ack_stream(payload: bytes) -> dict:
         "csis_init": csis_init,
         "csis_poll": csis_poll,
         "csis_act": decode_csis_activity(csis_act),
+        "csis_diag": decode_csis_diag_port(csis_act),
         "wdma_bytes": wdma_bytes,
     }
 
@@ -217,11 +285,16 @@ def print_probe(info: dict, rtt_ms: float) -> None:
     print(f"  Front IMX858      : ok={int(f['ok'])} model=0x{f['model_id']:04x} rev=0x{f['rev']:02x} "
           f"mode={f['mode_select']} fc=0x{f['frame_count']:02x} xOut={f['x_out']}")
     print(f"  CSIS 6-Port PHY   : active=0x{a['active_port']:02x} [{phy_str}]")
+    if a["raw"] != 0 and (a["raw"] & 0xFFFF_FFFF_FFFF) != 0xF1F1_F1F1_F1F1:
+        print(f"  CSIS6 Diag View   : {format_csis_diag_port(a['raw'])}")
 
 
 def print_stream(info: dict, label: str, rtt_ms: float) -> None:
     st = info["stream"]
     a = info["csis_act"]
+    poll = info["csis_poll"]
+    poll_phy = (poll >> 12) & 0xFF
+    poll_flags = (poll >> 56) & 0xFF
     phy_str = " ".join(f"p{k}=0x{v:02x}" for k, v in a["phy_status"].items())
     print(f"=== Silo Camera Live Stream [{label}] (SCM1 RTT={rtt_ms:.1f} ms) ===")
     print(f"  MCLK (CMU_TOP)    : 0x{info['mclk']:016x} (gat=0x{(info['mclk']>>32)&0xFFFFFFFF:08x} "
@@ -231,8 +304,10 @@ def print_stream(info: dict, label: str, rtt_ms: float) -> None:
     else:
         print(f"  Sensor Stream     : streaming={int(st['streaming'])} mode={st['mode_select']} "
               f"FC: 0x{st['fc_before']:02x} -> 0x{st['fc_after']:02x}  {st['out_w']}x{st['out_h']} RAW10")
-    print(f"  CSIS Init / Poll  : init=0x{info['csis_init']:016x}  poll=0x{info['csis_poll']:016x}")
+    print(f"  CSIS Init / Poll  : init=0x{info['csis_init']:016x}  poll=0x{poll:016x} "
+          f"(flags=0x{poll_flags:02x}, PHY={decode_phy_status_bits(poll_phy)})")
     print(f"  CSIS 6-Port PHY   : active=0x{a['active_port']:02x} [{phy_str}]")
+    print(f"  CSIS6 Diag View   : {format_csis_diag_port(a['raw'])}")
     print(f"  WDMA Captured     : {info['wdma_bytes']} non-zero bytes @ 0x84600000")
 
 
@@ -345,6 +420,8 @@ class SiloUsbCamLink:
 
 STREAM_FLAG_CPHY = 0x10
 STREAM_FLAG_AUTO_PHY = 0x20
+STREAM_FLAG_2LANE = 0x40
+STREAM_FLAG_LOW_RATE = 0x80
 
 
 def decode_mipi_regs_dump(word: int) -> dict:
@@ -531,6 +608,17 @@ def run_self_test() -> int:
         assert len(raw_scan) == h * (1 + w * 3)
     tests.append("Pure-Python RAW10 -> 640x480 RGB24 PNG decode (bggr/rggb/grbg/gbrg)")
 
+    # 6. CSIS6 diag_port (INT_SRC0/INT_SRC1/FS/FE/FRM_CNT/PHY_STATUS) & --2lane/--low-rate flags
+    diag_w = (0x0006 << 48) | (0x0003 << 32) | (0x0101 << 16) | (0x0A << 8) | 0x72
+    dd = decode_csis_diag_port(diag_w)
+    assert dd["int_src0"] == 0x0006 and dd["int_src1"] == 0x0003 and dd["fs_fe"] == 0x0101
+    assert dd["frm_cnt"] == 10 and dd["phy_status"] == 0x72 and dd["clk_hs"] and dd["dat_hs_mask"] == 0x8
+    s_diag = format_csis_diag_port(diag_w)
+    for tok in ("FS=0x01", "FE=0x01", "ERR_CRC", "ERR_ECC", "ERR_SOT_HS(0x3)", "CLK=HS", "DAT_HS=[3]"):
+        assert tok in s_diag, f"Missing {tok} in {s_diag}"
+    assert (2 | STREAM_FLAG_2LANE | STREAM_FLAG_LOW_RATE) == 0xC2
+    tests.append("CSIS6 diag_port (INT0/INT1/FS/FE/ERR_SOT_HS/ERR_ECC/ERR_CRC/PHY) & --2lane/--low-rate flags")
+
     for i, name in enumerate(tests, 1):
         print(f"  [PASS {i}/{len(tests)}] {name}")
     print(f"ALL {len(tests)}/{len(tests)} Silo Camera cam_ctl.py self-tests PASSED!")
@@ -546,18 +634,33 @@ def cmd_probe(link: SiloUsbCamLink) -> int:
     return 0
 
 
-def cmd_stream(link: SiloUsbCamLink, sensor_name: str, colorbar: bool, cphy: bool = False, auto_phy: bool = False) -> int:
+def cmd_stream(
+    link: SiloUsbCamLink,
+    sensor_name: str,
+    colorbar: bool,
+    cphy: bool = False,
+    auto_phy: bool = False,
+    two_lane: bool = False,
+    low_rate: bool = False,
+) -> int:
     sel = sensor_sel_id(sensor_name)
-    pat = (2 if colorbar else 0) | (STREAM_FLAG_CPHY if cphy else 0) | (STREAM_FLAG_AUTO_PHY if auto_phy else 0)
+    pat = (
+        (2 if colorbar else 0)
+        | (STREAM_FLAG_CPHY if cphy else 0)
+        | (STREAM_FLAG_AUTO_PHY if auto_phy else 0)
+        | (STREAM_FLAG_2LANE if two_lane else 0)
+        | (STREAM_FLAG_LOW_RATE if low_rate else 0)
+    )
     pay = struct.pack("<BBH", sel, pat, 0)
     rcmd, _, rpay, rtt = link.exchange_scm1(CM_CMD_STREAM, 2, pay, timeout_s=8.0)
     if rcmd != CM_ACK_STREAM:
         print(f"ERROR: Expected CM_ACK_STREAM (0x82), got 0x{rcmd:02x}", file=sys.stderr)
         return 1
     info = decode_ack_stream(rpay)
-    phy_lbl = "C-PHY-3T" if cphy else "D-PHY-4L"
+    phy_lbl = "C-PHY-3T" if cphy else ("D-PHY-2L" if two_lane else "D-PHY-4L")
+    rate_lbl = "393M" if low_rate else "737M"
     ctl_lbl = "AUTO" if auto_phy else "MAN"
-    print_stream(info, f"{sensor_name}/{'COLORBAR' if colorbar else 'LIVE'}/{phy_lbl}/{ctl_lbl}", rtt)
+    print_stream(info, f"{sensor_name}/{'COLORBAR' if colorbar else 'LIVE'}/{phy_lbl}/{rate_lbl}/{ctl_lbl}", rtt)
     return 0
 
 
@@ -640,6 +743,8 @@ def main() -> int:
     ap.add_argument("--colorbar", action="store_true", help="Enable hardware 100%% color-bar test pattern with --stream")
     ap.add_argument("--cphy", action="store_true", help="Select 3-trio MIPI C-PHY (0x0111=0x03, 0x0114=0x02) with --stream")
     ap.add_argument("--auto-phy", action="store_true", help="Use CCS AUTO PHY_CTRL (0x0808=0x00) instead of MANUAL (0x02)")
+    ap.add_argument("--2lane", dest="two_lane", action="store_true", help="Select 2-lane D-PHY (0x0114=0x01, patFlags|=0x40)")
+    ap.add_argument("--low-rate", dest="low_rate", action="store_true", help="Conservative ~393 Mbps/lane OP PLL (MPY=64, patFlags|=0x80)")
     ap.add_argument("--reg-rd", nargs="+", metavar="ARG", help="Read sensor reg: <rear|front> <regHex> [1|2]")
     ap.add_argument("--reg-wr", nargs="+", metavar="ARG", help="Write sensor reg: <rear|front> <regHex> <valHex> [1|2]")
     ap.add_argument("--dump-frame", metavar="OUT_RAW", help="Dump captured RAW10 frame from 0x84600000 to file")
@@ -675,7 +780,10 @@ def main() -> int:
         if args.probe:
             rc |= cmd_probe(link)
         if args.stream:
-            rc |= cmd_stream(link, args.stream, colorbar=args.colorbar, cphy=args.cphy, auto_phy=args.auto_phy)
+            rc |= cmd_stream(
+                link, args.stream, colorbar=args.colorbar, cphy=args.cphy,
+                auto_phy=args.auto_phy, two_lane=args.two_lane, low_rate=args.low_rate,
+            )
         if args.reg_rd:
             if len(args.reg_rd) not in (2, 3):
                 ap.error("--reg-rd expects <rear|front> <regHex> [1|2]")

@@ -31,9 +31,11 @@ Building on Wave 10 (`#142`, where `IMX858` locked and ticked live at ~180–210
    - `testPattern32` bit flags (100% backward-compatible with `0 = live`, `2 = color bars`):
      - `bits [3:0]`: test pattern (`0=live`, `1=solid`, `2=100% color bars`, `3=fade`, `4=PN9`).
      - **`bit 4 (0x10)` = `cphyMode`**:
-       - `0` (**4-lane D-PHY**): `0x0111 = 0x02`, `0x0114 = 0x03`, `0x0820..0x0823 = 0x0B84_0000` (`2948 Mbps` = `737 × 4`).
-       - `1` (**3-trio C-PHY**): `0x0111 = 0x03`, `0x0114 = 0x02`, `0x0820..0x0823 = 0x08A3_0000` (`2211 Msps` = `737 × 3`).
-     - **`bit 5 (0x20)` = `autoPhy`**: `0` → `0x0808 = 0x02` (`MANUAL` with verbatim `imx477.c:639-654` `0x080A..0x0819` timings `0x007F, 0x004F, 0x0077, 0x005F, 0x0057, 0x004F, 0x0127, 0x003F`); `1` → `0x0808 = 0x00` (`CCS AUTO`).
+       - `0` (**D-PHY**): `0x0111 = 0x02`, `0x0114 = 0x03` (4-lane) or `0x01` (2-lane when `bit 6` set).
+       - `1` (**3-trio C-PHY**): `0x0111 = 0x03`, `0x0114 = 0x02`.
+     - **`bit 5 (0x20)` = `autoPhy`**: `0` → `0x0808 = 0x02` (`MANUAL` with scaled `0x080A..0x0819` timings); `1` → `0x0808 = 0x00` (`CCS AUTO`).
+     - **`bit 6 (0x40)` = `twoLane`**: selects **2-lane D-PHY (`0x0114 = 0x01`)** with `REQ_LINK_BIT_RATE_MBPS` scaled cleanly (`1474 Mbps = 0x05C2` normal, `786 Mbps = 0x0312` low-rate).
+     - **`bit 7 (0x80)` = `lowRate`**: selects conservative **`~393 Mbps/lane`** OP PLL (`MPY = 64 = 0x0040`, `393.22 MHz` OP VCO, `REQ_LINK_BIT_RATE_MBPS`: `0x0624` 4L / `0x0312` 2L / `0x049B` 3T C-PHY) + widened `0x080A..0x0819` (`TCLK_POST=0x00BF`, `THS_PREPARE=0x005F`, `THS_ZERO=0x009F`, `THS_TRAIL=0x007F`, `TCLK_TRAIL=0x006F`, `TCLK_PREPARE=0x005F`, `TCLK_ZERO=0x016F`, `TLPX=0x005F`) for maximum `CSIS6` `HS_SETTLE` tolerance!
 3. **Strict 1:1 `640×480` ROI + Zero Scaling/Binning Mismatch**:
    - `X_ADDR_START=0, X_ADDR_END=639, Y_ADDR_START=0, Y_ADDR_END=479`, `DIG_CROP_X/Y_OFFSET=0, DIG_CROP_W=640, DIG_CROP_H=480`, `X_OUT=640, Y_OUT=480`, `SCALE_MODE (0x0401)=0`, `SCALE_M (0x0404)=0x0010`, `BINNING (0x0900/0901)=0x00/0x11`.
 4. **Live MIPI TX Diagnostic (`silo_cam_sensor_dump_mipi_regs`)**:
@@ -52,10 +54,10 @@ Building on Wave 10 (`#142`, where `IMX858` locked and ticked live at ~180–210
   5. `sensor_bus_and_pattern_invariants_verified`
   6. `imx858_mipi_tx_cphy_and_30fps_verified` (`0x0110/0111/0114/0310/0808/0820..0822`, D-PHY `2948 Mbps` vs C-PHY `2211 Msps`, `589,824,000 == 30 * 4800 * 4096`, `packMipiRegsDump`).
 - **Freestanding AArch64 Link-Audit (`ld64.lld -pie -nostdlib --gc-sections`):**
-  - Linked all **16** exported functions into a **14 KiB** standalone ARM64 ELF using **ONLY** existing externs (`el2_hw_read32`, `el2_hw_write32`, `el2_delay_ms`, `el2_net_rx_read8`, `el2_net_tx_write8`, `el2_net_tx_read8`).
+  - Linked all **16** exported functions into a **15 KiB** standalone ARM64 ELF using **ONLY** existing externs (`el2_hw_read32`, `el2_hw_write32`, `el2_delay_ms`, `el2_net_rx_read8`, `el2_net_tx_write8`, `el2_net_tx_read8`).
   - **0 forbidden symbols** in `.o`; **0 `lean_*` runtime symbols** in linked ELF; **0 `lean.h` changes**; **0 new C externs**; **0 new `mmio_window_allowed()` entries**.
-- **`cam_ctl.py --self-test`:** **5/5 PASS** (including pure-Python `RAW10 -> 640×480 RGB24 PNG` across `bggr`/`rggb`/`grbg`/`gbrg` + `decode_mipi_regs_dump`).
-- **Compiled Lean `.dylib` Mock-HSI2C + PNG CLI Suite:** **5/5 PASS** (verifies D-PHY 4-lane, C-PHY 3-trio, AUTO `PHY_CTRL`, `silo_cam_sensor_dump_mipi_regs` parity with `cam_ctl.decode_mipi_regs_dump`, 26 strictly even 16-bit writes on Rear S5KGNK, and `--raw-in ... --save-png ...`).
+- **`cam_ctl.py --self-test`:** **6/6 PASS** (including pure-Python `RAW10 -> 640×480 RGB24 PNG`, `decode_mipi_regs_dump`, `decode_csis_diag_port` / `format_csis_diag_port` for `CSIS6` `INT_SRC0`/`INT_SRC1`/`FS`/`FE`/`ERR_SOT_HS`/`ERR_ECC`/`ERR_CRC`/`PHY_STATUS`, and `--2lane`/`--low-rate` flag encoding).
+- **Compiled Lean `.dylib` Mock-HSI2C Suite:** **5/5 PASS** (`DPHY-4L-737M`, `DPHY-2L-737M`, `DPHY-4L-393M`, `DPHY-2L-393M`, `CPHY-3T-393M` verified bit-for-bit against `cam_ctl.decode_mipi_regs_dump`).
 
 ---
 
@@ -91,9 +93,13 @@ extern uint64_t silo_cam_scm1_finalize_dump(uint32_t seq, uint32_t off, uint32_t
 ```bash
 python3 drivers/camera/cam_ctl.py --self-test
 python3 drivers/camera/cam_ctl.py --probe
-python3 drivers/camera/cam_ctl.py --stream front --colorbar             # 4-lane D-PHY, 2948 Mbps, 30 FPS
-python3 drivers/camera/cam_ctl.py --stream front --colorbar --cphy      # 3-trio C-PHY, 2211 Msps, 30 FPS
-python3 drivers/camera/cam_ctl.py --stream front --cphy --auto-phy      # C-PHY + CCS AUTO PHY_CTRL (0x0808=0)
+python3 drivers/camera/cam_ctl.py --stream front --colorbar                    # 4-lane D-PHY, 2948 Mbps, 40 FPS
+python3 drivers/camera/cam_ctl.py --stream front --colorbar --2lane            # 2-lane D-PHY, 1474 Mbps
+python3 drivers/camera/cam_ctl.py --stream front --colorbar --low-rate         # 4-lane D-PHY, 1572 Mbps (393M/lane)
+python3 drivers/camera/cam_ctl.py --stream front --colorbar --2lane --low-rate # 2-lane D-PHY, 786 Mbps (393M/lane)
+python3 drivers/camera/cam_ctl.py --stream front --colorbar --cphy             # 3-trio C-PHY, 2211 Msps
+python3 drivers/camera/cam_ctl.py --stream front --colorbar --cphy --low-rate  # 3-trio C-PHY, 1179 Msps (393M/trio)
+python3 drivers/camera/cam_ctl.py --stream front --cphy --auto-phy             # C-PHY + CCS AUTO PHY_CTRL (0x0808=0)
 python3 drivers/camera/cam_ctl.py --reg-rd front 0x0820 2               # verify REQ_LINK_BIT_RATE_MBPS
 python3 drivers/camera/cam_ctl.py --dump-frame /tmp/frame.raw --save-png /tmp/frame.png --bayer bggr
 python3 drivers/camera/cam_ctl.py --save-png /tmp/live.png              # direct live capture -> RGB24 PNG

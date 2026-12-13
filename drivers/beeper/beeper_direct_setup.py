@@ -3,24 +3,38 @@
 
 Zero pip dependencies — uses Python stdlib + macOS libusb-1.0 via ctypes (`18d1:5110`).
 Provisions the Pixel 9 Pro XL's `@[secret]` encrypted Vault (`SVL1`, SiloSecretStore.lean) with:
-  - Slot 0 (`beeper_token`): Beeper Desktop Client API Bearer token (read from env var, never hardcoded!)
+  - Slot 0 (`beeper_token`): Beeper Desktop Client API Bearer token (via --oauth PKCE or env var, never hardcoded!)
   - Slot 1 (`beeper_host`):  `<ipv4>:<port>` (e.g. `<lan-ip>:23373`)
 Then triggers direct untethered Wi-Fi 7 HTTP sync (`'y'`) directly from Pixel -> Beeper Desktop
-with ZERO Python proxy!
+with ZERO Python proxy (or seamlessly hands off in-memory to `beeper_usb_proxy.py` if an OAuth
+JWT exceeds the 48-byte Vault slot limit).
 
 Usage:
   python3 beeper_direct_setup.py --self-test
+  python3 beeper_direct_setup.py --oauth --host <lan-ip> [--port 23373] [--pin 1337] [--pixel-ip <pixel-ip>]
   BEEPER_TOKEN=... python3 beeper_direct_setup.py --host <lan-ip> [--port 23373] [--pin 1337]
   python3 beeper_direct_setup.py --host <lan-ip> --allow-empty-token  # unauthenticated 401/health probe
   python3 beeper_direct_setup.py --sync-now
 """
 import argparse
+import base64
 import ctypes
+import hashlib
+import hmac
+import http.server
+import json
 import os
+import secrets
 import socket
 import struct
+import subprocess
 import sys
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
 
 # Silo EL2 High-Speed USB-C Bulk Gadget (SiloUsb.lean)
 VID = 0x18D1
@@ -286,8 +300,374 @@ class SiloUsbDirectLink:
 
 
 # ============================================================================
+# OAuth 2.0 Dynamic Client Registration + PKCE S256 (Beeper Desktop v5.0.0)
+# ============================================================================
+
+OAUTH_CLIENT_NAME = "Silo Phone (Pure-Lean EL2)"
+OAUTH_SCOPE = "read write"
+DEFAULT_WIFI_PROXY_PORT = 5110
+
+
+def generate_pkce_pair() -> tuple[str, str]:
+    """Generate RFC 7636 PKCE (code_verifier, S256 code_challenge)."""
+    verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode("ascii")
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    return verifier, challenge
+
+
+def _http_post_json(url: str, body: dict, timeout_s: float = 10.0) -> dict:
+    raw = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=raw,
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        raise RuntimeError(f"POST {url} failed (HTTP {exc.code}): {detail}") from exc
+
+
+def _http_post_form(url: str, fields: dict, timeout_s: float = 10.0) -> dict:
+    raw = urllib.parse.urlencode(fields).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=raw,
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        raise RuntimeError(f"POST {url} failed (HTTP {exc.code}): {detail}") from exc
+
+
+def oauth_acquire_token(
+    oauth_base_url: str,
+    timeout_s: float = 120.0,
+    open_browser_fn=None,
+    quiet: bool = False,
+) -> str:
+    """Run RFC 7591 DCR + OAuth 2.0 Authorization Code + PKCE S256 against Beeper Desktop.
+
+    Never prints or logs the resulting access_token.
+    """
+    base = oauth_base_url.rstrip("/")
+    result: dict = {"code": None, "state": None, "error": None}
+    done_evt = threading.Event()
+
+    class _CallbackHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return  # Keep stdout/stderr clean and never log query params/codes
+
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path != "/callback":
+                self.send_response(404)
+                self.end_headers()
+                return
+            qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+            err = (qs.get("error") or [""])[0]
+            code = (qs.get("code") or [""])[0]
+            st = (qs.get("state") or [""])[0]
+            if err:
+                desc = (qs.get("error_description") or [""])[0]
+                result["error"] = f"{err}: {desc}".strip(": ")
+                body = (
+                    "<html><body><h2>Silo Phone Authorization Declined</h2>"
+                    "<p>You can close this tab and return to your terminal.</p></body></html>"
+                ).encode("utf-8")
+                self.send_response(400)
+            elif code:
+                result["code"] = code
+                result["state"] = st
+                body = (
+                    "<html><body><h2>Silo Phone Authorized!</h2>"
+                    "<p>Token exchange complete. You can close this tab and return to your terminal.</p></body></html>"
+                ).encode("utf-8")
+                self.send_response(200)
+            else:
+                result["error"] = "Missing authorization code in callback"
+                body = b"<html><body><h2>Missing authorization code</h2></body></html>"
+                self.send_response(400)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            done_evt.set()
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CallbackHandler)
+    cb_port = server.server_address[1]
+    redirect_uri = f"http://127.0.0.1:{cb_port}/callback"
+    srv_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    srv_thread.start()
+
+    try:
+        reg = _http_post_json(
+            f"{base}/oauth/register",
+            {
+                "client_name": OAUTH_CLIENT_NAME,
+                "redirect_uris": [redirect_uri],
+                "grant_types": ["authorization_code"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none",
+                "scope": OAUTH_SCOPE,
+            },
+        )
+        client_id = str(reg.get("client_id") or "").strip()
+        if not client_id:
+            raise RuntimeError("OAuth DCR /oauth/register response missing client_id")
+        auth_endpoint = str(reg.get("authorization_endpoint") or f"{base}/oauth/authorize")
+        token_endpoint = str(reg.get("token_endpoint") or f"{base}/oauth/token")
+
+        code_verifier, code_challenge = generate_pkce_pair()
+        state = secrets.token_urlsafe(24)
+
+        query = urllib.parse.urlencode(
+            {
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "response_type": "code",
+                "scope": OAUTH_SCOPE,
+                "code_challenge": code_challenge,
+                "code_challenge_method": "S256",
+                "state": state,
+            }
+        )
+        auth_url = f"{auth_endpoint}?{query}"
+
+        if not quiet:
+            print("[OAUTH] Registered dynamic OAuth 2.0 PKCE client with Beeper Desktop.")
+            print(f"[OAUTH] Approve access in your browser (waiting up to {int(timeout_s)}s):")
+            print(f"        {auth_url}", flush=True)
+
+        opener = open_browser_fn if open_browser_fn is not None else webbrowser.open
+        try:
+            opener(auth_url)
+        except Exception:
+            pass  # URL was already printed for manual click
+
+        deadline = time.monotonic() + timeout_s
+        while not done_evt.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Timed out after {int(timeout_s)}s waiting for Beeper OAuth approval callback")
+            done_evt.wait(timeout=min(0.25, remaining))
+
+        if result["error"]:
+            raise RuntimeError(f"Beeper OAuth authorization failed: {result['error']}")
+        if not result["code"]:
+            raise RuntimeError("Beeper OAuth callback returned no authorization code")
+        if not hmac.compare_digest(str(result["state"] or ""), state):
+            raise RuntimeError("Beeper OAuth state mismatch (CSRF protection triggered)")
+
+        tok_resp = _http_post_form(
+            token_endpoint,
+            {
+                "grant_type": "authorization_code",
+                "code": result["code"],
+                "code_verifier": code_verifier,
+                "client_id": client_id,
+            },
+        )
+        access_token = str(tok_resp.get("access_token") or "").strip()
+        if not access_token:
+            raise RuntimeError("Beeper OAuth /oauth/token response missing access_token")
+        return access_token
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def build_proxy_handoff_argv(
+    host: str,
+    port: int,
+    pixel_ip: str = "",
+    wifi_port: int = DEFAULT_WIFI_PROXY_PORT,
+) -> list[str]:
+    """Build argv for in-memory handoff to beeper_usb_proxy.py (token is NEVER placed in argv)."""
+    proxy_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "beeper_usb_proxy.py")
+    argv = [sys.executable, proxy_script, "--beeper-local-url", f"http://{host}:{port}"]
+    if pixel_ip:
+        argv.extend(["--pixel-ip", pixel_ip, "--wifi-port", str(wifi_port)])
+    return argv
+
+
+def decide_token_delivery(
+    access_token: str,
+    host: str,
+    port: int,
+    pixel_ip: str = "",
+    wifi_port: int = DEFAULT_WIFI_PROXY_PORT,
+) -> dict:
+    """Choose direct Pixel Vault sealing (<= 48 B) vs in-memory proxy handoff (> 48 B)."""
+    token_bytes = access_token.encode("utf-8")
+    if len(token_bytes) <= SLOT_MAX_PT_BYTES:
+        return {
+            "mode": "vault",
+            "token_len": len(token_bytes),
+            "host_port": encode_host_port(host, port),
+        }
+    return {
+        "mode": "proxy",
+        "token_len": len(token_bytes),
+        "argv": build_proxy_handoff_argv(host, port, pixel_ip=pixel_ip, wifi_port=wifi_port),
+    }
+
+
+def handoff_to_proxy(
+    access_token: str,
+    host: str,
+    port: int,
+    pixel_ip: str = "",
+    wifi_port: int = DEFAULT_WIFI_PROXY_PORT,
+) -> int:
+    """Launch beeper_usb_proxy.py with the OAuth token passed strictly in-memory via env."""
+    argv = build_proxy_handoff_argv(host, port, pixel_ip=pixel_ip, wifi_port=wifi_port)
+    transport_desc = f"Wi-Fi 7 UDP ({pixel_ip}:{wifi_port})" if pixel_ip else "USB-C (18d1:5110)"
+    print(
+        f"[OAUTH] Access token is {len(access_token.encode('utf-8'))} B (> {SLOT_MAX_PT_BYTES} B Vault slot limit — redacted).",
+        flush=True,
+    )
+    print(
+        f"[OAUTH] Handing off in-memory to beeper_usb_proxy.py over {transport_desc} -> http://{host}:{port}",
+        flush=True,
+    )
+    child_env = os.environ.copy()
+    child_env["BEEPER_TOKEN"] = access_token
+    proc = subprocess.run(argv, env=child_env, check=False)
+    return int(proc.returncode)
+
+
+# ============================================================================
 # Offline Self-Test Suite
 # ============================================================================
+
+def _run_mock_oauth_loopback_test(
+    issued_token: str,
+    tamper_state: bool = False,
+) -> tuple[str, dict]:
+    """Spin up an in-process mock Beeper OAuth2 DCR + PKCE S256 server and exercise oauth_acquire_token()."""
+    state_bag: dict = {"registered": None, "auth_query": None, "token_form": None}
+
+    class _MockBeeperOAuthHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8")
+            if self.path == "/oauth/register":
+                req = json.loads(raw)
+                assert req["client_name"] == OAUTH_CLIENT_NAME
+                assert req["token_endpoint_auth_method"] == "none"
+                assert req["grant_types"] == ["authorization_code"]
+                assert req["response_types"] == ["code"]
+                assert req["scope"] == OAUTH_SCOPE
+                assert len(req["redirect_uris"]) == 1
+                state_bag["registered"] = req
+                port = self.server.server_address[1]
+                resp = {
+                    "client_id": "mock-silo-client-1",
+                    "client_name": req["client_name"],
+                    "grant_types": req["grant_types"],
+                    "response_types": req["response_types"],
+                    "redirect_uris": req["redirect_uris"],
+                    "scope": req["scope"],
+                    "token_endpoint_auth_method": "none",
+                    "client_id_issued_at": 1700000000,
+                    "authorization_endpoint": f"http://127.0.0.1:{port}/oauth/authorize",
+                    "token_endpoint": f"http://127.0.0.1:{port}/oauth/token",
+                }
+                payload = json.dumps(resp).encode("utf-8")
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            if self.path == "/oauth/token":
+                form = {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
+                state_bag["token_form"] = form
+                assert form.get("grant_type") == "authorization_code"
+                assert form.get("code") == "mock-auth-code-42"
+                assert form.get("client_id") == "mock-silo-client-1"
+                verifier = form.get("code_verifier", "")
+                expected_ch = (
+                    base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
+                    .rstrip(b"=")
+                    .decode("ascii")
+                )
+                assert expected_ch == state_bag["auth_query"]["code_challenge"], "PKCE S256 mismatch!"
+                resp = {
+                    "access_token": issued_token,
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "scope": OAUTH_SCOPE,
+                }
+                payload = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            self.send_response(404)
+            self.end_headers()
+
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/oauth/authorize":
+                qs = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+                assert qs.get("client_id") == "mock-silo-client-1"
+                assert qs.get("response_type") == "code"
+                assert qs.get("code_challenge_method") == "S256"
+                assert qs.get("scope") == OAUTH_SCOPE
+                state_bag["auth_query"] = qs
+                cb_state = "tampered-state" if tamper_state else qs["state"]
+                cb_url = f"{qs['redirect_uri']}?{urllib.parse.urlencode({'code': 'mock-auth-code-42', 'state': cb_state})}"
+                self.send_response(302)
+                self.send_header("Location", cb_url)
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    mock_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockBeeperOAuthHandler)
+    mock_port = mock_srv.server_address[1]
+    t = threading.Thread(target=mock_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t.start()
+
+    def _sim_browser(url: str) -> None:
+        # Simulate the user approving the consent page and following the 302 redirect to /callback
+        def _hit():
+            with urllib.request.urlopen(url, timeout=5) as r:
+                r.read()
+        threading.Thread(target=_hit, daemon=True).start()
+
+    try:
+        tok = oauth_acquire_token(
+            f"http://127.0.0.1:{mock_port}",
+            timeout_s=5.0,
+            open_browser_fn=_sim_browser,
+            quiet=True,
+        )
+        return tok, state_bag
+    finally:
+        mock_srv.shutdown()
+        mock_srv.server_close()
+
 
 def run_self_test() -> int:
     tests = []
@@ -329,6 +709,40 @@ def run_self_test() -> int:
     assert s_401["ok"] and s_401["http_status"] == 401
     tests.append("Direct zero-proxy Wi-Fi 7 Beeper sync log parser (HTTP 200 & 401 probe)")
 
+    # 4. Full loopback OAuth 2.0 DCR + PKCE S256 -> short token (<= 48 B) Vault seal + state CSRF rejection
+    short_tok = "bpr_short_oauth_token_32bytes_ok"
+    got_short, meta_short = _run_mock_oauth_loopback_test(short_tok, tamper_state=False)
+    assert got_short == short_tok
+    assert meta_short["registered"] is not None and meta_short["token_form"] is not None
+    plan_vault = decide_token_delivery(got_short, "192.0.2.10", 23373)
+    assert plan_vault["mode"] == "vault" and plan_vault["token_len"] == len(short_tok)
+    vp0 = build_svl1_put_payload(SLOT_BEEPER_TOKEN, LABEL_BEEPER_TOKEN, got_short.encode("utf-8"))
+    vp1 = build_svl1_put_payload(SLOT_BEEPER_HOST, LABEL_BEEPER_HOST, plan_vault["host_port"])
+    assert vp0[1] == len(short_tok) and vp1[18:] == b"192.0.2.10:23373"
+    # Verify OAuth state mismatch is rejected
+    try:
+        _run_mock_oauth_loopback_test(short_tok, tamper_state=True)
+        raise AssertionError("Tampered OAuth state must be rejected")
+    except RuntimeError as exc:
+        assert "state mismatch" in str(exc).lower()
+    tests.append("OAuth2 DCR + PKCE S256 loopback (<=48B Vault seal + CSRF state rejection)")
+
+    # 5. Full loopback OAuth 2.0 DCR + PKCE S256 -> long JWT (> 48 B) in-memory proxy handoff (USB-C & Wi-Fi 7)
+    long_jwt = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9." + ("a" * 64) + ".sig_mock_jwt"
+    got_long, _ = _run_mock_oauth_loopback_test(long_jwt, tamper_state=False)
+    assert got_long == long_jwt and len(got_long) > SLOT_MAX_PT_BYTES
+    plan_usb = decide_token_delivery(got_long, "192.0.2.10", 23373)
+    assert plan_usb["mode"] == "proxy" and plan_usb["token_len"] == len(long_jwt)
+    assert "--beeper-local-url" in plan_usb["argv"] and "http://192.0.2.10:23373" in plan_usb["argv"]
+    assert "--pixel-ip" not in plan_usb["argv"]
+    assert all(long_jwt not in arg for arg in plan_usb["argv"]), "Token must never appear in proxy argv!"
+    plan_wifi = decide_token_delivery(got_long, "192.0.2.10", 23373, pixel_ip="192.0.2.94", wifi_port=5110)
+    assert plan_wifi["mode"] == "proxy"
+    assert "--pixel-ip" in plan_wifi["argv"] and "192.0.2.94" in plan_wifi["argv"]
+    assert "--wifi-port" in plan_wifi["argv"] and "5110" in plan_wifi["argv"]
+    assert all(long_jwt not in arg for arg in plan_wifi["argv"]), "Token must never appear in proxy argv!"
+    tests.append("OAuth2 DCR + PKCE S256 loopback (>48B JWT in-memory proxy handoff USB-C & Wi-Fi 7)")
+
     for i, name in enumerate(tests, 1):
         print(f"  [PASS {i}/{len(tests)}] {name}")
     print(f"ALL {len(tests)}/{len(tests)} Silo beeper_direct_setup.py self-tests PASSED!")
@@ -337,11 +751,15 @@ def run_self_test() -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Silo EL2 Direct Zero-Proxy Wi-Fi 7 Beeper Provisioning & Sync CLI")
-    ap.add_argument("--self-test", action="store_true", help="Run offline SVL1/host:port/sync-parser self-tests")
+    ap.add_argument("--self-test", action="store_true", help="Run offline SVL1/OAuth2-PKCE/host:port/sync-parser self-tests")
+    ap.add_argument("--oauth", action="store_true", help="Acquire Beeper Desktop v5.0.0 token via OAuth 2.0 DCR + PKCE S256 browser approval")
     ap.add_argument("--host", help="LAN IPv4 address of Beeper Desktop host (e.g. 192.168.x.y)")
     ap.add_argument("--port", type=int, default=23373, help="Beeper Desktop Client API port (default: 23373)")
     ap.add_argument("--pin", default="1337", help="Silo Vault PIN to unlock before provisioning (default: 1337)")
     ap.add_argument("--token-env", default="BEEPER_TOKEN", help="Env var holding Beeper Bearer token (default: BEEPER_TOKEN)")
+    ap.add_argument("--pixel-ip", default="", help="Optional Pixel IPv4 for wireless Wi-Fi 7 UDP proxy fallback if OAuth token > 48 B")
+    ap.add_argument("--wifi-port", type=int, default=DEFAULT_WIFI_PROXY_PORT, help=f"Wi-Fi 7 proxy UDP port (default: {DEFAULT_WIFI_PROXY_PORT})")
+    ap.add_argument("--oauth-timeout", type=float, default=120.0, help="Seconds to wait for OAuth browser approval (default: 120)")
     ap.add_argument("--allow-empty-token", action="store_true", help="Provision host only (for unauthenticated 401/health probe)")
     ap.add_argument("--no-sync", action="store_true", help="Provision Vault slots without triggering immediate Wi-Fi sync")
     ap.add_argument("--sync-now", action="store_true", help="Trigger direct Wi-Fi 7 Beeper sync on Pixel without re-provisioning")
@@ -352,7 +770,7 @@ def main() -> int:
     if args.self_test:
         return run_self_test()
 
-    if not args.host and not args.sync_now:
+    if not args.host and not args.sync_now and not args.oauth:
         ap.print_help()
         return 1
 
@@ -360,14 +778,44 @@ def main() -> int:
     host_bytes = b""
     if args.host:
         host_bytes = encode_host_port(args.host, args.port)
+
+    if args.oauth:
+        oauth_host = args.host or "127.0.0.1"
+        access_token = oauth_acquire_token(
+            f"http://127.0.0.1:{args.port}",
+            timeout_s=args.oauth_timeout,
+        )
+        tok_len = len(access_token.encode("utf-8"))
+        if tok_len > SLOT_MAX_PT_BYTES:
+            return handoff_to_proxy(
+                access_token,
+                oauth_host,
+                args.port,
+                pixel_ip=args.pixel_ip,
+                wifi_port=args.wifi_port,
+            )
+        print(f"[OAUTH] Received access token ({tok_len} B <= {SLOT_MAX_PT_BYTES} B Vault slot limit — redacted).")
+        if not args.host:
+            print("ERROR: Pass --host <lan-ip> with --oauth so the Pixel Vault Slot 1 can store your Mac's LAN IP.", file=sys.stderr)
+            return 1
+        token_bytes = access_token.encode("utf-8")
+    elif args.host:
         raw_tok = os.environ.get(args.token_env, "").strip()
         if raw_tok:
             token_bytes = raw_tok.encode("utf-8")
             if len(token_bytes) > SLOT_MAX_PT_BYTES:
-                print(f"ERROR: Token in ${args.token_env} is {len(token_bytes)} B (Vault slot max is {SLOT_MAX_PT_BYTES} B).", file=sys.stderr)
+                print(
+                    f"ERROR: Token in ${args.token_env} is {len(token_bytes)} B (Vault slot max is {SLOT_MAX_PT_BYTES} B). "
+                    "Use beeper_usb_proxy.py or --oauth for automatic proxy handoff.",
+                    file=sys.stderr,
+                )
                 return 1
         elif not args.allow_empty_token:
-            print(f"ERROR: Set ${args.token_env} in environment (or pass --allow-empty-token for a 401 health probe).", file=sys.stderr)
+            print(
+                f"ERROR: Set ${args.token_env} in environment, pass --oauth for 1-click Beeper Desktop PKCE login, "
+                "or pass --allow-empty-token for a 401 health probe.",
+                file=sys.stderr,
+            )
             return 1
 
     link = SiloUsbDirectLink()

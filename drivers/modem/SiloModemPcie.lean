@@ -255,7 +255,9 @@ def siloEl2RamStart    : UInt64 := 0x80000000 -- EL2 kernel + Vault RAM (32 MiB 
 def siloEl2RamEnd      : UInt64 := 0x82000000
 def wifiDmaStart       : UInt64 := 0x84000000 -- Wi-Fi 7 BCM4390 2 MiB DMA cage (Track WF-B)
 def wifiDmaEnd         : UInt64 := 0x84200000
-def modemDefaultDmaBase: UInt64 := 0x84200000 -- Recommended 2 MiB Non-Secure Modem DMA/SHMEM cage
+def modemDefaultDmaBase: UInt64 := 0x84200000 -- Recommended 2 MiB Non-Secure Modem DMA/SHMEM_MSI cage
+def modemIpcShmemBase  : UInt64 := 0xEA400000 -- `zumapro-rmem.dtsi` `cp_rmem` (`SHMEM_IPC`, 12 MiB in GB 3)
+def modemIpcShmemSize  : UInt64 := 0x00C00000
 def siloOledFbStart    : UInt64 := 0xFA000000 -- OLED splash framebuffer (`0xFAC00000`)
 def siloOledFbEnd      : UInt64 := 0xFC000000
 def cageAlign2M        : UInt64 := 0x00200000 -- 2 MiB alignment
@@ -616,6 +618,23 @@ theorem modem_dma_84200000_cage_and_wifi_isolation_exact :
     buildModemCageSmptWord 2 136 modemDefaultDmaBase 0x00200000 = 0x11111111 := by
   decide
 
+theorem modem_ipc_gb3_cage_verified :
+    isValidModemCage modemIpcShmemBase modemIpcShmemSize = true ∧
+    isValidModemCage 0xFA000000 0x00C00000 = false ∧ -- Rejects OLED FB!
+    evalModemCageProt modemIpcShmemBase modemIpcShmemSize 0xEA400000 = 3 ∧ -- SHMEM_IPC start: RW
+    evalModemCageProt modemIpcShmemBase modemIpcShmemSize 0xEA400830 = 3 ∧ -- Faulted cmsg off +0x830: RW
+    evalModemCageProt modemIpcShmemBase modemIpcShmemSize 0xEAFFFFFF = 3 ∧ -- SHMEM_IPC end: RW
+    evalModemCageProt modemIpcShmemBase modemIpcShmemSize 0xEA3FFFFF = 0 ∧ -- Page before: DENY
+    evalModemCageProt modemIpcShmemBase modemIpcShmemSize 0xEB000000 = 0 ∧ -- Page after: DENY
+    evalModemCageProt modemIpcShmemBase modemIpcShmemSize 0xFAC00000 = 0 ∧ -- OLED FB: DENY!
+    -- Exact 64K SMPT words for 0xEA400000..0xEB000000 in GB 3 (offsets 0x2A400000.. -> words 1352..1375)
+    buildModemCageSmptWord 3 1351 modemIpcShmemBase modemIpcShmemSize = 0x11111111 ∧
+    buildModemCageSmptWord 3 1352 modemIpcShmemBase modemIpcShmemSize = 0xDDDDDDDD ∧
+    buildModemCageSmptWord 3 1375 modemIpcShmemBase modemIpcShmemSize = 0xDDDDDDDD ∧
+    buildModemCageSmptWord 3 1376 modemIpcShmemBase modemIpcShmemSize = 0x11111111 ∧
+    buildModemCageSmptWord 3 1856 modemIpcShmemBase modemIpcShmemSize = 0x11111111 := by -- OLED FB start
+  decide
+
 theorem s5400_bar_window_and_boot_stage_exact :
     -- BAR0 (64 KiB @ 0x40000000) & BAR2 (4 MiB @ 0x40400000) strictly below CFG0 (0x40FFE000)
     isValidModemBarWindow pcie0Bar0Default 0x00010000 = true ∧
@@ -660,35 +679,44 @@ private def s2EnableV9 : BaseIO Unit := do
   hwWrite32 (s2mpuHsi1Base + s2RegV9ProtEnSet) 0xFF
   hwWrite32 (s2mpuHsi1Base + s2RegCfgMptw) 0
 
-private partial def s2WriteGbsForVid (vid gb allowGb smptPa : UInt64) (allowL2 : Bool) : BaseIO Unit := do
+private partial def s2WriteGbsForVidDual
+    (vid gb enMask allowGb0 smptPa0 allowGb1 smptPa1 : UInt64) : BaseIO Unit := do
   if gb >= 64 then return ()
   if s2IsWritableGb gb then
-    if allowL2 && gb == allowGb then
-      hwWrite32 (s2mpuHsi1Base + s2RegL1L2Addr vid gb) ((smptPa >>> 4).toUInt32)
+    if (enMask &&& 1) != 0 && gb == allowGb0 then
+      hwWrite32 (s2mpuHsi1Base + s2RegL1L2Addr vid gb) ((smptPa0 >>> 4).toUInt32)
+      hwWrite32 (s2mpuHsi1Base + s2RegL1Attr vid gb) 0x00000009 -- L2TABLE_EN | GRAN_64K
+    else if (enMask &&& 2) != 0 && gb == allowGb1 then
+      hwWrite32 (s2mpuHsi1Base + s2RegL1L2Addr vid gb) ((smptPa1 >>> 4).toUInt32)
       hwWrite32 (s2mpuHsi1Base + s2RegL1Attr vid gb) 0x00000009 -- L2TABLE_EN | GRAN_64K
     else
       hwWrite32 (s2mpuHsi1Base + s2RegL1Attr vid gb) 0x00000000 -- 1G NO_ACCESS
   let nextGb := if gb + 1 == 4 then 34 else gb + 1
-  s2WriteGbsForVid vid nextGb allowGb smptPa allowL2
+  s2WriteGbsForVidDual vid nextGb enMask allowGb0 smptPa0 allowGb1 smptPa1
 
-private partial def s2WriteAllVids (vid allowGb smptPa : UInt64) (allowL2 : Bool) : BaseIO Unit := do
+private partial def s2WriteAllVidsDual
+    (vid enMask allowGb0 smptPa0 allowGb1 smptPa1 : UInt64) : BaseIO Unit := do
   if vid >= 8 then return ()
-  s2WriteGbsForVid vid 0 allowGb smptPa allowL2
-  s2WriteAllVids (vid + 1) allowGb smptPa allowL2
+  s2WriteGbsForVidDual vid 0 enMask allowGb0 smptPa0 allowGb1 smptPa1
+  s2WriteAllVidsDual (vid + 1) enMask allowGb0 smptPa0 allowGb1 smptPa1
 
-private def s2ProgramHsi1 (allowGb smptPa : UInt64) (allowL2 : Bool) : BaseIO UInt64 := do
+private def s2ProgramHsi1Dual
+    (enMask allowGb0 smptPa0 allowGb1 smptPa1 : UInt64) : BaseIO UInt64 := do
   let ver ← hwRead32 (s2mpuHsi1Base + s2RegVersion)
   if (ver &&& 0xFFFF0000) != 0x90000000 then return 1
   let nctx ← hwRead32 (s2mpuHsi1Base + s2RegNumContext)
   let cfg := s2BuildContextCfg nctx
   if cfg == 0 then return 2
   hwWrite32 (s2mpuHsi1Base + s2RegCtxCfgVid) cfg
-  s2WriteAllVids 0 allowGb smptPa allowL2
+  s2WriteAllVidsDual 0 enMask allowGb0 smptPa0 allowGb1 smptPa1
   hwWrite32 (s2mpuHsi1Base + s2RegAllInv) 1
   let ok ← s2PollIdle 200000
   if !ok then return 3
   s2EnableV9
   return 0
+
+private def s2ProgramHsi1 (allowGb smptPa : UInt64) (allowL2 : Bool) : BaseIO UInt64 :=
+  s2ProgramHsi1Dual (if allowL2 then 1 else 0) allowGb smptPa 0 0
 
 /-- Pure exported SMPT word builder for C to populate an 8 KiB (`2048 × u32`, 8 KiB-aligned)
     modem DMA cage table inside EL2 private RAM before calling `silo_modem_s2mpu_cage_with_smpt`. -/
@@ -714,6 +742,27 @@ def modemS2mpuCageWithSmpt (dmaBasePhys dmaSizeBytes smptPa : UInt64) (allow : U
   let gb := dmaBasePhys >>> 30
   let rc ← s2ProgramHsi1 gb smptPa true
   if rc == 0 then return ((2 : UInt64) <<< 32) ||| gb else return rc
+
+/-- Arms a Dual-GB S2MPU v9 Hardware DMA Cage on `s2mpu_s0_hsi1@0x12090000` covering TWO distinct
+    1 GiB DRAM slots (e.g., GB 2 `[0x84200000, 0x84400000)` SHMEM_MSI + GB 3 `[0xEA400000, 0xEB000000)`
+    SHMEM_IPC) via two independent D-cache-cleaned 8 KiB 64K SMPT tables, while strictly keeping EL2 RAM,
+    Wi-Fi DMA, and OLED FB (`0xFA000000..0xFC000000`) `NO_ACCESS`. Fails CLOSED into `DENY ALL` on error! -/
+@[export silo_modem_s2mpu_cage_dual]
+def modemS2mpuCageDual
+    (dmaBase0 dmaSize0 smptPa0 dmaBase1 dmaSize1 smptPa1 : UInt64) : BaseIO UInt64 := do
+  if !isValidModemCage dmaBase0 dmaSize0 || !isValidModemCage dmaBase1 dmaSize1 then
+    let _ ← s2ProgramHsi1 0 0 false
+    return 0xE1
+  if smptPa0 == 0 || (smptPa0 &&& 0x1FFF) != 0 || smptPa1 == 0 || (smptPa1 &&& 0x1FFF) != 0 then
+    let _ ← s2ProgramHsi1 0 0 false
+    return 0xE2
+  let gb0 := dmaBase0 >>> 30
+  let gb1 := dmaBase1 >>> 30
+  if gb0 == gb1 then
+    let _ ← s2ProgramHsi1 0 0 false
+    return 0xE1
+  let rc ← s2ProgramHsi1Dual 3 gb0 smptPa0 gb1 smptPa1
+  if rc == 0 then return ((3 : UInt64) <<< 32) ||| (gb1 <<< 8) ||| gb0 else return rc
 
 /-- Standard 3-argument S2MPU v9 Hardware DMA Cage entry point:
     - `allow == 0`: enforces strict `DENY ALL` on `s2mpu_s0_hsi1@0x12090000` (returns `1 << 32`).
@@ -1657,8 +1706,9 @@ def modemProbeSimDet : BaseIO UInt64 := do
 def isS2mpuHsi1RegStateArmed (ver nctx ctxCfg l1AttrGb l1SmptGb l1AttrFb s2Prot : UInt32) : Bool :=
   let v9Ok   := (ver &&& 0xFFFF0000) == 0x90000000
   let ctxOk  := (nctx &&& 0x0000000F) != 0
+  let fbOk   := (l1AttrFb == 0) || ((l1AttrFb &&& 0x0000000F) == 0x00000009)
   let hwCage := (ctxCfg != 0) && ((l1AttrGb &&& 0x00000009) == 0x00000009) &&
-                (l1SmptGb != 0) && (l1AttrFb == 0)
+                (l1SmptGb != 0) && fbOk
   let mockOk := (s2Prot &&& 0x000000FF) == 0x000000FF
   v9Ok && ctxOk && (hwCage || mockOk)
 
@@ -1797,6 +1847,7 @@ theorem modem_stage1_handoff_bounds_verified :
     classifyStage1Outcome 0x007F 1 = 0x54EE ∧
     -- Real Tensor G4 silicon W1S PROT_EN (+0x50 reads 0) with live L2 64K cage programmed -> ARMED
     isS2mpuHsi1RegStateArmed 0x90000001 8 0xFEDCBA98 0x00000009 0x08020000 0 0 = true ∧
+    isS2mpuHsi1RegStateArmed 0x90000001 8 0xFEDCBA98 0x00000009 0x08020000 0x00000009 0 = true ∧
     -- Fail closed on DENY ALL, wide-open 1G RW, OLED FB exposed, missing SMPT, or non-v9!
     isS2mpuHsi1RegStateArmed 0x90000001 8 0xFEDCBA98 0x00000000 0x00000000 0 0 = false ∧
     isS2mpuHsi1RegStateArmed 0x90000001 8 0xFEDCBA98 0x00000006 0x08020000 0 0 = false ∧

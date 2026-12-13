@@ -14,6 +14,7 @@ Usage:
   python3 modem_ctl.py --boot-stage1 [--boff HEX] [--bsize HEX]
   python3 modem_ctl.py --boot-stage2 [--db-mask] [--boff HEX] [--bsize HEX]
   python3 modem_ctl.py --dump-msi
+  python3 modem_ctl.py --dump-ipc
   python3 modem_ctl.py --peek-meta
   python3 modem_ctl.py --peek TARGET OFF LEN [--out FILE]
   python3 modem_ctl.py --sim-status
@@ -54,6 +55,7 @@ MD_CMD_SEND_SMS = 9
 MD_CMD_BOOT_STAGE2 = 10
 MD_CMD_MSI_DUMP = 11
 MD_CMD_MODEM_PEEK = 12
+MD_CMD_IPC_DUMP = 13
 
 MD_ACK_INFO = 0x81
 MD_ACK_BAR0_RD = 0x82
@@ -67,6 +69,7 @@ MD_ACK_SEND_SMS = 0x89
 MD_ACK_BOOT_STAGE2 = 0x8A
 MD_ACK_MSI_DUMP = 0x8B
 MD_ACK_MODEM_PEEK = 0x8C
+MD_ACK_IPC_DUMP = 0x8D
 
 PEEK_TARGETS = {"modem": 0, "staged": 1, "cbd": 2}
 
@@ -205,10 +208,10 @@ def extract_smd1_from_stream(buf: bytearray):
     valid_cmds = {
         MD_CMD_INFO, MD_CMD_BAR0_RD, MD_CMD_TOC_INFO, MD_CMD_POWER_OFF,
         MD_CMD_BOOT_STAGE1, MD_CMD_SIM_STATUS, MD_CMD_DIAL, MD_CMD_CALL_CTRL, MD_CMD_SEND_SMS,
-        MD_CMD_BOOT_STAGE2, MD_CMD_MSI_DUMP, MD_CMD_MODEM_PEEK,
+        MD_CMD_BOOT_STAGE2, MD_CMD_MSI_DUMP, MD_CMD_MODEM_PEEK, MD_CMD_IPC_DUMP,
         MD_ACK_INFO, MD_ACK_BAR0_RD, MD_ACK_TOC_INFO, MD_ACK_POWER_OFF,
         MD_ACK_BOOT_STAGE1, MD_ACK_SIM_STATUS, MD_ACK_DIAL, MD_ACK_CALL_CTRL, MD_ACK_SEND_SMS,
-        MD_ACK_BOOT_STAGE2, MD_ACK_MSI_DUMP, MD_ACK_MODEM_PEEK,
+        MD_ACK_BOOT_STAGE2, MD_ACK_MSI_DUMP, MD_ACK_MODEM_PEEK, MD_ACK_IPC_DUMP,
     }
     while True:
         idx = buf.find(SMD1_MAGIC)
@@ -706,6 +709,7 @@ def run_self_test() -> int:
     assert decode_smd1(encode_smd1(MD_CMD_MSI_DUMP, 27, b"")) == (MD_CMD_MSI_DUMP, 27, b"")
     peek_pay = struct.pack("<II", (2 << 28) | 0x400, 256)
     assert decode_smd1(encode_smd1(MD_CMD_MODEM_PEEK, 28, peek_pay)) == (MD_CMD_MODEM_PEEK, 28, peek_pay)
+    assert decode_smd1(encode_smd1(MD_CMD_IPC_DUMP, 30, b"")) == (MD_CMD_IPC_DUMP, 30, b"")
     smd_dial = encode_smd1(MD_CMD_DIAL, 21, b"+17875551234")
     assert decode_smd1(smd_dial) == (MD_CMD_DIAL, 21, b"+17875551234")
     tests.append("3GPP GSM-7 ('hellohello'==E8329BFD4697D9EC37), BCD, SIT_DIAL/SMS & Stage-1/2 handoff")
@@ -852,6 +856,38 @@ def cmd_dump_msi(link: SiloUsbModemLink) -> int:
     return 0
 
 
+def cmd_dump_ipc(link: SiloUsbModemLink) -> int:
+    rcmd, _, rpay, rtt_ms = link.exchange_smd1(MD_CMD_IPC_DUMP, 0x31, b"", timeout_s=3.0)
+    if rcmd != MD_ACK_IPC_DUMP or len(rpay) != 192:
+        print(f"ERROR: Expected MD_ACK_IPC_DUMP (0x8D, 192B), got 0x{rcmd:02x} ({len(rpay)}B)", file=sys.stderr)
+        return 1
+    words = struct.unpack("<48I", rpay)
+    hdr_names = {
+        0x00: "magic", 0x04: "mem_access",
+        0x08: "fmt_tx_h", 0x0C: "fmt_tx_t", 0x10: "fmt_rx_h", 0x14: "fmt_rx_t",
+        0x18: "raw_tx_h", 0x1C: "raw_tx_t", 0x20: "raw_rx_h", 0x24: "raw_rx_t",
+        0x64: "srinfo_off", 0x70: "cap_off",
+    }
+    cmsg_names = {
+        0x800: "ap2cp_msg", 0x804: "cp2ap_msg",
+        0x808: "ap2cp_united_status", 0x80C: "cp2ap_united_status",
+        0x824: "ap2cp_kerneltime", 0x82C: "ap2cp_handover_blk", 0x830: "cp_fault_830",
+    }
+    print(f"=== Exynos 5400 SHMEM_IPC (0xEA400000) Dump (SMD1 RTT={rtt_ms:.2f} ms) ===")
+    for i in range(32):
+        off = i * 4
+        if off in hdr_names or words[i] != 0:
+            nm = hdr_names.get(off, f"hdr_0x{off:02x}")
+            print(f"  IPC[+0x{off:03x}] {nm:<20s} = 0x{words[i]:08x}")
+    for i in range(16):
+        off = 0x800 + i * 4
+        val = words[32 + i]
+        if off in cmsg_names or val != 0:
+            nm = cmsg_names.get(off, f"cmsg_0x{off:03x}")
+            print(f"  IPC[+0x{off:03x}] {nm:<20s} = 0x{val:08x}")
+    return 0
+
+
 def cmd_peek_meta(link: SiloUsbModemLink) -> int:
     pay = struct.pack("<II", 3 << 28, 0)
     rcmd, _, rpay, rtt_ms = link.exchange_smd1(MD_CMD_MODEM_PEEK, 0x30, pay, timeout_s=3.0)
@@ -985,6 +1021,7 @@ def main() -> int:
     ap.add_argument("--bsize", metavar="HEX", help="Override image byte size for --boot-stage1 / --boot-stage2")
     ap.add_argument("--db-mask", action="store_true", help="Use DOORBELL_INT_MASK(0) = 0x00010000 for --boot-stage2")
     ap.add_argument("--dump-msi", action="store_true", help="Dump SHMEM msi_reg_type, staged[0..7], GPIOs & BAR0 diag")
+    ap.add_argument("--dump-ipc", action="store_true", help="Dump SHMEM_IPC (0xEA400000) header & control messages")
     ap.add_argument("--peek-meta", action="store_true", help="Read modem.bin and vendor_a/bin/cbd inode metadata")
     ap.add_argument("--peek", nargs=3, metavar=("TARGET", "OFF", "LEN"), help="Read bytes from modem|staged|cbd")
     ap.add_argument("--out", metavar="FILE", help="Write --peek raw bytes to FILE instead of hex dump")
@@ -1002,8 +1039,9 @@ def main() -> int:
 
     any_op = any([
         args.info, args.toc, args.bar0_read is not None, args.dump_bar0 is not None,
-        args.boot_stage1, args.boot_stage2, args.dump_msi, args.peek_meta, args.peek is not None,
-        args.sim_status, args.dial is not None, args.hangup, args.answer,
+        args.boot_stage1, args.boot_stage2, args.dump_msi, args.dump_ipc,
+        args.peek_meta, args.peek is not None, args.sim_status,
+        args.dial is not None, args.hangup, args.answer,
         args.send_sms is not None, args.power_off,
     ])
     if not any_op:
@@ -1032,6 +1070,8 @@ def main() -> int:
             rc |= cmd_boot_stage2(link, boff=boff_v, bsize=bsize_v, db_mask=args.db_mask)
         if args.dump_msi:
             rc |= cmd_dump_msi(link)
+        if args.dump_ipc:
+            rc |= cmd_dump_ipc(link)
         if args.peek_meta:
             rc |= cmd_peek_meta(link)
         if args.peek is not None:

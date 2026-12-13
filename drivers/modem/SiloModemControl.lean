@@ -162,6 +162,7 @@ def isValidExtendedSmd1Cmd (cmd plen : UInt64) : Bool :=
   else if cmd == 10 then plen == 0 || plen == 8 || plen == 12 -- MD_CMD_BOOT_STAGE2 (opt <III boff, bsize, flags)
   else if cmd == 11 then plen == 0              -- MD_CMD_MSI_DUMP
   else if cmd == 12 then plen == 8              -- MD_CMD_MODEM_PEEK (<II target_and_off, req_len)
+  else if cmd == 13 then plen == 0              -- MD_CMD_IPC_DUMP
   else false
 
 /-! ## 4. Kernel-Checked `decide` Proof Bundles -/
@@ -241,7 +242,8 @@ theorem smd1_extended_operator_cmds_verified :
     isValidExtendedSmd1Cmd 11 0 = true ∧
     isValidExtendedSmd1Cmd 12 8 = true ∧
     isValidExtendedSmd1Cmd 12 0 = false ∧
-    isValidExtendedSmd1Cmd 13 0 = false ∧
+    isValidExtendedSmd1Cmd 13 0 = true ∧
+    isValidExtendedSmd1Cmd 14 0 = false ∧
     crc16UpdateByte (crc16UpdateByte 0xFFFF smd1Magic0.toUInt64) smd1Magic1.toUInt64 = 0x6EDF := by
   decide
 

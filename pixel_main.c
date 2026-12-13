@@ -428,6 +428,8 @@ extern uint64_t silo_modem_build_cage_smpt_word(uint64_t gb, uint64_t wordIdx,
                                                 uint64_t dmaBasePhys, uint64_t dmaSizeBytes);
 extern uint64_t silo_modem_s2mpu_cage_with_smpt(uint64_t dmaBasePhys, uint64_t dmaSizeBytes,
                                                 uint64_t smptPa, uint32_t allow);
+extern uint64_t silo_modem_s2mpu_cage_dual(uint64_t dmaBase0, uint64_t dmaSize0, uint64_t smptPa0,
+                                           uint64_t dmaBase1, uint64_t dmaSize1, uint64_t smptPa1);
 extern uint64_t silo_modem_s2mpu_cage(uint64_t dmaBasePhys, uint64_t dmaSizeBytes, uint32_t allow);
 extern uint64_t silo_modem_power_on_s5400(void);
 extern lean_obj_res silo_modem_power_off_s5400(void);
@@ -599,6 +601,7 @@ static uint64_t g_guest_base = 0;
 static volatile uint64_t g_silo_secret_canary __attribute__((aligned(4096))) = 0;
 static uint32_t g_s2mpu_smpt_64k[2048] __attribute__((aligned(8192)));
 static uint32_t g_modem_smpt_64k[2048] __attribute__((aligned(8192)));
+static uint32_t g_modem_ipc_smpt_64k[2048] __attribute__((aligned(8192)));
 static uint32_t g_wifi_smpt_64k[2048]  __attribute__((aligned(8192)));
 static uint32_t g_cam_smpt_64k[2048]   __attribute__((aligned(8192)));
 static uint64_t g_el2_mmu_l1[512] __attribute__((aligned(4096)));
@@ -4022,6 +4025,8 @@ static void probe_ufs_super_wifi_fw(uint64_t ufs_dma_phys) {
  * Wave 8: Exynos 5400 5G Modem Telemetry, UFS modem_a TOC & SMD1 USB-C Handler
  * ============================================================================ */
 #define MODEM_DMA_BASE 0x84200000ULL /* 2 MiB aligned, strictly disjoint from EL2/Wi-Fi/FB */
+#define MODEM_IPC_BASE 0xEA400000ULL /* 12 MiB `cp_rmem` (`SHMEM_IPC`) in GB 3, disjoint from OLED FB */
+#define MODEM_IPC_SIZE 0x00C00000ULL
 
 typedef struct {
     uint32_t tag;
@@ -4458,8 +4463,20 @@ static void modem_refresh_msi_dram(void) {
     g_modem_msi_cafe    = msi[0x30u / 4u];
 }
 
+static void modem_init_shmem_ipc(void) {
+    if (g_hw.is_qemu_virt) return;
+    volatile uint32_t * ipc = (volatile uint32_t *)(uintptr_t)MODEM_IPC_BASE;
+    for (uint32_t i = 0u; i < 4096u; i++) ipc[i] = 0u; /* 16 KiB: header, legacy H/T, cmsg, start */
+    ipc[0x0000u / 4u] = 0x0000BDBDu; /* SHM_BOOT_MAGIC */
+    ipc[0x0004u / 4u] = 1u;          /* mem_access = 1 */
+    ipc[0x0064u / 4u] = 0x00400000u; /* srinfo_offset */
+    ipc[0x0070u / 4u] = 0x000000A0u; /* capability_offset */
+    ipc[0x0808u / 4u] = (1u << 5) | (1u << 14); /* ap2cp_united_status: PDA_ACTIVE=1 | ds_det=1 */
+    el2_dcache_clean_range(MODEM_IPC_BASE, 0x4000ULL);
+}
+
 static void modem_wake_and_probe(uint32_t pulse, uint32_t * s2mpu_mode_out, uint64_t * modem_word_out) {
-    /* 1. Zero SHMEM header page [0x84200000..+4096) & clean D-cache before modem DMA */
+    /* 1. Zero SHMEM header page [0x84200000..+4096) & initialize SHMEM_IPC before modem DMA */
     g_modem_msi_boot_st = 0u;
     g_modem_msi_err_rep = 0u;
     g_modem_msi_cafe    = 0u;
@@ -4468,6 +4485,7 @@ static void modem_wake_and_probe(uint32_t pulse, uint32_t * s2mpu_mode_out, uint
         volatile uint32_t * shm = (volatile uint32_t *)(uintptr_t)MODEM_DMA_BASE;
         for (uint32_t i = 0u; i < 1024u; i++) shm[i] = 0u;
         el2_dcache_clean_range(MODEM_DMA_BASE, 4096ULL);
+        modem_init_shmem_ipc();
         (void)silo_s2mpu_clear_fault(0x12090000ULL, 0xFFULL);
     }
 
@@ -4484,14 +4502,20 @@ static void modem_wake_and_probe(uint32_t pulse, uint32_t * s2mpu_mode_out, uint
     if (((g_modem_pcie_word >> 56) & 0xFFu) == 0x06u) {
         /* 3. Enumerate BAR0/BAR2, clear DBI2 masks, enable MEM|BM, program iATU OB1/OB2 */
         g_modem_bar_word   = silo_modem_pcie0_enum_bars();
-        /* 4. Now arm 8 KiB 64K SMPT S2MPU_HSI1 cage for [0x84200000, 0x84400000) (2 MiB, disjoint from EL2/Wi-Fi/FB) */
+        /* 4. Arm Dual-GB 64K SMPT S2MPU_HSI1 cage:
+         *    - GB 2 [0x84200000, 0x84400000) SHMEM_MSI + staging (2 MiB)
+         *    - GB 3 [0xEA400000, 0xEB000000) SHMEM_IPC (12 MiB, disjoint from OLED FB 0xFA000000) */
         for (uint64_t w = 0; w < 2048ULL; w++) {
             g_modem_smpt_64k[w] = (uint32_t)silo_modem_build_cage_smpt_word(
                 MODEM_DMA_BASE >> 30, w, MODEM_DMA_BASE, 0x00200000ULL);
+            g_modem_ipc_smpt_64k[w] = (uint32_t)silo_modem_build_cage_smpt_word(
+                MODEM_IPC_BASE >> 30, w, MODEM_IPC_BASE, MODEM_IPC_SIZE);
         }
         el2_dcache_clean_range((uint64_t)(uintptr_t)g_modem_smpt_64k, sizeof(g_modem_smpt_64k));
-        g_modem_s2mpu_word = silo_modem_s2mpu_cage_with_smpt(
-            MODEM_DMA_BASE, 0x00200000ULL, (uint64_t)(uintptr_t)g_modem_smpt_64k, 1u);
+        el2_dcache_clean_range((uint64_t)(uintptr_t)g_modem_ipc_smpt_64k, sizeof(g_modem_ipc_smpt_64k));
+        g_modem_s2mpu_word = silo_modem_s2mpu_cage_dual(
+            MODEM_DMA_BASE, 0x00200000ULL, (uint64_t)(uintptr_t)g_modem_smpt_64k,
+            MODEM_IPC_BASE, MODEM_IPC_SIZE, (uint64_t)(uintptr_t)g_modem_ipc_smpt_64k);
         if (s2mpu_mode_out) *s2mpu_mode_out = (g_modem_s2mpu_word >> 32) ? 1u : 0u;
         /* 5. Arm RC/EP MSI + 1:1 inbound DMA into S2MPU-caged 0x84200000 */
         g_modem_shmem_word = silo_modem_setup_inbound_shmem(MODEM_DMA_BASE, MODEM_DMA_BASE, 0x00200000ULL);
@@ -4911,6 +4935,23 @@ static void modem_smd1_handle_complete(uint32_t flen, uint32_t * s2mpu_mode_out,
         }
         for (uint32_t i = 0u; i < actual_len; i++) g_net_tx_buf[8u + i] = peek_buf[i];
         tx_len = modem_smd1_build_raw_ack(0x8Cu, seq, actual_len);
+    } else if (cmd == 13u) { /* MD_CMD_IPC_DUMP: 192B (48 x u32 LE) SHMEM_IPC[0x00..0x7C] & [0x800..0x83C] */
+        uint32_t words[48];
+        memset(words, 0, sizeof(words));
+        if (!g_hw.is_qemu_virt) {
+            el2_dcache_civac_range(MODEM_IPC_BASE, 0x1000ULL);
+            const volatile uint32_t * ipc = (const volatile uint32_t *)(uintptr_t)MODEM_IPC_BASE;
+            for (uint32_t i = 0u; i < 32u; i++) words[i] = ipc[i];
+            for (uint32_t i = 0u; i < 16u; i++) words[32u + i] = ipc[(0x0800u / 4u) + i];
+        }
+        for (uint32_t i = 0u; i < 48u; i++) {
+            uint32_t v = words[i];
+            g_net_tx_buf[8u + i * 4u + 0u] = (uint8_t)(v & 0xFFu);
+            g_net_tx_buf[8u + i * 4u + 1u] = (uint8_t)((v >> 8) & 0xFFu);
+            g_net_tx_buf[8u + i * 4u + 2u] = (uint8_t)((v >> 16) & 0xFFu);
+            g_net_tx_buf[8u + i * 4u + 3u] = (uint8_t)((v >> 24) & 0xFFu);
+        }
+        tx_len = modem_smd1_build_raw_ack(0x8Du, seq, 192u);
     } else if (cmd == 6u) { /* MD_CMD_SIM_STATUS */
         g_modem_sim_word = silo_modem_probe_sim_det();
         (void)silo_modem_sit_build_call_ctrl(3u, seq, 0u);

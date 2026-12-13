@@ -449,6 +449,27 @@ def parse_boot_ufs_log(text: str) -> dict:
     return out
 
 
+def parse_dhcp_log(text: str) -> dict:
+    """Extract live Wi-Fi 7 DHCP/ARP/Ping/DNS/HTTP telemetry from Pixel 'd' output."""
+    out = {}
+    for key, pat in (
+        ("ip", r"\bIP=(\d+\.\d+\.\d+\.\d+)"),
+        ("mask", r"\bMASK=(\d+\.\d+\.\d+\.\d+)"),
+        ("gw", r"\bGW=(\d+\.\d+\.\d+\.\d+)"),
+        ("dns", r"\bDNS=(\d+\.\d+\.\d+\.\d+)"),
+        ("mac", r"\bMAC=([0-9a-fA-F:]{17})"),
+        ("bssid", r"\bBSSID=([0-9a-fA-F:]{17})"),
+        ("http_status", r"WIFI HTTP\([^)]*\):\s*OK\s+STATUS=(\d+)"),
+    ):
+        m = re.search(pat, text)
+        if m:
+            out[key] = m.group(1)
+    m_dns_ip = re.search(r"WIFI DNS\([^)]*\):\s*OK\s+IP=(\d+\.\d+\.\d+\.\d+)", text)
+    if m_dns_ip:
+        out["dns_resolved_ip"] = m_dns_ip.group(1)
+    return out
+
+
 def format_bcm_nvram(nvram_text: bytes) -> bytes:
     """Format Broadcom NVRAM file for BAR2 TCM tail (NUL-separated vars + 4B pad + token footer)."""
     out = bytearray()
@@ -591,12 +612,25 @@ class SiloUsbWifiLink:
         if rc != 0 or sent.value != len(data):
             raise RuntimeError(f"USB Bulk OUT failed: rc={rc}, sent={sent.value}/{len(data)}")
 
-    def recv_text_stream(self, max_wait_s: float = 20.0, idle_done_s: float = 1.2) -> str:
-        """Stream live UTF-8 log output from Pixel over EP1 IN until quiet after first output."""
+    def recv_text_stream(
+        self,
+        max_wait_s: float = 20.0,
+        idle_done_s: float = 2.0,
+        wait_for_markers: tuple = (),
+        stop_markers: tuple = (),
+    ) -> str:
+        """Stream live UTF-8 log output from Pixel over EP1 IN.
+
+        If `wait_for_markers` is non-empty, do not exit on an idle gap until at least
+        one marker appears in the received text (prevents exiting during multi-second
+        silent UFS firmware streaming or DHCP handshakes).
+        """
         buf = (ctypes.c_ubyte * 512)()
         out = bytearray()
         t_start = time.monotonic()
         t_last = None
+        seen_required = not bool(wait_for_markers)
+        seen_stop = False
         while time.monotonic() - t_start < max_wait_s:
             got = ctypes.c_int(0)
             rc = self.lib.libusb_bulk_transfer(self.handle, EP_IN, buf, 512, ctypes.byref(got), 150)
@@ -606,10 +640,18 @@ class SiloUsbWifiLink:
                 t_last = time.monotonic()
                 sys.stdout.write(chunk.decode("utf-8", "replace"))
                 sys.stdout.flush()
+                if not seen_required or (stop_markers and not seen_stop):
+                    text_so_far = out.decode("utf-8", "replace")
+                    if not seen_required and any(m in text_so_far for m in wait_for_markers):
+                        seen_required = True
+                    if stop_markers and any(m in text_so_far for m in stop_markers):
+                        seen_stop = True
             elif rc not in (0, -7):
                 raise RuntimeError(f"USB Bulk IN failed: rc={rc}")
-            if t_last is not None and (time.monotonic() - t_last) >= idle_done_s:
-                break
+            if seen_required and t_last is not None:
+                idle_lim = 0.6 if seen_stop else idle_done_s
+                if (time.monotonic() - t_last) >= idle_lim:
+                    break
         return out.decode("utf-8", "replace")
 
     def recv_swf1(self, timeout_s: float = 2.5):
@@ -745,7 +787,7 @@ def run_self_test() -> int:
     assert jack["status"] == 0 and "pmk_zeroized" in jack["steps"] and "set_ssid" in jack["steps"]
     tests.append("SWF1 WF_CMD_SCAN_REQ/WF_ACK_SCAN & WF_CMD_JOIN_REQ/WF_ACK_JOIN round-trip")
 
-    # 9. --boot-ufs live log telemetry parser
+    # 9. --boot-ufs & --dhcp live log telemetry parsers
     sample_log = (
         "WIFI FW BOOT: fwIno=0x90b fwSize=0x2667ef fwBytes=0x2667ef calBytes=0x573f "
         "armWrap=0x18504000 halt=0x100000003 boot=0x800000000023f000 "
@@ -755,7 +797,15 @@ def run_self_test() -> int:
     assert parsed["fwBytes"] == 0x2667EF and parsed["fwBytes"] == parsed["fwSize"]
     assert parsed["shared"] == 0x0023F000 and parsed["mac"] == "aa:bb:cc:dd:ee:ff"
     assert "BCM4390" in parsed["ver"]
-    tests.append("UFS->TCM --boot-ufs live log telemetry parser")
+    dhcp_sample = (
+        "WIFI DHCP: stage=2 IP=10.0.0.42 MASK=255.255.255.0 GW=10.0.0.1 DNS=10.0.0.1\n"
+        "WIFI DNS(example.com): OK IP=93.184.216.34 rtt=5ms\n"
+        "WIFI HTTP(example.com): OK STATUS=200 state=3 rtt=12ms\n"
+    )
+    dp = parse_dhcp_log(dhcp_sample)
+    assert dp["ip"] == "10.0.0.42" and dp["gw"] == "10.0.0.1"
+    assert dp["dns_resolved_ip"] == "93.184.216.34" and dp["http_status"] == "200"
+    tests.append("UFS->TCM --boot-ufs & --dhcp live log telemetry parsers")
 
     for i, name in enumerate(tests, 1):
         print(f"  [PASS {i}/{len(tests)}] {name}")
@@ -790,12 +840,18 @@ def cmd_bar0_read(link: SiloUsbWifiLink, win_addr: int, reg_off: int) -> int:
 
 
 def cmd_boot_ufs(link: SiloUsbWifiLink, wait_s: float = 25.0) -> int:
+    link._drain_rx()
     print("Sending 'f' over USB-C -> streaming UFS ext4 BCM4390 firmware -> BAR2 TCM & booting ARMCA7...", flush=True)
     t0 = time.perf_counter()
     link.send_bytes(b"f")
-    log = link.recv_text_stream(max_wait_s=wait_s, idle_done_s=1.5)
+    log = link.recv_text_stream(
+        max_wait_s=wait_s,
+        idle_done_s=2.0,
+        wait_for_markers=("WLC_UP", "WIFI FW BOOT", "WIFI UFS BOOT"),
+        stop_markers=("FW_CONS:",),
+    )
     dt = time.perf_counter() - t0
-    if not log.endswith("\n"):
+    if log and not log.endswith("\n"):
         print()
     parsed = parse_boot_ufs_log(log)
     print(f"=== BCM4390 UFS Boot Summary ({dt:.2f}s) ===")
@@ -814,7 +870,32 @@ def cmd_boot_ufs(link: SiloUsbWifiLink, wait_s: float = 25.0) -> int:
         print(f"  WLC cur_etheraddr : {parsed['mac']}")
     if "ver" in parsed:
         print(f"  WLC ver           : {parsed['ver']}")
-    return 0 if log.strip() else 1
+    return 0 if ("WLC_UP=OK" in log or "fwBytes" in parsed or log.strip()) else 1
+
+
+def cmd_dhcp(link: SiloUsbWifiLink, wait_s: float = 15.0) -> int:
+    link._drain_rx()
+    print("Sending 'd' over USB-C -> running untethered Wi-Fi 7 DHCP / ARP / Ping / DNS / HTTP...", flush=True)
+    t0 = time.perf_counter()
+    link.send_bytes(b"d")
+    log = link.recv_text_stream(
+        max_wait_s=wait_s,
+        idle_done_s=2.0,
+        wait_for_markers=("WIFI DHCP:", "WIFI DATA:"),
+        stop_markers=("WIFI HTTP(",),
+    )
+    dt = time.perf_counter() - t0
+    if log and not log.endswith("\n"):
+        print()
+    parsed = parse_dhcp_log(log)
+    print(f"=== Live Wi-Fi 7 Network Summary ({dt:.2f}s) ===")
+    if "ip" in parsed:
+        print(f"  Pixel Wi-Fi IP    : {parsed['ip']}")
+    if "mask" in parsed or "gw" in parsed:
+        print(f"  Mask / Gateway    : {parsed.get('mask', '?')}  gw={parsed.get('gw', '?')}  dns={parsed.get('dns', '?')}")
+    if "dns_resolved_ip" in parsed or "http_status" in parsed:
+        print(f"  DNS / HTTP        : resolved={parsed.get('dns_resolved_ip', '?')}  HTTP={parsed.get('http_status', '?')}")
+    return 0 if "ip" in parsed else 1
 
 
 def cmd_scan(link: SiloUsbWifiLink, wait_s: float = 8.0) -> int:
@@ -927,8 +1008,10 @@ def main() -> int:
     ap.add_argument("--boot-ufs", action="store_true", help="Send 'f' to stream UFS ext4 FW -> BAR2 TCM & boot ARMCA7")
     ap.add_argument("--scan", action="store_true", help="Trigger live 802.11 escan on Pixel & print AP table")
     ap.add_argument("--join", metavar="SSID", help="Join a live Wi-Fi network dynamically over SWF1 (never hardcoded)")
-    ap.add_argument("--psk", metavar="PASSPHRASE", default=None, help="WPA2-PSK passphrase for --join (or prompted)")
-    ap.add_argument("--open", action="store_true", help="Join an open (no-PSK) network with --join")
+    ap.add_argument("--dhcp", action="store_true", help="Send 'd' for live Wi-Fi 7 DHCP/ARP/Ping/DNS/HTTP and print Pixel IP")
+    ap.add_argument("--connect", metavar="SSID", help="1-command full bring-up: --boot-ufs -> --join <SSID> -> --dhcp")
+    ap.add_argument("--psk", metavar="PASSPHRASE", default=None, help="WPA2-PSK passphrase for --join/--connect (or prompted)")
+    ap.add_argument("--open", action="store_true", help="Join an open (no-PSK) network with --join/--connect")
     ap.add_argument("--upload-fw", metavar="FW_BIN", help="Stream BCM4390 firmware binary into BAR2 TCM via SWF1")
     ap.add_argument("--nvram", metavar="NVRAM_TXT", help="Optional Broadcom NVRAM/cal file for --upload-fw")
     ap.add_argument("--tcm-size", type=lambda s: int(s, 0), default=0x240000, help="BAR2 TCM size (default: 0x240000)")
@@ -939,18 +1022,19 @@ def main() -> int:
     if args.self_test:
         return run_self_test()
 
-    if not (args.info or args.bar0_read or args.boot_ufs or args.scan or args.join or args.upload_fw):
+    if not (args.info or args.bar0_read or args.boot_ufs or args.scan or args.join or args.dhcp or args.connect or args.upload_fw):
         ap.print_help()
         return 1
 
+    target_ssid = args.connect or args.join
     join_psk = ""
-    if args.join:
+    if target_ssid:
         if args.open:
             join_psk = ""
         elif args.psk is not None:
             join_psk = args.psk
         else:
-            join_psk = getpass.getpass(f"WPA2-PSK passphrase for {args.join!r}: ")
+            join_psk = getpass.getpass(f"WPA2-PSK passphrase for {target_ssid!r}: ")
 
     link = SiloUsbWifiLink()
     link.open(timeout_s=args.timeout)
@@ -962,12 +1046,22 @@ def main() -> int:
             win_addr = int(args.bar0_read[0], 0)
             reg_off = int(args.bar0_read[1], 0)
             rc |= cmd_bar0_read(link, win_addr, reg_off)
-        if args.boot_ufs:
+        if args.connect:
             rc |= cmd_boot_ufs(link)
-        if args.scan:
-            rc |= cmd_scan(link)
-        if args.join:
-            rc |= cmd_join(link, args.join, join_psk)
+            if rc == 0:
+                link._drain_rx()
+                rc |= cmd_join(link, args.connect, join_psk)
+            if rc == 0:
+                rc |= cmd_dhcp(link)
+        else:
+            if args.boot_ufs:
+                rc |= cmd_boot_ufs(link)
+            if args.scan:
+                rc |= cmd_scan(link)
+            if args.join:
+                rc |= cmd_join(link, args.join, join_psk)
+            if args.dhcp:
+                rc |= cmd_dhcp(link)
         if args.upload_fw:
             rc |= cmd_upload_fw(link, args.upload_fw, args.nvram, args.tcm_size, args.boot)
         return rc

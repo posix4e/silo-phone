@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Hands-free Silo EL2 USB-C controller (macOS libusb via ctypes, zero pip deps).
 Commands:
-  log        Connect to 18d1:5110, send 'P', print full boot + probe log.
-  reboot-fb  Send 'F' over USB-C and wait until fastboot detects the device.
-  dialer     Send 'U' over USB-C to toggle Console <-> Pure-Lean Phone Dialer UI.
-  deploy     If running Silo EL2, send 'F' -> wait for fastboot -> RAM-boot image -> wait for 18d1:5110 -> print full boot log!
+  log         Connect to 18d1:5110, send 'P', print full boot + probe log.
+  send <str>  Send raw ASCII command char(s) over 18d1:5110 and print response.
+  reboot-fb   Send 'F' over USB-C and wait until fastboot detects the device.
+  dialer      Send 'U' over USB-C to toggle Console <-> Pure-Lean Phone Dialer UI.
+  deploy      If running Silo EL2, send 'F' -> wait for fastboot -> RAM-boot image -> wait for 18d1:5110 -> print full boot log!
 """
 import ctypes, os, subprocess, sys, time
 
@@ -99,6 +100,47 @@ def main():
                 print("ERROR: 18d1:5110 not found", file=sys.stderr)
                 return 1
             print(read_boot_log(h))
+            lib.libusb_release_interface(h, 0)
+            lib.libusb_close(h)
+            return 0
+        elif cmd == "send":
+            if len(sys.argv) < 3 or not sys.argv[2]:
+                print("Usage: silo_ctl.py send <chars>", file=sys.stderr)
+                return 1
+            payload = sys.argv[2].encode("latin-1")
+            h, _ = open_silo(ctx, 5.0)
+            if not h:
+                print("ERROR: 18d1:5110 not found", file=sys.stderr)
+                return 1
+            buf = (ctypes.c_ubyte * 512)()
+            for _ in range(32):
+                got = ctypes.c_int(0)
+                if lib.libusb_bulk_transfer(h, 0x81, buf, 512, ctypes.byref(got), 25) != 0 or got.value == 0:
+                    break
+            tx = (ctypes.c_ubyte * len(payload)).from_buffer_copy(payload)
+            sent = ctypes.c_int(0)
+            rc = lib.libusb_bulk_transfer(h, 0x01, tx, len(payload), ctypes.byref(sent), 1000)
+            if rc != 0 or sent.value != len(payload):
+                print(f"ERROR: USB send failed rc={rc} sent={sent.value}/{len(payload)}", file=sys.stderr)
+                lib.libusb_release_interface(h, 0)
+                lib.libusb_close(h)
+                return 1
+            out = bytearray()
+            t0 = time.monotonic()
+            t_last = None
+            while time.monotonic() - t0 < 5.0:
+                got = ctypes.c_int(0)
+                r = lib.libusb_bulk_transfer(h, 0x81, buf, 512, ctypes.byref(got), 150)
+                if r == 0 and got.value > 0:
+                    out.extend(bytes(buf[:got.value]))
+                    t_last = time.monotonic()
+                elif t_last is not None and (time.monotonic() - t_last) >= 0.45:
+                    break
+                elif t_last is None and (time.monotonic() - t0) >= 1.2:
+                    break
+            if out:
+                txt = out.decode("utf-8", "replace")
+                sys.stdout.write(txt if txt.endswith("\n") else txt + "\n")
             lib.libusb_release_interface(h, 0)
             lib.libusb_close(h)
             return 0

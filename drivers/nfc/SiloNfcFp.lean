@@ -480,7 +480,7 @@ def nfcProbeSafe : BaseIO UInt64 := do
          pins
 
 /-- Active `ST21NFC` (`ST54L`) NCI 2.0 probe over `hsi2c_9@0x10C90000` (I2C addr `0x08`):
-    1. Enables `PMU_ALIVE+0x3E84` `EXTPAD_CONTROL_EN` (`BIT(16)`), initializes `hsi2c_9`.
+    1. Safely reads `PMU_ALIVE+0x3E84` (never issues a raw EL2 write to TZPC-guarded `PMU_ALIVE`) and initializes `hsi2c_9`.
     2. Pulses `NFC_RESET_N` (`gph1-6`) with verbatim `st21nfc.c:596-608` double LOW pulse
        (`20ms L -> 10ms H -> 20ms L -> H`) to exit Quick Boot mode.
     3. Reads boot `CORE_RESET_NTF (60 00)`, sends `CORE_RESET_CMD (20 00 01 01)` -> reads
@@ -490,9 +490,10 @@ def nfcProbeSafe : BaseIO UInt64 := do
              (nciVer8 << 48) | (mfgId8 << 40) | (fwVer32 << 8) | irqState8`. -/
 @[export silo_nfc_probe_nci]
 def nfcProbeNci : BaseIO UInt64 := do
-  -- 1. Enable ST21NFC external clock pad (PMU_ALIVE + 0x3E84 BIT(16)) & configure pins + hsi2c_9
-  let clk0 ← hwRead32 pmuNfcClkPadAddr
-  hwWrite32 pmuNfcClkPadAddr (clk0.toUInt64 ||| pmuExtpadCtrlEnMask).toUInt32
+  -- 1. Read ST21NFC external clock pad (PMU_ALIVE + 0x3E84 is TZPC write-guarded at EL3;
+  --    NEVER issue a raw EL2 hwWrite32 here or subsequent SMC_CMD_PRIV_REG calls in Wi-Fi/Camera hang!).
+  --    ST21NFC responds to NCI 2.0 over hsi2c_9 cleanly without touching PMU_ALIVE.
+  let _ ← hwRead32 pmuNfcClkPadAddr
   setGpioFunc gpioGpa7Con pinNfcIrq 0   -- NFC_IRQ input
   setGpioFunc gpioGph1Con pinNfcPidle 0 -- NFC_PIDLE input
   initHsi2c9ForNfc

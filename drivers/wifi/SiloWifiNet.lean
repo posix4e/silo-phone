@@ -66,18 +66,43 @@ def arpPlenIpv4          : UInt64 := 4
 def arpOperReq           : UInt64 := 1
 def arpOperReply         : UInt64 := 2
 
--- IPv4 / UDP / ICMP
+-- IPv4 / TCP / UDP / ICMP
 def ipv4MinHdrLen        : UInt64 := 20
 def ipv4ProtoIcmp        : UInt64 := 1
+def ipv4ProtoTcp         : UInt64 := 6
 def ipv4ProtoUdp         : UInt64 := 17
 def ipv4DefaultTtl       : UInt64 := 64
 def udpHdrLen            : UInt64 := 8
+def tcpMinHdrLen         : UInt64 := 20
 def icmpHdrLen           : UInt64 := 8
 def icmpTypeReply        : UInt64 := 0
 def icmpTypeRequest      : UInt64 := 8
 def icmpSiloId           : UInt64 := 0x5110
 def icmpPingPayLen       : UInt64 := 10  -- "SILO-WIFI7"
 def icmpPingFrameLen     : UInt64 := 52  -- 14 Eth + 20 IPv4 + 8 ICMP + 10 payload
+
+-- RFC 1035 DNS (UDP:53) & Active TCP / HTTP/1.0 Client
+def dnsPortServer        : UInt64 := 53
+def dnsPortClient        : UInt64 := 53051 -- 0xCF3B
+def dnsHdrLen            : UInt64 := 12
+def dnsTypeA             : UInt64 := 1
+def dnsClassIn           : UInt64 := 1
+def dnsExampleFrameLen   : UInt64 := 71    -- 14 Eth + 20 IPv4 + 8 UDP + 12 DNS + 13 QNAME + 4 QTYPE/CLASS
+def dnsIpifyFrameLen     : UInt64 := 73    -- 14 Eth + 20 IPv4 + 8 UDP + 12 DNS + 15 QNAME + 4 QTYPE/CLASS
+
+def tcpFlagFin           : UInt64 := 0x01
+def tcpFlagSyn           : UInt64 := 0x02
+def tcpFlagRst           : UInt64 := 0x04
+def tcpFlagPsh           : UInt64 := 0x08
+def tcpFlagAck           : UInt64 := 0x10
+def tcpDefaultWindow     : UInt64 := 4096  -- 0x1000
+def tcpSynFrameLen       : UInt64 := 54    -- 14 Eth + 20 IPv4 + 20 TCP
+def tcpStateSynSent      : UInt64 := 1
+def tcpStateEstablished  : UInt64 := 2
+def tcpStateFinWait      : UInt64 := 3
+def tcpStateClosed       : UInt64 := 4
+def httpGetExampleLen    : UInt64 := 56    -- "GET / HTTP/1.0\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+def httpGetIpifyLen      : UInt64 := 58    -- "GET / HTTP/1.0\r\nHost: api.ipify.org\r\nConnection: close\r\n\r\n"
 
 -- RFC 2131 DHCP / BOOTP
 def dhcpPortServer       : UInt64 := 67
@@ -147,6 +172,32 @@ def packDhcpResult (msgType yiaddr : UInt64) : UInt64 :=
 /-- Pack `silo_wifinet_parse_icmp_reply` return word: `(1 <<< 63) | (ttl <<< 32) | srcIp`. -/
 def packIcmpReplyResult (ttl srcIp : UInt64) : UInt64 :=
   okBit ||| ((ttl &&& (0xFF : UInt64)) <<< (32 : UInt64)) ||| (srcIp &&& (0xFFFFFFFF : UInt64))
+
+/-- Pack `silo_wifinet_handle_tcp_rx` return word:
+    `(1 <<< 63) | (nextState <<< 56) | (httpStatus <<< 44) | (txEthLen <<< 32) | peerNextSeq`. -/
+def packTcpRxResult (nextState httpStatus txEthLen peerNextSeq : UInt64) : UInt64 :=
+  okBit |||
+  ((nextState &&& (0x7F : UInt64)) <<< (56 : UInt64)) |||
+  ((httpStatus &&& (0xFFF : UInt64)) <<< (44 : UInt64)) |||
+  ((txEthLen &&& (0xFFF : UInt64)) <<< (32 : UInt64)) |||
+  (peerNextSeq &&& (0xFFFFFFFF : UInt64))
+
+/-- Branchless ASCII 3-digit HTTP status parser (no `lean_uint64_mul`, returns `0` if invalid). -/
+def parseHttpStatus3Pure (c0 c1 c2 : UInt64) : UInt64 :=
+  if c0 >= 0x30 && c0 <= 0x39 && c1 >= 0x30 && c1 <= 0x39 && c2 >= 0x30 && c2 <= 0x39 then
+    let d0 := c0 - 0x30
+    let d1 := c1 - 0x30
+    let d2 := c2 - 0x30
+    ((d0 <<< 6) + (d0 <<< 5) + (d0 <<< 2)) + ((d1 <<< 3) + (d1 <<< 1)) + d2
+  else 0
+
+/-- Pure RFC 793 TCP SYN header checksum (20-byte header, no options, `flags=0x02`, `win=4096`). -/
+def tcpSynCsumPure (srcIp dstIp srcPort dstPort iss : UInt64) : UInt64 :=
+  let s0 := csumAddIp32 (csumAddIp32 0 srcIp) dstIp + ipv4ProtoTcp + tcpMinHdrLen
+  let s1 := s0 + (srcPort &&& 0xFFFF) + (dstPort &&& 0xFFFF)
+  let s2 := s1 + ((iss >>> 16) &&& 0xFFFF) + (iss &&& 0xFFFF)
+  let s3 := s2 + 0x5002 + tcpDefaultWindow
+  foldCsum16 s3
 
 /-- Pure IPv4 header checksum over the 10 big-endian 16-bit words of a standard 20-byte IPv4 header
     (with checksum field zeroed). Used both by TX builders and kernel `decide` proofs. -/
@@ -610,7 +661,334 @@ def ethWrapIpv4 (dstMacHi16 dstMacLo32 srcMacHi16 srcMacLo32 ipLen32 : UInt32) :
   txWriteU16BE 12 ethTypeIpv4
   return ethHdrLen + ipLen
 
-/-! ## 8. Kernel-Checked `decide` Proof Bundles (4 Suites) -/
+/-! ## 8. Untethered Wi-Fi 7 RFC 1035 DNS (`UDP:53`) & Active TCP / HTTP/1.0 Client Exports -/
+
+/-- Write RFC 1035 QNAME at `tx_buf[off..]`:
+    - `hostTag = 0` -> `\x07example\x03com\x00` (13 B)
+    - `hostTag = 1` -> `\x03api\x05ipify\x03org\x00` (15 B)
+    Returns QNAME byte length (`13` or `15`), or `0` on unknown `hostTag`. -/
+private def txWriteDnsQname (off hostTag : UInt64) : BaseIO UInt64 := do
+  if hostTag == 0 then
+    txByte off 7
+    txByte (off + 1) 0x65; txByte (off + 2) 0x78; txByte (off + 3) 0x61; txByte (off + 4) 0x6D
+    txByte (off + 5) 0x70; txByte (off + 6) 0x6C; txByte (off + 7) 0x65 -- "example"
+    txByte (off + 8) 3
+    txByte (off + 9) 0x63; txByte (off + 10) 0x6F; txByte (off + 11) 0x6D -- "com"
+    txByte (off + 12) 0
+    return 13
+  else if hostTag == 1 then
+    txByte off 3
+    txByte (off + 1) 0x61; txByte (off + 2) 0x70; txByte (off + 3) 0x69 -- "api"
+    txByte (off + 4) 5
+    txByte (off + 5) 0x69; txByte (off + 6) 0x70; txByte (off + 7) 0x69
+    txByte (off + 8) 0x66; txByte (off + 9) 0x79 -- "ipify"
+    txByte (off + 10) 3
+    txByte (off + 11) 0x6F; txByte (off + 12) 0x72; txByte (off + 13) 0x67 -- "org"
+    txByte (off + 14) 0
+    return 15
+  else
+    return 0
+
+/-- Build a complete 802.3 + IPv4 + UDP (`53051 -> 53`) + RFC 1035 DNS A query in `tx_buf`:
+    - `hostTag = 0` -> `"example.com"` (`71 B`), `hostTag = 1` -> `"api.ipify.org"` (`73 B`).
+    Computes exact RFC 1071 IPv4 header checksum and RFC 768 UDP checksum.
+    Returns total Ethernet frame length (`71` / `73`), or `0` on invalid `hostTag`. -/
+@[export silo_wifinet_build_dns_query]
+def buildDnsQuery (srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp dnsIp txId hostTag : UInt32) : BaseIO UInt64 := do
+  let htag := hostTag.toUInt64
+  if htag > 1 then return 0
+  let qnameLen : UInt64 := if htag == 0 then 13 else 15
+  let dnsLen   : UInt64 := dnsHdrLen + qnameLen + 4
+  let udpLen   : UInt64 := udpHdrLen + dnsLen
+  let ipLen    : UInt64 := ipv4MinHdrLen + udpLen
+  let ethLen   : UInt64 := ethHdrLen + ipLen
+  let sip := srcIp.toUInt64
+  let dip := dnsIp.toUInt64
+  let tid := txId.toUInt64 &&& 0xFFFF
+  -- 1. 802.3 Ethernet II header (0..13)
+  txWriteMac 0 dstMacHi16.toUInt64 dstMacLo32.toUInt64
+  txWriteMac 6 srcMacHi16.toUInt64 srcMacLo32.toUInt64
+  txWriteU16BE 12 ethTypeIpv4
+  -- 2. IPv4 header (14..33)
+  let ipCsum := ipv4HdrCsumPure ipLen tid 0x4000 ipv4DefaultTtl ipv4ProtoUdp sip dip
+  txByte 14 0x45; txByte 15 0x00
+  txWriteU16BE 16 ipLen; txWriteU16BE 18 tid; txWriteU16BE 20 0x4000
+  txByte 22 ipv4DefaultTtl; txByte 23 ipv4ProtoUdp
+  txWriteU16BE 24 ipCsum
+  txWriteU32BE 26 sip; txWriteU32BE 30 dip
+  -- 3. UDP header (34..41)
+  txWriteU16BE 34 dnsPortClient; txWriteU16BE 36 dnsPortServer
+  txWriteU16BE 38 udpLen; txWriteU16BE 40 0x0000
+  -- 4. RFC 1035 DNS Header (42..53): RD=1 (`0x0100`), QDCOUNT=1
+  txWriteU16BE 42 tid; txWriteU16BE 44 0x0100
+  txWriteU16BE 46 1; txWriteU16BE 48 0; txWriteU16BE 50 0; txWriteU16BE 52 0
+  -- 5. Question: QNAME + QTYPE=A(1) + QCLASS=IN(1)
+  let _ ← txWriteDnsQname 54 htag
+  txWriteU16BE (54 + qnameLen) dnsTypeA
+  txWriteU16BE (54 + qnameLen + 2) dnsClassIn
+  -- 6. RFC 768 UDP checksum over pseudo-header + UDP header/payload
+  let pseudo := csumAddIp32 (csumAddIp32 0 sip) dip + ipv4ProtoUdp + udpLen
+  let acc ← csumTxRangeLoop 34 ethLen pseudo
+  txWriteU16BE 40 (foldUdpCsum16 acc)
+  return ethLen
+
+/-- Skip a DNS domain name starting at `rx_buf[pos]` (supports RFC 1035 label chains AND `0xC0xx` pointers).
+    Returns next byte offset (`> pos` and `<= limit`), or `0` on malformed/truncated name. -/
+private partial def skipDnsNameLoop (pos limit fuel : UInt64) : BaseIO UInt64 := do
+  if fuel == 0 || pos >= limit then return 0
+  let b ← rxByte pos
+  if b == 0 then
+    return pos + 1
+  else if (b &&& 0xC0) == 0xC0 then
+    if pos + 2 > limit then return 0
+    return pos + 2
+  else if (b &&& 0xC0) != 0 then
+    return 0
+  else
+    let nxt := pos + 1 + b
+    if nxt > limit then return 0
+    skipDnsNameLoop nxt limit (fuel - 1)
+
+private partial def skipDnsQuestionsLoop (pos limit rem : UInt64) : BaseIO UInt64 := do
+  if rem == 0 then return pos
+  let p1 ← skipDnsNameLoop pos limit 32
+  if p1 == 0 || p1 + 4 > limit then return 0
+  skipDnsQuestionsLoop (p1 + 4) limit (rem - 1)
+
+private partial def findDnsARecordLoop (pos limit rem : UInt64) : BaseIO UInt64 := do
+  if rem == 0 || pos >= limit then return 0
+  let p1 ← skipDnsNameLoop pos limit 32
+  if p1 == 0 || p1 + 10 > limit then return 0
+  let rtype  ← rxReadU16BE p1
+  let rclass ← rxReadU16BE (p1 + 2)
+  let rdlen  ← rxReadU16BE (p1 + 8)
+  let rdata  := p1 + 10
+  if rdata + rdlen > limit then return 0
+  if rtype == dnsTypeA && rclass == dnsClassIn && rdlen == 4 then
+    let ip ← rxReadU32BE rdata
+    return okBit ||| (ip &&& 0xFFFFFFFF)
+  findDnsARecordLoop (rdata + rdlen) limit (rem - 1)
+
+/-- Parse an incoming 802.3 + IPv4 + UDP (`sport=53`) + RFC 1035 DNS reply in `rx_buf[0 .. ethLen-1]`.
+    Validates IPv4 header checksum, `sport==53`, `txId==expectedTxId`, `QR==1`, `RCODE==0`, skips
+    questions & any non-A records (e.g. `CNAME`), and returns `(1 <<< 63) | resolvedIpv4BE` (or `0`). -/
+@[export silo_wifinet_parse_dns_reply]
+def parseDnsReply (ethLen32 expectedTxId32 : UInt32) : BaseIO UInt64 := do
+  let rlen := ethLen32.toUInt64
+  if rlen < ethHdrLen + ipv4MinHdrLen + udpHdrLen + dnsHdrLen || rlen > ethMaxFrameLen then return 0
+  let etype ← rxReadU16BE 12
+  if etype != ethTypeIpv4 then return 0
+  let verIhl ← rxByte 14
+  if (verIhl >>> 4) != 4 then return 0
+  let ihl := verIhl &&& 0xF
+  if ihl < 5 then return 0
+  let ipHdrLen := ihl <<< 2
+  let ipTotalLen ← rxReadU16BE 16
+  if ipTotalLen < ipHdrLen + udpHdrLen + dnsHdrLen || ethHdrLen + ipTotalLen > rlen then return 0
+  let proto ← rxByte 23
+  if proto != ipv4ProtoUdp then return 0
+  let ipAcc ← csumRxRangeLoop ethHdrLen (ethHdrLen + ipHdrLen) 0
+  if foldCsum16 ipAcc != 0 then return 0
+  let udpOff := ethHdrLen + ipHdrLen
+  let sport ← rxReadU16BE udpOff
+  let udpLen ← rxReadU16BE (udpOff + 4)
+  if sport != dnsPortServer || udpLen < udpHdrLen + dnsHdrLen then return 0
+  let dnsOff := udpOff + udpHdrLen
+  let dnsEnd := udpOff + udpLen
+  if dnsEnd > ethHdrLen + ipTotalLen then return 0
+  let tid ← rxReadU16BE dnsOff
+  let flags ← rxReadU16BE (dnsOff + 2)
+  if tid != (expectedTxId32.toUInt64 &&& 0xFFFF) then return 0
+  if (flags &&& 0x8000) == 0 || (flags &&& 0x000F) != 0 then return 0 -- require QR=1 & RCODE=0
+  let qdCount ← rxReadU16BE (dnsOff + 4)
+  let anCount ← rxReadU16BE (dnsOff + 6)
+  if qdCount > 8 || anCount == 0 then return 0
+  let anStart ← skipDnsQuestionsLoop (dnsOff + dnsHdrLen) dnsEnd qdCount
+  if anStart == 0 then return 0
+  let maxScan := if anCount > 16 then (16 : UInt64) else anCount
+  findDnsARecordLoop anStart dnsEnd maxScan
+
+/-- Write complete 802.3 + IPv4 + 20-byte TCP frame into `tx_buf[0 .. 54+payLen-1]`.
+    Caller writes any TCP payload bytes into `tx_buf[54 .. 54+payLen-1]` BEFORE calling this helper! -/
+private def buildEthIpv4TcpFrame
+    (srcMacHi srcMacLo dstMacHi dstMacLo srcIp dstIp srcPort dstPort seqNum ackNum tcpFlags payLen : UInt64)
+    : BaseIO UInt64 := do
+  let tcpLen : UInt64 := tcpMinHdrLen + payLen
+  let ipLen  : UInt64 := ipv4MinHdrLen + tcpLen
+  let ethLen : UInt64 := ethHdrLen + ipLen
+  let ipId   : UInt64 := (seqNum ^^^ ackNum) &&& 0xFFFF
+  let ipCsum := ipv4HdrCsumPure ipLen ipId 0x4000 ipv4DefaultTtl ipv4ProtoTcp srcIp dstIp
+  -- 1. 802.3 Ethernet II header (0..13)
+  txWriteMac 0 dstMacHi dstMacLo
+  txWriteMac 6 srcMacHi srcMacLo
+  txWriteU16BE 12 ethTypeIpv4
+  -- 2. IPv4 header (14..33)
+  txByte 14 0x45; txByte 15 0x00
+  txWriteU16BE 16 ipLen; txWriteU16BE 18 ipId; txWriteU16BE 20 0x4000
+  txByte 22 ipv4DefaultTtl; txByte 23 ipv4ProtoTcp
+  txWriteU16BE 24 ipCsum
+  txWriteU32BE 26 srcIp; txWriteU32BE 30 dstIp
+  -- 3. 20-byte TCP header (34..53), checksum filled over pseudo-header + header + payload
+  txWriteU16BE 34 srcPort; txWriteU16BE 36 dstPort
+  txWriteU32BE 38 seqNum;  txWriteU32BE 42 ackNum
+  txByte 46 0x50; txByte 47 (tcpFlags &&& 0xFF)
+  txWriteU16BE 48 tcpDefaultWindow
+  txWriteU16BE 50 0x0000; txWriteU16BE 52 0x0000
+  let pseudo := csumAddIp32 (csumAddIp32 0 srcIp) dstIp + ipv4ProtoTcp + tcpLen
+  let acc ← csumTxRangeLoop 34 ethLen pseudo
+  txWriteU16BE 50 (foldCsum16 acc)
+  return ethLen
+
+/-- Write `"GET / HTTP/1.0\r\nHost: <host>\r\nConnection: close\r\n\r\n"` at `tx_buf[54..]`.
+    Returns payload length (`56` for `example.com`, `58` for `api.ipify.org`). -/
+private def txWriteHttpGet (hostTag : UInt64) : BaseIO UInt64 := do
+  -- "GET / HTTP/1.0\r\nHost: " (22 B at 54..75)
+  txByte 54 0x47; txByte 55 0x45; txByte 56 0x54; txByte 57 0x20
+  txByte 58 0x2F; txByte 59 0x20; txByte 60 0x48; txByte 61 0x54
+  txByte 62 0x54; txByte 63 0x50; txByte 64 0x2F; txByte 65 0x31
+  txByte 66 0x2E; txByte 67 0x30; txByte 68 0x0D; txByte 69 0x0A
+  txByte 70 0x48; txByte 71 0x6F; txByte 72 0x73; txByte 73 0x74
+  txByte 74 0x3A; txByte 75 0x20
+  let p : UInt64 ←
+    if hostTag == 1 then do
+      -- "api.ipify.org" (13 B at 76..88)
+      txByte 76 0x61; txByte 77 0x70; txByte 78 0x69; txByte 79 0x2E
+      txByte 80 0x69; txByte 81 0x70; txByte 82 0x69; txByte 83 0x66; txByte 84 0x79; txByte 85 0x2E
+      txByte 86 0x6F; txByte 87 0x72; txByte 88 0x67
+      pure (89 : UInt64)
+    else do
+      -- "example.com" (11 B at 76..86)
+      txByte 76 0x65; txByte 77 0x78; txByte 78 0x61; txByte 79 0x6D; txByte 80 0x70
+      txByte 81 0x6C; txByte 82 0x65; txByte 83 0x2E; txByte 84 0x63; txByte 85 0x6F; txByte 86 0x6D
+      pure (87 : UInt64)
+  -- "\r\nConnection: close\r\n\r\n" (23 B)
+  txByte p 0x0D; txByte (p + 1) 0x0A
+  txByte (p + 2) 0x43; txByte (p + 3) 0x6F; txByte (p + 4) 0x6E; txByte (p + 5) 0x6E
+  txByte (p + 6) 0x65; txByte (p + 7) 0x63; txByte (p + 8) 0x74; txByte (p + 9) 0x69
+  txByte (p + 10) 0x6F; txByte (p + 11) 0x6E; txByte (p + 12) 0x3A; txByte (p + 13) 0x20
+  txByte (p + 14) 0x63; txByte (p + 15) 0x6C; txByte (p + 16) 0x6F; txByte (p + 17) 0x73; txByte (p + 18) 0x65
+  txByte (p + 19) 0x0D; txByte (p + 20) 0x0A; txByte (p + 21) 0x0D; txByte (p + 22) 0x0A
+  return (p + 23) - 54
+
+/-- Build a complete 54-byte 802.3 + IPv4 + TCP `SYN` frame in `tx_buf[0..53]`. Returns `54`. -/
+@[export silo_wifinet_build_tcp_syn]
+def buildTcpSyn
+    (srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp dstIp srcPort dstPort iss : UInt32) : BaseIO UInt64 :=
+  buildEthIpv4TcpFrame
+    srcMacHi16.toUInt64 srcMacLo32.toUInt64 dstMacHi16.toUInt64 dstMacLo32.toUInt64
+    srcIp.toUInt64 dstIp.toUInt64
+    (srcPort.toUInt64 &&& 0xFFFF) (dstPort.toUInt64 &&& 0xFFFF)
+    iss.toUInt64 0 tcpFlagSyn 0
+
+/-- Pure-Lean active TCP + HTTP/1.0 state machine over 802.3 Ethernet in `rx_buf[0 .. ethLen-1]`:
+    - `state = 1` (`SYN_SENT`): validates `SYN|ACK` (`ack == expectedAck`) -> writes 802.3 + IPv4 + TCP
+      `PSH|ACK` HTTP/1.0 `GET /` (`hostTag=0 -> example.com`, `1 -> api.ipify.org`) into `tx_buf` -> `nextState = 2`.
+    - `state = 2` (`ESTABLISHED`): parses `"HTTP/1.x NNN"` status code (e.g. `200`) -> writes 54-byte
+      `FIN|ACK` into `tx_buf` -> `nextState = 3`; ignores pure zero-length ACKs cleanly (`txEthLen = 0`).
+    - `state = 3` (`FIN_WAIT`): ACKs peer `FIN` if present -> `nextState = 4` (`CLOSED`).
+    Returns `(1 <<< 63) | (nextState <<< 56) | (httpStatus <<< 44) | (txEthLen <<< 32) | peerNextSeq` (or `0`). -/
+@[export silo_wifinet_handle_tcp_rx]
+def handleTcpRx
+    (ethLen32 srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp32 dstIp32
+     localPort32 expectedAck32 state32 hostTag32 : UInt32) : BaseIO UInt64 := do
+  let rlen := ethLen32.toUInt64
+  if rlen < tcpSynFrameLen || rlen > ethMaxFrameLen then return 0
+  let etype ← rxReadU16BE 12
+  if etype != ethTypeIpv4 then return 0
+  let verIhl ← rxByte 14
+  if (verIhl >>> 4) != 4 then return 0
+  let ihl := verIhl &&& 0xF
+  if ihl < 5 then return 0
+  let ipHdrLen := ihl <<< 2
+  let ipTotalLen ← rxReadU16BE 16
+  if ipTotalLen < ipHdrLen + tcpMinHdrLen then return 0
+  let proto ← rxByte 23
+  if proto != ipv4ProtoTcp then return 0
+  let ipAcc ← csumRxRangeLoop ethHdrLen (ethHdrLen + ipHdrLen) 0
+  if foldCsum16 ipAcc != 0 then return 0
+  let rxSrcIp ← rxReadU32BE 26
+  let rxDstIp ← rxReadU32BE 30
+  let localIp := srcIp32.toUInt64
+  let peerIp  := dstIp32.toUInt64
+  if localIp != 0 && rxDstIp != localIp then return 0
+  if peerIp != 0 && rxSrcIp != peerIp then return 0
+  let tcpOff := ethHdrLen + ipHdrLen
+  let tcpLen := ipTotalLen - ipHdrLen
+  if tcpOff + tcpMinHdrLen > rlen then return 0
+  let rxSport ← rxReadU16BE tcpOff
+  let rxDport ← rxReadU16BE (tcpOff + 2)
+  let lport := localPort32.toUInt64 &&& 0xFFFF
+  if rxDport != lport then return 0
+  let dataOffByte ← rxByte (tcpOff + 12)
+  let tcpHdrLen := (dataOffByte >>> 4) <<< 2
+  if tcpHdrLen < tcpMinHdrLen || tcpHdrLen > tcpLen || tcpOff + tcpHdrLen > rlen then return 0
+  let isComplete := ethHdrLen + ipTotalLen <= rlen
+  if isComplete then
+    let tcpPseudo := csumAddIp32 (csumAddIp32 0 rxSrcIp) rxDstIp + ipv4ProtoTcp + tcpLen
+    let tcpAcc ← csumRxRangeLoop tcpOff (ethHdrLen + ipTotalLen) tcpPseudo
+    if foldCsum16 tcpAcc != 0 then return 0
+  let peerSeq ← rxReadU32BE (tcpOff + 4)
+  let peerAck ← rxReadU32BE (tcpOff + 8)
+  let flags   ← rxByte (tcpOff + 13)
+  let payOff  := tcpOff + tcpHdrLen
+  let payLen  := tcpLen - tcpHdrLen
+  let st      := state32.toUInt64
+  let expAck  := expectedAck32.toUInt64
+  let smhi := srcMacHi16.toUInt64; let smlo := srcMacLo32.toUInt64
+  let dmhi := dstMacHi16.toUInt64; let dmlo := dstMacLo32.toUInt64
+  if (flags &&& tcpFlagRst) != 0 then
+    return packTcpRxResult tcpStateClosed 0 0 peerSeq
+  if st == tcpStateSynSent then
+    if !isComplete then return 0
+    if (flags &&& (tcpFlagSyn ||| tcpFlagAck)) != (tcpFlagSyn ||| tcpFlagAck) then return 0
+    if peerAck != expAck then return 0
+    let peerNext := (peerSeq + 1) &&& 0xFFFFFFFF
+    let httpLen ← txWriteHttpGet hostTag32.toUInt64
+    let txLen ← buildEthIpv4TcpFrame smhi smlo dmhi dmlo rxDstIp rxSrcIp lport rxSport
+                  expAck peerNext (tcpFlagPsh ||| tcpFlagAck) httpLen
+    return packTcpRxResult tcpStateEstablished 0 txLen peerNext
+  else if st == tcpStateEstablished then
+    let finInc : UInt64 := if (flags &&& tcpFlagFin) != 0 then 1 else 0
+    let peerNext := (peerSeq + payLen + finInc) &&& 0xFFFFFFFF
+    let availPay := if rlen > payOff then rlen - payOff else 0
+    if payLen == 0 && finInc == 0 then
+      return packTcpRxResult tcpStateEstablished 0 0 peerNext
+    let httpStatus : UInt64 ←
+      if availPay >= 12 then do
+        let h0 ← rxByte payOff; let h1 ← rxByte (payOff + 1)
+        let h2 ← rxByte (payOff + 2); let h3 ← rxByte (payOff + 3); let h4 ← rxByte (payOff + 4)
+        if h0 == 0x48 && h1 == 0x54 && h2 == 0x54 && h3 == 0x50 && h4 == 0x2F then do
+          let d0 ← rxByte (payOff + 9); let d1 ← rxByte (payOff + 10); let d2 ← rxByte (payOff + 11)
+          pure (parseHttpStatus3Pure d0 d1 d2)
+        else pure 0
+      else pure 0
+    if httpStatus != 0 then
+      let txLen ← buildEthIpv4TcpFrame smhi smlo dmhi dmlo rxDstIp rxSrcIp lport rxSport
+                    peerAck peerNext (tcpFlagFin ||| tcpFlagAck) 0
+      return packTcpRxResult tcpStateFinWait httpStatus txLen peerNext
+    else if !isComplete then
+      return 0
+    else if finInc != 0 then
+      let txLen ← buildEthIpv4TcpFrame smhi smlo dmhi dmlo rxDstIp rxSrcIp lport rxSport
+                    peerAck peerNext (tcpFlagFin ||| tcpFlagAck) 0
+      return packTcpRxResult tcpStateClosed 0 txLen peerNext
+    else
+      let txLen ← buildEthIpv4TcpFrame smhi smlo dmhi dmlo rxDstIp rxSrcIp lport rxSport
+                    peerAck peerNext tcpFlagAck 0
+      return packTcpRxResult tcpStateEstablished 0 txLen peerNext
+  else if st == tcpStateFinWait then
+    if !isComplete then return 0
+    let finInc : UInt64 := if (flags &&& tcpFlagFin) != 0 then 1 else 0
+    let peerNext := (peerSeq + payLen + finInc) &&& 0xFFFFFFFF
+    if finInc != 0 then
+      let txLen ← buildEthIpv4TcpFrame smhi smlo dmhi dmlo rxDstIp rxSrcIp lport rxSport
+                    peerAck peerNext tcpFlagAck 0
+      return packTcpRxResult tcpStateClosed 0 txLen peerNext
+    return packTcpRxResult tcpStateClosed 0 0 peerNext
+  else
+    return 0
+
+/-! ## 9. Kernel-Checked `decide` Proof Bundles (5 Suites) -/
 
 set_option maxRecDepth 16384
 
@@ -740,6 +1118,33 @@ theorem icmp_ping_and_eth_wrap_invariants_verified :
     (rep &&& 0xFFFFFFFF) == 0x01010101 &&
     ethHdrLen + ipv4MinHdrLen == 34 &&
     ethHdrLen + 1504 == ethMaxFrameLen := by
+  decide
+
+/-- Proof 5: Untethered Wi-Fi 7 RFC 1035 DNS (`71 B` `example.com` / `73 B` `api.ipify.org`),
+    active TCP `SYN` (`54 B`) RFC 793 checksum round-trip (`verify == 0`), HTTP/1.0 `GET` lengths
+    (`110 B` / `112 B`), branchless HTTP status parser (`"200"==200`, `"301"==301`, `"404"==404`,
+    non-digits rejected), and `packTcpRxResult` non-overlapping bit-field packing. -/
+theorem dns_tcp_http_wifi7_framing_and_checksums_verified :
+    let synIpCsum := ipv4HdrCsumPure 40 0x1234 0x4000 64 ipv4ProtoTcp 0xC0A8025E 0x5DB8D822
+    let synIpVerify := foldCsum16 (0x4500 + 40 + 0x1234 + 0x4000 + 0x4006 + synIpCsum +
+                                   0xC0A8 + 0x025E + 0x5DB8 + 0xD822)
+    let synTcpCsum := tcpSynCsumPure 0xC0A8025E 0x5DB8D822 53051 80 0x11223344
+    let synTcpVerify := foldCsum16 (0xC0A8 + 0x025E + 0x5DB8 + 0xD822 + ipv4ProtoTcp + tcpMinHdrLen +
+                                    53051 + 80 + 0x1122 + 0x3344 + 0x5002 + tcpDefaultWindow + synTcpCsum)
+    let res := packTcpRxResult tcpStateFinWait 200 54 0xAABBCCDD
+    dnsExampleFrameLen == 71 && dnsIpifyFrameLen == 73 &&
+    tcpSynFrameLen == 54 && tcpSynFrameLen + httpGetExampleLen == 110 &&
+    tcpSynFrameLen + httpGetIpifyLen == 112 &&
+    synIpVerify == 0 && synTcpVerify == 0 &&
+    parseHttpStatus3Pure 0x32 0x30 0x30 == 200 &&
+    parseHttpStatus3Pure 0x33 0x30 0x31 == 301 &&
+    parseHttpStatus3Pure 0x34 0x30 0x34 == 404 &&
+    parseHttpStatus3Pure 0x41 0x30 0x30 == 0 &&
+    (res &&& okBit) != 0 &&
+    ((res >>> 56) &&& 0x7F) == 3 &&
+    ((res >>> 44) &&& 0xFFF) == 200 &&
+    ((res >>> 32) &&& 0xFFF) == 54 &&
+    (res &&& 0xFFFFFFFF) == 0xAABBCCDD := by
   decide
 
 end SiloWifiNet

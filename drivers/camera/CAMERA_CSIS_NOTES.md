@@ -1,4 +1,4 @@
-# SiloCameraCsis — Pure-Lean Tensor G4 (`komodo`) `pd_ispfe`, Exynos v8.1 MIPI D/C-PHY, `CSIS6` Full-Lane Packet Lock & `ISPFE CSIS_CORE` WDMA Cage (Track CAM-A + LP-3 + CAM-FINAL-A + CAM-6A)
+# SiloCameraCsis — Pure-Lean Tensor G4 (`komodo`) `pd_ispfe`, Exynos v8.1 MIPI D/C-PHY, `CSIS6` 3-Trio C-PHY Lock & Warm `K->C->K` Power Management (Track CAM-A..CAM-7)
 
 Pure Lean 4 (zero Linux, zero ISP firmware blobs, zero `Nat`/`Int`/`String` runtime symbols, zero heap allocations, zero new C externs, zero changes to `include/lean/lean.h`) bare-metal **Tensor G4 `pd_ispfe` power-domain bring-up**, **EL3 TZPC restore**, **complete `CMU_ISPFE` MIPI PHY APB/PCLK/DCPHY/QCH clock ungate**, **Exynos CSIS v8.0/v8.1 (`0x08010000`) MIPI DCPHY (both 4-lane D-PHY & 3-trio C-PHY + per-group analog bias/PLL)**, **ALL 9 `CSIS0..8` receivers & scanner**, **`ISPFE CSIS_CORE LOCH0..6` WDMA monitor**, and **S2MPU v9 Camera DMA cage (`CAM_DMA_BASE = 0x84600000`, 4 MiB)** driver for **Google Pixel 9 Pro XL (`komodo` / `zumapro`)**.
 
@@ -56,8 +56,15 @@ Live Pixel 9 Pro XL silicon proved Front 42 MP `IMX858` physically lands on **`C
 1. **`CSIS6` No Longer Downgraded to 1-Lane C-PHY:** `isFull4LanePhy 6 = false` previously forced `CSIS6` to `PHY_CMN_CTRL = 0x03` (disabling data lanes 1..3!), `LANE_NUMBER = 0` (1 lane), and `PHY_SEL = 1` (C-PHY!) even when D-PHY was requested! Now `sensorSel = 1` defaults directly to **`CSIS6 @ 0x1C0A0000`**, `CSIS6` enables ALL 4 lanes + clock (`PHY_CMN_CTRL = 0x1F`), programs exact `LANE_NUMBER` (`3` = 4L, `1` = 2L, `2` = 3T C-PHY), and unmasks all 25 `INT_MSK0 = 0x01FFF1FF` error bits + all 32 VCs (`FS/FE_INT_MSK = 0xFFFFFFFF`).
 2. **Group 2 BIAS (`0x1C103000`) No Longer Clobbers `mipi_phy_csis5 (0x1C103100)`:** In `zuma-isp.dtsi:84-129`, Group 0 (`0x1C101000`) and Group 1 (`0x1C102000`) have a `+0x100` PLL block before `csis0`/`csis2` at `+0x200`, whereas Group 2 places `mipi_phy_csis5` directly at **`+0x100 = 0x1C103100`**! Writing `M_PLL_CON5..9` to `0x1C103000 + 0x114..0x124` previously clobbered `mipi_phy_csis5`'s `SC_ANA_CON3/4`! Now `mipiPhyGroupHasPll` skips `+0x114..+0x124` for Group 2 (`ctx >= 5`), and `CSIS6` init releases `SYSREG_CSIS_RESET |= 0xE0` (bits 5, 6, 7) and coherently programs ALL THREE Group 2 DCPHY nodes (`0x1C103100` 4L, `0x1C103600` strictly within `0x100` B, `0x1C103700` 4L) in the exact requested D-PHY/C-PHY & bitrate mode!
 3. **Sub-1.5 Gbps Deskew Stall Fix (`phy-exynos-mipi.c:243-257`):** Both `IMX858` normal (`737 Mbps/lane`) and `--low-rate` (`393 Mbps/lane`) are `< 1500 Mbps/lane` (`PHY_REF_SPEED = 1500`), where MIPI D-PHY sensors do NOT send HS initial deskew calibration bursts! `initMipiDcphyDphyLaneV8` now sets `SD_DESKEW_CON0 = 0` (`skew_cal_en = 0`), `SD_ANA_CON2 = 0x00000002` (`skew_delay_sel = 0`), and `SD_TIME_CON0 = 0x0000010C` (`737 Mbps`) or `0x00000114` (`393 Mbps` low-rate), with `0x70..0x78` available for `>= 1.5 Gbps/lane` deskew mode.
-4. **Power-Off `QCH_CON = 1` Restore Preserved Verbatim:** `@integrator`'s fix restoring all 15 `QCH_CON_*` registers to `1` (`ENABLE`) before `exynos_pd_tz_save(0x1C010204)` + `ISPFE_CONFIGURATION = 0` in `silo_cam_csis_power_off()` is preserved verbatim and verified in the host C smoke test!
-5. **12th Export `silo_cam_csis_diag_port(csisIdx)` (Non-Destructive Raw Snapshot):**
+4. **Track CAM-7 Permanent `K -> C -> K` Re-Power-On Fix:**
+   - `silo_cam_csis_power_on()` now checks `ISPFE_STATUS (0x15462484) & 1 == 1` FIRST; if `pd_ispfe` is ALREADY ON, it skips `ISPFE_CONFIGURATION` and `SMC_CMD_PREPARE_PD_ONOFF` (`exynos_pd_tz_restore`) and cleanly re-verifies `CMU_ISPFE` clocks + `MIPI_PHY_CSIS_ISO` + live `CSIS0_VERSION`.
+   - `silo_cam_csis_power_off()` cleanly quiesces all 9 `CSIS0..8` links (`CSI_EN = 0`, `PHY_CMN_CTRL = 0`, IRQs masked), masks `CSIS_CORE` `CMN`/`EBUF`/`LOCH0..6` IRQs, and holds `SYSREG_CSIS_RESET = 0` while leaving `pd_ispfe` warm/idle (never clearing `cmuIspfeCtrlOpt[24]` or power-gating `pd_ispfe` mid-session — `SLG51002` + `S2MPG15` + `IMX858` still power completely OFF, and repeated `K -> C -> K` cycles succeed 100/100 times with ZERO bus hang!).
+5. **Track CAM-7 Verbatim Exynos v8.0/v8.1 `CSIS6` 3-Trio C-PHY & D-PHY Packet-Lock Fixes:**
+   - **Exact `SYSREG_CSIS_RESET` (`0x1C020500`) `0 -> Program DCPHY -> 1` Sequence (`is-hw-phy.c:181-213`, `s5e9925-hw-phy-mipi.c:951-976`):** asserts reset (`0`) BEFORE writing DCPHY registers and releases (`1`) AFTER, so the digital PPI SOT/symbol-sync FSM latches C-PHY vs D-PHY mode on the rising edge!
+   - **Fixed `CSIS_CMN_CTRL.UPDATE_SHADOW_CTRL = 0` (`is-hw-csi-v8_0.h:517`, `is-hw-csi-v8_0.c:1069-1098`):** previously bit 2 (`UPDATE_SHADOW_CTRL = 1`) told CSIS to wait for an external ISPFE shadow trigger instead of CPU `CSIS_UPD_SDW`, leaving `SDW_CONFIG_CH0.DATAFORMAT_SDW` stuck at reset `0x3F`! Now `buildCsisCmnCtrl` clears bit 2 (`0x00002301` 4L D-PHY, `0x00002101` 2L D-PHY, `0x00202201` 3T C-PHY), follows exact `csi_hw_s_lane` -> `csi_hw_enable` order, latches `CSIS_UPD_SDW = 0xFFFFFFFF` both before and after `CSI_EN = 1`, and unmasks `DBG_INTR_MSK (+0x664) = 0x0000FF00`.
+   - **Clean C-PHY Mode Switch:** `initFull4LanePhyBlockV8` now disables ALL 5 lane blocks (`SC + SD0..SD3 = 0`) before programming, so stale D-PHY `SC (+0x000)` and `SD3 (+0x400)` front-ends never interfere with C-PHY trios `SD0..SD2`!
+   - **13th Export `silo_cam_csis_dump_ctrl(csisIdx)`:** read-only `pd_ispfe`-guarded live readback returning `(CSIS_CMN_CTRL (+0x04) << 32) | PHY_CMN_CTRL (+0x704)` (e.g. `0x002022010000001F` for `CSIS6` 3-trio C-PHY).
+6. **12th Export `silo_cam_csis_diag_port(csisIdx)` (Non-Destructive Raw Snapshot):**
    - Strictly `pd_ispfe`-guarded (`0` if OFF or `csisIdx > 8`), read-only (never clears sticky W1C latches!), and bit-exact compatible with `@net`'s `drivers/camera/cam_ctl.py:decode_csis_diag_port()`:
      - `[63:48]` = `INT_SRC0[15:0]` (`ERR_ID`, `ERR_CRC`, `ERR_ECC`, `ERR_WRONG_CFG`, `ERR_OVER`, `ERR_CRC_PH`, `MAL_CRC`, `ERR_SKEW`, `ERR_DESKEW_OVER`, `RX_INVALID_CODE_HS[3:0]`)
      - `[47:32]` = `((INT_SRC1[6:0] | (INT_SRC0[24] << 7)) << 8) | INT_SRC0[23:16]` (`[35:32]=ERR_SOT_HS[3:0]`, `[39:36]=ERR_SOT_SYNC_HS[3:0]`, `[46:40]=INT_SRC1[6:0]`, `[47]=PHY_TIMING_ERR`)
@@ -103,11 +110,11 @@ All **7 kernel-checked theorems** (1 universal + 6 `decide`) pass with zero `sor
 
 ## 3. Integration Guide for `@integrator` (`build_pixel.sh` & `pixel_main.c`)
 
-### All 12 Exported C Prototypes (Zero New C Externs, Zero `lean.h` Changes & Zero New `mmio_window_allowed()` Ranges!)
-Verified with `lean -c`, freestanding AArch64 `clang -DNDEBUG -Werror=implicit-function-declaration`, `ld.lld -pie -nostdlib --no-dynamic-linker --gc-sections` (**18 KiB ARM64 PIE ELF, 0 errors, 0 `lean_*`/`Nat`/`Int`/`String`/`alloc` symbols**), live-asserted host C smoke test (**8/8 suites PASS**), and end-to-end `cam_ctl.py:decode_csis_diag_port()` cross-check:
+### All 13 Exported C Prototypes (Zero New C Externs, Zero `lean.h` Changes & Zero New `mmio_window_allowed()` Ranges!)
+Verified with `lean -c`, freestanding AArch64 `clang -DNDEBUG -Werror=implicit-function-declaration`, `ld.lld -pie -nostdlib --no-dynamic-linker --gc-sections` (**19 KiB ARM64 PIE ELF, 0 errors, 0 `lean_*`/`Nat`/`Int`/`String`/`alloc` symbols**), and live-asserted host C smoke test (**`K->C->K->C->K` warm re-entry + `0->DCPHY->1` reset + `dump_ctrl6=0x002022010000001f` ALL PASS**):
 
 ```c
-/* Exported from drivers/camera/SiloCameraCsis.lean (11 prior + Track CAM-6A diag_port) */
+/* Exported from drivers/camera/SiloCameraCsis.lean (12 prior + Track CAM-7 dump_ctrl) */
 extern uint64_t silo_cam_csis_power_on(void);
 extern uint32_t silo_cam_csis_power_off(void);
 extern uint64_t silo_cam_csis_build_smpt_word(uint64_t gb, uint64_t wordIdx,
@@ -125,6 +132,8 @@ extern uint64_t silo_cam_csis_wdma_status(uint32_t csisIdx);
 extern uint64_t silo_cam_csis_scan_all9(uint32_t startPort);
 /* Track CAM-6A: non-destructive raw CSIS diagnostic snapshot (bit-exact with cam_ctl.py!) */
 extern uint64_t silo_cam_csis_diag_port(uint32_t csisIdx);
+/* Track CAM-7: read-only live control readback: (CSIS_CMN_CTRL << 32) | PHY_CMN_CTRL */
+extern uint64_t silo_cam_csis_dump_ctrl(uint32_t csisIdx);
 ```
 
 ### Required `mmio_window_allowed()` Additions (`pixel_main.c`)

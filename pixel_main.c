@@ -233,6 +233,21 @@ extern uint64_t silo_wifinet_parse_icmp_reply(uint32_t rxLen, uint32_t expectedD
 extern uint64_t silo_wifinet_eth_wrap_ipv4(uint32_t dstMacHi16, uint32_t dstMacLo32,
                                            uint32_t srcMacHi16, uint32_t srcMacLo32,
                                            uint32_t ipLen);
+extern uint64_t silo_wifinet_build_dns_query(uint32_t srcMacHi16, uint32_t srcMacLo32,
+                                             uint32_t dstMacHi16, uint32_t dstMacLo32,
+                                             uint32_t srcIp, uint32_t dnsIp,
+                                             uint32_t txId, uint32_t hostTag);
+extern uint64_t silo_wifinet_parse_dns_reply(uint32_t ethLen, uint32_t expectedTxId);
+extern uint64_t silo_wifinet_build_tcp_syn(uint32_t srcMacHi16, uint32_t srcMacLo32,
+                                           uint32_t dstMacHi16, uint32_t dstMacLo32,
+                                           uint32_t srcIp, uint32_t dstIp,
+                                           uint32_t srcPort, uint32_t dstPort, uint32_t iss);
+extern uint64_t silo_wifinet_handle_tcp_rx(uint32_t ethLen,
+                                           uint32_t srcMacHi16, uint32_t srcMacLo32,
+                                           uint32_t dstMacHi16, uint32_t dstMacLo32,
+                                           uint32_t srcIp, uint32_t dstIp,
+                                           uint32_t localPort, uint32_t expectedAck,
+                                           uint32_t state, uint32_t hostTag);
 /* Pure-Lean 4 Read-Only UFS GPT + Android super LP Scanner (drivers/io/SiloUfsScan.lean) */
 extern uint64_t silo_ufs_gpt_find_part(uint64_t dmaOff, uint32_t numEntries, uint32_t targetTag);
 extern uint64_t silo_ufs_gpt_entry_last_lba(uint64_t dmaOff, uint32_t entryIdx);
@@ -283,6 +298,7 @@ extern uint64_t silo_cam_csis_wdma_arm(uint32_t csisIdx, uint32_t width, uint32_
 extern uint64_t silo_cam_csis_wdma_status(uint32_t csisIdx);
 extern uint64_t silo_cam_csis_scan_all9(uint32_t startPort);
 extern uint64_t silo_cam_csis_diag_port(uint32_t csisIdx);
+extern uint64_t silo_cam_csis_dump_ctrl(uint32_t csisIdx);
 /* Pure-Lean 4 Sony IMX858 & Samsung S5KGNK MCLK + Streaming + SCM1 Codec (drivers/camera/SiloCameraSensor.lean) */
 extern uint64_t silo_cam_sensor_enable_mclk(uint32_t sensorSel);
 extern uint64_t silo_cam_sensor_probe_info(uint32_t sensorSel);
@@ -2545,6 +2561,136 @@ static void wifi_run_dhcp_and_ping(void) {
             usb_push_str("TIMEOUT\n");
         }
     }
+
+    /* 6. Pure-Lean Untethered Wi-Fi 7 RFC 1035 DNS (example.com) + Active TCP/HTTP/1.0 GET (ZERO USB NAT!) */
+    uint32_t dns_srv = dns_ip ? dns_ip : 0x01010101u;
+    uint32_t dns_txid = 0x5110u;
+    uint32_t web_ip = 0u, dns_rtt_ms = 0u;
+    uint64_t dns_t0 = 0ULL;
+    for (uint32_t ms = 0u; ms < 3500u && !web_ip; ms++) {
+        if (ms == 0u || ms == 1000u || ms == 2000u) {
+            uint32_t q_srv = (ms >= 2000u) ? 0x01010101u : dns_srv;
+            uint64_t qlen = silo_wifinet_build_dns_query(my_mac_hi, my_mac_lo, gw_mhi, gw_mlo,
+                                                         my_ip, q_srv, dns_txid, 0u);
+            if (qlen >= 60ULL && qlen <= 512ULL) {
+                for (uint32_t i = 0u; i < (uint32_t)qlen; i++) eth_tx[i] = g_net_tx_buf[i];
+                __asm__ volatile("mrs %0, cntpct_el0" : "=r"(dns_t0));
+                (void)wifi_flow_tx_eth_frame(uni_flow, eth_tx, (uint32_t)qlen);
+                g_net_tx_pkts++;
+            }
+        }
+        (void)wifi_flow_drain_tx_cmpl();
+        uint32_t rlen = wifi_flow_poll_rx_eth(eth_rx, sizeof(eth_rx));
+        while (rlen >= 42u) {
+            uint32_t clen = (rlen <= 1600u) ? rlen : 1600u;
+            for (uint32_t i = 0u; i < clen; i++) g_net_rx_buf[i] = eth_rx[i];
+            uint64_t dr = silo_wifinet_parse_dns_reply(clen, dns_txid);
+            if (dr >> 63) {
+                uint64_t t1 = 0ULL;
+                __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t1));
+                dns_rtt_ms = (uint32_t)(((t1 - dns_t0) * 1000ULL) / freq);
+                web_ip = (uint32_t)(dr & 0xFFFFFFFFULL);
+                g_net_rx_pkts++;
+                break;
+            }
+            uint64_t arq = silo_wifinet_parse_arp(clen, my_ip);
+            if (((arq >> 60) & 0xFu) == 1u) {
+                uint32_t phi = (uint32_t)((arq >> 32) & 0xFFFFULL);
+                uint32_t plo = (uint32_t)(arq & 0xFFFFFFFFULL);
+                uint32_t pip = ((uint32_t)eth_rx[28] << 24) | ((uint32_t)eth_rx[29] << 16)
+                             | ((uint32_t)eth_rx[30] << 8)  | (uint32_t)eth_rx[31];
+                if (silo_wifinet_build_arp_reply(my_mac_hi, my_mac_lo, phi, plo, my_ip, pip) == 42ULL) {
+                    for (uint32_t i = 0u; i < 42u; i++) eth_tx[i] = g_net_tx_buf[i];
+                    (void)wifi_flow_tx_eth_frame(2u, eth_tx, 42u);
+                }
+            }
+            rlen = wifi_flow_poll_rx_eth(eth_rx, sizeof(eth_rx));
+        }
+        (void)el2_delay_ms(1ULL);
+    }
+    usb_push_str("WIFI DNS(example.com): ");
+    if (web_ip) {
+        usb_push_str("OK IP="); usb_push_ipv4(web_ip);
+        usb_push_str(" rtt="); usb_push_dec((uint64_t)dns_rtt_ms); usb_push_str("ms\n");
+    } else {
+        usb_push_str("TIMEOUT\n");
+        return;
+    }
+
+    uint32_t lport = 53051u + (uint32_t)(g_wifi_tx_slot & 0xFFu);
+    uint32_t iss   = 0x51100001u + ((uint32_t)(g_wifi_tx_slot & 0xFFu) << 12);
+    uint32_t tcp_st = 1u; /* SYN_SENT */
+    uint32_t exp_ack = iss + 1u;
+    uint32_t http_st = 0u, http_rtt_ms = 0u, body_len = 0u;
+    char http_snip[128];
+    uint64_t http_t0 = 0ULL;
+    for (uint32_t ms = 0u; ms < 5000u && tcp_st < 4u; ms++) {
+        if ((tcp_st == 1u) && (ms == 0u || ms == 1500u)) {
+            uint64_t slen = silo_wifinet_build_tcp_syn(my_mac_hi, my_mac_lo, gw_mhi, gw_mlo,
+                                                       my_ip, web_ip, lport, 80u, iss);
+            if (slen >= 54ULL && slen <= 512ULL) {
+                for (uint32_t i = 0u; i < (uint32_t)slen; i++) eth_tx[i] = g_net_tx_buf[i];
+                if (ms == 0u) __asm__ volatile("mrs %0, cntpct_el0" : "=r"(http_t0));
+                (void)wifi_flow_tx_eth_frame(uni_flow, eth_tx, (uint32_t)slen);
+                g_net_tx_pkts++;
+            }
+        }
+        (void)wifi_flow_drain_tx_cmpl();
+        uint32_t rlen = wifi_flow_poll_rx_eth(eth_rx, sizeof(eth_rx));
+        while (rlen >= 54u) {
+            uint32_t clen = (rlen <= 1600u) ? rlen : 1600u;
+            for (uint32_t i = 0u; i < clen; i++) g_net_rx_buf[i] = eth_rx[i];
+            uint64_t tr = silo_wifinet_handle_tcp_rx(clen, my_mac_hi, my_mac_lo, gw_mhi, gw_mlo,
+                                                     my_ip, web_ip, lport, exp_ack, tcp_st, 0u);
+            if (tr >> 63) {
+                uint32_t nst  = (uint32_t)((tr >> 56) & 0x7Fu);
+                uint32_t hcod = (uint32_t)((tr >> 44) & 0xFFFu);
+                uint32_t tlen = (uint32_t)((tr >> 32) & 0xFFFu);
+                g_net_rx_pkts++;
+                if (tlen >= 54u && tlen <= 512u) {
+                    for (uint32_t i = 0u; i < tlen; i++) eth_tx[i] = g_net_tx_buf[i];
+                    (void)wifi_flow_tx_eth_frame(uni_flow, eth_tx, tlen);
+                    g_net_tx_pkts++;
+                }
+                if (tcp_st == 1u && nst == 2u && tlen > 54u) exp_ack += (tlen - 54u);
+                if (hcod != 0u && http_st == 0u) {
+                    uint64_t t1 = 0ULL;
+                    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t1));
+                    http_rtt_ms = (uint32_t)(((t1 - http_t0) * 1000ULL) / freq);
+                    http_st = hcod;
+                    uint32_t ihl = ((uint32_t)(eth_rx[14] & 0x0Fu)) * 4u;
+                    uint32_t tdo = ((uint32_t)(eth_rx[14u + ihl + 12u] >> 4)) * 4u;
+                    uint32_t poff = 14u + ihl + tdo;
+                    if (poff < clen) {
+                        uint32_t avail = clen - poff;
+                        if (avail > 110u) avail = 110u;
+                        for (uint32_t k = 0u; k < avail; k++) {
+                            uint8_t ch = eth_rx[poff + k];
+                            http_snip[k] = (ch >= 0x20u && ch <= 0x7Eu) ? (char)ch : ' ';
+                        }
+                        http_snip[avail] = '\0';
+                        body_len = avail;
+                    }
+                }
+                tcp_st = nst;
+                if (http_st != 0u && tcp_st >= 3u) break;
+            }
+            rlen = wifi_flow_poll_rx_eth(eth_rx, sizeof(eth_rx));
+        }
+        if (http_st != 0u && tcp_st >= 3u) break;
+        (void)el2_delay_ms(1ULL);
+    }
+    if (http_st != 0u) g_net_http_status = http_st;
+    usb_push_str("WIFI HTTP(example.com): ");
+    if (http_st != 0u) {
+        usb_push_str("OK STATUS="); usb_push_dec((uint64_t)http_st);
+        usb_push_str(" state="); usb_push_dec((uint64_t)tcp_st);
+        usb_push_str(" rtt="); usb_push_dec((uint64_t)http_rtt_ms); usb_push_str("ms");
+        if (body_len > 0u) { usb_push_str(" HDR=\""); usb_push_str(http_snip); usb_push_str("\""); }
+        usb_push_str("\n");
+    } else {
+        usb_push_str("TIMEOUT state="); usb_push_dec((uint64_t)tcp_st); usb_push_str("\n");
+    }
 }
 
 static void con_putc(char c) {
@@ -4089,10 +4235,11 @@ static void cam_usb_diag_stream_test(uint64_t * cam_sid_out) {
 
     for (uint32_t m = 0u; m < 4u; m++) {
         uint64_t ci = silo_cam_csis_init(cam_csis_mode_sel(6u, modes[m]), 640u, 480u, CAM_DMA_BASE);
-        (void)silo_cam_csis_wdma_arm(6u, 640u, 480u, CAM_DMA_BASE);
+        g_cam_wdma_arm = silo_cam_csis_wdma_arm(6u, 640u, 480u, CAM_DMA_BASE);
         uint64_t st = silo_cam_sensor_start_stream(1u, modes[m]);
         uint64_t md = silo_cam_sensor_dump_mipi_regs(1u);
         (void)el2_delay_ms(80ULL);
+        uint64_t ct = silo_cam_csis_dump_ctrl(6u);
         uint64_t dg = silo_cam_csis_diag_port(6u); /* non-destructive BEFORE poll_frame! */
         uint64_t pf = silo_cam_csis_poll_frame(6u);
         uint64_t wd = silo_cam_csis_wdma_status(6u);
@@ -4100,6 +4247,7 @@ static void cam_usb_diag_stream_test(uint64_t * cam_sid_out) {
         (void)silo_cam_sensor_stop_stream(1u);
         usb_push_str("  CSIS6 "); usb_push_str(mnames[m]);
         usb_push_str(" CI="); usb_push_hex64(ci);
+        usb_push_str(" CTRL6="); usb_push_hex64(ct);
         usb_push_str(" ST="); usb_push_hex64(st);
         usb_push_str(" MD="); usb_push_hex64(md);
         usb_push_str(" DIAG6="); usb_push_hex64(dg);
@@ -4816,7 +4964,8 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
             if (g_hw.is_qemu_virt) {
                 uint64_t cmclk = silo_cam_sensor_enable_mclk(1u);
                 uint64_t cpon  = silo_cam_csis_power_on();
-                uint64_t cci   = silo_cam_csis_init(0x16u, 640u, 480u, CAM_DMA_BASE);
+                uint64_t cci   = silo_cam_csis_init(0x26u, 640u, 480u, CAM_DMA_BASE);
+                uint64_t cct6  = silo_cam_csis_dump_ctrl(6u);
                 uint64_t cdg6  = silo_cam_csis_diag_port(6u);
                 uint64_t cwd   = silo_cam_csis_wdma_arm(6u, 640u, 480u, CAM_DMA_BASE);
                 uint64_t cws   = silo_cam_csis_wdma_status(6u);
@@ -4825,14 +4974,17 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                 uint64_t cs9_8 = silo_cam_csis_scan_all9(8u);
                 uint64_t cpf   = silo_cam_csis_poll_frame(6u);
                 uint32_t cpoff = silo_cam_csis_power_off();
+                uint64_t cpon2 = silo_cam_csis_power_on();
                 uint64_t ru4   = silo_cam_raw10_unpack4(0x80402010u, 0xE4u);
                 uint32_t px    = silo_cam_bayer2x2_to_argb(0x3FFu, 0u, 0u, 0u, 0u, 0u);
                 uint32_t ae    = silo_cam_compute_frame_luma(6400ULL, 64u);
                 uint32_t roff  = silo_cam_raw10_row_offset(479u, 640u);
                 uint32_t nzok  = silo_cam_detect_nonzero_frame(1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u);
-                con_puts("QEMU Camera W12    : MCLK="); con_puthex(cmclk);
+                con_puts("QEMU Camera W13    : MCLK="); con_puthex(cmclk);
                 con_puts(" PON="); con_puthex(cpon);
+                con_puts(" PON2="); con_puthex(cpon2);
                 con_puts(" CI6="); con_puthex(cci);
+                con_puts(" CT6="); con_puthex(cct6);
                 con_puts(" DG6="); con_puthex(cdg6);
                 con_puts(" WD="); con_puthex(cwd);
                 con_puts(" WS="); con_puthex(cws);
@@ -4926,6 +5078,10 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                 uint64_t fl_rx   = silo_wifi_flow_build_rxbuf_post(0x0200u, 2048u, 0x84012000ULL);
                 uint64_t wn_dhcp = silo_wifinet_build_dhcp(1u, 0x0090u, 0x4C12D001u, 0x5110BEEFu, 0u, 0u);
                 uint64_t wn_wrap = silo_wifinet_eth_wrap_ipv4(0xFFFFu, 0xFFFFFFFFu, 0x0090u, 0x4C12D001u, 20u);
+                uint64_t wn_dns  = silo_wifinet_build_dns_query(0x0090u, 0x4C12D001u, 0xAABB, 0xCCDDEEFFu,
+                                                                0xC0A8025Eu, 0x01010101u, 0x5110u, 0u);
+                uint64_t wn_syn  = silo_wifinet_build_tcp_syn(0x0090u, 0x4C12D001u, 0xAABB, 0xCCDDEEFFu,
+                                                              0xC0A8025Eu, 0x5DB8D822u, 53051u, 80u, 0x51100001u);
                 con_puts("QEMU WiFi BAR/EROM : WiFi="); con_puthex(wifi_word);
                 con_puts(" cls="); con_puthex(wcls);
                 con_puts(" BAR="); con_puthex(g_wifi_bar_word);
@@ -4943,7 +5099,9 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                 con_puts(" escan="); con_putdec(escan_0);
                 con_puts(" flowRx="); con_putdec(fl_rx);
                 con_puts(" dhcp="); con_putdec(wn_dhcp);
-                con_puts(" wrap="); con_putdec(wn_wrap); con_puts("\n");
+                con_puts(" wrap="); con_putdec(wn_wrap);
+                con_puts(" dns="); con_putdec(wn_dns);
+                con_puts(" syn="); con_putdec(wn_syn); con_puts("\n");
                 con_puts("QEMU Modem M3      : BAR="); con_puthex(mbar);
                 con_puts(" SHMEM="); con_puthex(mshm);
                 con_puts(" BR="); con_puthex(mbr);

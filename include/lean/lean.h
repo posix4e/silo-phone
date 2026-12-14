@@ -35,6 +35,22 @@ typedef struct lean_ctor_object {
     lean_object * m_objs[];
 } lean_ctor_object;
 
+typedef uint64_t lean_stack_word_t;
+
+#define LEAN_STACK_CTOR_WORDS(num_ptr_words, scalar_sz) \
+    (((sizeof(void*) * (size_t)(num_ptr_words) + (size_t)(scalar_sz)) + 7u) / 8u)
+
+#define LEAN_STACK_CTOR(name, num_ptr_words, scalar_sz) \
+    struct { lean_object m_header; lean_stack_word_t m_data[LEAN_STACK_CTOR_WORDS(num_ptr_words, scalar_sz)]; } name
+
+LEAN_CT_INLINE lean_object * lean_init_stack_ctor(lean_object * o, size_t total_sz, unsigned tag, unsigned num_objs) {
+    o->m_rc = 0;
+    o->m_cs_sz = (unsigned)total_sz;
+    o->m_other = num_objs;
+    o->m_tag = tag;
+    return o;
+}
+
 typedef lean_object * lean_obj_arg;
 typedef lean_object * b_lean_obj_arg;
 typedef lean_object * u_lean_obj_arg;
@@ -114,6 +130,7 @@ LEAN_CT_INLINE void lean_memzero_explicit(void * ptr, size_t len) {
         volatile uint8_t * p = (volatile uint8_t *)ptr;
         for (size_t i = 0; i < len; i++) p[i] = 0;
         __asm__ __volatile__("" : : "r"(ptr) : "memory");
+        el2_record_secret_wipe(len);
     }
 }
 
@@ -123,8 +140,17 @@ LEAN_CT_INLINE void lean_wipe_free_ctor(lean_object * o, unsigned num_objs, unsi
     }
     size_t payload_sz = sizeof(void *) * (size_t)num_objs + (size_t)scalar_sz;
     lean_memzero_explicit((uint8_t *)o + sizeof(lean_ctor_object), payload_sz);
-    el2_record_secret_wipe(payload_sz);
     lean_free_small_object(o);
+}
+
+LEAN_CT_INLINE void lean_wipe_release_ctor(lean_object * o, unsigned num_objs, unsigned scalar_sz) {
+    if (!lean_is_scalar(o)) {
+        if (o->m_rc == 1) {
+            lean_wipe_free_ctor(o, num_objs, scalar_sz);
+        } else {
+            lean_dec_ref(o);
+        }
+    }
 }
 
 LEAN_CT_INLINE uint8_t lean_uint32_dec_eq(uint32_t a, uint32_t b) { return a == b; }

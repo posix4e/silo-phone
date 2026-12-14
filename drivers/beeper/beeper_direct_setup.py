@@ -752,7 +752,8 @@ def run_self_test() -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Silo EL2 Direct Zero-Proxy Wi-Fi 7 Beeper Provisioning & Sync CLI")
     ap.add_argument("--self-test", action="store_true", help="Run offline SVL1/OAuth2-PKCE/host:port/sync-parser self-tests")
-    ap.add_argument("--oauth", action="store_true", help="Acquire Beeper Desktop v5.0.0 token via OAuth 2.0 DCR + PKCE S256 browser approval")
+    ap.add_argument("--oauth", action="store_true", help="Acquire Beeper Desktop v5.0.0 token via OAuth 2.0 DCR + PKCE S256 (caches 0600 in ~/.silo/beeper_token)")
+    ap.add_argument("--reauth", action="store_true", help="Force fresh browser OAuth flow instead of reusing ~/.silo/beeper_token")
     ap.add_argument("--host", help="LAN IPv4 address of Beeper Desktop host (e.g. 192.168.x.y)")
     ap.add_argument("--port", type=int, default=23373, help="Beeper Desktop Client API port (default: 23373)")
     ap.add_argument("--pin", default="1337", help="Silo Vault PIN to unlock before provisioning (default: 1337)")
@@ -781,10 +782,30 @@ def main() -> int:
 
     if args.oauth:
         oauth_host = args.host or "127.0.0.1"
-        access_token = oauth_acquire_token(
-            f"http://{oauth_host}:{args.port}",
-            timeout_s=args.oauth_timeout,
-        )
+        tok_cache_path = os.path.expanduser("~/.silo/beeper_token")
+        access_token = ""
+        if not args.reauth and os.path.isfile(tok_cache_path):
+            try:
+                with open(tok_cache_path, "r", encoding="utf-8") as fh:
+                    access_token = fh.read().strip()
+                if access_token:
+                    print(f"[OAUTH] Reusing cached token from {tok_cache_path} (redacted).")
+            except OSError:
+                access_token = ""
+        if not access_token:
+            access_token = oauth_acquire_token(
+                f"http://{oauth_host}:{args.port}",
+                timeout_s=args.oauth_timeout,
+            )
+            try:
+                cache_dir = os.path.dirname(tok_cache_path)
+                os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+                with open(tok_cache_path, "w", encoding="utf-8") as fh:
+                    fh.write(access_token + "\n")
+                os.chmod(tok_cache_path, 0o600)
+                print(f"[OAUTH] Cached token in {tok_cache_path} (mode 0600, redacted).")
+            except OSError as exc:
+                print(f"[OAUTH] WARN: could not cache token: {exc}", file=sys.stderr)
         tok_len = len(access_token.encode("utf-8"))
         if tok_len > SLOT_MAX_PT_BYTES:
             return handoff_to_proxy(

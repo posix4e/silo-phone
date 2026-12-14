@@ -954,6 +954,7 @@ def cmd_dump_frame(
     bayer: str = "bggr",
     raw_fmt: str = "raw10",
     stretch: bool = False,
+    from_snap: bool = False,
 ) -> int:
     out = bytearray()
     seq = 0x10
@@ -961,7 +962,7 @@ def cmd_dump_frame(
     off = 0
     while off < total_bytes:
         clen = min(SCM1_MAX_DUMP_CHUNK, total_bytes - off)
-        pay = struct.pack("<IHH", off, clen, 0)
+        pay = struct.pack("<II", off, clen | (0x80000000 if from_snap else 0))
         rcmd, _, rpay, _ = link.exchange_scm1(CM_CMD_DUMP_FRAME, seq, pay, timeout_s=3.0)
         if rcmd != CM_ACK_DUMP_FRAME or len(rpay) < 8:
             print(f"\nERROR: Bad CM_ACK_DUMP_FRAME at off=0x{off:x}: cmd=0x{rcmd:02x}", file=sys.stderr)
@@ -1063,7 +1064,8 @@ def main() -> int:
     ap.add_argument("--ispfe-rd", nargs="+", metavar="ARG", help="Read ISPFE/CSIS_CORE regs: <addrHex> [countWords]")
     ap.add_argument("--nonzero-only", action="store_true", help="Only print non-zero words in --ispfe-rd")
     ap.add_argument("--ispfe-wr", nargs=2, metavar=("ADDR", "VAL"), help="Write guarded ISPFE reg: <addrHex> <valHex>")
-    ap.add_argument("--dump-frame", metavar="OUT_RAW", help="Dump captured frame from 0x84600000 to file")
+    ap.add_argument("--dump-frame", metavar="OUT_RAW", help="Dump captured frame from 0x84600000 (or 0x84B00000 with --snap) to file")
+    ap.add_argument("--snap", action="store_true", help="Dump on-phone SHUTTER snapshot buffer (CAM_SNAP_BASE 0x84B00000)")
     ap.add_argument("--save-png", metavar="OUT_PNG", help="Decode RAW10/RAW16 (live dump or --raw-in) into 24-bit RGB PNG")
     ap.add_argument("--capture-png", metavar="OUT_PNG", help="One-command golden-C-PHY front stream + live capture -> RGB24 PNG")
     ap.add_argument("--raw-in", metavar="IN_RAW", help="Offline RAW10/RAW16 input file to convert with --save-png (no USB needed)")
@@ -1167,6 +1169,7 @@ def main() -> int:
                 link, args.dump_frame, dump_size,
                 save_png=png_out, width=width, height=height,
                 bayer=bayer, raw_fmt=args.raw_fmt, stretch=stretch,
+                from_snap=args.snap,
             )
         return rc
     finally:

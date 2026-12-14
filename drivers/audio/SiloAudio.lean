@@ -736,42 +736,56 @@ def audioDtmfTone (key : UInt64) : BaseIO UInt64 := do
   let romIdx := romCueForDtmfKey key
   let ok ← cs40l26MboxTrigger (cs40l26RomBase ||| romIdx)
   if ok == 1 then
+    delayMs 12
+    let _ ← cs40l26MboxTrigger 0x05000000 -- CS40L26_STOP_PLAYBACK active brake
     return ((1 : UInt64) <<< 32) ||| freqs
   else
     return freqs
 
-/-- Plays an unmistakable acoustic/haptic ringtone cadence on Pixel 9 Pro XL without AoC TDM:
-    - `pattern == 0` : Incoming Call Ring (dual-burst `BUZZGEN 1` + ROM harmonic cadence)
-    - `pattern == 1` : Beeper / SMS Chime (crisp rising triple-tap + buzz)
-    - `pattern == 2` : Urgent Alarm (3 strong `BUZZGEN 1` pulses)
+/-- Plays a gentle acoustic/haptic ringtone cadence on Pixel 9 Pro XL without AoC TDM:
+    - `pattern == 0` : Incoming Call Ring (brief ROM pulse pairs with active brake)
+    - `pattern == 1` : Beeper / SMS Chime (crisp gentle double-tick)
+    - `pattern == 2` : Urgent Alarm (3 short ROM pulses)
     Returns `(1 <<< 32) | pattern` on success, or `0` if CS40L26A did not ACK. -/
 @[export silo_audio_ringtone]
 def audioRingtone (pattern : UInt64) : BaseIO UInt64 := do
   if pattern == 1 then
-    -- Beeper / SMS Chime
+    -- Gentle Beeper / SMS Chime
     let ok0 ← cs40l26MboxTrigger (cs40l26RomBase ||| 1)
-    delayMs 70
-    let _ ← cs40l26MboxTrigger (cs40l26RomBase ||| 4)
-    delayMs 70
-    let ok1 ← cs40l26MboxTrigger cs40l26BuzzgenOtp
+    delayMs 20
+    let _ ← cs40l26MboxTrigger 0x05000000
+    delayMs 60
+    let ok1 ← cs40l26MboxTrigger (cs40l26RomBase ||| 2)
+    delayMs 20
+    let _ ← cs40l26MboxTrigger 0x05000000
     if ok0 == 1 || ok1 == 1 then return ((1 : UInt64) <<< 32) ||| 1 else return 0
   else if pattern == 2 then
-    -- Urgent 3-burst Alarm
-    let ok0 ← cs40l26MboxTrigger cs40l26BuzzgenOtp
-    delayMs 150
-    let _ ← cs40l26MboxTrigger cs40l26BuzzgenOtp
-    delayMs 150
-    let ok1 ← cs40l26MboxTrigger cs40l26BuzzgenOtp
+    -- Urgent 3-pulse Alert (gentle ROM bursts, no sustained BUZZGEN)
+    let ok0 ← cs40l26MboxTrigger (cs40l26RomBase ||| 2)
+    delayMs 20
+    let _ ← cs40l26MboxTrigger 0x05000000
+    delayMs 110
+    let _ ← cs40l26MboxTrigger (cs40l26RomBase ||| 2)
+    delayMs 20
+    let _ ← cs40l26MboxTrigger 0x05000000
+    delayMs 110
+    let ok1 ← cs40l26MboxTrigger (cs40l26RomBase ||| 2)
+    delayMs 20
+    let _ ← cs40l26MboxTrigger 0x05000000
     if ok0 == 1 || ok1 == 1 then return ((1 : UInt64) <<< 32) ||| 2 else return 0
   else
-    -- Classic Incoming Phone Call Ring (pattern 0)
-    let ok0 ← cs40l26MboxTrigger cs40l26BuzzgenOtp
-    delayMs 120
-    let _ ← cs40l26MboxTrigger (cs40l26RomBase ||| 4)
-    delayMs 180
-    let ok1 ← cs40l26MboxTrigger cs40l26BuzzgenOtp
-    delayMs 120
-    let _ ← cs40l26MboxTrigger (cs40l26RomBase ||| 4)
+    -- Gentle Incoming Phone Call Ring (pattern 0)
+    let ok0 ← cs40l26MboxTrigger (cs40l26RomBase ||| 1)
+    delayMs 20
+    let _ ← cs40l26MboxTrigger 0x05000000
+    delayMs 110
+    let _ ← cs40l26MboxTrigger (cs40l26RomBase ||| 2)
+    delayMs 20
+    let _ ← cs40l26MboxTrigger 0x05000000
+    delayMs 160
+    let ok1 ← cs40l26MboxTrigger (cs40l26RomBase ||| 1)
+    delayMs 20
+    let _ ← cs40l26MboxTrigger 0x05000000
     if ok0 == 1 || ok1 == 1 then return ((1 : UInt64) <<< 32) else return 0
 
 end SiloAudio

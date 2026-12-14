@@ -6,7 +6,9 @@ mkdir -p build
 
 LEAN_BIN="${LEAN_BIN:-}"
 if [ -z "$LEAN_BIN" ]; then
-  if [ -x "$HOME/code/lean4-unified/build/release/stage1/bin/lean" ]; then
+  if [ -x "$HOME/.elan/toolchains/lean4-stack-v4/bin/lean" ]; then
+    LEAN_BIN="$HOME/.elan/toolchains/lean4-stack-v4/bin/lean"
+  elif [ -x "$HOME/code/lean4-unified/build/release/stage1/bin/lean" ]; then
     LEAN_BIN="$HOME/code/lean4-unified/build/release/stage1/bin/lean"
   elif [ -x "$HOME/code/lean4-secret/build/release/stage1/bin/lean" ]; then
     LEAN_BIN="$HOME/code/lean4-secret/build/release/stage1/bin/lean"
@@ -52,6 +54,11 @@ echo "3. Building ARM64 EL2 Silo Hypervisor + compiled Lean 4..."
 echo "4. Verifying @[secret] ARM64 machine code (zero_call_used_regs + nofp+nosimd)..."
 "$TOOLCHAIN/bin/clang" --target=aarch64-unknown-none-elf -S -O2 -ffreestanding -nostdinc \
   -isystem "$TOOLCHAIN/include/clang" -I include -DNDEBUG -w -o build/SiloEl2.s build/SiloEl2.c
+
+if [ "${SILO_SKIP_QEMU:-0}" = "1" ]; then
+  echo "5. Skipping QEMU boot (SILO_SKIP_QEMU=1)."
+  exit 0
+fi
 
 echo "5. Running live ARM64 EL2 simulation in QEMU (-M virt,virtualization=on,gic-version=3 -cpu max)..."
 qemu-system-aarch64 \

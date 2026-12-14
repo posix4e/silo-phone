@@ -110,9 +110,13 @@ def csDevidL27B          : UInt64 := 0x0040A27B
 def csRevidB2            : UInt64 := 0xB2
 def csHaloStateRun       : UInt64 := 2
 
--- Komodo boost settings from `zumapro-caimito-haptics.dtsi:86-93`
+-- Komodo boost settings from `zumapro-caimito-haptics.dtsi:86-93` & low-power soft presets
 def csKomodoVbst11v      : UInt64 := 0xAA -- (11000000 - 2500000) / 50000 = 170 = 0xAA
 def csKomodoBstIpk2500mA : UInt64 := 0x22 -- (2500000 / 50000) - 16 = 34 = 0x22
+def csVbstVpBypass       : UInt64 := 0x00 -- CS40L26_BST_CTL_VP (~3.8 V battery bypass, gentle & low droop)
+def csVbstSoft5v         : UInt64 := 0x32 -- (5000000 - 2500000) / 50000 = 50 = 0x32
+def csBstIpk1200mA       : UInt64 := 0x08 -- (1200000 / 50000) - 16 = 8 = 0x08
+def csBstIpk1600mA       : UInt64 := 0x10 -- (1600000 / 50000) - 16 = 16 = 0x10
 
 -- Mailbox commands (`cs40l26.h:322-327, 444-467`)
 def csMboxWakeup         : UInt64 := 0x02000002 -- CS40L26_DSP_MBOX_CMD_WAKEUP
@@ -124,8 +128,8 @@ def csRomIndexMax        : UInt64 := 38         -- CS40L26_ROM_INDEX_END = 0x018
 def csBuzzgenOtpIndex    : UInt64 := 0x01800080 -- BUZZGEN 1 (OTP built-in buzz)
 
 -- Default ROM wave indices for dialer click & SMS beep
-def romWaveClickIdx      : UInt64 := 0          -- Crisp tactile click (`0x01800000`)
-def romWaveBeepIdx       : UInt64 := 4          -- Distinct strong notification buzz (`0x01800004`)
+def romWaveClickIdx      : UInt64 := 1          -- Short crisp micro-tick (`0x01800001`)
+def romWaveBeepIdx       : UInt64 := 1          -- Gentle notification tick (`0x01800001`)
 
 /-! ## 4. Pure Packet Encoders, Validators & Kernel-Checked `decide` Proofs -/
 
@@ -157,6 +161,25 @@ def isValidCs40l26DevId (devid : UInt64) : Bool :=
 def romTriggerCmd (idx : UInt64) : UInt64 :=
   let clamped := if idx <= csRomIndexMax then idx else csRomIndexMax
   csRomIndexStart ||| clamped
+
+/-- Selects `VBST_CTL_1` target for haptic level (`0=OFF, 1=SOFT -> VP bypass`, `>=2=MED -> 5.0V`). -/
+def hapticsVbstForLevel (level : UInt64) : UInt64 :=
+  if level >= 2 then csVbstSoft5v else csVbstVpBypass
+
+/-- Selects `BST_IPK_CTL` peak current limit for haptic level (`0/1 -> 1.2A`, `>=2 -> 1.6A`). -/
+def hapticsIpkForLevel (level : UInt64) : UInt64 :=
+  if level >= 2 then csBstIpk1600mA else csBstIpk1200mA
+
+theorem haptics_level_presets_exact :
+    hapticsVbstForLevel 0 = 0x00 ∧
+    hapticsIpkForLevel  0 = 0x08 ∧
+    hapticsVbstForLevel 1 = 0x00 ∧
+    hapticsIpkForLevel  1 = 0x08 ∧
+    hapticsVbstForLevel 2 = 0x32 ∧
+    hapticsIpkForLevel  2 = 0x10 ∧
+    hapticsVbstForLevel 9 = 0x32 ∧
+    hapticsIpkForLevel  9 = 0x10 := by
+  decide
 
 /-- Returns the ROM `HALO_STATE` register address for chip revision `revid`. -/
 def romHaloStateReg (revid : UInt64) : UInt64 :=
@@ -549,48 +572,73 @@ def hapticsInit : BaseIO UInt64 := do
   if (rHalo &&& 0xFFFFFFFF) != csHaloStateRun then
     return (0x60000000 : UInt64) ||| (rHalo &&& 0x0FFFFFFF)
 
-  -- 6. Apply verified komodo DT boost limits (`zumapro-caimito-haptics.dtsi:86-93`)
+  -- 6. Apply gentle SOFT boost limits (`VP` ~3.8 V bypass, `BST_IPK = 1.2 A`, `BST_DCM_EN = 0`)
   let rDcm ← cs40l26DspRead csRegBstDcmCtl 3
   if (rDcm >>> 32) == 1 then
     let _ ← cs40l26DspWrite csRegBstDcmCtl ((rDcm &&& 0xFFFFFFFF) &&& 0xFFFFFFFE) 3
-  let _ ← cs40l26DspWrite csRegBstIpkCtl csKomodoBstIpk2500mA 3
-  let _ ← cs40l26DspWrite csRegVbstCtl1 csKomodoVbst11v 3
+  let _ ← cs40l26DspWrite csRegBstIpkCtl csBstIpk1200mA 3
+  let _ ← cs40l26DspWrite csRegVbstCtl1 csVbstVpBypass 3
   let rVbst2 ← cs40l26DspRead csRegVbstCtl2 3
   if (rVbst2 >>> 32) == 1 then
     let _ ← cs40l26DspWrite csRegVbstCtl2 ((rVbst2 &&& 0xFFFFFFFF) ||| 0x00000004) 3
 
   return ((1 : UInt64) <<< 32) ||| (devid <<< 8) ||| revid
 
+/-- Sets runtime haptic intensity level:
+    - `0` = `OFF` (stops playback, sets `VBST=VP` + `IPK=1.2A`)
+    - `1` = `SOFT` (default: `VBST=VP ~3.8V` bypass + `IPK=1.2A`)
+    - `>= 2` = `MED` (`VBST=5.0V` + `IPK=1.6A`)
+    Returns `((1 : UInt64) <<< 32) ||| (level &&& 3)`. -/
+@[export silo_haptics_set_level]
+def hapticsSetLevel (level : UInt64) : BaseIO UInt64 := do
+  if level == 0 then
+    let _ ← cs40l26MailboxWrite csMboxStopPlayback
+  let _ ← cs40l26DspWrite csRegBstIpkCtl (hapticsIpkForLevel level) 3
+  let _ ← cs40l26DspWrite csRegVbstCtl1 (hapticsVbstForLevel level) 3
+  let rVbst2 ← cs40l26DspRead csRegVbstCtl2 3
+  if (rVbst2 >>> 32) == 1 then
+    let _ ← cs40l26DspWrite csRegVbstCtl2 ((rVbst2 &&& 0xFFFFFFFF) ||| 0x00000004) 3
+  return ((1 : UInt64) <<< 32) ||| (level &&& 3)
+
 /-- Triggers any built-in CS40L26 ROM haptic waveform (`romIdx ∈ 0..38` -> `0x01800000..0x01800026`).
+    Tries direct mailbox write first (no redundant `PREVENT_HIBER` wait per tap); wakes & retries once if needed.
     Returns `((1 : UInt64) <<< 32) ||| cmd` on success, or error code (bit 32 = 0) on failure. -/
 @[export silo_haptics_play_rom]
 def hapticsPlayRom (romIdx : UInt64) : BaseIO UInt64 := do
-  let _ ← cs40l26MailboxWrite csMboxPreventHiber
   let cmd := romTriggerCmd romIdx
-  let r ← cs40l26MailboxWrite cmd
-  if (r >>> 32) == 0 then return r
+  let r0 ← cs40l26MailboxWrite cmd
+  if (r0 >>> 32) == 1 then
+    return ((1 : UInt64) <<< 32) ||| cmd
+  let _ ← cs40l26MailboxWrite csMboxPreventHiber
+  let r1 ← cs40l26MailboxWrite cmd
+  if (r1 >>> 32) == 0 then return r1
   return ((1 : UInt64) <<< 32) ||| cmd
 
-/-- Triggers a crisp tactile dialer tap click (ROM wave `0` = `0x01800000`).
-    Returns `((1 : UInt64) <<< 32) ||| 0x01800000` on success, or error code (bit 32 = 0). -/
+/-- Triggers a crisp, gentle <=10 ms tactile tap click (ROM wave `1` = `0x01800001` + active brake).
+    Returns `((1 : UInt64) <<< 32) ||| 0x01800001` on success, or error code (bit 32 = 0). -/
 @[export silo_haptics_click]
-def hapticsClick : BaseIO UInt64 :=
-  hapticsPlayRom romWaveClickIdx
+def hapticsClick : BaseIO UInt64 := do
+  let r ← hapticsPlayRom romWaveClickIdx
+  if (r >>> 32) == 0 then return r
+  delayMs 10
+  let _ ← cs40l26MailboxWrite csMboxStopPlayback
+  return r
 
-/-- Triggers a distinct SMS / Beeper alert double-buzz:
-    plays ROM notification pulse (`0x01800004`), pauses `90 ms`, then triggers OTP `BUZZGEN 1`
-    (`0x01800080`, with fallback to ROM pulse `0x01800004` if OTP buzz is unconfigured).
-    Returns `((1 : UInt64) <<< 32) ||| secondCmd` on success, or error code (bit 32 = 0). -/
+/-- Triggers a gentle SMS / Beeper double-tick:
+    two brief 16 ms ROM pulses separated by 55 ms with active LRA braking.
+    Returns `((1 : UInt64) <<< 32) ||| cmd` on success, or error code (bit 32 = 0). -/
 @[export silo_haptics_beep]
 def hapticsBeep : BaseIO UInt64 := do
   let r1 ← hapticsPlayRom romWaveBeepIdx
   if (r1 >>> 32) == 0 then return r1
-  delayMs 90
-  let r2 ← cs40l26MailboxWrite csBuzzgenOtpIndex
-  if (r2 >>> 32) == 1 then
-    return ((1 : UInt64) <<< 32) ||| csBuzzgenOtpIndex
-  else
-    hapticsPlayRom romWaveBeepIdx
+  delayMs 16
+  let _ ← cs40l26MailboxWrite csMboxStopPlayback
+  delayMs 55
+  let r2 ← hapticsPlayRom romWaveBeepIdx
+  if (r2 >>> 32) == 0 then return r2
+  delayMs 16
+  let _ ← cs40l26MailboxWrite csMboxStopPlayback
+  return r2
 
 /-- Immediately stops any in-flight haptic playback (`CS40L26_STOP_PLAYBACK = 0x05000000`). -/
 @[export silo_haptics_stop]

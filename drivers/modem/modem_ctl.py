@@ -242,6 +242,7 @@ SIT_GET_SIM_STATUS = 0x0200
 SIT_IND_SIM_STATUS_CHANGED = 0x0210
 SIT_IND_SIM_PB_READY = 0x0246
 SIT_SET_UICC_SUBSCRIPTION = 0x0249
+SIT_SET_SIM_CARD_POWER = 0x024C
 SIT_GET_SLOT_STATUS = 0x024D
 SIT_IND_SIM_SLOT_STATUS_CHANGED = 0x024E
 SIT_IND_SIM_DATA_INFO = 0x024F
@@ -853,6 +854,83 @@ def decode_data_reg_state(payload: bytes) -> dict:
         "emc_service": emc_service,
         "emf": emf,
         "attach_type": attach_type,
+    }
+
+
+MCCMNC_CARRIER_NAMES = {
+    # T-Mobile US / Sprint / Google Fi / T-Mobile MVNOs
+    "310260": "T-Mobile US",
+    "310240": "T-Mobile US",
+    "310120": "T-Mobile US (ex-Sprint)",
+    "310160": "T-Mobile US",
+    "310200": "T-Mobile US",
+    "310210": "T-Mobile US",
+    "310220": "T-Mobile US",
+    "310230": "T-Mobile US",
+    "310250": "T-Mobile US",
+    "310270": "T-Mobile US",
+    "310310": "T-Mobile US",
+    "310490": "T-Mobile US",
+    "310580": "T-Mobile US",
+    "310660": "T-Mobile US",
+    "310800": "T-Mobile US",
+    "311882": "T-Mobile US (ex-Sprint)",
+    # AT&T / FirstNet
+    "310410": "AT&T",
+    "310280": "AT&T",
+    "310380": "AT&T",
+    "310150": "AT&T",
+    "310170": "AT&T",
+    "310070": "AT&T",
+    "310560": "AT&T",
+    "310680": "AT&T",
+    "313100": "AT&T FirstNet",
+    # Verizon
+    "311480": "Verizon",
+    "310004": "Verizon",
+    "310012": "Verizon",
+    "311270": "Verizon",
+    # Puerto Rico
+    "313790": "Liberty Mobile PR",
+    "330110": "Claro PR",
+    # Dish / Boost / US Cellular
+    "311490": "Boost/Dish",
+    "313340": "Dish Wireless",
+    "311580": "US Cellular",
+    # Major international
+    "334020": "Telcel MX",
+    "23415": "Vodafone UK",
+    "20801": "Orange FR",
+    "302720": "Rogers CA",
+    "302610": "Bell CA",
+    "302220": "Telus CA",
+}
+
+
+def decode_carrier_config_sim_info(payload: bytes) -> dict:
+    """Privacy-safe 0x4602 decoder: ONLY extracts public MCC+MNC, SPN, and PNN.
+
+    NEVER reads ICCID (payload[4:25]), subscriber MSIN digits, or GID bytes.
+    """
+    if len(payload) < 138:
+        return {"valid": False}
+    mnc_len = payload[57]
+    mccmnc = ""
+    if mnc_len in (2, 3):
+        plen = 3 + mnc_len
+        raw = payload[25 : 25 + plen] if payload[25] != 0 else payload[41 : 41 + plen]
+        cand = raw.split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+        if len(cand) == plen and cand.isdigit():
+            mccmnc = cand
+    spn = _cstr(payload[58:74])
+    pnn = _cstr(payload[74:138])
+    return {
+        "valid": True,
+        "mccmnc": mccmnc,
+        "mnc_len": mnc_len if mnc_len in (2, 3) else 0,
+        "carrier": MCCMNC_CARRIER_NAMES.get(mccmnc, "Unknown"),
+        "spn": spn,
+        "pnn": pnn,
     }
 
 
@@ -1743,6 +1821,29 @@ def run_self_test() -> int:
     assert extract_smd1_from_stream(bytearray(encode_smd1(MD_ACK_RMNET_PING, 43, struct.pack("<8I", 0, 1200, 64, 0x01010101, 181, 38, 1, 0))))[0] == MD_ACK_RMNET_PING
     tests.append("PKTPROC UL/DL ring info decoder, RMNET0 ch=181, raw IPv4/ICMP & SMD1 cmds 18..21")
 
+    # Privacy-safe 0x4602 carrier config SIM info test (never leaks ICCID or full IMSI)
+    assert SIT_OEM_IND_CARRIER_CONFIG_SIM_INFO in SIT_PRIVACY_REDACTED_IDS
+    ci_buf = bytearray(199)
+    iccid_sen = b"8901260999999999999"
+    imsi_sen = b"310260123456789"
+    ci_buf[4 : 4 + len(iccid_sen)] = iccid_sen
+    ci_buf[25 : 25 + len(imsi_sen)] = imsi_sen
+    ci_buf[57] = 3
+    ci_buf[58 : 58 + 8] = b"T-Mobile"
+    ci_buf[74 : 74 + 8] = b"T-Mobile"
+    ci_res = decode_carrier_config_sim_info(bytes(ci_buf))
+    assert ci_res["valid"] is True
+    assert ci_res["mccmnc"] == "310260" and ci_res["mnc_len"] == 3
+    assert ci_res["spn"] == "T-Mobile" and ci_res["pnn"] == "T-Mobile"
+    assert "T-Mobile" in ci_res["carrier"]
+    assert "890126" not in str(ci_res) and "123456789" not in str(ci_res)
+    ci_buf[57] = 0
+    ci_res0 = decode_carrier_config_sim_info(bytes(ci_buf))
+    assert ci_res0["valid"] is True and ci_res0["mccmnc"] == "" and ci_res0["mnc_len"] == 0
+    assert "890126" not in str(ci_res0) and "123456789" not in str(ci_res0)
+    assert decode_carrier_config_sim_info(bytes(100))["valid"] is False
+    tests.append("Privacy-safe 0x4602 carrier config decoder (MCCMNC/SPN/PNN only, no ICCID/IMSI)")
+
     for i, name in enumerate(tests, 1):
         print(f"  [PASS {i}/{len(tests)}] {name}")
     print(f"ALL {len(tests)}/{len(tests)} Silo Modem modem_ctl.py self-tests PASSED!")
@@ -2065,6 +2166,15 @@ def _print_sit_decoded(d: dict) -> None:
             print(f"    plmn={n['plmn']} rat={n['rat_name']}({n['sit_rat']}) status={n['status_name']}({n['status']})")
     elif rtype == RCM_TYPE_RESP and mid == SIT_GET_STACK_STATUS:
         print(f"  stack_enabled={int(p[0] != 0)} (raw=0x{p[0]:02x})")
+    elif rtype == RCM_TYPE_IND and mid == SIT_OEM_IND_CARRIER_CONFIG_SIM_INFO:
+        ci = decode_carrier_config_sim_info(p)
+        if ci.get("valid"):
+            print(
+                f"  sim_carrier mccmnc={ci['mccmnc']!r} carrier={ci['carrier']!r} "
+                f"spn={ci['spn']!r} pnn={ci['pnn']!r}"
+            )
+        else:
+            print(f"  sim_carrier invalid/short len={len(p)}")
 
 
 def _print_rx_ipc_frame(label: str, meta, rx_frame: bytes, rtt_ms: float) -> None:
@@ -2341,6 +2451,183 @@ def cmd_set_uicc(
         label=f"SIT_SET_UICC_SUBSCRIPTION({int(enable)}, ch={ch_id})",
     )
     return _sit_rc(meta, dec)
+
+
+def cmd_sim_power(
+    link: SiloUsbModemLink, state: int, ch_id: int = EXYNOS_CH_ID_FMT_0, timeout_ms: int = 8000
+) -> int:
+    meta, _, dec, _ = sit_exchange(
+        link, SIT_SET_SIM_CARD_POWER, bytes([state & 0xFF]),
+        token=0x0217, timeout_ms=timeout_ms, ch_id=ch_id,
+        label=f"SIT_SET_SIM_CARD_POWER({state}, ch={ch_id})",
+    )
+    return _sit_rc(meta, dec)
+
+
+def _sit_exchange_capture_sim_info(
+    link: SiloUsbModemLink,
+    msg_id: int,
+    payload: bytes,
+    token: int,
+    ch_id: int,
+    timeout_ms: int,
+    label: str,
+    found_map: dict,
+):
+    rcm = build_sit_rcm_req(msg_id, token, payload)
+    deadline = time.monotonic() + max(timeout_ms, 500) / 1000.0
+    sig_suppressed = 0
+    for step in range(2049):
+        rem_ms = max(250, int((deadline - time.monotonic()) * 1000))
+        tx_now = rcm if step == 0 else b""
+        seq = (0x80 + (token & 0xF) + step) & 0xFF
+        meta, rx_frame, rtt_ms = _ipc_xchg(
+            link, False, tx_now, ch_id=ch_id, timeout_ms=rem_ms, seq=seq
+        )
+        if meta[0] != 0:
+            if sig_suppressed > 1:
+                print(f"  (suppressed {sig_suppressed - 1} additional SIT_IND_SIGNAL_STRENGTH frames)")
+            _print_rx_ipc_frame(f"{label}({step})", meta, rx_frame, rtt_ms)
+            return meta, None
+        d = decode_exynos_sit_frame(rx_frame)
+        if (
+            d.get("valid")
+            and d.get("rcm_type") == RCM_TYPE_IND
+            and d.get("msg_id") == SIT_OEM_IND_CARRIER_CONFIG_SIM_INFO
+        ):
+            ci = decode_carrier_config_sim_info(d.get("payload", b""))
+            if ci.get("valid"):
+                found_map[d.get("ch_id")] = ci
+        if (
+            d.get("valid")
+            and d.get("ch_id") == ch_id
+            and d.get("rcm_type") == RCM_TYPE_RESP
+            and d.get("msg_id") == msg_id
+            and d.get("token") == (token & 0xFFFFFFFF)
+        ):
+            if sig_suppressed > 1:
+                print(f"  (suppressed {sig_suppressed - 1} additional SIT_IND_SIGNAL_STRENGTH frames)")
+            _print_rx_ipc_frame(label, meta, rx_frame, rtt_ms)
+            return meta, d
+        is_sig = d.get("valid") and d.get("rcm_type") == RCM_TYPE_IND and d.get("msg_id") == SIT_IND_SIGNAL_STRENGTH
+        if is_sig:
+            sig_suppressed += 1
+            if sig_suppressed == 1:
+                _print_rx_ipc_frame(f"{label}_IND[{step}]", meta, rx_frame, rtt_ms)
+        else:
+            _print_rx_ipc_frame(f"{label}_IND[{step}]", meta, rx_frame, rtt_ms)
+        if time.monotonic() >= deadline:
+            break
+    if sig_suppressed > 1:
+        print(f"  (suppressed {sig_suppressed - 1} additional SIT_IND_SIGNAL_STRENGTH frames)")
+    print(f"ERROR: Timed out waiting for RESP id=0x{msg_id:04x} ch={ch_id} tok=0x{token:08x}", file=sys.stderr)
+    return (1, 0, 0, 0, 0, 0, 0, 0), None
+
+
+def _drain_for_sim_info(
+    link: SiloUsbModemLink, ch_id: int, timeout_ms: int, max_frames: int, found_map: dict, label: str
+) -> None:
+    deadline = time.monotonic() + max(timeout_ms, 200) / 1000.0
+    sig_suppressed = 0
+    for idx in range(max_frames):
+        rem_ms = max(150, min(400, int((deadline - time.monotonic()) * 1000)))
+        meta, rx_frame, rtt_ms = _ipc_xchg(link, False, b"", timeout_ms=rem_ms, seq=(0x60 + idx) & 0xFF)
+        if meta[0] != 0:
+            if time.monotonic() >= deadline or ch_id in found_map:
+                break
+            continue
+        d = decode_exynos_sit_frame(rx_frame)
+        is_sig = d.get("valid") and d.get("rcm_type") == RCM_TYPE_IND and d.get("msg_id") == SIT_IND_SIGNAL_STRENGTH
+        if (
+            d.get("valid")
+            and d.get("rcm_type") == RCM_TYPE_IND
+            and d.get("msg_id") == SIT_OEM_IND_CARRIER_CONFIG_SIM_INFO
+        ):
+            _print_rx_ipc_frame(f"{label}[{idx}]", meta, rx_frame, rtt_ms)
+            ci = decode_carrier_config_sim_info(d.get("payload", b""))
+            if ci.get("valid"):
+                found_map[d.get("ch_id")] = ci
+            if d.get("ch_id") == ch_id:
+                break
+        elif is_sig:
+            sig_suppressed += 1
+            if sig_suppressed == 1:
+                _print_rx_ipc_frame(f"{label}[{idx}]", meta, rx_frame, rtt_ms)
+        else:
+            _print_rx_ipc_frame(f"{label}[{idx}]", meta, rx_frame, rtt_ms)
+        if time.monotonic() >= deadline:
+            break
+    if sig_suppressed > 1:
+        print(f"  (suppressed {sig_suppressed - 1} additional SIT_IND_SIGNAL_STRENGTH frames)")
+
+
+def cmd_sim_carrier(
+    link: SiloUsbModemLink, ch_id: int = EXYNOS_CH_ID_FMT_0, timeout_ms: int = 12000
+) -> int:
+    slot = 1 if ch_id == EXYNOS_CH_ID_FMT_1 else 0
+    found_map = {}
+    print(f"Checking queued FMT frames for slot={slot} ch={ch_id} SIM carrier info (0x4602)...")
+    _drain_for_sim_info(link, ch_id, timeout_ms=400, max_frames=64, found_map=found_map, label="SIM_CARRIER_PRE")
+
+    if ch_id not in found_map:
+        print(f"Bouncing SIM card power on slot={slot} ch={ch_id} to trigger 0x4602...")
+        m0, d0 = _sit_exchange_capture_sim_info(
+            link, SIT_SET_SIM_CARD_POWER, bytes([0]), token=0x0220, ch_id=ch_id,
+            timeout_ms=8000, label=f"SIT_SET_SIM_CARD_POWER(0, ch={ch_id})", found_map=found_map,
+        )
+        used_uicc_fallback = False
+        if m0[0] == 0 and d0 is not None and d0.get("err_code", 1) == 0:
+            _sit_exchange_capture_sim_info(
+                link, SIT_SET_SIM_CARD_POWER, bytes([1]), token=0x0221, ch_id=ch_id,
+                timeout_ms=8000, label=f"SIT_SET_SIM_CARD_POWER(1, ch={ch_id})", found_map=found_map,
+            )
+        else:
+            used_uicc_fallback = True
+            print(f"SIT_SET_SIM_CARD_POWER(0) failed or errored; falling back to SIT_SET_UICC_SUBSCRIPTION(0->1)...")
+            _sit_exchange_capture_sim_info(
+                link, SIT_SET_UICC_SUBSCRIPTION, build_set_uicc_payload(False), token=0x0222, ch_id=ch_id,
+                timeout_ms=8000, label=f"SIT_SET_UICC_SUBSCRIPTION(0, ch={ch_id})", found_map=found_map,
+            )
+            _sit_exchange_capture_sim_info(
+                link, SIT_SET_UICC_SUBSCRIPTION, build_set_uicc_payload(True), token=0x0223, ch_id=ch_id,
+                timeout_ms=8000, label=f"SIT_SET_UICC_SUBSCRIPTION(1, ch={ch_id})", found_map=found_map,
+            )
+
+        if ch_id not in found_map:
+            _drain_for_sim_info(
+                link, ch_id, timeout_ms=timeout_ms, max_frames=256, found_map=found_map, label="SIM_CARRIER_WAIT"
+            )
+        if ch_id not in found_map and not used_uicc_fallback:
+            print(f"No 0x4602 seen after SIM power bounce; trying SIT_SET_UICC_SUBSCRIPTION(0->1)...")
+            _sit_exchange_capture_sim_info(
+                link, SIT_SET_UICC_SUBSCRIPTION, build_set_uicc_payload(False), token=0x0224, ch_id=ch_id,
+                timeout_ms=8000, label=f"SIT_SET_UICC_SUBSCRIPTION(0, ch={ch_id})", found_map=found_map,
+            )
+            _sit_exchange_capture_sim_info(
+                link, SIT_SET_UICC_SUBSCRIPTION, build_set_uicc_payload(True), token=0x0225, ch_id=ch_id,
+                timeout_ms=8000, label=f"SIT_SET_UICC_SUBSCRIPTION(1, ch={ch_id})", found_map=found_map,
+            )
+            if ch_id not in found_map:
+                _drain_for_sim_info(
+                    link, ch_id, timeout_ms=timeout_ms, max_frames=256, found_map=found_map, label="SIM_CARRIER_UICC"
+                )
+
+    if ch_id in found_map:
+        ci = found_map[ch_id]
+        print(
+            f"SIM_CARRIER_SUMMARY slot={slot} ch={ch_id} mccmnc={ci['mccmnc']!r} "
+            f"carrier={ci['carrier']!r} spn={ci['spn']!r} pnn={ci['pnn']!r}"
+        )
+        return 0
+    if found_map:
+        for other_ch, ci in sorted(found_map.items()):
+            oslot = 1 if other_ch == EXYNOS_CH_ID_FMT_1 else 0
+            print(
+                f"SIM_CARRIER_OTHER slot={oslot} ch={other_ch} mccmnc={ci['mccmnc']!r} "
+                f"carrier={ci['carrier']!r} spn={ci['spn']!r} pnn={ci['pnn']!r}"
+            )
+    print(f"SIM_CARRIER_SUMMARY slot={slot} ch={ch_id} NOT_RECEIVED")
+    return 1
 
 
 def cmd_set_mobile_data(
@@ -2834,6 +3121,8 @@ def main() -> int:
     ap.add_argument("--out", metavar="FILE", help="Write --peek raw bytes to FILE instead of hex dump")
     ap.add_argument("--baseband-version", action="store_true", help="Query SIT_GET_BASEBAND_VERSION (0x0901)")
     ap.add_argument("--sim-status", action="store_true", help="Query live SIT_GET_SIM_STATUS (0x0200, redacted)")
+    ap.add_argument("--sim-power", type=int, choices=(0, 1), metavar="{0,1}", help="Send SIT_SET_SIM_CARD_POWER (0x024C): 0=DOWN, 1=UP")
+    ap.add_argument("--sim-carrier", action="store_true", help="Privacy-safe SIM carrier lookup via 0x4602 (MCCMNC/SPN/PNN only)")
     ap.add_argument("--sim-gpio", action="store_true", help="Probe hardware SIM_DET / eSE GPIO pins (MD_CMD_SIM_STATUS)")
     ap.add_argument("--radio-state", action="store_true", help="Query SIT_GET_RADIO_POWER (0x0801)")
     ap.add_argument("--radio-power", type=int, choices=(0, 1), metavar="{0,1}", help="Set SIT_SET_RADIO_POWER (0x0800): 0=OFF, 1=ON")
@@ -2887,7 +3176,7 @@ def main() -> int:
         args.udl_stage is not None, args.boot_udl, args.online, args.boot_online,
         args.fmt_drain, args.raw_drain, args.sit_req is not None, args.sit_probe,
         args.peek_meta, args.peek is not None,
-        args.baseband_version, args.sim_status, args.sim_gpio,
+        args.baseband_version, args.sim_status, args.sim_power is not None, args.sim_carrier, args.sim_gpio,
         args.radio_state, args.radio_power is not None,
         args.data_reg, args.cs_reg, args.operator, args.signal,
         args.data_list, args.setup_data is not None, args.deact_data is not None,
@@ -2965,6 +3254,10 @@ def main() -> int:
             rc |= cmd_baseband_version(link, ch_id=slot_ch, timeout_ms=max(args.ipc_timeout, 2500))
         if args.sim_status:
             rc |= cmd_sim_status(link, ch_id=slot_ch, timeout_ms=max(args.ipc_timeout, 6000))
+        if args.sim_power is not None:
+            rc |= cmd_sim_power(link, args.sim_power, ch_id=slot_ch, timeout_ms=max(args.ipc_timeout, 8000))
+        if args.sim_carrier:
+            rc |= cmd_sim_carrier(link, ch_id=slot_ch, timeout_ms=max(args.ipc_timeout, 12000))
         if args.sim_gpio:
             rc |= cmd_sim_gpio(link)
         if args.radio_state:

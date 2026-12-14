@@ -69,6 +69,168 @@ static uint64_t parse_hex_after(const char * s, const char * key) {
     return 0;
 }
 
+static int hex_digit(char c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    return -1;
+}
+
+static uint32_t parse_hex_n(const char * s, const char * limit, int n, uint32_t * ok) {
+    if (!*ok || s + n > limit) {
+        *ok = 0u;
+        return 0u;
+    }
+    uint32_t v = 0u;
+    for (int i = 0; i < n; i++) {
+        int d = hex_digit(s[i]);
+        if (d < 0) {
+            *ok = 0u;
+            return 0u;
+        }
+        v = (v << 4) | (uint32_t)d;
+    }
+    return v;
+}
+
+static void append_prop_name(char * buf, size_t cap, const char * name) {
+    if (cap == 0u || !name || !name[0]) return;
+    size_t len = 0u;
+    while (len < cap && buf[len] != '\0') len++;
+    if (len + 1u >= cap) return;
+    if (len > 0u) {
+        buf[len++] = ',';
+    }
+    while (len + 1u < cap && *name) {
+        buf[len++] = *name++;
+    }
+    buf[len] = '\0';
+}
+
+static void parse_cdt_hwid_str(const char * p, const char * limit, struct hw_info * out) {
+    while (p < limit && (*p == ' ' || *p == '\t')) p++;
+    if (p + 2 <= limit && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
+    if (out->cdt_raw[0] == '\0') {
+        uint32_t c = 0u;
+        while (p + c < limit && c < 39u) {
+            uint8_t ch = (uint8_t)p[c];
+            if (ch == 0u || ch == (uint8_t)' ' || ch == (uint8_t)'\t' ||
+                ch == (uint8_t)'\r' || ch == (uint8_t)'\n' ||
+                ch < 0x20u || ch >= 0x7Fu) {
+                break;
+            }
+            out->cdt_raw[c] = (char)ch;
+            c++;
+        }
+        out->cdt_raw[c] = '\0';
+    }
+    uint32_t nhex = 0u;
+    while (p + nhex < limit && hex_digit(p[nhex]) >= 0) nhex++;
+    if (nhex < 18u) return;
+
+    uint32_t ok = 1u;
+    uint32_t plat  = parse_hex_n(p + 0,  limit, 4, &ok);
+    uint32_t prod  = parse_hex_n(p + 4,  limit, 2, &ok);
+    uint32_t stg   = parse_hex_n(p + 6,  limit, 2, &ok);
+    uint32_t maj   = parse_hex_n(p + 8,  limit, 4, &ok);
+    uint32_t minr  = parse_hex_n(p + 12, limit, 2, &ok);
+    uint32_t var   = parse_hex_n(p + 14, limit, 2, &ok);
+    uint32_t sku   = parse_hex_n(p + 16, limit, 2, &ok);
+    uint32_t mhw   = (nhex >= 20u) ? parse_hex_n(p + 18, limit, 2, &ok) : 0u;
+    uint32_t rfsub = (nhex >= 24u) ? parse_hex_n(p + 20, limit, 4, &ok) : 0u;
+    if (ok) {
+        out->cdt_valid    = 1u;
+        out->cdt_platform = plat;
+        out->cdt_product  = prod;
+        out->cdt_stage    = stg;
+        out->cdt_major    = maj;
+        out->cdt_minor    = minr;
+        out->cdt_variant  = var;
+        out->cdt_rf_sku   = sku;
+        out->cdt_modem_hw = mhw;
+        out->cdt_rf_sub   = rfsub;
+    }
+}
+
+static const char * find_arg_key(const char * args, const char * limit, const char * key) {
+    for (const char * h = args; h < limit && *h != '\0'; h++) {
+        const char * p = h;
+        const char * q = key;
+        while (p < limit && *q != '\0' && *p == *q) { p++; q++; }
+        if (*q == '\0') return p;
+    }
+    return NULL;
+}
+
+static void parse_cdt_hwid(const char * args, uint32_t plen, struct hw_info * out) {
+    const char * limit = args + plen;
+    const char * val = find_arg_key(args, limit, "androidboot.cdt_hwid=");
+    if (!val) val = find_arg_key(args, limit, "cdt_hwid=");
+    if (val) {
+        parse_cdt_hwid_str(val, limit, out);
+    }
+}
+
+static uint32_t parse_dt_uint_prop(const uint8_t * data, uint32_t plen, uint32_t * ok) {
+    *ok = 0u;
+    if (plen == 0u) return 0u;
+    uint32_t i = 0u;
+    while (i < plen && (data[i] == ' ' || data[i] == '\t' || data[i] == '<')) i++;
+    if (i + 1u < plen && data[i] == '0' && (data[i + 1u] == 'x' || data[i + 1u] == 'X')) {
+        i += 2u;
+        uint32_t v = 0u, any = 0u;
+        while (i < plen) {
+            int d = hex_digit((char)data[i]);
+            if (d < 0) break;
+            v = (v << 4) | (uint32_t)d;
+            any = 1u;
+            i++;
+        }
+        if (any && (i == plen || data[i] == '\0' || data[i] == '>' || data[i] == '\n' ||
+                    data[i] == '\r' || data[i] == ' ')) {
+            *ok = 1u;
+            return v;
+        }
+    } else if (i < plen && hex_digit((char)data[i]) >= 0) {
+        uint32_t start = i, has_alpha = 0u;
+        while (i < plen) {
+            char c = (char)data[i];
+            int d = hex_digit(c);
+            if (d < 0) break;
+            if ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) has_alpha = 1u;
+            i++;
+        }
+        if (i > start && (i == plen || data[i] == '\0' || data[i] == '>' || data[i] == '\n' ||
+                          data[i] == '\r' || data[i] == ' ')) {
+            uint32_t v = 0u;
+            for (uint32_t j = start; j < i; j++) {
+                int d = hex_digit((char)data[j]);
+                v = has_alpha ? ((v << 4) | (uint32_t)d) : (v * 10u + (uint32_t)d);
+            }
+            *ok = 1u;
+            return v;
+        }
+    }
+    if (plen == 4u) { *ok = 1u; return be32(data); }
+    if (plen == 2u) { *ok = 1u; return ((uint32_t)data[0] << 8) | (uint32_t)data[1]; }
+    if (plen == 1u) { *ok = 1u; return (uint32_t)data[0]; }
+    if (plen == 8u) { *ok = 1u; return (uint32_t)be64(data); }
+    return 0u;
+}
+
+static void copy_dt_cstr15(const uint8_t * data, uint32_t plen, char * dst, uint32_t * out_len) {
+    uint32_t n = 0u;
+    while (n < plen && n < 15u) {
+        uint8_t c = data[n];
+        if (c == 0u || c == (uint8_t)'\r' || c == (uint8_t)'\n') break;
+        if (c < 0x20u || c >= 0x7Fu) break;
+        dst[n] = (char)c;
+        n++;
+    }
+    dst[n] = '\0';
+    *out_len = n;
+}
+
 static void read_reg_pair(const uint8_t * data, uint32_t len, uint32_t addr_cells, uint32_t size_cells,
                           uint64_t * base, uint64_t * size) {
     *base = 0;
@@ -93,6 +255,28 @@ void fdt_discover(uint64_t fdt_pa, struct hw_info * out) {
     out->uart_pl011_base = 0;
     out->is_qemu_virt = 0;
     out->model[0] = 0;
+    out->cdt_valid = 0u;
+    out->cdt_platform = 0u;
+    out->cdt_product = 0u;
+    out->cdt_stage = 0u;
+    out->cdt_major = 0u;
+    out->cdt_minor = 0u;
+    out->cdt_variant = 0u;
+    out->cdt_rf_sku = 0u;
+    out->cdt_modem_hw = 0u;
+    out->cdt_rf_sub = 0u;
+    out->modem_flag_valid = 0u;
+    out->modem_flag = 0u;
+    out->plat_rfid_valid = 0u;
+    out->plat_rfid = 0u;
+    out->modem_imei1_len = 0u;
+    out->modem_imei2_len = 0u;
+    for (size_t i = 0; i < sizeof(out->modem_imei1); i++) out->modem_imei1[i] = '\0';
+    for (size_t i = 0; i < sizeof(out->modem_imei2); i++) out->modem_imei2[i] = '\0';
+    out->bootargs_len = 0u;
+    for (size_t i = 0; i < sizeof(out->cdt_raw); i++) out->cdt_raw[i] = '\0';
+    for (size_t i = 0; i < sizeof(out->chosen_plat_props); i++) out->chosen_plat_props[i] = '\0';
+    for (size_t i = 0; i < sizeof(out->chosen_cfg_props); i++) out->chosen_cfg_props[i] = '\0';
 
     if (fdt_pa == 0 || (fdt_pa & 3ULL) != 0) return;
 
@@ -123,6 +307,7 @@ void fdt_discover(uint64_t fdt_pa, struct hw_info * out) {
     int cur_is_pl011 = 0;
     uint64_t cur_reg_base = 0, cur_reg_size = 0;
     uint32_t cur_w = 0, cur_h = 0, cur_stride = 0;
+    uint32_t plat_seen = 0u;
 
     while (p + 4 <= end) {
         uint32_t tok = be32(p);
@@ -216,9 +401,56 @@ void fdt_discover(uint64_t fdt_pa, struct hw_info * out) {
                 cur_h = be32(data);
             } else if (str_eq(pname, "stride") && plen == 4) {
                 cur_stride = be32(data);
+            } else if (depth == 3 && str_eq(names[1], "chosen") && str_eq(names[2], "config") && plen > 0) {
+                append_prop_name(out->chosen_cfg_props, sizeof(out->chosen_cfg_props), pname);
+                if (str_eq(pname, "imei1")) {
+                    copy_dt_cstr15(data, plen, out->modem_imei1, &out->modem_imei1_len);
+                } else if (str_eq(pname, "imei2")) {
+                    copy_dt_cstr15(data, plen, out->modem_imei2, &out->modem_imei2_len);
+                } else if (str_eq(pname, "modem_flag")) {
+                    uint32_t ok = 0u;
+                    uint32_t val = parse_dt_uint_prop(data, plen, &ok);
+                    if (ok) {
+                        out->modem_flag = val;
+                        out->modem_flag_valid = 1u;
+                    }
+                } else if (str_eq(pname, "cdt_hwid")) {
+                    parse_cdt_hwid_str((const char *)data, (const char *)(data + plen), out);
+                }
+            } else if (depth == 3 && str_eq(names[1], "chosen") && str_eq(names[2], "plat") && plen > 0) {
+                append_prop_name(out->chosen_plat_props, sizeof(out->chosen_plat_props), pname);
+                static const char * const plat_names[10] = {
+                    "platform", "product", "stage", "major",
+                    "minor", "variant", "modem_sku", "modem_hw",
+                    "rf_sub", "rfid"
+                };
+                uint32_t * plat_ptrs[10] = {
+                    &out->cdt_platform, &out->cdt_product, &out->cdt_stage, &out->cdt_major,
+                    &out->cdt_minor,    &out->cdt_variant, &out->cdt_rf_sku, &out->cdt_modem_hw,
+                    &out->cdt_rf_sub,   &out->plat_rfid
+                };
+                if (str_eq(pname, "cdt_hwid")) {
+                    parse_cdt_hwid_str((const char *)data, (const char *)(data + plen), out);
+                } else {
+                    for (uint32_t k = 0u; k < 10u; k++) {
+                        if (str_eq(pname, plat_names[k])) {
+                            uint32_t ok = 0u;
+                            uint32_t val = parse_dt_uint_prop(data, plen, &ok);
+                            if (ok) {
+                                *plat_ptrs[k] = val;
+                                plat_seen |= (1u << k);
+                                if (k == 9u) out->plat_rfid_valid = 1u;
+                                if ((plat_seen & 3u) == 3u) out->cdt_valid = 1u;
+                            }
+                            break;
+                        }
+                    }
+                }
             } else if (str_eq(pname, "bootargs") && plen > 0) {
                 /* Some Pixel ABL versions pass cont_splash or framebuffer base in bootargs */
                 const char * args = (const char *)data;
+                out->bootargs_len = plen;
+                parse_cdt_hwid(args, plen, out);
                 if (out->fb_base == 0) {
                     uint64_t fb = parse_hex_after(args, "cont_splash=");
                     if (!fb) fb = parse_hex_after(args, "fb_base=");

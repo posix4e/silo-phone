@@ -580,6 +580,405 @@ private def wr16Step (bus addr step reg16 val16 : UInt64) : BaseIO UInt64 := do
     `patFlags` bits `[3:0]` = testPattern (`0=live`, `2=color bars`), `bit 4` = C-PHY (`0=D-PHY 4-lane`, `1=C-PHY 3-trio`),
     `bit 5` = PHY_CTRL AUTO (`0=MANUAL 0x02`, `1=AUTO 0x00`).
     Returns `0` on full ACK success, or `(failStep <<< 48) | (failReg <<< 16) | 0xBAD0` on first NACK! -/
+private def writeImx858Init0 (bus addr : UInt64) : BaseIO Unit := do
+  let _ ← i2cWrite16Val8 bus addr 0x0136 0x18
+  let _ ← i2cWrite16Val8 bus addr 0x0137 0x93
+  let _ ← i2cWrite16Val8 bus addr 0x3304 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x33F0 0x07
+  let _ ← i2cWrite16Val8 bus addr 0x33F1 0x05
+  let _ ← i2cWrite16Val8 bus addr 0x0111 0x03
+  let _ ← i2cWrite16Val8 bus addr 0x1200 0x02
+  let _ ← i2cWrite16Val8 bus addr 0x1201 0x02
+  let _ ← i2cWrite16Val8 bus addr 0x130B 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x1340 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x3BC0 0xBF
+  let _ ← i2cWrite16Val8 bus addr 0x3BC4 0xBF
+  let _ ← i2cWrite16Val8 bus addr 0x3BC8 0xBF
+  let _ ← i2cWrite16Val8 bus addr 0x3BCC 0xBF
+  let _ ← i2cWrite16Val8 bus addr 0x558F 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x5E2E 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x5E2F 0x32
+  let _ ← i2cWrite16Val8 bus addr 0x5E32 0x08
+  let _ ← i2cWrite16Val8 bus addr 0x5E33 0xCD
+  let _ ← i2cWrite16Val8 bus addr 0x5E64 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x5E65 0x32
+  let _ ← i2cWrite16Val8 bus addr 0x5E68 0x0B
+  let _ ← i2cWrite16Val8 bus addr 0x5E69 0x97
+  let _ ← i2cWrite16Val8 bus addr 0x61E8 0x50
+  let _ ← i2cWrite16Val8 bus addr 0x61E9 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x61EA 0x50
+  let _ ← i2cWrite16Val8 bus addr 0x61EB 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x7220 0xFF
+  let _ ← i2cWrite16Val8 bus addr 0x7221 0xFF
+  let _ ← i2cWrite16Val8 bus addr 0x7222 0xFF
+
+private def writeImx858Init1 (bus addr : UInt64) : BaseIO Unit := do
+  let _ ← i2cWrite16Val8 bus addr 0x7223 0xFF
+  let _ ← i2cWrite16Val8 bus addr 0x7755 0x09
+  let _ ← i2cWrite16Val8 bus addr 0x775B 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x7A28 0x2D
+  let _ ← i2cWrite16Val8 bus addr 0x7A29 0x30
+  let _ ← i2cWrite16Val8 bus addr 0x7A2A 0x30
+  let _ ← i2cWrite16Val8 bus addr 0x7A2B 0x0E
+  let _ ← i2cWrite16Val8 bus addr 0x7A2C 0x10
+  let _ ← i2cWrite16Val8 bus addr 0x7A2D 0x10
+  let _ ← i2cWrite16Val8 bus addr 0x7A2E 0x0E
+  let _ ← i2cWrite16Val8 bus addr 0x7A2F 0x0F
+  let _ ← i2cWrite16Val8 bus addr 0x7A30 0x0F
+  let _ ← i2cWrite16Val8 bus addr 0x7A31 0x10
+  let _ ← i2cWrite16Val8 bus addr 0x7A32 0x10
+  let _ ← i2cWrite16Val8 bus addr 0x7A33 0x10
+  let _ ← i2cWrite16Val8 bus addr 0x7A34 0x0E
+  let _ ← i2cWrite16Val8 bus addr 0x7A35 0x12
+  let _ ← i2cWrite16Val8 bus addr 0x7A36 0x15
+  let _ ← i2cWrite16Val8 bus addr 0x7A3A 0x2D
+  let _ ← i2cWrite16Val8 bus addr 0x7A3B 0x30
+  let _ ← i2cWrite16Val8 bus addr 0x7A3C 0x31
+  let _ ← i2cWrite16Val8 bus addr 0x7A3D 0x2B
+  let _ ← i2cWrite16Val8 bus addr 0x7A3E 0x2D
+  let _ ← i2cWrite16Val8 bus addr 0x7A3F 0x2E
+  let _ ← i2cWrite16Val8 bus addr 0x7A40 0x2E
+  let _ ← i2cWrite16Val8 bus addr 0x7A41 0x2F
+  let _ ← i2cWrite16Val8 bus addr 0x7A42 0x2F
+  let _ ← i2cWrite16Val8 bus addr 0x7A43 0x2E
+  let _ ← i2cWrite16Val8 bus addr 0x7A44 0x2F
+  let _ ← i2cWrite16Val8 bus addr 0x7A45 0x2E
+
+private def writeImx858Init2 (bus addr : UInt64) : BaseIO Unit := do
+  let _ ← i2cWrite16Val8 bus addr 0x7A46 0x2F
+  let _ ← i2cWrite16Val8 bus addr 0x7A47 0x31
+  let _ ← i2cWrite16Val8 bus addr 0x7A48 0x34
+  let _ ← i2cWrite16Val8 bus addr 0x7A4C 0x2F
+  let _ ← i2cWrite16Val8 bus addr 0x7A4D 0x31
+  let _ ← i2cWrite16Val8 bus addr 0x7A4E 0x31
+  let _ ← i2cWrite16Val8 bus addr 0x7A4F 0x2D
+  let _ ← i2cWrite16Val8 bus addr 0x7A50 0x2F
+  let _ ← i2cWrite16Val8 bus addr 0x7A51 0x31
+  let _ ← i2cWrite16Val8 bus addr 0x7A52 0x2F
+  let _ ← i2cWrite16Val8 bus addr 0x7A53 0x31
+  let _ ← i2cWrite16Val8 bus addr 0x7A54 0x31
+  let _ ← i2cWrite16Val8 bus addr 0x7A55 0x2F
+  let _ ← i2cWrite16Val8 bus addr 0x7A56 0x30
+  let _ ← i2cWrite16Val8 bus addr 0x7A57 0x30
+  let _ ← i2cWrite16Val8 bus addr 0x7A58 0x30
+  let _ ← i2cWrite16Val8 bus addr 0x7A59 0x31
+  let _ ← i2cWrite16Val8 bus addr 0x7A5A 0x36
+  let _ ← i2cWrite16Val8 bus addr 0x7A5B 0x31
+  let _ ← i2cWrite16Val8 bus addr 0x7A5C 0x33
+  let _ ← i2cWrite16Val8 bus addr 0x7A5E 0x2F
+  let _ ← i2cWrite16Val8 bus addr 0x7A5F 0x33
+  let _ ← i2cWrite16Val8 bus addr 0x7A60 0x32
+  let _ ← i2cWrite16Val8 bus addr 0x7A61 0x2D
+  let _ ← i2cWrite16Val8 bus addr 0x7A62 0x30
+  let _ ← i2cWrite16Val8 bus addr 0x7A63 0x31
+  let _ ← i2cWrite16Val8 bus addr 0x7A64 0x30
+  let _ ← i2cWrite16Val8 bus addr 0x7A65 0x30
+  let _ ← i2cWrite16Val8 bus addr 0x7A66 0x30
+  let _ ← i2cWrite16Val8 bus addr 0x7A67 0x30
+
+private def writeImx858Init3 (bus addr : UInt64) : BaseIO Unit := do
+  let _ ← i2cWrite16Val8 bus addr 0x7A68 0x31
+  let _ ← i2cWrite16Val8 bus addr 0x7A69 0x31
+  let _ ← i2cWrite16Val8 bus addr 0x7A6A 0x30
+  let _ ← i2cWrite16Val8 bus addr 0x7A6B 0x30
+  let _ ← i2cWrite16Val8 bus addr 0x7A6C 0x37
+  let _ ← i2cWrite16Val8 bus addr 0x7A6D 0x32
+  let _ ← i2cWrite16Val8 bus addr 0x7A6E 0x33
+  let _ ← i2cWrite16Val8 bus addr 0x7A70 0x2F
+  let _ ← i2cWrite16Val8 bus addr 0x7A71 0x30
+  let _ ← i2cWrite16Val8 bus addr 0x7A72 0x31
+  let _ ← i2cWrite16Val8 bus addr 0x7A73 0x31
+  let _ ← i2cWrite16Val8 bus addr 0x7A74 0x32
+  let _ ← i2cWrite16Val8 bus addr 0x7A75 0x32
+  let _ ← i2cWrite16Val8 bus addr 0x7A76 0x31
+  let _ ← i2cWrite16Val8 bus addr 0x7A77 0x31
+  let _ ← i2cWrite16Val8 bus addr 0x7A78 0x32
+  let _ ← i2cWrite16Val8 bus addr 0x7A79 0x32
+  let _ ← i2cWrite16Val8 bus addr 0x7A7A 0x31
+  let _ ← i2cWrite16Val8 bus addr 0x7A7B 0x33
+  let _ ← i2cWrite16Val8 bus addr 0x7A7C 0x33
+  let _ ← i2cWrite16Val8 bus addr 0x7A7D 0x34
+  let _ ← i2cWrite16Val8 bus addr 0x7A7F 0x2F
+  let _ ← i2cWrite16Val8 bus addr 0x7A80 0x31
+  let _ ← i2cWrite16Val8 bus addr 0x7A81 0x32
+  let _ ← i2cWrite16Val8 bus addr 0x7A82 0x31
+  let _ ← i2cWrite16Val8 bus addr 0x7A83 0x31
+  let _ ← i2cWrite16Val8 bus addr 0x7A84 0x31
+  let _ ← i2cWrite16Val8 bus addr 0x7A85 0x31
+  let _ ← i2cWrite16Val8 bus addr 0x7A86 0x32
+  let _ ← i2cWrite16Val8 bus addr 0x7A87 0x31
+
+private def writeImx858Init4 (bus addr : UInt64) : BaseIO Unit := do
+  let _ ← i2cWrite16Val8 bus addr 0x7A88 0x31
+  let _ ← i2cWrite16Val8 bus addr 0x7A89 0x32
+  let _ ← i2cWrite16Val8 bus addr 0x7A8A 0x34
+  let _ ← i2cWrite16Val8 bus addr 0x7A8B 0x33
+  let _ ← i2cWrite16Val8 bus addr 0x7A8C 0x35
+  let _ ← i2cWrite16Val8 bus addr 0x7A90 0x02
+  let _ ← i2cWrite16Val8 bus addr 0x7A92 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x7A95 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x7A98 0x03
+  let _ ← i2cWrite16Val8 bus addr 0x7AA2 0x02
+  let _ ← i2cWrite16Val8 bus addr 0x7AA5 0x05
+  let _ ← i2cWrite16Val8 bus addr 0x7AAA 0x08
+  let _ ← i2cWrite16Val8 bus addr 0x7AAB 0x02
+  let _ ← i2cWrite16Val8 bus addr 0x7AB4 0x18
+  let _ ← i2cWrite16Val8 bus addr 0x7AB7 0x06
+  let _ ← i2cWrite16Val8 bus addr 0x7ABC 0x03
+  let _ ← i2cWrite16Val8 bus addr 0x7ABD 0x02
+  let _ ← i2cWrite16Val8 bus addr 0x7ACE 0x06
+  let _ ← i2cWrite16Val8 bus addr 0x7ACF 0x07
+  let _ ← i2cWrite16Val8 bus addr 0x7AEC 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x7B27 0x09
+  let _ ← i2cWrite16Val8 bus addr 0x7B28 0x08
+  let _ ← i2cWrite16Val8 bus addr 0x7B39 0x06
+  let _ ← i2cWrite16Val8 bus addr 0x7B3A 0x07
+  let _ ← i2cWrite16Val8 bus addr 0x7B48 0x07
+  let _ ← i2cWrite16Val8 bus addr 0x7B49 0x09
+  let _ ← i2cWrite16Val8 bus addr 0x7B57 0x05
+  let _ ← i2cWrite16Val8 bus addr 0x7B58 0x06
+  let _ ← i2cWrite16Val8 bus addr 0x7C18 0x2D
+  let _ ← i2cWrite16Val8 bus addr 0x7C1E 0x2D
+
+private def writeImx858Init5 (bus addr : UInt64) : BaseIO Unit := do
+  let _ ← i2cWrite16Val8 bus addr 0x7C22 0x23
+  let _ ← i2cWrite16Val8 bus addr 0x7C23 0x1E
+  let _ ← i2cWrite16Val8 bus addr 0x7D5D 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D5E 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D5F 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D60 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D61 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D62 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D64 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D65 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D66 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D67 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D68 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D69 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D6B 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D6C 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D6D 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D6E 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D6F 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D70 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D72 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D73 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D74 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D75 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D76 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D77 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D79 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D7A 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D7B 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D7C 0x19
+
+private def writeImx858Init6 (bus addr : UInt64) : BaseIO Unit := do
+  let _ ← i2cWrite16Val8 bus addr 0x7D7D 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D7F 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D80 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D81 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D82 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x7D83 0x19
+  let _ ← i2cWrite16Val8 bus addr 0x90B4 0x0B
+  let _ ← i2cWrite16Val8 bus addr 0x90B5 0x2C
+  let _ ← i2cWrite16Val8 bus addr 0x90B8 0x0C
+  let _ ← i2cWrite16Val8 bus addr 0x90B9 0x3C
+  let _ ← i2cWrite16Val8 bus addr 0x90E7 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x920C 0x90
+  let _ ← i2cWrite16Val8 bus addr 0x920E 0x53
+  let _ ← i2cWrite16Val8 bus addr 0x920F 0x0C
+  let _ ← i2cWrite16Val8 bus addr 0x9210 0xA0
+  let _ ← i2cWrite16Val8 bus addr 0x9212 0xDD
+  let _ ← i2cWrite16Val8 bus addr 0x9213 0xDA
+  let _ ← i2cWrite16Val8 bus addr 0x9214 0xA0
+  let _ ← i2cWrite16Val8 bus addr 0x9216 0xEB
+  let _ ← i2cWrite16Val8 bus addr 0x9217 0x96
+  let _ ← i2cWrite16Val8 bus addr 0x9218 0xA0
+  let _ ← i2cWrite16Val8 bus addr 0x921A 0xDD
+  let _ ← i2cWrite16Val8 bus addr 0x921B 0xD7
+  let _ ← i2cWrite16Val8 bus addr 0x9674 0x21
+  let _ ← i2cWrite16Val8 bus addr 0x9675 0x5C
+  let _ ← i2cWrite16Val8 bus addr 0x96AF 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x9739 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x973A 0x13
+  let _ ← i2cWrite16Val8 bus addr 0x973B 0x04
+  let _ ← i2cWrite16Val8 bus addr 0x973D 0x00
+
+private def writeImx858Init7 (bus addr : UInt64) : BaseIO Unit := do
+  let _ ← i2cWrite16Val8 bus addr 0x973E 0x1C
+  let _ ← i2cWrite16Val8 bus addr 0x973F 0xF4
+  let _ ← i2cWrite16Val8 bus addr 0x9741 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x9742 0x32
+  let _ ← i2cWrite16Val8 bus addr 0x9743 0x48
+  let _ ← i2cWrite16Val8 bus addr 0xA2C3 0x18
+  let _ ← i2cWrite16Val8 bus addr 0xA2F5 0x04
+  let _ ← i2cWrite16Val8 bus addr 0xA722 0x00
+  let _ ← i2cWrite16Val8 bus addr 0xAD01 0x0A
+  let _ ← i2cWrite16Val8 bus addr 0xAD02 0x0A
+  let _ ← i2cWrite16Val8 bus addr 0xAD0E 0x02
+  let _ ← i2cWrite16Val8 bus addr 0xDDA9 0x4E
+  let _ ← i2cWrite16Val8 bus addr 0x4102 0xFE
+  let _ ← i2cWrite16Val8 bus addr 0x4113 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x504B 0x0D
+  let _ ← i2cWrite16Val8 bus addr 0x520C 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x520D 0x07
+  let _ ← i2cWrite16Val8 bus addr 0x9CD5 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x1240 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x1241 0x02
+  let _ ← i2cWrite16Val8 bus addr 0x1242 0x03
+  let _ ← i2cWrite16Val8 bus addr 0x1243 0x04
+  let _ ← i2cWrite16Val8 bus addr 0x1244 0x04
+  let _ ← i2cWrite16Val8 bus addr 0x9CD2 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x9CD3 0x82
+  let _ ← i2cWrite16Val8 bus addr 0x1248 0x00
+
+private def writeImx858Mode4_0 (bus addr : UInt64) : BaseIO Unit := do
+  let _ ← i2cWrite16Val8 bus addr 0x0112 0x0A
+  let _ ← i2cWrite16Val8 bus addr 0x0113 0x0A
+  let _ ← i2cWrite16Val8 bus addr 0x0114 0x02
+  let _ ← i2cWrite16Val8 bus addr 0x3239 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x0342 0x0F
+  let _ ← i2cWrite16Val8 bus addr 0x0343 0xB8
+  let _ ← i2cWrite16Val8 bus addr 0x3850 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x3851 0xC4
+  let _ ← i2cWrite16Val8 bus addr 0x0340 0x0E
+  let _ ← i2cWrite16Val8 bus addr 0x0341 0x28
+  let _ ← i2cWrite16Val8 bus addr 0x0344 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x0345 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x0346 0x03
+  let _ ← i2cWrite16Val8 bus addr 0x0347 0x90
+  let _ ← i2cWrite16Val8 bus addr 0x0348 0x1F
+  let _ ← i2cWrite16Val8 bus addr 0x0349 0xFF
+  let _ ← i2cWrite16Val8 bus addr 0x034A 0x14
+  let _ ← i2cWrite16Val8 bus addr 0x034B 0x6F
+  let _ ← i2cWrite16Val8 bus addr 0x0900 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x0901 0x44
+  let _ ← i2cWrite16Val8 bus addr 0x0902 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x3005 0x02
+  let _ ← i2cWrite16Val8 bus addr 0x3006 0x02
+  let _ ← i2cWrite16Val8 bus addr 0x3140 0x0A
+  let _ ← i2cWrite16Val8 bus addr 0x3144 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x3148 0x04
+  let _ ← i2cWrite16Val8 bus addr 0x31C0 0x43
+  let _ ← i2cWrite16Val8 bus addr 0x31C1 0x43
+  let _ ← i2cWrite16Val8 bus addr 0x3205 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x0408 0x00
+
+private def writeImx858Mode4_1 (bus addr : UInt64) : BaseIO Unit := do
+  let _ ← i2cWrite16Val8 bus addr 0x0409 0x40
+  let _ ← i2cWrite16Val8 bus addr 0x040A 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x040B 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x040C 0x07
+  let _ ← i2cWrite16Val8 bus addr 0x040D 0x80
+  let _ ← i2cWrite16Val8 bus addr 0x040E 0x04
+  let _ ← i2cWrite16Val8 bus addr 0x040F 0x38
+  let _ ← i2cWrite16Val8 bus addr 0x034C 0x07
+  let _ ← i2cWrite16Val8 bus addr 0x034D 0x80
+  let _ ← i2cWrite16Val8 bus addr 0x034E 0x04
+  let _ ← i2cWrite16Val8 bus addr 0x034F 0x38
+  let _ ← i2cWrite16Val8 bus addr 0x0301 0x05
+  let _ ← i2cWrite16Val8 bus addr 0x0303 0x02
+  let _ ← i2cWrite16Val8 bus addr 0x0305 0x03
+  let _ ← i2cWrite16Val8 bus addr 0x0306 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x0307 0x0C
+  let _ ← i2cWrite16Val8 bus addr 0x030B 0x02
+  let _ ← i2cWrite16Val8 bus addr 0x030D 0x06
+  let _ ← i2cWrite16Val8 bus addr 0x030E 0x03
+  let _ ← i2cWrite16Val8 bus addr 0x030F 0xBE
+  let _ ← i2cWrite16Val8 bus addr 0x3104 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x324C 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x3803 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x3804 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x3805 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x3806 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x38A0 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x38A1 0x5E
+  let _ ← i2cWrite16Val8 bus addr 0x38A2 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x38A3 0x00
+
+private def writeImx858Mode4_2 (bus addr : UInt64) : BaseIO Unit := do
+  let _ ← i2cWrite16Val8 bus addr 0x38A4 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x38A5 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x38A8 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x38A9 0x5E
+  let _ ← i2cWrite16Val8 bus addr 0x38AA 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x38AB 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x38AC 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x38AD 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x38D0 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x38D1 0xD2
+  let _ ← i2cWrite16Val8 bus addr 0x38D2 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x38D3 0xD2
+  let _ ← i2cWrite16Val8 bus addr 0x38E0 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x38E1 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x38E2 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x38E3 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x38E4 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x38E5 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x38E6 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x38E7 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x3B00 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x3B01 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x3B04 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x3B05 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x3B06 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x3B07 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x3B0A 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x3B0B 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x0202 0x03
+  let _ ← i2cWrite16Val8 bus addr 0x0203 0xE8
+
+private def writeImx858Mode4_3 (bus addr : UInt64) : BaseIO Unit := do
+  let _ ← i2cWrite16Val8 bus addr 0x0204 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x0205 0x34
+  let _ ← i2cWrite16Val8 bus addr 0x020E 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x020F 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x3103 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x3422 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x3423 0xFC
+  let _ ← i2cWrite16Val8 bus addr 0x30A4 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x30A6 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x30F2 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x30F3 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x30A5 0x2B
+  let _ ← i2cWrite16Val8 bus addr 0x30A7 0x30
+  let _ ← i2cWrite16Val8 bus addr 0x30A2 0x00
+  let _ ← i2cWrite16Val8 bus addr 0x30F1 0x01
+  let _ ← i2cWrite16Val8 bus addr 0x30A3 0x30
+  let _ ← i2cWrite16Val8 bus addr 0x3970 0x00
+
+private def writeImx858TaotieMode4 (bus addr : UInt64) : BaseIO Unit := do
+  writeImx858Init0 bus addr
+  writeImx858Init1 bus addr
+  writeImx858Init2 bus addr
+  writeImx858Init3 bus addr
+  writeImx858Init4 bus addr
+  writeImx858Init5 bus addr
+  writeImx858Init6 bus addr
+  writeImx858Init7 bus addr
+  writeImx858Mode4_0 bus addr
+  writeImx858Mode4_1 bus addr
+  writeImx858Mode4_2 bus addr
+  writeImx858Mode4_3 bus addr
+  -- Disable C-PHY v2.0 calibration preambles & scrambling (reset defaults 0x0830/31/32 = 1!)
+  let _ ← i2cWrite16Val8  bus addr 0x0830 0x00
+  let _ ← i2cWrite16Val8  bus addr 0x0831 0x00
+  let _ ← i2cWrite16Val8  bus addr 0x0832 0x00
+  let _ ← i2cWrite16Val8  bus addr 0x0834 0x00
+  let _ ← i2cWrite16Val8  bus addr 0x0835 0x00
+  let _ ← i2cWrite16Val8  bus addr 0x0870 0x00
+  let _ ← i2cWrite16Val8  bus addr 0x0808 0x00 -- AUTO PHY timing
+  -- Verified C-PHY v1.2 low-rate MODE_4 (1920x1080, LL=11200, r3850=1258, OP_MPY=192, ~20 FPS)
+  let _ ← i2cWrite16Val8  bus addr 0x0309 0x0A
+  let _ ← i2cWrite16Val8  bus addr 0x030E 0x00
+  let _ ← i2cWrite16Val8  bus addr 0x030F 0xC0
+  let _ ← i2cWrite16Val16 bus addr 0x0820 1179
+  let _ ← i2cWrite16Val16 bus addr 0x0822 0x0000
+  let _ ← i2cWrite16Val16 bus addr 0x0342 11200
+  let _ ← i2cWrite16Val16 bus addr 0x3850 1258
+  let _ ← i2cWrite16Val16 bus addr 0x0202 0x0D80
+  let _ ← i2cWrite16Val16 bus addr 0x0204 0x03C0
+
 private def programSensorStrict (bus addr sel patFlags : UInt64) : BaseIO UInt64 := do
   let testPattern := extractTestPattern patFlags
   let cphy        := isCphyFlag patFlags
@@ -591,7 +990,16 @@ private def programSensorStrict (bus addr sel patFlags : UInt64) : BaseIO UInt64
   let opMpy       := opPllMpyFor lowRate
   let linkRateH   := reqLinkBitRateFor2 cphy twoLane lowRate
   let phyCtrlVal  := phyCtrlFor autoPhy
-  if sel == sensorSelFrontImx858 then
+  if sel == sensorSelFrontImx858 && cphy then
+    -- Verbatim Pixel 9 Pro XL taotie_front IMX858 MODE_4 (1920x1080 C-PHY v1.2 low-rate)
+    let e1 ← wr8Step bus addr 1 regModeSelect 0x00; if e1 != 0 then return e1
+    let _  ← i2cWrite16Val8 bus addr regSwReset 0x01
+    delayMs 10
+    writeImx858TaotieMode4 bus addr
+    let e26 ← wr16Step bus addr 26 regTestPatternMode (testPattern &&& 0xFFFF)
+    if e26 != 0 then return e26
+    return 0
+  else if sel == sensorSelFrontImx858 then
     -- Sony IMX858 (`reg-value-bitwidth = 8`): SW_RESET + strict 8-bit writes to odd PLL dividers!
     let e1 ← wr8Step bus addr 1 regModeSelect 0x00; if e1 != 0 then return e1
     let _  ← i2cWrite16Val8 bus addr regSwReset 0x01

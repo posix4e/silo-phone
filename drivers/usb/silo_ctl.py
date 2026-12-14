@@ -32,7 +32,7 @@ lib.libusb_bulk_transfer.argtypes = [
 ]
 
 
-def open_silo(ctx, timeout_s=20.0):
+def open_silo(ctx, timeout_s=30.0):
     t0 = time.time()
     while time.time() - t0 < timeout_s:
         h = lib.libusb_open_device_with_vid_pid(ctx, VID, PID)
@@ -237,9 +237,9 @@ def main():
                 print(f"Fastboot ready in {dt:.1f}s!", flush=True)
             fb_cmd = ["fastboot"] + (["-s", SERIAL] if SERIAL else []) + ["boot", img]
             subprocess.check_call(fb_cmd)
-            h, dt = open_silo(ctx, 20.0)
+            h, dt = open_silo(ctx, 30.0)
             if not h:
-                print("ERROR: 18d1:5110 did not enumerate within 20s", file=sys.stderr)
+                print("ERROR: 18d1:5110 did not enumerate within 30s", file=sys.stderr)
                 return 1
             print(f"=== CONNECTED TO 18d1:5110 OVER USB-C IN {dt:.1f}s ===", flush=True)
             print(read_boot_log(h), flush=True)

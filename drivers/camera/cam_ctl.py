@@ -552,6 +552,114 @@ def compute_plane_stats(plane: bytes) -> dict:
     return {"min": lo, "max": hi, "mean": mean, "stddev": math.sqrt(var), "nonzero": nz}
 
 
+def unpack_raw10_to_u10(raw: bytes, width: int = 1920, height: int = 1080):
+    """Unpack MIPI CSI-2 packed RAW10 (5 bytes -> 4 10-bit pixels) preserving LSBs [1:0]."""
+    from array import array
+    if width % 4 != 0:
+        raise ValueError(f"RAW10 width must be a multiple of 4, got {width}")
+    row_bytes = (width * 5) // 4
+    expected = row_bytes * height
+    if len(raw) < expected:
+        raw = raw + bytes(expected - len(raw))
+    out = array("H", [0]) * (width * height)
+    dst = 0
+    for y in range(height):
+        src = y * row_bytes
+        for _ in range(0, width, 4):
+            b0, b1, b2, b3, b4 = raw[src], raw[src + 1], raw[src + 2], raw[src + 3], raw[src + 4]
+            out[dst] = (b0 << 2) | (b4 & 3)
+            out[dst + 1] = (b1 << 2) | ((b4 >> 2) & 3)
+            out[dst + 2] = (b2 << 2) | ((b4 >> 4) & 3)
+            out[dst + 3] = (b3 << 2) | ((b4 >> 6) & 3)
+            src += 5
+            dst += 4
+    return out
+
+
+def repair_saturated_odd_seam_rows(samples, width: int, height: int) -> int:
+    """Repair fixed IMX858 saturated odd-row seams (e.g. y=621,623 clamped ~848 while even neighbor is normal)."""
+    bad_odd = []
+    step = max(1, width // 64)
+    for y in range(1, height, 2):
+        odd_base = y * width
+        ev_base = (y - 1) * width
+        odd_avg = sum(samples[odd_base + x] for x in range(0, width, step)) / ((width + step - 1) // step)
+        ev_avg = sum(samples[ev_base + x] for x in range(0, width, step)) / ((width + step - 1) // step)
+        if odd_avg > 600.0 and ev_avg < 400.0:
+            bad_odd.append(y)
+    if not bad_odd:
+        return 0
+    bad_set = set(bad_odd)
+    for y in bad_odd:
+        prev_y = y - 2
+        while prev_y >= 1 and prev_y in bad_set:
+            prev_y -= 2
+        next_y = y + 2
+        while next_y < height and next_y in bad_set:
+            next_y += 2
+        dst = y * width
+        if prev_y >= 1 and next_y < height:
+            p0, p1 = prev_y * width, next_y * width
+            for x in range(width):
+                samples[dst + x] = (samples[p0 + x] + samples[p1 + x]) >> 1
+        elif prev_y >= 1:
+            p0 = prev_y * width
+            samples[dst:dst + width] = samples[p0:p0 + width]
+        elif next_y < height:
+            p1 = next_y * width
+            samples[dst:dst + width] = samples[p1:p1 + width]
+    return len(bad_odd)
+
+
+def debayer_u10_stretch_rgb24(samples, width: int, height: int, bayer: str = "rggb") -> tuple[bytes, dict]:
+    """10-bit Bayer -> RGB24 with seam-row repair, black-pedestal subtraction, daylight WB & p1..p99 stretch."""
+    pat = bayer.lower()
+    if pat not in ("bggr", "rggb", "grbg", "gbrg"):
+        raise ValueError(f"Unsupported Bayer pattern: {bayer}")
+    repaired = repair_saturated_odd_seam_rows(samples, width, height)
+    sub = sorted(v for v in samples[::64] if v != 0) or [0]
+    p1 = sub[max(0, len(sub) // 100)]
+    p50 = sub[len(sub) // 2]
+    p99 = sub[min(len(sub) - 1, (len(sub) * 99) // 100)]
+    ped = min(64, p1)
+    pspan = max(1, p99 - ped)
+    rgb = bytearray(width * height * 3)
+    for y in range(0, height - 1, 2):
+        row0 = y * width
+        row1 = (y + 1) * width
+        out0 = row0 * 3
+        out1 = row1 * 3
+        for x in range(0, width - 1, 2):
+            p00 = samples[row0 + x]
+            p01 = samples[row0 + x + 1]
+            p10 = samples[row1 + x]
+            p11 = samples[row1 + x + 1]
+            if pat == "bggr":
+                b, g, r = p00, (p01 + p10) >> 1, p11
+            elif pat == "rggb":
+                r, g, b = p00, (p01 + p10) >> 1, p11
+            elif pat == "grbg":
+                g, r, b = (p00 + p11) >> 1, p01, p10
+            else:  # gbrg
+                g, b, r = (p00 + p11) >> 1, p01, p10
+            rr = (r - ped) * 2 if r > ped else 0
+            gg = (g - ped) if g > ped else 0
+            bb = ((b - ped) * 3) >> 1 if b > ped else 0
+            rs = rr * 255 // pspan
+            gs = gg * 255 // pspan
+            bs = bb * 255 // pspan
+            if rs > 255: rs = 255
+            if gs > 255: gs = 255
+            if bs > 255: bs = 255
+            o0 = out0 + x * 3
+            o1 = out1 + x * 3
+            rgb[o0] = rs; rgb[o0 + 1] = gs; rgb[o0 + 2] = bs
+            rgb[o0 + 3] = rs; rgb[o0 + 4] = gs; rgb[o0 + 5] = bs
+            rgb[o1] = rs; rgb[o1 + 1] = gs; rgb[o1 + 2] = bs
+            rgb[o1 + 3] = rs; rgb[o1 + 4] = gs; rgb[o1 + 5] = bs
+    return bytes(rgb), {"p1": p1, "p50": p50, "p99": p99, "ped": ped, "repaired_rows": repaired}
+
+
 def save_raw10_as_png(
     raw: bytes,
     out_png: str,
@@ -559,14 +667,27 @@ def save_raw10_as_png(
     height: int = 480,
     bayer: str = "bggr",
     raw_fmt: str = "raw10",
+    stretch: bool = False,
 ) -> tuple[int, dict]:
-    """Decode MIPI RAW10 (`raw10`, 800 B/row) or unpacked 16-bit (`raw16`, 1280 B/row) into a 24-bit RGB PNG."""
+    """Decode MIPI RAW10 (`raw10`, 5B/4px) or unpacked 16-bit (`raw16`, 2B/px) into a 24-bit RGB PNG."""
     if raw_fmt == "raw16":
         plane = unpack_raw16_to_u8_plane(raw, width=width, height=height)
+        stats = compute_plane_stats(plane)
+        rgb = debayer_plane_to_rgb24(plane, width=width, height=height, bayer=bayer)
+    elif stretch:
+        u10 = unpack_raw10_to_u10(raw, width=width, height=height)
+        n = len(u10)
+        lo = min(u10) if n else 0
+        hi = max(u10) if n else 0
+        mean = (sum(u10) / n) if n else 0.0
+        nz = sum(1 for v in u10 if v != 0)
+        var = (sum((v - mean) ** 2 for v in u10[::16]) / max(1, (n + 15) // 16)) if n else 0.0
+        rgb, pct = debayer_u10_stretch_rgb24(u10, width=width, height=height, bayer=bayer)
+        stats = {"min": lo, "max": hi, "mean": mean, "stddev": math.sqrt(var), "nonzero": nz, **pct}
     else:
         plane = unpack_raw10_to_u8_plane(raw, width=width, height=height)
-    stats = compute_plane_stats(plane)
-    rgb = debayer_plane_to_rgb24(plane, width=width, height=height, bayer=bayer)
+        stats = compute_plane_stats(plane)
+        rgb = debayer_plane_to_rgb24(plane, width=width, height=height, bayer=bayer)
     png = encode_rgb24_png(rgb, width=width, height=height)
     with open(out_png, "wb") as f:
         f.write(png)
@@ -832,6 +953,7 @@ def cmd_dump_frame(
     height: int = 480,
     bayer: str = "bggr",
     raw_fmt: str = "raw10",
+    stretch: bool = False,
 ) -> int:
     out = bytearray()
     seq = 0x10
@@ -862,11 +984,15 @@ def cmd_dump_frame(
             f.write(out)
         print(f"Saved {len(out)} B -> {out_path}  (non-zero={nz} B, head={out[:16].hex()})")
     if save_png:
-        plen, st = save_raw10_as_png(bytes(out), save_png, width=width, height=height, bayer=bayer, raw_fmt=raw_fmt)
+        plen, st = save_raw10_as_png(
+            bytes(out), save_png, width=width, height=height, bayer=bayer, raw_fmt=raw_fmt, stretch=stretch
+        )
+        pct_info = f" p1={st['p1']} p50={st['p50']} p99={st['p99']} ped={st['ped']}" if "p99" in st else ""
+        scale_lbl = "10b-wb-stretch" if stretch and raw_fmt == "raw10" else "linear"
         print(
-            f"Saved {width}x{height} RGB24 PNG ({plen} B, fmt={raw_fmt}, bayer={bayer}) -> {save_png}\n"
+            f"Saved {width}x{height} RGB24 PNG ({plen} B, fmt={raw_fmt}, bayer={bayer}, {scale_lbl}) -> {save_png}\n"
             f"  Pixel stats: min={st['min']} max={st['max']} mean={st['mean']:.2f} "
-            f"stddev={st['stddev']:.2f} nonzero={st['nonzero']}/{width * height}"
+            f"stddev={st['stddev']:.2f} nonzero={st['nonzero']}/{width * height}{pct_info}"
         )
     return 0
 
@@ -942,9 +1068,11 @@ def main() -> int:
     ap.add_argument("--capture-png", metavar="OUT_PNG", help="One-command golden-C-PHY front stream + live capture -> RGB24 PNG")
     ap.add_argument("--raw-in", metavar="IN_RAW", help="Offline RAW10/RAW16 input file to convert with --save-png (no USB needed)")
     ap.add_argument("--raw-fmt", choices=["raw10", "raw16"], default="raw10", help="Pixel packing: raw10 (800B/row) or raw16 (1280B/row)")
-    ap.add_argument("--bayer", choices=["bggr", "rggb", "grbg", "gbrg"], default="bggr", help="Bayer CFA order for --save-png")
-    ap.add_argument("--width", type=int, default=640, help="Frame width for --save-png (default: 640)")
-    ap.add_argument("--height", type=int, default=480, help="Frame height for --save-png (default: 480)")
+    ap.add_argument("--bayer", choices=["bggr", "rggb", "grbg", "gbrg"], default=None, help="Bayer CFA order (default: rggb for front C-PHY, bggr otherwise)")
+    ap.add_argument("--width", type=int, default=None, help="Frame width (default: 1920 for front C-PHY, 640 otherwise)")
+    ap.add_argument("--height", type=int, default=None, help="Frame height (default: 1080 for front C-PHY, 480 otherwise)")
+    ap.add_argument("--stretch", action="store_true", help="Enable 10-bit 64-pedestal subtraction + daylight WB + p1..p99 stretch")
+    ap.add_argument("--no-stretch", action="store_true", help="Disable auto pedestal+WB stretch on live front C-PHY capture")
     ap.add_argument("--size", type=lambda s: int(s, 0), default=None, help="Bytes for --dump-frame (auto from --raw-fmt if omitted)")
     ap.add_argument("--sweep-cphy", action="store_true", help="Sweep CSIS6 hsSettle x calMode x IMX858 C-PHY AUTO/MAN")
     ap.add_argument("--discover-wdma", action="store_true", help="Start golden C-PHY then fault-safely scan ISPFE/CSIS_CORE/LOCH0/LOCH6/PDMA")
@@ -962,13 +1090,18 @@ def main() -> int:
         out_png = args.save_png or args.capture_png
         if not out_png:
             ap.error("--raw-in requires --save-png <out.png>")
+        w = args.width if args.width is not None else 640
+        h = args.height if args.height is not None else 480
+        bayer = args.bayer if args.bayer is not None else "bggr"
+        stretch = args.stretch and not args.no_stretch
         with open(args.raw_in, "rb") as f:
             raw = f.read()
-        plen, st = save_raw10_as_png(raw, out_png, width=args.width, height=args.height, bayer=args.bayer, raw_fmt=args.raw_fmt)
+        plen, st = save_raw10_as_png(raw, out_png, width=w, height=h, bayer=bayer, raw_fmt=args.raw_fmt, stretch=stretch)
+        pct_info = f" p1={st['p1']} p50={st['p50']} p99={st['p99']} ped={st['ped']}" if "p99" in st else ""
         print(
-            f"Converted {args.raw_in} ({len(raw)} B) -> {out_png} ({plen} B, {args.width}x{args.height} {args.raw_fmt} {args.bayer})\n"
+            f"Converted {args.raw_in} ({len(raw)} B) -> {out_png} ({plen} B, {w}x{h} {args.raw_fmt} {bayer})\n"
             f"  Pixel stats: min={st['min']} max={st['max']} mean={st['mean']:.2f} "
-            f"stddev={st['stddev']:.2f} nonzero={st['nonzero']}/{args.width * args.height}"
+            f"stddev={st['stddev']:.2f} nonzero={st['nonzero']}/{w * h}{pct_info}"
         )
         return 0
 
@@ -977,12 +1110,18 @@ def main() -> int:
         ap.print_help()
         return 1
 
-    dump_size = args.size if args.size is not None else (
-        args.width * 2 * args.height if args.raw_fmt == "raw16" else (args.width * 5 // 4) * args.height
-    )
     cphy = args.cphy or args.golden_cphy
     auto_phy = args.auto_phy or args.golden_cphy
     low_rate = args.low_rate or args.golden_cphy
+    is_front_cphy = bool(args.capture_png or (args.stream == "front" and cphy))
+    width = args.width if args.width is not None else (1920 if is_front_cphy else 640)
+    height = args.height if args.height is not None else (1080 if is_front_cphy else 480)
+    bayer = args.bayer if args.bayer is not None else ("rggb" if is_front_cphy else "bggr")
+    stretch = (args.stretch or (is_front_cphy and not args.colorbar)) and not args.no_stretch
+
+    dump_size = args.size if args.size is not None else (
+        width * 2 * height if args.raw_fmt == "raw16" else (width * 5 // 4) * height
+    )
 
     link = SiloUsbCamLink()
     link.open(timeout_s=args.timeout)
@@ -1026,8 +1165,8 @@ def main() -> int:
         if args.dump_frame or png_out:
             rc |= cmd_dump_frame(
                 link, args.dump_frame, dump_size,
-                save_png=png_out, width=args.width, height=args.height,
-                bayer=args.bayer, raw_fmt=args.raw_fmt,
+                save_png=png_out, width=width, height=height,
+                bayer=bayer, raw_fmt=args.raw_fmt, stretch=stretch,
             )
         return rc
     finally:

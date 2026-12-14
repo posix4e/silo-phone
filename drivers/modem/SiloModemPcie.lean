@@ -258,10 +258,13 @@ def wifiDmaEnd         : UInt64 := 0x84200000
 def modemDefaultDmaBase: UInt64 := 0x84200000 -- Recommended 2 MiB Non-Secure Modem DMA/SHMEM_MSI cage
 def modemIpcShmemBase  : UInt64 := 0xEA400000 -- `zumapro-rmem.dtsi` `cp_rmem` (`SHMEM_IPC`, 12 MiB in GB 3)
 def modemIpcShmemSize  : UInt64 := 0x00C00000
+def modemShmemGb3Base  : UInt64 := 0xE8000000 -- `cp_rmem_1` (`SHMEM_PKTPROC/UL`) + `cp_rmem` (`SHMEM_IPC/GNSS`)
+def modemShmemGb3Size  : UInt64 := 0x03000000 -- 48 MiB (`[0xE8000000, 0xEB000000)`), strictly below OLED FB
+def modemMsiRmemBase   : UInt64 := 0xF6200000 -- `cp_msi_rmem` (`SHMEM_MSI`, 64 KiB granule in GB 3)
 def siloOledFbStart    : UInt64 := 0xFA000000 -- OLED splash framebuffer (`0xFAC00000`)
 def siloOledFbEnd      : UInt64 := 0xFC000000
 def cageAlign2M        : UInt64 := 0x00200000 -- 2 MiB alignment
-def cageMaxSize        : UInt64 := 0x01000000 -- 16 MiB max cage
+def cageMaxSize        : UInt64 := 0x03000000 -- 48 MiB max cage (covers GB 3 PKTPROC + SHMEM_IPC)
 
 /-! ## 3. Pure S2MPU v9 Cage Model, MIPI SPMI Bit-Bang Encoder & PCIe/BAR0 Decoders -/
 
@@ -287,7 +290,7 @@ def s2BuildContextCfg (numCtx : UInt32) : UInt32 :=
   e0 ||| e1 ||| e2 ||| e3 ||| e4 ||| e5 ||| e6 ||| e7
 
 /-- Validates that a requested modem DMA cage `[dmaBase, dmaBase + dmaSize)` is:
-    1. Non-empty, `<= 16 MiB`, and 2 MiB-aligned on both base and size;
+    1. Non-empty, `<= 48 MiB`, and 2 MiB-aligned on both base and size;
     2. Located inside a single writable 1 GiB DRAM slot (`gb ∈ {2, 3, 34..63}`);
     3. Strictly disjoint from Silo EL2/Vault RAM `[0x80000000, 0x82000000)`, Wi-Fi 7 DMA cage
        `[0x84000000, 0x84200000)`, AND OLED FB `[0xFA000000, 0xFC000000)`. -/
@@ -309,10 +312,22 @@ def isValidModemCage (dmaBase dmaSize : UInt64) : Bool :=
 def modemCagePageProt (dmaBase dmaSize pa : UInt64) : UInt64 :=
   if isValidModemCage dmaBase dmaSize && pa >= dmaBase && pa < dmaBase + dmaSize then 3 else 0
 
-/-- Builds one 32-bit 64 KiB-granularity S2MPU v9 SMPT word (`8 × 4-bit nibbles`,
-    nibble = `(prot << 2) | 1`: `0x1` = NO_ACCESS, `0xD` = RW) for the modem DMA cage!
-    A single 1 GiB 64K SMPT table is 2,048 `UInt32` words (`8 KiB`, 8 KiB-aligned). -/
-def buildModemCageSmptWord (gb wordIdx dmaBase dmaSize : UInt64) : UInt32 :=
+/-- GB 3 page permission for Exynos 5400 `cp_rmem_1` (`0xE8000000..0xEA000000`),
+    `cp_rmem` (`0xEA400000..0xEB000000`), and the single 64 KiB `cp_msi_rmem` (`0xF6200000`). -/
+@[inline]
+def modemGb3PageProt (pa : UInt64) : UInt64 :=
+  if (pa >= modemShmemGb3Base && pa < modemShmemGb3Base + modemShmemGb3Size) ||
+     (pa >= modemMsiRmemBase && pa < modemMsiRmemBase + 0x10000)
+  then 3 else 0
+
+/-- First-order S2MPU page permission evaluator (zero local closures for freestanding C). -/
+@[inline]
+private def evalSmptProt (useGb3Msi : Bool) (dmaBase dmaSize w : UInt64) : UInt64 :=
+  if useGb3Msi then modemGb3PageProt w else modemCagePageProt dmaBase dmaSize w
+
+/-- Packs 8 consecutive 64 KiB page permissions into one 32-bit S2MPU v9 SMPT word (first-order, zero alloc). -/
+@[inline]
+private def packSmptWord8 (useGb3Msi : Bool) (gb wordIdx dmaBase dmaSize : UInt64) : UInt32 :=
   let pSize : UInt64 := 0x10000 -- 64 KiB
   let w0 : UInt64 := ((gb &&& 0x3F) <<< 30) + (wordIdx <<< 19) -- 8 * 64 KiB = 512 KiB per word
   let w1 : UInt64 := w0 + pSize
@@ -322,16 +337,26 @@ def buildModemCageSmptWord (gb wordIdx dmaBase dmaSize : UInt64) : UInt32 :=
   let w5 : UInt64 := w4 + pSize
   let w6 : UInt64 := w5 + pSize
   let w7 : UInt64 := w6 + pSize
-  let n0 : UInt64 := ((modemCagePageProt dmaBase dmaSize w0) <<< 2) ||| 1
-  let n1 : UInt64 := ((modemCagePageProt dmaBase dmaSize w1) <<< 2) ||| 1
-  let n2 : UInt64 := ((modemCagePageProt dmaBase dmaSize w2) <<< 2) ||| 1
-  let n3 : UInt64 := ((modemCagePageProt dmaBase dmaSize w3) <<< 2) ||| 1
-  let n4 : UInt64 := ((modemCagePageProt dmaBase dmaSize w4) <<< 2) ||| 1
-  let n5 : UInt64 := ((modemCagePageProt dmaBase dmaSize w5) <<< 2) ||| 1
-  let n6 : UInt64 := ((modemCagePageProt dmaBase dmaSize w6) <<< 2) ||| 1
-  let n7 : UInt64 := ((modemCagePageProt dmaBase dmaSize w7) <<< 2) ||| 1
+  let n0 : UInt64 := ((evalSmptProt useGb3Msi dmaBase dmaSize w0) <<< 2) ||| 1
+  let n1 : UInt64 := ((evalSmptProt useGb3Msi dmaBase dmaSize w1) <<< 2) ||| 1
+  let n2 : UInt64 := ((evalSmptProt useGb3Msi dmaBase dmaSize w2) <<< 2) ||| 1
+  let n3 : UInt64 := ((evalSmptProt useGb3Msi dmaBase dmaSize w3) <<< 2) ||| 1
+  let n4 : UInt64 := ((evalSmptProt useGb3Msi dmaBase dmaSize w4) <<< 2) ||| 1
+  let n5 : UInt64 := ((evalSmptProt useGb3Msi dmaBase dmaSize w5) <<< 2) ||| 1
+  let n6 : UInt64 := ((evalSmptProt useGb3Msi dmaBase dmaSize w6) <<< 2) ||| 1
+  let n7 : UInt64 := ((evalSmptProt useGb3Msi dmaBase dmaSize w7) <<< 2) ||| 1
   (n0 ||| (n1 <<< 4) ||| (n2 <<< 8) ||| (n3 <<< 12) |||
    (n4 <<< 16) ||| (n5 <<< 20) ||| (n6 <<< 24) ||| (n7 <<< 28)).toUInt32
+
+/-- Builds one 32-bit 64 KiB-granularity S2MPU v9 SMPT word (`8 × 4-bit nibbles`,
+    nibble = `(prot << 2) | 1`: `0x1` = NO_ACCESS, `0xD` = RW) for the modem DMA cage!
+    A single 1 GiB 64K SMPT table is 2,048 `UInt32` words (`8 KiB`, 8 KiB-aligned). -/
+def buildModemCageSmptWord (gb wordIdx dmaBase dmaSize : UInt64) : UInt32 :=
+  packSmptWord8 false gb wordIdx dmaBase dmaSize
+
+/-- Builds one 32-bit 64 KiB-granularity S2MPU v9 SMPT word for GB 3 (`[0xC0000000, 0x100000000)`). -/
+def buildModemGb3SmptWord (wordIdx : UInt64) : UInt32 :=
+  packSmptWord8 true 3 wordIdx 0 0
 
 /-- Pure hardware two-level S2MPU v9 lookup model for the modem cage:
     - Any 1 GiB slot != `dmaBase >>> 30` has L1 `1G NO_ACCESS` (`0`).
@@ -620,19 +645,45 @@ theorem modem_dma_84200000_cage_and_wifi_isolation_exact :
 
 theorem modem_ipc_gb3_cage_verified :
     isValidModemCage modemIpcShmemBase modemIpcShmemSize = true ∧
+    isValidModemCage modemShmemGb3Base modemShmemGb3Size = true ∧
     isValidModemCage 0xFA000000 0x00C00000 = false ∧ -- Rejects OLED FB!
+    isValidModemCage 0xF8000000 0x03000000 = false ∧ -- Rejects 48 MiB overlapping OLED FB!
     evalModemCageProt modemIpcShmemBase modemIpcShmemSize 0xEA400000 = 3 ∧ -- SHMEM_IPC start: RW
     evalModemCageProt modemIpcShmemBase modemIpcShmemSize 0xEA400830 = 3 ∧ -- Faulted cmsg off +0x830: RW
     evalModemCageProt modemIpcShmemBase modemIpcShmemSize 0xEAFFFFFF = 3 ∧ -- SHMEM_IPC end: RW
     evalModemCageProt modemIpcShmemBase modemIpcShmemSize 0xEA3FFFFF = 0 ∧ -- Page before: DENY
     evalModemCageProt modemIpcShmemBase modemIpcShmemSize 0xEB000000 = 0 ∧ -- Page after: DENY
     evalModemCageProt modemIpcShmemBase modemIpcShmemSize 0xFAC00000 = 0 ∧ -- OLED FB: DENY!
-    -- Exact 64K SMPT words for 0xEA400000..0xEB000000 in GB 3 (offsets 0x2A400000.. -> words 1352..1375)
+    evalModemCageProt modemShmemGb3Base modemShmemGb3Size 0xE8000000 = 3 ∧ -- SHMEM_PKTPROC DL start: RW
+    evalModemCageProt modemShmemGb3Base modemShmemGb3Size 0xE9C00000 = 3 ∧ -- SHMEM_PKTPROC_UL start: RW
+    evalModemCageProt modemShmemGb3Base modemShmemGb3Size 0xEA400000 = 3 ∧ -- SHMEM_IPC start: RW
+    evalModemCageProt modemShmemGb3Base modemShmemGb3Size 0xEAFFFFFF = 3 ∧ -- cp_rmem end: RW
+    evalModemCageProt modemShmemGb3Base modemShmemGb3Size 0xE7FFFFFF = 0 ∧ -- Page before: DENY
+    evalModemCageProt modemShmemGb3Base modemShmemGb3Size 0xEB000000 = 0 ∧ -- Page after: DENY
+    evalModemCageProt modemShmemGb3Base modemShmemGb3Size 0xFAC00000 = 0 ∧ -- OLED FB: DENY!
+    -- Exact 64K SMPT words for [0xEA400000, 0xEB000000) & [0xE8000000, 0xEB000000) in GB 3
     buildModemCageSmptWord 3 1351 modemIpcShmemBase modemIpcShmemSize = 0x11111111 ∧
     buildModemCageSmptWord 3 1352 modemIpcShmemBase modemIpcShmemSize = 0xDDDDDDDD ∧
     buildModemCageSmptWord 3 1375 modemIpcShmemBase modemIpcShmemSize = 0xDDDDDDDD ∧
     buildModemCageSmptWord 3 1376 modemIpcShmemBase modemIpcShmemSize = 0x11111111 ∧
-    buildModemCageSmptWord 3 1856 modemIpcShmemBase modemIpcShmemSize = 0x11111111 := by -- OLED FB start
+    buildModemCageSmptWord 3 1856 modemIpcShmemBase modemIpcShmemSize = 0x11111111 ∧ -- OLED FB start
+    buildModemCageSmptWord 3 1279 modemShmemGb3Base modemShmemGb3Size = 0x11111111 ∧
+    buildModemCageSmptWord 3 1280 modemShmemGb3Base modemShmemGb3Size = 0xDDDDDDDD ∧
+    buildModemCageSmptWord 3 1375 modemShmemGb3Base modemShmemGb3Size = 0xDDDDDDDD ∧
+    buildModemCageSmptWord 3 1376 modemShmemGb3Base modemShmemGb3Size = 0x11111111 ∧
+    buildModemCageSmptWord 3 1856 modemShmemGb3Base modemShmemGb3Size = 0x11111111 := by -- OLED FB start
+  decide
+
+theorem modem_gb3_with_msi_rmem_smpt_verified :
+    buildModemGb3SmptWord 1279 = 0x11111111 ∧ -- Before 0xE8000000: DENY
+    buildModemGb3SmptWord 1280 = 0xDDDDDDDD ∧ -- 0xE8000000 PKTPROC DL start: RW
+    buildModemGb3SmptWord 1375 = 0xDDDDDDDD ∧ -- 0xEAF80000..0xEAFFFFFF SHMEM_IPC end: RW
+    buildModemGb3SmptWord 1376 = 0x11111111 ∧ -- 0xEB000000: DENY
+    buildModemGb3SmptWord 1731 = 0x11111111 ∧ -- Before 0xF6200000: DENY
+    buildModemGb3SmptWord 1732 = 0x1111111D ∧ -- ONLY [0xF6200000, 0xF6210000) cp_msi_rmem RW!
+    buildModemGb3SmptWord 1733 = 0x11111111 ∧ -- After 0xF6280000: DENY
+    buildModemGb3SmptWord 1856 = 0x11111111 ∧ -- 0xFA000000 OLED FB start: DENY!
+    buildModemGb3SmptWord 1880 = 0x11111111 := by -- 0xFAC00000 OLED FB active: DENY!
   decide
 
 theorem s5400_bar_window_and_boot_stage_exact :
@@ -723,6 +774,10 @@ private def s2ProgramHsi1 (allowGb smptPa : UInt64) (allowL2 : Bool) : BaseIO UI
 @[export silo_modem_build_cage_smpt_word]
 def exportBuildCageSmptWord (gb wordIdx dmaBasePhys dmaSizeBytes : UInt64) : UInt64 :=
   (buildModemCageSmptWord gb wordIdx dmaBasePhys dmaSizeBytes).toUInt64
+
+@[export silo_modem_build_gb3_smpt_word]
+def exportBuildGb3SmptWord (wordIdx : UInt64) : UInt64 :=
+  (buildModemGb3SmptWord wordIdx).toUInt64
 
 /-- Arms `s2mpu_s0_hsi1@0x12090000` with either strict `DENY ALL` (`allow == 0`) or a real
     least-privilege 2 MiB..16 MiB S2MPU v9 Hardware DMA Cage (`allow == 1`, using the caller's
@@ -1789,7 +1844,12 @@ def modemSetupInboundShmem (shmemPhys pciBase sizeBytes : UInt64) : BaseIO UInt6
       hwWrite32 (pcie0Cfg0Base + epCfgMsiData64) 0x00000000
     else
       hwWrite32 (pcie0Cfg0Base + epCfgMsiAddrHi) 0x00000000
-    hwWrite32 (pcie0Cfg0Base + epCfgMsiCtrl) (msiCtrl ||| 0x00010000) -- MSI_ENABLE
+    let mc64    : UInt64 := msiCtrl.toUInt64
+    let mmc64   : UInt64 := (mc64 >>> (17 : UInt64)) &&& (0x7 : UInt64)
+    let mme64   : UInt64 := if mmc64 >= (3 : UInt64) then 3 else mmc64
+    let newMsi64 : UInt64 :=
+      (mc64 &&& (0xFF8FFFFF : UInt64)) ||| (mme64 <<< (20 : UInt64)) ||| (0x00010000 : UInt64)
+    hwWrite32 (pcie0Cfg0Base + epCfgMsiCtrl) newMsi64.toUInt32 -- MSI_ENABLE + multi-vector MME
     epMsiEn := true
 
   -- 6. Ensure EP PCI_COMMAND has MEM_SPACE | BUS_MASTER (0x0006) enabled

@@ -465,43 +465,48 @@ private def submitSlot0 (dmaPhysBase : UInt64) (isScsi : Bool) : BaseIO UInt64 :
            ((isReg.toUInt64 &&& 0xFFFF) <<< 16) |||
            (hcs2.toUInt64 &&& 0xFFFF)
 
-  -- 5. Save ABL's UTRL base, run-stop, and Exynos nexus mask
-  let savedLo    ← hciRead32 regUtrlba
-  let savedHi    ← hciRead32 regUtrlbau
-  let savedRsr   ← hciRead32 regUtrlrsr
-  let savedNexus ← vsRead32 vsUtrlNexusType
+  -- 5. Reuse already-armed UTRLBA/UTRLBAU/UTRLRSR if targeting `dmaPhysBase` (skips 4 stop/start MMIO waits per 4 KiB block!)
+  let curLo    ← hciRead32 regUtrlba
+  let curHi    ← hciRead32 regUtrlbau
+  let curRsr   ← hciRead32 regUtrlrsr
+  let curNexus ← vsRead32 vsUtrlNexusType
+  let wantLo   : UInt32 := (dmaPhysBase &&& 0xFFFFFFFF).toUInt32
+  let wantHi   : UInt32 := (dmaPhysBase >>> 32).toUInt32
 
-  -- 6. Switch UTRLBA safely: stop UTRLRSR -> write UTRLBA/UTRLBAU -> start UTRLRSR
-  hciWrite32 regUtrlrsr 0
-  let stopped ← pollUtrlRsr 0 200000
-  if !stopped then
-    let isReg ← hciRead32 regIs
-    let hcs2  ← hciRead32 regHcs
-    return ((0xE3 : UInt64) <<< 56) |||
-           ((0x0001 : UInt64) <<< 32) |||
-           ((isReg.toUInt64 &&& 0xFFFF) <<< 16) |||
-           (hcs2.toUInt64 &&& 0xFFFF)
+  -- 6. Switch UTRLBA safely only when changing base or run-stop was off
+  if curLo != wantLo || curHi != wantHi || (curRsr &&& 1) == 0 then
+    if (curRsr &&& 1) != 0 then
+      hciWrite32 regUtrlrsr 0
+      let stopped ← pollUtrlRsr 0 200000
+      if !stopped then
+        let isReg ← hciRead32 regIs
+        let hcs2  ← hciRead32 regHcs
+        return ((0xE3 : UInt64) <<< 56) |||
+               ((0x0001 : UInt64) <<< 32) |||
+               ((isReg.toUInt64 &&& 0xFFFF) <<< 16) |||
+               (hcs2.toUInt64 &&& 0xFFFF)
 
-  hciWrite32 regUtrlba (dmaPhysBase &&& 0xFFFFFFFF).toUInt32
-  hciWrite32 regUtrlbau (dmaPhysBase >>> 32).toUInt32
-  hciWrite32 regUtrlrsr 1
-  let started ← pollUtrlRsr 1 200000
-  if !started then
-    restoreUtrlState savedLo savedHi savedRsr savedNexus
-    let isReg ← hciRead32 regIs
-    let hcs2  ← hciRead32 regHcs
-    return ((0xE3 : UInt64) <<< 56) |||
-           ((0x0002 : UInt64) <<< 32) |||
-           ((isReg.toUInt64 &&& 0xFFFF) <<< 16) |||
-           (hcs2.toUInt64 &&& 0xFFFF)
+    hciWrite32 regUtrlba wantLo
+    hciWrite32 regUtrlbau wantHi
+    hciWrite32 regUtrlrsr 1
+    let started ← pollUtrlRsr 1 200000
+    if !started then
+      restoreUtrlState curLo curHi curRsr curNexus
+      let isReg ← hciRead32 regIs
+      let hcs2  ← hciRead32 regHcs
+      return ((0xE3 : UInt64) <<< 56) |||
+             ((0x0002 : UInt64) <<< 32) |||
+             ((isReg.toUInt64 &&& 0xFFFF) <<< 16) |||
+             (hcs2.toUInt64 &&& 0xFFFF)
 
   -- 7. Configure Exynos `HCI_UTRL_NEXUS_TYPE` bit 0 (1 = SCSI command, 0 = NOP/Query)
-  let newNexus : UInt32 :=
+  let wantNexus : UInt32 :=
     if isScsi then
-      (savedNexus.toUInt64 ||| 1).toUInt32
+      (curNexus.toUInt64 ||| 1).toUInt32
     else
-      (savedNexus.toUInt64 &&& 0xFFFFFFFE).toUInt32
-  vsWrite32 vsUtrlNexusType newNexus
+      (curNexus.toUInt64 &&& 0xFFFFFFFE).toUInt32
+  if wantNexus != curNexus then
+    vsWrite32 vsUtrlNexusType wantNexus
 
   -- 8. Clear stale IS bits, flush DMA buffer to PoC (`dc civac`), and ring slot 0 doorbell
   hciWrite32 regIs isClearAllMask
@@ -520,14 +525,13 @@ private def submitSlot0 (dmaPhysBase : UInt64) (isScsi : Bool) : BaseIO UInt64 :
     dmaSync 0
     let dw2 ← dmaRead32 (dmaUtrdOff + 0x08)
     let ocs := dw2.toUInt64 &&& 0xFF
-    restoreUtrlState savedLo savedHi savedRsr savedNexus
     return ((0xE5 : UInt64) <<< 56) |||
            ((smuAbort.toUInt64 &&& 0xFF) <<< 48) |||
            ((isReg.toUInt64 &&& 0xFFFFFF) <<< 24) |||
            ((hcs2.toUInt64 &&& 0xFFFF) <<< 8) |||
            ocs
 
-  -- 10. Acknowledge completion, invalidate CPU cache (`dc ivac`), read status & restore ABL state
+  -- 10. Acknowledge completion, invalidate CPU cache (`dc ivac`) & read status (leave UTRLBA armed!)
   let isReg    ← hciRead32 regIs
   let hcs2     ← hciRead32 regHcs
   let smuAbort ← vsRead32 vsSmuRdAbort
@@ -538,8 +542,6 @@ private def submitSlot0 (dmaPhysBase : UInt64) (isScsi : Bool) : BaseIO UInt64 :
   let ocs    := dw2.toUInt64 &&& 0xFF
   let rspDw0 ← dmaRead32 (dmaRspUpiuOff + 0x00)
   let rspDw1 ← dmaRead32 (dmaRspUpiuOff + 0x04)
-
-  restoreUtrlState savedLo savedHi savedRsr savedNexus
 
   if ocs != 0 then
     return ((0xE6 : UInt64) <<< 56) |||
@@ -588,7 +590,8 @@ def nopPing (dmaPhysBase : UInt64) : BaseIO UInt64 := do
   let rspDw0 ← dmaRead32 dmaRspUpiuOff
   return ((1 : UInt64) <<< 32) ||| rspDw0.toUInt64
 
-/-- Prepares and submits a single-block (4096-byte) SCSI `READ(10)` into `dmaPhysBase + 0x1000`. -/
+/-- Prepares and submits a single-block (4096-byte) SCSI `READ(10)` into `dmaPhysBase + 0x1000`.
+    Strictly 1 × 4 KiB PRDT entry (`HCI_RXPRDT_ENTRY_SIZE = 0x0C` = 4096 B on Tensor G4). -/
 private def readBlockOnce (dmaPhysBase lun lba : UInt64) : BaseIO UInt64 := do
   -- Zero UTRD (32 B), Command UPIU (64 B), Response UPIU (64 B),
   -- full 128-byte PRDT entry (works for both 16 B standard & 128 B FMP `pixel_ufs_prdt_entry`!),
@@ -610,7 +613,7 @@ private def readBlockOnce (dmaPhysBase lun lba : UInt64) : BaseIO UInt64 := do
   dmaWrite32 (dmaUtrdOff + 0x18) utrdDw6Rsp
   dmaWrite32 (dmaUtrdOff + 0x1C) utrdDw7Prdt1
 
-  -- 2. Command UPIU (`dma + 0x400`): SCSI `READ(10)` of 1 x 4096-byte block
+  -- 2. Command UPIU (`dma + 0x400`): SCSI `READ(10)` of 1 × 4096-byte block
   dmaWrite32 (dmaCmdUpiuOff + 0x00) (cmdUpiuDw0 upiuTxnCommand upiuFlagsRead lun 0)
   dmaWrite32 (dmaCmdUpiuOff + 0x04) 0
   dmaWrite32 (dmaCmdUpiuOff + 0x08) 0

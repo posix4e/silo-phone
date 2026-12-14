@@ -157,14 +157,14 @@ def kbdCenterX (k : UInt64) : UInt64 :=
 def kbdCenterY (k : UInt64) : UInt64 :=
   kbdKeyY k + (kbdKeyH k >>> 1)
 
-/-- Returns ASCII / control code for key slot `k ∈ 0..30` on page `mode` (`0` = Alpha, `≠ 0` = Sym/Num). -/
+/-- Returns ASCII / control code for key slot `k ∈ 0..30` on page `mode` (`0` = Upper Alpha, `2` = Lower Alpha, `1`/other = Sym/Num). -/
 def kbdKeyCode (k mode : UInt64) : UInt64 :=
   if k == 19 then codeModeToggle
   else if k == 27 then codeDel
   else if k == 28 then codeSpace
   else if k == 30 then codeSend
   else if mode == 0 then
-    -- Alpha QWERTY page
+    -- Uppercase Alpha QWERTY page
     if k == 0 then 0x51       -- 'Q'
     else if k == 1 then 0x57  -- 'W'
     else if k == 2 then 0x45  -- 'E'
@@ -191,6 +191,36 @@ def kbdKeyCode (k mode : UInt64) : UInt64 :=
     else if k == 24 then 0x42 -- 'B'
     else if k == 25 then 0x4E -- 'N'
     else if k == 26 then 0x4D -- 'M'
+    else if k == 29 then 0x2E -- '.'
+    else codeMiss
+  else if mode == 2 then
+    -- Lowercase Alpha QWERTY page (for case-sensitive Wi-Fi SSIDs & WPA2 passwords)
+    if k == 0 then 0x71       -- 'q'
+    else if k == 1 then 0x77  -- 'w'
+    else if k == 2 then 0x65  -- 'e'
+    else if k == 3 then 0x72  -- 'r'
+    else if k == 4 then 0x74  -- 't'
+    else if k == 5 then 0x79  -- 'y'
+    else if k == 6 then 0x75  -- 'u'
+    else if k == 7 then 0x69  -- 'i'
+    else if k == 8 then 0x6F  -- 'o'
+    else if k == 9 then 0x70  -- 'p'
+    else if k == 10 then 0x61 -- 'a'
+    else if k == 11 then 0x73 -- 's'
+    else if k == 12 then 0x64 -- 'd'
+    else if k == 13 then 0x66 -- 'f'
+    else if k == 14 then 0x67 -- 'g'
+    else if k == 15 then 0x68 -- 'h'
+    else if k == 16 then 0x6A -- 'j'
+    else if k == 17 then 0x6B -- 'k'
+    else if k == 18 then 0x6C -- 'l'
+    else if k == 20 then 0x7A -- 'z'
+    else if k == 21 then 0x78 -- 'x'
+    else if k == 22 then 0x63 -- 'c'
+    else if k == 23 then 0x76 -- 'v'
+    else if k == 24 then 0x62 -- 'b'
+    else if k == 25 then 0x6E -- 'n'
+    else if k == 26 then 0x6D -- 'm'
     else if k == 29 then 0x2E -- '.'
     else codeMiss
   else
@@ -257,6 +287,35 @@ def kbdCodeToIndex64 (code mode : UInt64) : UInt64 :=
     else if code == 0x42 then 24
     else if code == 0x4E then 25
     else if code == 0x4D then 26
+    else if code == 0x2E then 29
+    else codeMiss
+  else if mode == 2 then
+    if code == 0x71 then 0
+    else if code == 0x77 then 1
+    else if code == 0x65 then 2
+    else if code == 0x72 then 3
+    else if code == 0x74 then 4
+    else if code == 0x79 then 5
+    else if code == 0x75 then 6
+    else if code == 0x69 then 7
+    else if code == 0x6F then 8
+    else if code == 0x70 then 9
+    else if code == 0x61 then 10
+    else if code == 0x73 then 11
+    else if code == 0x64 then 12
+    else if code == 0x66 then 13
+    else if code == 0x67 then 14
+    else if code == 0x68 then 15
+    else if code == 0x6A then 16
+    else if code == 0x6B then 17
+    else if code == 0x6C then 18
+    else if code == 0x7A then 20
+    else if code == 0x78 then 21
+    else if code == 0x63 then 22
+    else if code == 0x76 then 23
+    else if code == 0x62 then 24
+    else if code == 0x6E then 25
+    else if code == 0x6D then 26
     else if code == 0x2E then 29
     else codeMiss
   else
@@ -419,6 +478,21 @@ theorem kbd_code_to_index_roundtrip_sym :
       kbdCodeToIndex64 (kbdKeyCode ku 1) 1 = ku := by
   decide
 
+/-- Every key center hits its exact ASCII/control code on the Lowercase Alpha QWERTY page. -/
+theorem kbd_all_centers_hit_exact_lower :
+    ∀ k : Fin 31,
+      let ku := UInt64.ofNat k.val
+      kbdHitTest (kbdCenterX ku).toUInt32 (kbdCenterY ku).toUInt32 2 =
+        (kbdKeyCode ku 2).toUInt32 := by
+  decide
+
+/-- Every Lowercase Alpha key code uniquely inverts back to its exact slot (`0..30`). -/
+theorem kbd_code_to_index_roundtrip_lower :
+    ∀ k : Fin 31,
+      let ku := UInt64.ofNat k.val
+      kbdCodeToIndex64 (kbdKeyCode ku 2) 2 = ku := by
+  decide
+
 /-- Points outside the keyboard band (punch-hole, app body, bottom dock) and key gaps return `0xFF`. -/
 theorem kbd_outside_and_gaps_miss :
     kbdHitTest 672 0 0 = 0xFF ∧
@@ -471,13 +545,15 @@ private def drawKeyByIndex (idx mode : UInt64) (isDown : Bool) : BaseIO Unit := 
   let code := kbdKeyCode idx mode
 
   if idx == 19 then
-    -- Mode toggle: "123" on alpha page, "ABC" on symbol page
+    -- Mode toggle: "abc" on upper page (0), "123" on lower page (2), "ABC" on symbol page (1)
     let bg := if isDown then colCyan else colCyanDark
     let bd := if isDown then colWhite else colCyan
     let fg := if isDown then colPressFg else colCyan
     drawBorderBox x y w h 3 bg bd
     -- 3 chars × 32 px (scale 4) = 96 px -> centered in w=184 at x + 44, y + 78
     if mode == 0 then
+      drawPacked (x + 44) (y + 78) 4 fg bg (pack4 0x61 0x62 0x63 0x20) 3 -- "abc"
+    else if mode == 2 then
       drawPacked (x + 44) (y + 78) 4 fg bg (pack4 0x31 0x32 0x33 0x20) 3 -- "123"
     else
       drawPacked (x + 44) (y + 78) 4 fg bg (pack4 0x41 0x42 0x43 0x20) 3 -- "ABC"

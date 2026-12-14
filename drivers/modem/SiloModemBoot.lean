@@ -73,11 +73,31 @@ abbrev cmdPhoneStart      : UInt64 := 0x0008
 abbrev cmdPifInitDone     : UInt64 := 0x000D
 abbrev cmdNormalPowerOff  : UInt64 := 0x000F
 
--- Exynos 5400 `SHMEM_IPC` (`0xEA400000`) legacy RAW queues & `STD_UDL` framing constants
+-- Exynos 5400 `SHMEM_IPC` (`0xEA400000`) legacy FMT/RAW queues, control msgs & `STD_UDL` constants
+abbrev shmIpcMagic        : UInt64 := 0x000000AA
+abbrev shmFmtHtOff        : UInt64 := 0x0008
+abbrev shmRawHtOff        : UInt64 := 0x0018
+abbrev shmSrinfoPtrOff    : UInt64 := 0x0064
+abbrev shmCapPtrOff       : UInt64 := 0x0070
+abbrev shmCapOff          : UInt64 := 0x00A0
+abbrev shmAp2cpMsgOff     : UInt64 := 0x0800
+abbrev shmCp2apMsgOff     : UInt64 := 0x0804
+abbrev shmAp2cpStatusOff  : UInt64 := 0x0808
+abbrev shmCp2apStatusOff  : UInt64 := 0x080C
+abbrev shmFmtTxqOff       : UInt64 := 0x001000
+abbrev shmFmtTxqSize      : UInt64 := 0x001000
+abbrev shmFmtRxqOff       : UInt64 := 0x002000
+abbrev shmFmtRxqSize      : UInt64 := 0x001000
 abbrev shmRawTxqOff       : UInt64 := 0x003000
 abbrev shmRawTxqSize      : UInt64 := 0x1FD000
 abbrev shmRawRxqOff       : UInt64 := 0x200000
 abbrev shmRawRxqSize      : UInt64 := 0x200000
+abbrev shmSrinfoOff       : UInt64 := 0x400000
+abbrev ipcCmdInitStart    : UInt64 := 0x00C1
+abbrev ipcCmdInitEnd      : UInt64 := 0x00C2
+abbrev ipcCmdPhoneStart   : UInt64 := 0x00C8
+abbrev ipcCmdPifInitDone  : UInt64 := 0x00CD
+abbrev doorbellAp2cpMsg   : UInt64 := 0x00010000
 abbrev stdUdlMss48k       : UInt64 := 0xC000
 abbrev stdUdlMss32k       : UInt64 := 0x7D00
 abbrev exynosBootSync     : UInt64 := 0xABCD
@@ -318,6 +338,11 @@ def circUsagePure (qsize head tail : UInt64) : UInt64 :=
   else if head >= tail then head - tail
   else (qsize - tail) + head
 
+/-- Encodes legacy AP2CP/CP2AP interrupt command (`cmd2int(cmd) = MASK_INT_VALID | MASK_CMD_VALID | (cmd & 0x3F)`). -/
+@[inline]
+def ipcCmdToIntPure (cmd : UInt64) : UInt64 :=
+  0xC0 ||| (cmd &&& 0x3F)
+
 /-- Advance circular buffer pointer `ptr` by `delta` modulo `qsize` (`circ_new_ptr`). -/
 def circAdvancePure (qsize ptr delta : UInt64) : UInt64 :=
   if qsize == 0 || ptr >= qsize || delta >= qsize then 0
@@ -513,5 +538,30 @@ theorem modem_boot_std_udl_protocol_verified :
     circAdvancePure shmRawTxqSize 0x1FCFF0 0x20 = 0x10 ∧
     circAdvancePure shmRawRxqSize 0x1FFFF0 0x10 = 0 ∧
     circSpacePure shmRawTxqSize shmRawTxqSize 0 = 0 := by decide
+
+/-- Verifies post-`0xA400` legacy `SHMEM_IPC` online handshake command encodings (`cmd2int`)
+    and non-overlapping `FMT` / `RAW` / header / control-message / capability offsets (`zuma-cp-s5300-sit.dtsi`). -/
+theorem modem_boot_online_handshake_verified :
+    ipcCmdToIntPure cmdInitStart = ipcCmdInitStart ∧
+    ipcCmdToIntPure cmdInitEnd = ipcCmdInitEnd ∧
+    ipcCmdToIntPure cmdPhoneStart = ipcCmdPhoneStart ∧
+    ipcCmdToIntPure cmdPifInitDone = ipcCmdPifInitDone ∧
+    ipcCmdToIntPure 1 = 0x00C1 ∧
+    ipcCmdToIntPure 2 = 0x00C2 ∧
+    ipcCmdToIntPure 8 = 0x00C8 ∧
+    ipcCmdToIntPure 13 = 0x00CD ∧
+    shmFmtHtOff + 16 <= shmRawHtOff ∧
+    shmRawHtOff + 16 <= shmSrinfoPtrOff ∧
+    shmSrinfoPtrOff < shmCapPtrOff ∧
+    shmCapPtrOff < shmCapOff ∧
+    shmCapOff + 16 <= shmAp2cpMsgOff ∧
+    shmAp2cpMsgOff < shmCp2apMsgOff ∧
+    shmCp2apMsgOff < shmAp2cpStatusOff ∧
+    shmAp2cpStatusOff < shmCp2apStatusOff ∧
+    shmCp2apStatusOff + 4 <= shmFmtTxqOff ∧
+    shmFmtTxqOff + shmFmtTxqSize <= shmFmtRxqOff ∧
+    shmFmtRxqOff + shmFmtRxqSize <= shmRawTxqOff ∧
+    shmRawTxqOff + shmRawTxqSize = shmRawRxqOff ∧
+    shmRawRxqOff + shmRawRxqSize = shmSrinfoOff := by decide
 
 end SiloModemBoot

@@ -125,6 +125,7 @@ def csisRegErrHresol    : UInt64 := 0x062C -- W1C horizontal resolution mismatch
 def csisRegLineEnd      : UInt64 := 0x0634 -- W1C line-end latch
 def csisRegDbgIntMsk    : UInt64 := 0x0664 -- DBG_INTR_MSK (`is-hw-csi-v8_0.c:439` = 0x0000FF00)
 def csisRegDbgIntSrc    : UInt64 := 0x0668 -- DBG_INTR_SRC (W1C)
+def csisRegDbgOptSuite  : UInt64 := 0x0690 -- dbg_option_suite (cleared to 0)
 def csisRegPhyStatus    : UInt64 := 0x0700 -- [0]=STOPSTATECLK [1]=ULPSCLK [7:4]=STOPSTATEDAT [11:8]=ULPSDAT
 def csisRegPhyCmnCtrl   : UInt64 := 0x0704 -- [0]=ENABLE_CLK [4:1]=ENABLE_DAT[3:0]
 
@@ -157,33 +158,60 @@ def csisCoreBase              : UInt64 := 0x1C320000
 def csisCoreCmnIntSrc         : UInt64 := 0x1C32008C -- LOCH0..29 aggregate IRQ status
 def csisCoreCmnIntEn          : UInt64 := 0x1C320090 -- LOCH0..29 aggregate IRQ enable (reset 0x3FFFFFFF)
 def csisCoreCmnIntMsk         : UInt64 := 0x1C320094 -- LOCH0..29 aggregate IRQ mask (reset 0x3FFFFFFF)
+def csisCoreLochEn            : UInt64 := 0x1C32009C -- LOCH enable status bitmask
+def csisCoreLochEnSet         : UInt64 := 0x1C3200A0 -- W1S LOCH enable
+def csisCoreLochEnClr         : UInt64 := 0x1C3200A4 -- W1C LOCH enable
+def csisCoreFrameIdClr        : UInt64 := 0x1C3200B0 -- W1C frame ID reset
 def csisCoreEbufIntSrc        : UInt64 := 0x1C320110 -- EBUF_FULL IRQ status
 def csisCoreEbufIntEn         : UInt64 := 0x1C320118 -- EBUF_FULL IRQ enable (reset 0x1)
 def csisCoreEbufIntMsk        : UInt64 := 0x1C32011C -- EBUF_FULL IRQ mask (reset 0x1)
 def csisCoreLoch0Base         : UInt64 := 0x1C320400 -- LOCH0..6 base (stride 0x400)
 def csisCoreLochStride        : UInt64 := 0x00000400
+def csisCoreOffImgLochCtl     : UInt64 := 0x0000     -- img_loch_ctl (enable = 1)
 def csisCoreOffAbortSrc       : UInt64 := 0x0004     -- IMG_ABORT_DONE src (+0x0C en, +0x10 mask = 0x7)
 def csisCoreOffAbortEn        : UInt64 := 0x000C
 def csisCoreOffAbortMsk       : UInt64 := 0x0010
+def csisCoreOffWdmaCtxEn      : UInt64 := 0x0018     -- wdma_context_enable
+def csisCoreOffWdmaCfgEn      : UInt64 := 0x001C     -- wdma_config_enable (one-shot auto-clear after frame)
+def csisCoreOffWdmaCfgMiss    : UInt64 := 0x0020     -- wdma_config_miss (W1C!)
 def csisCoreOffProcSrc        : UInt64 := 0x0024     -- IMG_PROC src ([0]=SOF [1]=EOF [2]=EOL [3]=SDW [4]=DMA_DONE [5]=FRAME_DONE)
 def csisCoreOffProcEn         : UInt64 := 0x002C
 def csisCoreOffProcMsk        : UInt64 := 0x0030
-def csisCoreOffErrSrc         : UInt64 := 0x0038     -- IMG_ERR src ([3]=EBUF_OVF [5]=WDMA_ERR [12]=WDMA_CSR_CHECK_FAIL)
+def csisCoreOffErrSrc         : UInt64 := 0x0038     -- IMG_ERR src ([4]=CONFIG_MISS [10]=STREAM_ERR)
 def csisCoreOffErrEn          : UInt64 := 0x0040
 def csisCoreOffErrMsk         : UInt64 := 0x0044
 def csisCoreOffMuteSrc        : UInt64 := 0x004C     -- IMG_MUTE src ([0]=MUTE_EN [1]=UNMUTE_EN)
 def csisCoreOffMuteEn         : UInt64 := 0x0054
 def csisCoreOffMuteMsk        : UInt64 := 0x0058
--- Live-verified `LOCH0/6` Image WDMA CSR address bounds & 32-entry ring buffer (`0x1C320400`/`0x1C321C00`):
-def csisCoreOffWdmaCsrMinLo   : UInt64 := 0x0150     -- Primary WDMA CSR check min PA low (32B aligned)
-def csisCoreOffWdmaCsrMaxLo   : UInt64 := 0x0154     -- Primary WDMA CSR check max PA low (reset 0xFFFFFFE0)
-def csisCoreOffWdmaCsrMaxHi   : UInt64 := 0x0158     -- Primary WDMA CSR check max PA high (reset 0x00000001)
-def csisCoreOffWdmaRingLo     : UInt64 := 0x01C0     -- 32 × 32-bit WDMA frame base PA low (`+0x1C0..+0x23C`)
-def csisCoreOffWdmaRingHi     : UInt64 := 0x0240     -- 32 × 32-bit WDMA frame base PA high (`+0x240..+0x2BC`)
-def csisCoreOffSqWdmaCsrMinLo : UInt64 := 0x02C0     -- Secondary SQ_WDMA CSR check min PA low
-def csisCoreOffSqWdmaCsrMaxLo : UInt64 := 0x02C4     -- Secondary SQ_WDMA CSR check max PA low (reset 0xFFFFFFE0)
-def csisCoreOffSqWdmaCsrMaxHi : UInt64 := 0x02C8     -- Secondary SQ_WDMA CSR check max PA high (reset 0x00000001)
-def csisCoreWdmaRingEntries   : UInt64 := 32         -- 64-word (`256 B`) uninit ring (`+0x1C0..+0x2BC`)
+-- Verbatim `liblyric_hwl.so` `LOCH0/6` register map (`0x1C320400`/`0x1C321C00`, NEVER write `ebuf_fifo_intf*_ctl_0/1`!):
+def csisCoreOffBatchMskSof    : UInt64 := 0x0060
+def csisCoreOffBatchMskEof    : UInt64 := 0x0064
+def csisCoreOffBatchMskDmaDone : UInt64 := 0x006C
+def csisCoreOffBatchMskFrmDone : UInt64 := 0x0070
+def csisCoreOffIspResol       : UInt64 := 0x0074     -- (H << 16) | W
+def csisCoreOffSyncIntv0      : UInt64 := 0x0078     -- vblank cycles (0x2000)
+def csisCoreOffSyncIntv1      : UInt64 := 0x007C     -- hblank cycles (0x180)
+def csisCoreOffBatchCtl       : UInt64 := 0x0088     -- 0
+def csisCoreOffCtl            : UInt64 := 0x008C     -- 0x06000200 (link 6, RAW10)
+def csisCoreOffSqBaseLo       : UInt64 := 0x0110     -- sq_wdma.base_addr lo (`dstPhys + 0x00300000`)
+def csisCoreOffSqBaseHi       : UInt64 := 0x0114     -- sq_wdma.base_addr hi
+def csisCoreOffBayerEn        : UInt64 := 0x0140     -- bayer_wdma.enable
+def csisCoreOffBayerCropEn    : UInt64 := 0x0144
+def csisCoreOffBayerCropResol : UInt64 := 0x0148
+def csisCoreOffBayerCropOfst  : UInt64 := 0x014C
+def csisCoreOffBayerMemFmt    : UInt64 := 0x0150     -- 4 = RAW10 packed, 2 = RAW16 LE
+def csisCoreOffBayerStride    : UInt64 := 0x0154     -- 32B-aligned row stride
+def csisCoreOffBayerMaxBurst  : UInt64 := 0x0158     -- 1
+def csisCoreOffBayerAxiAttr   : UInt64 := 0x015C     -- 0
+def csisCoreOffBatchBase0     : UInt64 := 0x01C0     -- 16 × 64-bit `batch.base_addr[0..15]` (`+0x1C0..+0x23C`)
+def csisCoreOffHdrBase0       : UInt64 := 0x0240     -- 16 × 64-bit `header_base_addr[0..15]` (`+0x240..+0x2BC`)
+def csisCoreOffFbcCtl         : UInt64 := 0x02C0     -- 0
+def csisCoreOffHdrStride      : UInt64 := 0x02C4     -- 0x20
+def csisCoreOffHdrMaxBurst    : UInt64 := 0x02C8     -- 1
+def csisCoreOffHdrAxiAttr     : UInt64 := 0x02CC     -- 0
+def csisCoreWdmaBatchEntries  : UInt64 := 16
+def csisCoreSqOffset          : UInt64 := 0x00300000 -- 0x84900000
+def csisCoreHdrOffset         : UInt64 := 0x00380000 -- 0x84980000
 def csisCoreLoch0Proc         : UInt64 := 0x1C320424
 def csisCoreLoch0Err          : UInt64 := 0x1C320438
 def ispfeRegEnd               : UInt64 := 0x1C395FFC -- End of PDMA WRAP (`0x1C395000 + 0x1000`)
@@ -332,7 +360,7 @@ def buildCphyCrcCon1 (calMode : UInt32) : UInt32 :=
 /-- Pure `CSIS_CMN_CTRL (+0x04)` builder for C-PHY 3-trio sweep (`calMode = 3` clears `DESKEW_LEVEL` to 0). -/
 @[inline]
 def buildCphyCmnCtrl (calMode : UInt32) : UInt32 :=
-  if (calMode &&& 0x3) == 3 then 0x00200201 else 0x00202201
+  if (calMode &&& 0x3) == 3 then 0x00200201 else 0x00205E01
 
 /-- Computes the 32-byte-aligned primary `LOCH` `WDMA_CSR_CHECK` upper PA bound (`+0x0154`),
     matching Tensor G4 silicon reset value `0xFFFFFFE0` (low 5 bits masked to 0). -/
@@ -353,23 +381,29 @@ def raw10StrideBytes (width : UInt64) : UInt64 :=
   let packed := ((width + (width <<< 2)) + 3) >>> 2
   (packed + 15) &&& 0xFFFFFFFFFFFFFFF0
 
-/-- Builds `ISP_CONFIG_CH0` value for `vc`, `dataFormat` (`0x2B = RAW10`), and single-pixel mode. -/
+/-- 32-byte-aligned MIPI CSI-2 `RAW10` row stride for `LOCH` `bayer_wdma.stride` (`640 -> 800`, `1920 -> 2400`). -/
+@[inline]
+def raw10Stride32 (width : UInt64) : UInt64 :=
+  let packed := ((width + (width <<< 2)) + 3) >>> 2
+  (packed + 31) &&& 0xFFFFFFFFFFFFFFE0
+
+/-- Builds `ISP_CONFIG_CH0` value for `vc`, `dataFormat` (`0x2B = RAW10`), and 8PPC (`0x3000`). -/
 @[inline]
 def buildIspConfigCh0 (vc dataFormat : UInt64) : UInt32 :=
-  (((vc &&& 0x1F) <<< 16) ||| ((dataFormat &&& 0x3F) <<< 2)).toUInt32
+  (((vc &&& 0x1F) <<< 16) ||| (0x00003000 : UInt64) ||| ((dataFormat &&& 0x3F) <<< 2)).toUInt32
 
 /-- Builds `ISP_RESOL_CH0` value: `(height << 16) | width`. -/
 @[inline]
 def buildIspResolCh0 (width height : UInt64) : UInt32 :=
   (((height &&& 0xFFFF) <<< 16) ||| (width &&& 0xFFFF)).toUInt32
 
-/-- Builds `CSIS_CMN_CTRL` run value per verbatim `is-hw-csi-v8_0.c:1069-1098`:
-    `CSI_EN=1`, `UPDATE_SHADOW_CTRL=0` (CPU `CSIS_UPD_SDW` latch, NOT external ISPFE trigger!),
-    `QCHANNEL_EN=0`, `LANE_NUMBER`, `DESKEW_LEVEL=2`, `PHY_SEL` (`0`=D-PHY, `1`=C-PHY). -/
+/-- Builds `CSIS_CMN_CTRL` run value:
+    - C-PHY (`useCphy = true`): `0x00205E01` for 3-trio (`PHY_SEL=1`, `[15:12]=5`, `[11:10]=3`, `LANE_NUMBER`, `CSI_EN=1`).
+    - D-PHY (`useCphy = false`): `DESKEW_LEVEL=2`, `UPDATE_SHADOW_CTRL=0`, `CSI_EN=1`. -/
 @[inline]
 def buildCsisCmnCtrl (laneNum : UInt64) (useCphy : Bool) : UInt32 :=
   let phySel : UInt64 := if useCphy then ((1 : UInt64) <<< 21) else 0
-  let deskew : UInt64 := (2 : UInt64) <<< 12
+  let deskew : UInt64 := if useCphy then (((5 : UInt64) <<< 12) ||| ((3 : UInt64) <<< 10)) else ((2 : UInt64) <<< 12)
   let lanes  : UInt64 := (laneNum &&& 0x3) <<< 8
   (phySel ||| deskew ||| lanes ||| 0x00000001).toUInt32 -- CSI_EN (bit 0); UPDATE_SHADOW_CTRL (bit 2) = 0!
 
@@ -527,16 +561,19 @@ theorem cam_dma_84600000_disjoint_and_smpt_exact :
   decide
 
 theorem raw10_stride_and_csis_register_encoding_exact :
-    -- Exact MIPI CSI-2 RAW10 16-byte-aligned line strides (division-free!)
+    -- Exact MIPI CSI-2 RAW10 16-byte & 32-byte-aligned line strides (division-free!)
     raw10StrideBytes 640  = 800  ∧ -- 640 * 10 / 8 = 800 B (375 KiB @ 640x480)
     raw10StrideBytes 1280 = 1600 ∧ -- 1280 * 10 / 8 = 1600 B
     raw10StrideBytes 1920 = 2400 ∧ -- 1920 * 10 / 8 = 2400 B
     raw10StrideBytes 4080 = 5104 ∧ -- 4080 * 10 / 8 = 5100 -> 16B aligned = 5104 B
-    -- Exact CSIS register encodings
-    buildIspConfigCh0 0 csiDtRaw10 = 0x000000AC ∧
+    raw10Stride32 640     = 800  ∧
+    raw10Stride32 1920    = 2400 ∧
+    -- Exact CSIS register encodings (8PPC RAW10 = 0x30AC, C-PHY = 0x00205E01)
+    buildIspConfigCh0 0 csiDtRaw10 = 0x000030AC ∧
     buildIspResolCh0 640 480 = 0x01E00280 ∧
+    buildIspResolCh0 1920 1080 = 0x04380780 ∧
     buildCsisCmnCtrl 3 false = 0x00002301 ∧ -- 4-lane D-PHY, DESKEW=2, UPDATE_SHADOW_CTRL=0, CSI_EN=1
-    buildCsisCmnCtrl 2 true  = 0x00202201 := by -- 3-trio C-PHY, PHY_SEL=1, UPDATE_SHADOW_CTRL=0, CSI_EN=1
+    buildCsisCmnCtrl 2 true  = 0x00205E01 := by -- 3-trio C-PHY, PHY_SEL=1, [15:12]=5, [11:10]=3, CSI_EN=1
   decide
 
 theorem csis_v8_dcphy_and_wdma_loch_verified :
@@ -553,16 +590,19 @@ theorem csis_v8_dcphy_and_wdma_loch_verified :
     (csisCoreLochBase 1 + csisCoreOffProcSrc) = 0x1C320824 ∧
     (csisCoreLochBase 6 + csisCoreOffProcSrc) = 0x1C321C24 ∧
     csisCoreCmnIntSrc = 0x1C32008C ∧ csisCoreEbufIntSrc = 0x1C320110 ∧
+    csisCoreLochEn = 0x1C32009C ∧ csisCoreLochEnSet = 0x1C3200A0 ∧
+    csisCoreLochEnClr = 0x1C3200A4 ∧ csisCoreFrameIdClr = 0x1C3200B0 ∧
     isValidIspfeAddr (csisCoreLochBase 6 + csisCoreOffErrSrc) = true ∧
-    -- Live-verified `LOCH6` (`0x1C321C00`) WDMA CSR check bounds & 32-entry ring buffer (`+0x1C0..+0x2BC`)
-    (csisCoreLochBase 6 + csisCoreOffWdmaCsrMinLo) = 0x1C321D50 ∧
-    (csisCoreLochBase 6 + csisCoreOffWdmaCsrMaxLo) = 0x1C321D54 ∧
-    (csisCoreLochBase 6 + csisCoreOffWdmaCsrMaxHi) = 0x1C321D58 ∧
-    (csisCoreLochBase 6 + csisCoreOffWdmaRingLo)   = 0x1C321DC0 ∧
-    (csisCoreLochBase 6 + csisCoreOffWdmaRingHi)   = 0x1C321E40 ∧
-    (csisCoreLochBase 6 + csisCoreOffSqWdmaCsrMaxLo) = 0x1C321EC4 ∧
-    isSafeIspfeWriteAddr (csisCoreLochBase 6 + csisCoreOffWdmaCsrMinLo) = true ∧
-    isSafeIspfeWriteAddr (csisCoreLochBase 6 + csisCoreOffWdmaRingHi + 124) = true ∧
+    -- Live-verified `LOCH6` (`0x1C321C00`) `sq_wdma` / `bayer_wdma` / `batch` / `header` bases
+    (csisCoreLochBase 6 + csisCoreOffWdmaCfgMiss) = 0x1C321C20 ∧
+    (csisCoreLochBase 6 + csisCoreOffSqBaseLo)    = 0x1C321D10 ∧
+    (csisCoreLochBase 6 + csisCoreOffBayerMemFmt) = 0x1C321D50 ∧
+    (csisCoreLochBase 6 + csisCoreOffBayerStride) = 0x1C321D54 ∧
+    (csisCoreLochBase 6 + csisCoreOffBatchBase0)  = 0x1C321DC0 ∧
+    (csisCoreLochBase 6 + csisCoreOffHdrBase0)    = 0x1C321E40 ∧
+    (csisCoreLochBase 6 + csisCoreOffHdrStride)   = 0x1C321EC4 ∧
+    isSafeIspfeWriteAddr (csisCoreLochBase 6 + csisCoreOffBayerMemFmt) = true ∧
+    isSafeIspfeWriteAddr (csisCoreLochBase 6 + csisCoreOffHdrBase0 + 124) = true ∧
     wdmaCsrMaxAddrLo camDefaultDmaBase camDefaultDmaSize = 0x849FFFE0 ∧
     isS2mpuIspfeRegArmed 0xFEDCBA98 0x00000009 0 = true ∧
     isS2mpuIspfeRegArmed 0 0 0xFF = true ∧
@@ -602,7 +642,7 @@ theorem csis6_full_lane_diag_and_group2_bounds_verified :
     -- Exact 2-lane / 4-lane D-PHY & 3-trio C-PHY `CSIS_CMN_CTRL` encodings (`UPDATE_SHADOW_CTRL = 0`!)
     buildCsisCmnCtrl 1 false = 0x00002101 ∧
     buildCsisCmnCtrl 3 false = 0x00002301 ∧
-    buildCsisCmnCtrl 2 true  = 0x00202201 ∧
+    buildCsisCmnCtrl 2 true  = 0x00205E01 ∧
     -- Bit-exact `packCsisDiagPort` matching `cam_ctl.py:decode_csis_diag_port`
     packCsisDiagPort 0x01340006 0x00000006 0x00000001 0x00000001 0x00000007 0x00000072 = 0x0006863401010772 := by
   decide
@@ -610,11 +650,11 @@ theorem csis6_full_lane_diag_and_group2_bounds_verified :
 theorem csis6_cphy_settle_sweep_profiles_verified :
     -- All 4 verbatim Exynos v8.1 C-PHY `calMode` profiles (0..3) and `hsSettle` bounds
     buildCphyTimeCon0 0x0C 0 = 0x0000000C ∧ buildCphyTimeCon1 0 = 0x00000034 ∧
-    buildCphyAnaCon5 0 = 0x00002200 ∧ buildCphyCrcCon1 0 = 0x00001501 ∧ buildCphyCmnCtrl 0 = 0x00202201 ∧
+    buildCphyAnaCon5 0 = 0x00002200 ∧ buildCphyCrcCon1 0 = 0x00001501 ∧ buildCphyCmnCtrl 0 = 0x00205E01 ∧
     buildCphyTimeCon0 0x18 1 = 0x00000118 ∧ buildCphyTimeCon1 1 = 0x00000034 ∧
-    buildCphyAnaCon5 1 = 0x00002100 ∧ buildCphyCrcCon1 1 = 0x00001501 ∧ buildCphyCmnCtrl 1 = 0x00202201 ∧
+    buildCphyAnaCon5 1 = 0x00002100 ∧ buildCphyCrcCon1 1 = 0x00001501 ∧ buildCphyCmnCtrl 1 = 0x00205E01 ∧
     buildCphyTimeCon0 0x08 2 = 0x00000008 ∧ buildCphyTimeCon1 2 = 0x00000014 ∧
-    buildCphyAnaCon5 2 = 0x00002200 ∧ buildCphyCrcCon1 2 = 0x00001500 ∧ buildCphyCmnCtrl 2 = 0x00202201 ∧
+    buildCphyAnaCon5 2 = 0x00002200 ∧ buildCphyCrcCon1 2 = 0x00001500 ∧ buildCphyCmnCtrl 2 = 0x00205E01 ∧
     buildCphyTimeCon0 0x48 3 = 0x00000148 ∧ buildCphyTimeCon1 3 = 0x00000074 ∧
     buildCphyAnaCon5 3 = 0x00002100 ∧ buildCphyCrcCon1 3 = 0x00001501 ∧ buildCphyCmnCtrl 3 = 0x00200201 := by
   decide
@@ -924,11 +964,20 @@ private def armOneLochIrqs (lochBase : UInt64) : BaseIO Unit := do
   hwWrite32 (lochBase + csisCoreOffMuteEn)   0x00000003
   hwWrite32 (lochBase + csisCoreOffMuteMsk)  0x00000003 -- MUTE_EN|UNMUTE_EN
 
-private partial def stageLochWdmaRingLoop (lochBase idx : UInt64) (paLo paHi : UInt32) : BaseIO Unit := do
-  if idx >= csisCoreWdmaRingEntries then return ()
-  hwWrite32 (lochBase + csisCoreOffWdmaRingLo + (idx <<< 2)) paLo
-  hwWrite32 (lochBase + csisCoreOffWdmaRingHi + (idx <<< 2)) paHi
-  stageLochWdmaRingLoop lochBase (idx + 1) paLo paHi
+private def quiesceOneLoch (lochBase : UInt64) : BaseIO Unit := do
+  hwWrite32 (lochBase + csisCoreOffWdmaCfgEn)  0
+  hwWrite32 (lochBase + csisCoreOffWdmaCtxEn)  0
+  hwWrite32 (lochBase + csisCoreOffBayerEn)    0
+  hwWrite32 (lochBase + csisCoreOffImgLochCtl) 0
+  hwWrite32 (lochBase + csisCoreOffProcMsk)    0
+
+private partial def stageLochBasesLoop (lochBase idx : UInt64) (bayerLo hdrLo paHi : UInt32) : BaseIO Unit := do
+  if idx >= csisCoreWdmaBatchEntries then return ()
+  hwWrite32 (lochBase + csisCoreOffBatchBase0 + (idx <<< 3))     bayerLo
+  hwWrite32 (lochBase + csisCoreOffBatchBase0 + (idx <<< 3) + 4) paHi
+  hwWrite32 (lochBase + csisCoreOffHdrBase0   + (idx <<< 3))     hdrLo
+  hwWrite32 (lochBase + csisCoreOffHdrBase0   + (idx <<< 3) + 4) paHi
+  stageLochBasesLoop lochBase (idx + 1) bayerLo hdrLo paHi
 
 private def checkOneIspfeS2mpuArmed (s2Base gb : UInt64) : BaseIO Bool := do
   let ctxCfg ← hwRead32 (s2Base + s2RegCtxCfgVid)
@@ -1103,16 +1152,17 @@ def camCsisPowerOff : BaseIO UInt32 := do
     hwWrite32 (csisLinkBase 8 + csisRegPhyCmnCtrl) 0
     hwWrite32 (csisLinkBase 8 + csisRegIntMsk0) 0
     hwWrite32 (csisLinkBase 8 + csisRegIntMsk1) 0
-    -- Mask `CSIS_CORE` `CMN`, `EBUF`, and `LOCH0..6` IRQs
+    -- Mask `CSIS_CORE` `CMN`, `EBUF`, and cleanly quiesce `LOCH0..6`
+    hwWrite32 csisCoreLochEnClr  0x0000007F
     hwWrite32 csisCoreCmnIntMsk  0
     hwWrite32 csisCoreEbufIntMsk 0
-    hwWrite32 (csisCoreLochBase 0 + csisCoreOffProcMsk) 0
-    hwWrite32 (csisCoreLochBase 1 + csisCoreOffProcMsk) 0
-    hwWrite32 (csisCoreLochBase 2 + csisCoreOffProcMsk) 0
-    hwWrite32 (csisCoreLochBase 3 + csisCoreOffProcMsk) 0
-    hwWrite32 (csisCoreLochBase 4 + csisCoreOffProcMsk) 0
-    hwWrite32 (csisCoreLochBase 5 + csisCoreOffProcMsk) 0
-    hwWrite32 (csisCoreLochBase 6 + csisCoreOffProcMsk) 0
+    quiesceOneLoch (csisCoreLochBase 0)
+    quiesceOneLoch (csisCoreLochBase 1)
+    quiesceOneLoch (csisCoreLochBase 2)
+    quiesceOneLoch (csisCoreLochBase 3)
+    quiesceOneLoch (csisCoreLochBase 4)
+    quiesceOneLoch (csisCoreLochBase 5)
+    quiesceOneLoch (csisCoreLochBase 6)
     -- Assert MIPI PHY reset (`SYSREG_CSIS_RESET = 0`) cleanly while keeping `pd_ispfe` warm/idle!
     hwWrite32 sysregCsisReset 0
   return 0
@@ -1223,9 +1273,10 @@ def camCsisInit (sensorSel width height : UInt32) (dstPhys : UInt64) : BaseIO UI
   hwWrite32 (csisBase + csisRegDbgIntMsk) 0x0000FF00 -- verbatim `is-hw-csi-v8_0.c:439`
   hwWrite32 (csisBase + csisRegFrmCntCh0) 0x00000000
 
-  -- 3. Configure CH0: VC=0, DATAFORMAT=0x2B (RAW10), resolution (h << 16) | w
+  -- 3. Configure CH0: VC=0, DATAFORMAT=0x2B (RAW10), 8PPC (0x30AC), resolution (h << 16) | w
   hwWrite32 (csisBase + csisRegIspCfgCh0)   (buildIspConfigCh0 0 csiDtRaw10)
   hwWrite32 (csisBase + csisRegIspResolCh0) (buildIspResolCh0 w h)
+  hwWrite32 (csisBase + csisRegDbgOptSuite) 0x00000000
 
   -- 4. Verbatim `csi_hw_s_lane` + `csi_hw_enable` (`is-hw-csi-v8_0.c:81-139, 1069-1098`):
   --    latch `CSIS_UPD_SDW = 0xFFFFFFFF`, program `PHY_SEL` + `LANE_NUMBER`, enable `PHY_CMN_CTRL`,
@@ -1389,10 +1440,47 @@ def camCsisWdmaArm (csisIdx width height : UInt32) (dstPhys : UInt64) : BaseIO U
 
   let loch : UInt64 := if idx <= 6 then idx else 0
   let lochBase := csisCoreLochBase loch
+  let lochBit  : UInt32 := ((1 : UInt64) <<< loch).toUInt32
   let w : UInt64 := if width.toUInt64 == 0 then 640 else width.toUInt64
-  let _h : UInt64 := if height.toUInt64 == 0 then 480 else height.toUInt64
+  let h : UInt64 := if height.toUInt64 == 0 then 480 else height.toUInt64
+  let resol  : UInt32 := buildIspResolCh0 w h
+  let stride : UInt64 := raw10Stride32 w
 
-  -- Clear & unmask verbatim AOSP `CSIS_CORE` CMN / EBUF / LOCH IMG_ABORT / IMG_PROC / IMG_ERR / IMG_MUTE
+  -- 1. Quiesce `LOCH[loch]` before touching DMA base addresses
+  hwWrite32 csisCoreLochEnClr                  lochBit
+  hwWrite32 (lochBase + csisCoreOffWdmaCfgEn)  0
+  hwWrite32 (lochBase + csisCoreOffWdmaCtxEn)  0
+  hwWrite32 (lochBase + csisCoreOffBayerEn)    0
+
+  -- 2. Pre-seed ALL DMA bases strictly inside `[dstPhys, dstPhys + 4 MiB)`:
+  --    `sq_wdma` (`+0x300000`), `batch[0..15]` (`dstPhys`), `header[0..15]` (`+0x380000`)
+  let bayerLo : UInt32 := (dstPhys &&& 0xFFFFFFE0).toUInt32
+  let sqLo    : UInt32 := ((dstPhys + csisCoreSqOffset) &&& 0xFFFFFFE0).toUInt32
+  let hdrLo   : UInt32 := ((dstPhys + csisCoreHdrOffset) &&& 0xFFFFFFE0).toUInt32
+  let paHi    : UInt32 := (dstPhys >>> 32).toUInt32
+  hwWrite32 (lochBase + csisCoreOffSqBaseLo)   sqLo
+  hwWrite32 (lochBase + csisCoreOffSqBaseHi)   paHi
+  stageLochBasesLoop lochBase 0 bayerLo hdrLo paHi
+  hwWrite32 (lochBase + csisCoreOffFbcCtl)      0x00000000
+  hwWrite32 (lochBase + csisCoreOffHdrStride)   0x00000020
+  hwWrite32 (lochBase + csisCoreOffHdrMaxBurst) 0x00000001
+  hwWrite32 (lochBase + csisCoreOffHdrAxiAttr)  0x00000000
+
+  -- 3. Configure verbatim `LOCH` geometry & `bayer_wdma` (NEVER write `ebuf_fifo_intf*_ctl_0/1`!)
+  hwWrite32 (lochBase + csisCoreOffIspResol)       resol
+  hwWrite32 (lochBase + csisCoreOffSyncIntv0)      0x00002000
+  hwWrite32 (lochBase + csisCoreOffSyncIntv1)      0x00000180
+  hwWrite32 (lochBase + csisCoreOffBatchCtl)       0x00000000
+  hwWrite32 (lochBase + csisCoreOffCtl)            (((loch <<< 24) ||| 0x00000200).toUInt32)
+  hwWrite32 (lochBase + csisCoreOffBayerCropEn)    0x00000000
+  hwWrite32 (lochBase + csisCoreOffBayerCropResol) resol
+  hwWrite32 (lochBase + csisCoreOffBayerCropOfst)  0x00000000
+  hwWrite32 (lochBase + csisCoreOffBayerMemFmt)    0x00000004 -- RAW10 packed
+  hwWrite32 (lochBase + csisCoreOffBayerStride)    stride.toUInt32
+  hwWrite32 (lochBase + csisCoreOffBayerMaxBurst)  0x00000001
+  hwWrite32 (lochBase + csisCoreOffBayerAxiAttr)   0x00000000
+
+  -- 4. Clear & unmask `CSIS_CORE` / `LOCH` IRQs + W1C `wdma_config_miss (+0x020)` + `frame_id_clr`
   hwWrite32 csisCoreCmnIntSrc  0xFFFFFFFF
   hwWrite32 csisCoreCmnIntEn   0x3FFFFFFF
   hwWrite32 csisCoreCmnIntMsk  0x3FFFFFFF
@@ -1400,32 +1488,29 @@ def camCsisWdmaArm (csisIdx width height : UInt32) (dstPhys : UInt64) : BaseIO U
   hwWrite32 csisCoreEbufIntEn  0x00000001
   hwWrite32 csisCoreEbufIntMsk 0x00000001
   armOneLochIrqs lochBase
-  if loch != 0 then
-    -- Also arm `LOCH0` (`0x1C320400`) alongside `LOCH[loch]` (`LOCH6 @ 0x1C321C00`) so whichever logical
-    -- channel receives `CSIS6` immediately surfaces `SOF/EOF/DMA_DONE/FRAME_DONE` & `IMG_ERR`!
-    armOneLochIrqs csisCoreLoch0Base
+  hwWrite32 (lochBase + csisCoreOffBatchMskSof)     0x00000001
+  hwWrite32 (lochBase + csisCoreOffBatchMskEof)     0x00000001
+  hwWrite32 (lochBase + csisCoreOffBatchMskDmaDone) 0x00000001
+  hwWrite32 (lochBase + csisCoreOffBatchMskFrmDone) 0x00000001
+  hwWrite32 (lochBase + csisCoreOffWdmaCfgMiss)     0x00000001 -- W1C
+  hwWrite32 csisCoreFrameIdClr                      lochBit
 
-  -- Program live-verified `LOCH[loch]` WDMA CSR address bounds (`+0x150..+0x158`) to `[dstPhys, dstPhys+4M-32]`
-  -- AND sanitize all 32 entries of the uninitialized power-on `WDMA` ring (`+0x1C0..+0x2BC`) to `dstPhys`!
-  -- (Zero unverified zero-reset `ENABLE` bits are poked, preventing bus hangs or rogue DMA.)
-  let paLo    : UInt32 := (dstPhys &&& 0xFFFFFFE0).toUInt32
-  let paHi    : UInt32 := (dstPhys >>> 32).toUInt32
-  let maxPaLo : UInt32 := wdmaCsrMaxAddrLo dstPhys camDefaultDmaSize
-  hwWrite32 (lochBase + csisCoreOffWdmaCsrMinLo) paLo
-  hwWrite32 (lochBase + csisCoreOffWdmaCsrMaxLo) maxPaLo
-  hwWrite32 (lochBase + csisCoreOffWdmaCsrMaxHi) paHi
-  stageLochWdmaRingLoop lochBase 0 paLo paHi
+  -- 5. Enable `bayer_wdma` -> `wdma_context_enable` -> `wdma_config_enable` -> `img_loch_ctl` -> `loch_en_set`
+  hwWrite32 (lochBase + csisCoreOffBayerEn)    0x00000001
+  hwWrite32 (lochBase + csisCoreOffWdmaCtxEn)  0x00000001
+  hwWrite32 (lochBase + csisCoreOffWdmaCfgEn)  0x00000001
+  hwWrite32 (lochBase + csisCoreOffImgLochCtl) 0x00000001
+  hwWrite32 csisCoreLochEnSet                  lochBit
 
-  let ringRb   ← hwRead32 (lochBase + csisCoreOffWdmaRingLo)
+  let ringRb   ← hwRead32 (lochBase + csisCoreOffBatchBase0)
   let lochProc ← hwRead32 (lochBase + csisCoreOffProcSrc)
   let lochErr  ← hwRead32 (lochBase + csisCoreOffErrSrc)
   let gb       := dstPhys >>> 30
   let s2Arm0   ← checkOneIspfeS2mpuArmed s2mpuIspfeS0Base gb
   let s2Arm1   ← checkOneIspfeS2mpuArmed s2mpuIspfeS1Base gb
   let s2Arm2   ← checkOneIspfeS2mpuArmed s2mpuIspfeS2Base gb
-  let stride   := raw10StrideBytes w
   let s2Bit    : UInt64 := if s2Arm0 || s2Arm1 || s2Arm2 then 0x10 else 0
-  let ringOk   : UInt64 := if ringRb == paLo then 0x20 else 0
+  let ringOk   : UInt64 := if ringRb == bayerLo then 0x20 else 0
   return ((0x5D : UInt64) <<< 56) |||
          ((ringOk ||| s2Bit ||| (loch &&& 0xF)) <<< 48) |||
          ((stride &&& (0xFFFF : UInt64)) <<< 32) |||
@@ -1462,6 +1547,14 @@ def camCsisWdmaStatus (csisIdx : UInt32) : BaseIO UInt64 := do
 
   if lochProc != 0 then hwWrite32 (lochBase + csisCoreOffProcSrc) lochProc
   if lochErr  != 0 then hwWrite32 (lochBase + csisCoreOffErrSrc)  lochErr
+
+  -- Continuous per-frame live video re-arm (verified Test 1G `METHOD_B_W1C`: W1C `+0x020 = 1` then `+0x01C = 1`)
+  let cfgEn  ← hwRead32 (lochBase + csisCoreOffWdmaCfgEn)
+  let lochEn ← hwRead32 csisCoreLochEn
+  let lochBit : UInt32 := ((1 : UInt64) <<< loch).toUInt32
+  if cfgEn == 0 && (lochEn &&& lochBit) != 0 && s2Flt == 0 then
+    hwWrite32 (lochBase + csisCoreOffWdmaCfgMiss) 0x00000001
+    hwWrite32 (lochBase + csisCoreOffWdmaCfgEn)   0x00000001
 
   let lp := lochProc.toUInt64
   let le := lochErr.toUInt64
@@ -1613,6 +1706,7 @@ def camCsisCphySetSettle (csisIdx hsSettle calMode : UInt32) : BaseIO UInt64 := 
   hwWrite32 (csisBase + csisRegFrmCntCh0)  0x00000000
   hwWrite32 (csisBase + csisRegIspCfgCh0)  (buildIspConfigCh0 0 csiDtRaw10)
   hwWrite32 (csisBase + csisRegIspResolCh0) (buildIspResolCh0 640 480)
+  hwWrite32 (csisBase + csisRegDbgOptSuite) 0x00000000
   hwWrite32 (csisBase + csisRegUpdSdw)     0xFFFFFFFF
   hwWrite32 (csisBase + csisRegCmnCtrl)    (cmnRun &&& 0xFFFFFFFE)
   hwWrite32 (csisBase + csisRegPhyCmnCtrl) 0x0000001F

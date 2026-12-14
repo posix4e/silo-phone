@@ -164,6 +164,13 @@ def isValidExtendedSmd1Cmd (cmd plen : UInt64) : Bool :=
   else if cmd == 12 then plen == 8              -- MD_CMD_MODEM_PEEK (<II target_and_off, req_len)
   else if cmd == 13 then plen == 0              -- MD_CMD_IPC_DUMP
   else if cmd == 14 then plen == 16             -- MD_CMD_UDL_STAGE (<IIII stage_id, flags, src_kind, timeout_ms)
+  else if cmd == 15 then plen == 4              -- MD_CMD_ONLINE (<I timeout_ms -> 48B ACK 0x8F)
+  else if cmd == 16 then plen >= 8 && plen <= 496 -- MD_CMD_FMT_XCHG (<II timeout_ms, ch_id_flags + tx_pay -> 0x90)
+  else if cmd == 17 then plen >= 8 && plen <= 496 -- MD_CMD_RAW_XCHG (<II timeout_ms, ch_id_flags + tx_pay -> 0x91)
+  else if cmd == 18 then plen == 0                -- MD_CMD_PKTPROC_INFO (-> 0x92, 152B)
+  else if cmd == 19 then plen >= 8 && plen <= 496 -- MD_CMD_PKTPROC_TX (<II ch_q_flags, timeout_ms + raw_ip -> 0x93)
+  else if cmd == 20 then plen == 8                -- MD_CMD_PKTPROC_RX (<II q_mask, timeout_ms -> 0x94)
+  else if cmd == 21 then plen == 16               -- MD_CMD_RMNET_PING (<IIII src_ip, dst_ip, seq_ch_flags, timeout_ms -> 0x95)
   else false
 
 /-! ## 4. Kernel-Checked `decide` Proof Bundles -/
@@ -227,7 +234,8 @@ theorem sit_call_ctrl_and_classifiers_verified :
     classifySitMsgKind 0x0032 = 4 := by
   decide
 
-/-- Proof 4: Extended `SMD1` sub-commands (`1..9`) validation & CRC-16-CCITT canonical check. -/
+set_option maxRecDepth 4096 in
+/-- Proof 4: Extended `SMD1` sub-commands (`1..17`) validation & CRC-16-CCITT canonical check. -/
 theorem smd1_extended_operator_cmds_verified :
     isValidExtendedSmd1Cmd 5 0 = true  ∧
     isValidExtendedSmd1Cmd 5 8 = true  ∧
@@ -246,6 +254,23 @@ theorem smd1_extended_operator_cmds_verified :
     isValidExtendedSmd1Cmd 13 0 = true ∧
     isValidExtendedSmd1Cmd 14 16 = true ∧
     isValidExtendedSmd1Cmd 14 0 = false ∧
+    isValidExtendedSmd1Cmd 15 4 = true ∧
+    isValidExtendedSmd1Cmd 15 0 = false ∧
+    isValidExtendedSmd1Cmd 16 8 = true ∧
+    isValidExtendedSmd1Cmd 16 20 = true ∧
+    isValidExtendedSmd1Cmd 16 4 = false ∧
+    isValidExtendedSmd1Cmd 17 8 = true ∧
+    isValidExtendedSmd1Cmd 17 497 = false ∧
+    isValidExtendedSmd1Cmd 18 0 = true ∧
+    isValidExtendedSmd1Cmd 18 4 = false ∧
+    isValidExtendedSmd1Cmd 19 8 = true ∧
+    isValidExtendedSmd1Cmd 19 496 = true ∧
+    isValidExtendedSmd1Cmd 19 4 = false ∧
+    isValidExtendedSmd1Cmd 20 8 = true ∧
+    isValidExtendedSmd1Cmd 20 0 = false ∧
+    isValidExtendedSmd1Cmd 21 16 = true ∧
+    isValidExtendedSmd1Cmd 21 12 = false ∧
+    isValidExtendedSmd1Cmd 22 0 = false ∧
     crc16UpdateByte (crc16UpdateByte 0xFFFF smd1Magic0.toUInt64) smd1Magic1.toUInt64 = 0x6EDF := by
   decide
 

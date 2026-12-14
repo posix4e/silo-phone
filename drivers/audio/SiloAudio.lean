@@ -137,8 +137,12 @@ def cs35RegBstVctrl2     : UInt64 := 0x00003804 -- Boost Class-H / MDSYNC contro
 def cs35RegBstPeakCur    : UInt64 := 0x00003808 -- [6:0]=BST_IPK (`komodo` 3500 mA -> 0x36)
 def cs35RegBstCoeff      : UInt64 := 0x00003810 -- [15:8]=K2, [7:0]=K1 (`komodo` 1.0uH/4uF -> 0x2424)
 def cs35RegBstSlopeLbst  : UInt64 := 0x00003814 -- [15:8]=SLOPE (0x75), [1:0]=LBST (0=1.0uH) -> 0x7500
-def cs35RegSpEnables     : UInt64 := 0x00004800 -- ASP TX/RX enables
-def cs35RegDacPcm1Src    : UInt64 := 0x00004C00 -- 0x08=ASPRX1, 0x32=DSP1_TX1
+def cs35RegSpEnables     : UInt64 := 0x00004800 -- ASP_ENABLES1: RX1=bit16, RX2=bit17, TX1=bit0
+def cs35RegAspControl2   : UInt64 := 0x00004808 -- TX_WIDTH[31:24], RX_WIDTH[23:16], FMT[10:8], BCLK/FS_MSTR[4,0]
+def cs35RegAspFrameCtrl5 : UInt64 := 0x00004820 -- RX2_SLOT[13:8], RX1_SLOT[5:0]
+def cs35RegAspDataCtrl5  : UInt64 := 0x00004830 -- RX_WL[5:0]
+def cs35RegAspDataCtrl1  : UInt64 := 0x00004840 -- TX_WL[5:0]
+def cs35RegDacPcm1Src    : UInt64 := 0x00004C00 -- 0x08=ASPRX1, 0x09=ASPRX2, 0x32=DSP1_TX1
 def cs35RegAmpDigVol     : UInt64 := 0x00006000 -- AMP_HPF_PCM_EN[15] | AMP_VOL_PCM (0xA678 = HPF + MUTE; 0x0000 = 0 dB)
 def cs35RegAmpGainCtrl   : UInt64 := 0x00006C04
 def cs35RegIrq1Status1   : UInt64 := 0x00010010
@@ -156,12 +160,28 @@ def komodoBstCoeff       : UInt64 := 0x00002424 -- K2=0x24 << 8 | K1=0x24
 def komodoBstSlopeLbst   : UInt64 := 0x00007500 -- SLOPE=0x75 << 8 | LBST=0 (1.0 uH)
 def komodoBstIpk3500mA   : UInt64 := 0x00000036 -- ((3500 - 1600) / 50) + 0x10 = 54 = 0x36
 
--- Verified `cs35l41_hda.c` mute & clock words (`AMP_DIG_VOL_CTRL = 0x6000`, `PLL_CLK_CTRL = 0x2C04`):
--- Previous 0x00000200 was +8 dB (0x40 << 3), NOT mute; 0x0000A678 sets AMP_HPF_PCM_EN=1 + AMP_VOL_PCM=0x4CF (MUTE).
-def cs35AmpDigVolMute    : UInt64 := 0x0000A678
--- Verified `cs35l41_hda.c` external BCLK word (3.072 MHz BCLK input, PLL_REFCLK_EN = 1; requires live AoC BCLK!).
--- Note: do NOT write CS40L26's BIT(11) open-loop bit (0x0813) into CS35L41_PLL_CLK_CTRL!
-def cs35PllBclk3072k     : UInt64 := 0x00000430
+-- Verified verbatim from Pixel 9 Pro XL `vendor_dlkm_a:/lib/modules/snd-soc-cs35l41.ko`:
+-- `cs35l41_set_vol` (`0x5cf4`): reg 0x6000, mask 0x3FF8, 0 dB = 0x000, mute = 0x4CF (-102.125 dB).
+def cs35AmpDigVolMute    : UInt64 := 0x0000A678 -- HPF_EN (0x8000) | (0x4CF << 3) (boot default!)
+def cs35AmpDigVolNeg24dB : UInt64 := 0x0000BA00 -- HPF_EN (0x8000) | (0x740 << 3)
+def cs35AmpDigVolNeg12dB : UInt64 := 0x0000BD00 -- HPF_EN (0x8000) | (0x7A0 << 3)
+def cs35AmpDigVolNeg6dB  : UInt64 := 0x0000BE80 -- HPF_EN (0x8000) | (0x7D0 << 3)
+def cs35AmpDigVol0dB     : UInt64 := 0x00008000 -- HPF_EN (0x8000) | (0x000 << 3)
+-- `cs35l41_component_set_sysclk` (`0x38d0..0x397c`) + `.rodata+0x81e8` / `.rodata+0x86d4` / `.rodata+0x931c`:
+-- `PLL_CLK_CTRL` (`0x2C04`): BIT(11)=0x800 PLL_OPENLOOP, [10:5]=cfg<<5, BIT(4)=0x10 PLL_REFCLK_EN, [2:0]=clk_sel (0=BCLK).
+def cs35PllOpenLoopBit   : UInt64 := 0x00000800
+def cs35PllRefclkEnBit   : UInt64 := 0x00000010
+def cs35PllBclk1536k     : UInt64 := 0x00000370 -- cfg=0x1B << 5 | REFCLK_EN
+def cs35PllBclk3072k     : UInt64 := 0x00000430 -- cfg=0x21 << 5 | REFCLK_EN
+def cs35PllBclk6144k     : UInt64 := 0x00000510 -- cfg=0x28 << 5 | REFCLK_EN
+def cs35PllBclk12288k    : UInt64 := 0x00000670 -- cfg=0x33 << 5 | REFCLK_EN
+def cs35GlobalFs8k       : UInt64 := 0x00000011
+def cs35GlobalFs16k      : UInt64 := 0x00000012
+def cs35GlobalFs48k      : UInt64 := 0x00000003
+def cs35AspRx1EnBit      : UInt64 := 0x00010000
+def cs35AspRx2EnBit      : UInt64 := 0x00020000
+def cs35PwrCtrl1GlobalEn : UInt64 := 0x00000001
+def cs35AmpOutMuteBit    : UInt64 := 0x00000010
 
 /-! ## 4. Pure SPI Command Framing, Validators, DTMF Table & Kernel `decide` Proofs -/
 
@@ -307,6 +327,34 @@ theorem dtmf_all_12_keys_valid_and_distinct :
 def dacPcm1SrcForAmp (ampIdx : UInt64) : UInt64 :=
   if ampIdx == 0 then 0x00000008 else 0x00000009
 
+def cs35GlobalFsForRate (sampleRateHz : UInt64) : UInt64 :=
+  if sampleRateHz == 8000 then cs35GlobalFs8k
+  else if sampleRateHz == 16000 then cs35GlobalFs16k
+  else if sampleRateHz == 48000 then cs35GlobalFs48k
+  else 0
+
+def cs35PllCfgForBclk (bclkHz : UInt64) : UInt64 :=
+  if bclkHz == 1536000 then 0x1B
+  else if bclkHz == 3072000 then 0x21
+  else if bclkHz == 6144000 then 0x28
+  else if bclkHz == 12288000 then 0x33
+  else 0
+
+def cs35AspEnForAmp (ampIdx : UInt64) : UInt64 :=
+  if ampIdx == 0 then cs35AspRx1EnBit else cs35AspRx2EnBit
+
+/-- True iff `volRegCode` keeps `AMP_HPF_PCM_EN = 1` (DC protection), aligned `[2:0] == 0`,
+    and attenuation `<= 0 dB` (`pcm == 0x000` or `0x4CF <= pcm <= 0x7FF`; rejects positive gain!). -/
+def isSafeCs35VolCode (volRegCode : UInt64) : Bool :=
+  if (volRegCode &&& (0xFFFFFFFFFFFF4007 : UInt64)) != 0 then false
+  else if (volRegCode &&& (0x8000 : UInt64)) == 0 then false
+  else
+    let pcm := (volRegCode >>> 3) &&& 0x7FF
+    pcm == 0x000 || (pcm >= 0x4CF && pcm <= 0x7FF)
+
+def isValidCs35SlotWidth (bits : UInt64) : Bool :=
+  bits == 16 || bits == 24 || bits == 32
+
 /-- Packs `(leftId32 <<< 32) | rightId32` for `silo_audio_probe_stereo_diag`. -/
 def stereoDiagPack (leftWord rightWord : UInt64) : UInt64 :=
   ((leftWord &&& 0xFFFFFFFF) <<< 32) ||| (rightWord &&& 0xFFFFFFFF)
@@ -349,6 +397,37 @@ theorem cs35_stereo_cs_modes_and_rmw_safe :
     ((rmwGph2Pin1Dat 0x00000008 0 >>> 1) &&& 1) = 0 ∧
     ((rmwGph2Pin1Dat 0x00000008 1 >>> 3) &&& 1) = 1 ∧
     ((rmwGph2Pin1Dat 0x00000008 1 >>> 1) &&& 1) = 1 := by
+  decide
+
+theorem cs35_tdm_pll_vol_safety_verified :
+    cs35GlobalFsForRate 8000 = 0x11 ∧
+    cs35GlobalFsForRate 16000 = 0x12 ∧
+    cs35GlobalFsForRate 48000 = 0x03 ∧
+    cs35GlobalFsForRate 44100 = 0 ∧
+    ((cs35PllCfgForBclk 1536000 <<< 5) ||| cs35PllRefclkEnBit) = cs35PllBclk1536k ∧
+    ((cs35PllCfgForBclk 3072000 <<< 5) ||| cs35PllRefclkEnBit) = cs35PllBclk3072k ∧
+    ((cs35PllCfgForBclk 6144000 <<< 5) ||| cs35PllRefclkEnBit) = cs35PllBclk6144k ∧
+    ((cs35PllCfgForBclk 12288000 <<< 5) ||| cs35PllRefclkEnBit) = cs35PllBclk12288k ∧
+    cs35PllCfgForBclk 123456 = 0 ∧
+    cs35AspEnForAmp 0 = 0x00010000 ∧
+    cs35AspEnForAmp 1 = 0x00020000 ∧
+    isSafeCs35VolCode cs35AmpDigVolMute = true ∧
+    isSafeCs35VolCode cs35AmpDigVolNeg24dB = true ∧
+    isSafeCs35VolCode cs35AmpDigVolNeg12dB = true ∧
+    isSafeCs35VolCode cs35AmpDigVolNeg6dB = true ∧
+    isSafeCs35VolCode cs35AmpDigVol0dB = true ∧
+    isSafeCs35VolCode 0x00008008 = false ∧ -- rejects +0.125 dB
+    isSafeCs35VolCode 0x00000200 = false ∧ -- rejects HPF=0 +8 dB
+    isSafeCs35VolCode 0x0000A679 = false ∧ -- rejects unaligned
+    isSafeCs35VolCode 0x0001A678 = false ∧ -- rejects high bits
+    isValidCs35SlotWidth 16 = true ∧
+    isValidCs35SlotWidth 24 = true ∧
+    isValidCs35SlotWidth 32 = true ∧
+    isValidCs35SlotWidth 20 = false ∧
+    isValidCs35Reg cs35RegAspControl2 = true ∧
+    isValidCs35Reg cs35RegAspFrameCtrl5 = true ∧
+    isValidCs35Reg cs35RegAspDataCtrl5 = true ∧
+    isValidCs35Reg cs35RegAspDataCtrl1 = true := by
   decide
 
 /-! ## 5. `CMU_HSI0 USI1`, `SYSREG_HSI0`, GPIOs & Polled `spi_19@111C0000` Master -/
@@ -695,6 +774,94 @@ def audioInit : BaseIO UInt64 := do
     return 0x60000000
   let idWord := if lOk != 0 then iL &&& 0xFFFFFFFF else iR &&& 0xFFFFFFFF
   return (mask <<< 32) ||| idWord
+
+private def cs35UpdateBits (ampIdx reg mask val : UInt64) : BaseIO UInt64 := do
+  let r ← cs35Read32 ampIdx reg
+  if (r >>> 32) != 1 then return 0
+  let cur := r &&& 0xFFFFFFFF
+  let nxt := (cur &&& (mask ^^^ 0xFFFFFFFF)) ||| (val &&& mask)
+  cs35Write32 ampIdx reg nxt
+
+/-- Configures CS35L41 TDM/ASP slave framing & PLL refclk using the exact 6-step sequence
+    from Pixel 9 Pro XL `snd-soc-cs35l41.ko` (`cs35l41_component_set_sysclk` + `pcm_hw_params`).
+    Leaves the amp safely MUTED (`AMP_OUT_MUTE=0x10`, `AMP_DIG_VOL_CTRL=0xA678`, `GLOBAL_EN=0`).
+    Returns `(1 <<< 32) | pllWord` on success, `0` on invalid arg or SPI error. -/
+@[export silo_audio_set_tdm_config]
+def audioSetTdmConfig
+    (ampIdx sampleRateHz bclkHz slotWidthBits rxSlot : UInt64) : BaseIO UInt64 := do
+  if ampIdx > 1 || rxSlot > 7 || !isValidCs35SlotWidth slotWidthBits then return 0
+  let gfs := cs35GlobalFsForRate sampleRateHz
+  let pllCfg := cs35PllCfgForBclk bclkHz
+  if gfs == 0 || pllCfg == 0 then return 0
+  -- Fail closed on missing amp or OTP_BOOT_ERR
+  let s3 ← cs35Read32 ampIdx cs35RegIrq1Status3
+  if (s3 >>> 32) != 1 || ((s3 &&& cs35OtpBootErrBit) != 0) then return 0
+  -- Ensure safe muted standby before touching PLL/ASP
+  let m0 ← cs35Write32 ampIdx cs35RegPwrCtrl1 0
+  let m1 ← cs35Write32 ampIdx cs35RegAmpOutMute cs35AmpOutMuteBit
+  let m2 ← cs35Write32 ampIdx cs35RegAmpDigVol cs35AmpDigVolMute
+  if m0 != 1 || m1 != 1 || m2 != 1 then return 0
+  -- Exact 6-step `cs35l41_component_set_sysclk` (`0x2C04`) sequence (clk_sel = 0 = BCLK)
+  let p0 ← cs35UpdateBits ampIdx cs35RegPllClkCtrl cs35PllOpenLoopBit cs35PllOpenLoopBit
+  let p1 ← cs35UpdateBits ampIdx cs35RegPllClkCtrl 0x07E0 (pllCfg <<< 5)
+  let p2 ← cs35UpdateBits ampIdx cs35RegPllClkCtrl cs35PllRefclkEnBit 0
+  let p3 ← cs35UpdateBits ampIdx cs35RegPllClkCtrl 0x0007 0
+  let p4 ← cs35UpdateBits ampIdx cs35RegPllClkCtrl cs35PllOpenLoopBit 0
+  let p5 ← cs35UpdateBits ampIdx cs35RegPllClkCtrl cs35PllRefclkEnBit cs35PllRefclkEnBit
+  if p0 != 1 || p1 != 1 || p2 != 1 || p3 != 1 || p4 != 1 || p5 != 1 then return 0
+  let wFs ← cs35UpdateBits ampIdx cs35RegGlobalClkCtrl 0x001F gfs
+  -- Slave DSP_A/TDM (`FMT=0`, `BCLK_MSTR=0`, `FSYNC_MSTR=0`), RX/TX slot width
+  let asp2 := (slotWidthBits <<< 24) ||| (slotWidthBits <<< 16)
+  let wl := if slotWidthBits > 24 then 24 else slotWidthBits
+  let wA2 ← cs35Write32 ampIdx cs35RegAspControl2 asp2
+  let wD5 ← cs35UpdateBits ampIdx cs35RegAspDataCtrl5 0x003F wl
+  let wD1 ← cs35UpdateBits ampIdx cs35RegAspDataCtrl1 0x003F wl
+  let wF5 ← cs35UpdateBits ampIdx cs35RegAspFrameCtrl5 0x003F rxSlot
+  let wSr ← cs35Write32 ampIdx cs35RegDacPcm1Src (dacPcm1SrcForAmp ampIdx)
+  if wFs != 1 || wA2 != 1 || wD5 != 1 || wD1 != 1 || wF5 != 1 || wSr != 1 then return 0
+  let pllRb ← cs35Read32 ampIdx cs35RegPllClkCtrl
+  if (pllRb >>> 32) != 1 then return 0
+  return ((1 : UInt64) <<< 32) ||| (pllRb &&& 0xFFFFFFFF)
+
+/-- Sets CS35L41 digital PCM volume (`0x6000`). Strictly rejects positive gain (`> 0 dB`),
+    `HPF_EN = 0`, or misaligned codes (protects speaker voice coils). Returns `1` on OK, `0` on reject/err. -/
+@[export silo_audio_set_volume]
+def audioSetVolume (ampIdx volRegCode : UInt64) : BaseIO UInt64 := do
+  if ampIdx > 1 || !isSafeCs35VolCode volRegCode then return 0
+  cs35Write32 ampIdx cs35RegAmpDigVol volRegCode
+
+/-- Safe **opt-in** CS35L41 TDM playback enable/mute (boot default remains strictly muted!).
+    - `enable == 0`: mutes `AMP_OUT_MUTE=0x10`, `AMP_DIG_VOL_CTRL=0xA678`, disables `ASP_ENABLES1=0`, `GLOBAL_EN=0`.
+    - `enable != 0`: requires healthy amp (no `OTP_BOOT_ERR`), safe `volRegCode <= 0 dB`, and
+      `PLL_CLK_CTRL` already locked to live AoC BCLK (`PLL_REFCLK_EN=1`, `PLL_OPENLOOP=0`).
+    Returns `(1 <<< 32) | (ampIdx <<< 16) | volRegCode` on success, `0` on fail-closed reject/SPI error. -/
+@[export silo_audio_set_playback_enable]
+def audioSetPlaybackEnable (ampIdx enable volRegCode : UInt64) : BaseIO UInt64 := do
+  if ampIdx > 1 then return 0
+  if enable == 0 then
+    let w0 ← cs35Write32 ampIdx cs35RegAmpOutMute cs35AmpOutMuteBit
+    let w1 ← cs35Write32 ampIdx cs35RegAmpDigVol cs35AmpDigVolMute
+    let w2 ← cs35Write32 ampIdx cs35RegSpEnables 0
+    let w3 ← cs35Write32 ampIdx cs35RegPwrCtrl1 0
+    if w0 != 1 || w1 != 1 || w2 != 1 || w3 != 1 then return 0
+    return ((1 : UInt64) <<< 32) ||| (ampIdx <<< 16) ||| cs35AmpDigVolMute
+  if !isSafeCs35VolCode volRegCode then return 0
+  let devR ← cs35Read32 ampIdx cs35RegDevid
+  if (devR >>> 32) != 1 || !isValidCs35l41DevId (devR &&& 0x00FFFFFF) then return 0
+  let s3 ← cs35Read32 ampIdx cs35RegIrq1Status3
+  if (s3 >>> 32) != 1 || ((s3 &&& cs35OtpBootErrBit) != 0) then return 0
+  let pllR ← cs35Read32 ampIdx cs35RegPllClkCtrl
+  if (pllR >>> 32) != 1 then return 0
+  let pll := pllR &&& 0xFFFFFFFF
+  if (pll &&& cs35PllRefclkEnBit) == 0 || (pll &&& cs35PllOpenLoopBit) != 0 then return 0
+  let wSp ← cs35Write32 ampIdx cs35RegSpEnables (cs35AspEnForAmp ampIdx)
+  let wP1 ← cs35Write32 ampIdx cs35RegPwrCtrl1 cs35PwrCtrl1GlobalEn
+  if wSp != 1 || wP1 != 1 then return 0
+  delayMs 2
+  let wV ← cs35Write32 ampIdx cs35RegAmpDigVol volRegCode
+  let wM ← cs35Write32 ampIdx cs35RegAmpOutMute 0
+  if wV != 1 || wM != 1 then return 0
+  return ((1 : UInt64) <<< 32) ||| (ampIdx <<< 16) ||| (volRegCode &&& 0xFFFF)
 
 /-! ## 7. Zero-AoC Acoustic DTMF & Ringtone Engine (CS40L26A ROM DSP over `hsi2c_9@10C90000`) -/
 

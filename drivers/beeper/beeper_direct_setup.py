@@ -26,8 +26,11 @@ import hmac
 import http.server
 import json
 import os
+import re
 import secrets
+import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -62,6 +65,8 @@ VL_ACK_DELETE = 0x86
 
 SLOT_BEEPER_TOKEN = 0
 SLOT_BEEPER_HOST = 1
+SLOT_BEEPER_PUB = 6
+SLOT_BEEPER_PIN = 7
 SLOT_BEEPER_TOKEN2 = 14
 SLOT_MAX_COUNT = 16
 SLOT_LABEL_BYTES = 16
@@ -71,6 +76,11 @@ MAX_SPLIT_TOKEN_BYTES = SLOT_MAX_PT_BYTES * 2  # 96 B across slots 0 + 14
 LABEL_BEEPER_TOKEN = b"beeper_token"
 LABEL_BEEPER_TOKEN2 = b"beeper_token2"
 LABEL_BEEPER_HOST = b"beeper_host"
+LABEL_BEEPER_PUB = b"beeper_pub"
+LABEL_BEEPER_PIN = b"beeper_pin"
+
+_HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_TRYCLOUDFLARE_URL_RE = re.compile(r"https://([A-Za-z0-9-]+\.trycloudflare\.com)(?::(\d{1,5}))?")
 
 
 # ============================================================================
@@ -147,6 +157,162 @@ def encode_host_port(host_ip: str, port: int) -> bytes:
     if len(encoded) > SLOT_MAX_PT_BYTES:
         raise ValueError("Encoded host:port exceeds 48 bytes")
     return encoded
+
+
+def encode_public_host(raw: str, default_port: int = 443) -> tuple[str, int, bytes]:
+    """Validate public HTTPS hostname[:port] (or https://hostname[:port]) for Vault slot 6 (<= 48 B).
+
+    Returns (canonical_hostname, port, vault_bytes). When port == 443, vault_bytes omits ':443'
+    to preserve room inside the 48-byte AEAD slot for long '*.trycloudflare.com' names.
+    """
+    s = raw.strip()
+    if not s:
+        raise ValueError("Public hostname is empty")
+    if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in s):
+        raise ValueError("Public hostname contains whitespace or non-ASCII bytes")
+    low = s.lower()
+    if low.startswith("http://"):
+        raise ValueError("Public tunnel endpoint must use HTTPS, not http://")
+    if low.startswith("https://"):
+        s = s[8:]
+    if "/" in s:
+        host_part, tail = s.split("/", 1)
+        if tail and tail != "/":
+            raise ValueError("Public hostname must not include a URL path")
+        s = host_part
+    if any(c in s for c in ("@", "?", "#", "\\")):
+        raise ValueError("Public hostname must not include userinfo, query, or fragment")
+    port = default_port
+    if ":" in s:
+        if s.count(":") != 1:
+            raise ValueError("Invalid host:port format")
+        host, port_str = s.split(":", 1)
+        if not port_str.isdigit():
+            raise ValueError(f"Invalid port {port_str!r}")
+        port = int(port_str)
+    else:
+        host = s
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Port must be 1..65535, got {port}")
+    host = host.lower()
+    if not host or len(host) > 253 or host.startswith(".") or host.endswith(".") or ".." in host:
+        raise ValueError(f"Invalid DNS hostname {host!r}")
+    labels = host.split(".")
+    if any(not _HOST_LABEL_RE.match(lbl) for lbl in labels):
+        raise ValueError(f"Invalid DNS label in hostname {host!r}")
+    if len(labels) < 2:
+        raise ValueError(f"Public hostname must be a FQDN (got {host!r})")
+    encoded = (host if port == 443 else f"{host}:{port}").encode("ascii")
+    if len(encoded) > SLOT_MAX_PT_BYTES:
+        raise ValueError(
+            f"Public hostname exceeds {SLOT_MAX_PT_BYTES}-byte Vault slot 6 limit ({len(encoded)} B)"
+        )
+    return host, port, encoded
+
+
+def _der_read_tlv(buf: bytes, off: int) -> tuple[int, int, int, int]:
+    """Read one definite-length ASN.1 DER TLV at off -> (tag, val_off, val_end, next_off)."""
+    if off + 2 > len(buf):
+        raise ValueError("Truncated ASN.1 DER TLV header")
+    tag = buf[off]
+    lb = buf[off + 1]
+    if lb < 0x80:
+        length = lb
+        val_off = off + 2
+    elif lb == 0x80:
+        raise ValueError("Indefinite-length ASN.1 BER not allowed in DER certificate")
+    else:
+        nbytes = lb & 0x7F
+        if nbytes > 4 or off + 2 + nbytes > len(buf):
+            raise ValueError("Invalid ASN.1 DER length field")
+        length = int.from_bytes(buf[off + 2:off + 2 + nbytes], "big")
+        val_off = off + 2 + nbytes
+    val_end = val_off + length
+    if val_end > len(buf):
+        raise ValueError("Truncated ASN.1 DER TLV value")
+    return tag, val_off, val_end, val_end
+
+
+def extract_spki_der_from_cert(cert_der: bytes) -> bytes:
+    """Extract raw DER SubjectPublicKeyInfo TLV from an X.509 DER certificate (zero deps)."""
+    tag, cert_val, cert_end, _ = _der_read_tlv(cert_der, 0)
+    if tag != 0x30 or cert_end != len(cert_der):
+        raise ValueError("X.509 certificate is not a valid top-level DER SEQUENCE")
+    tbs_tag, tbs_val, tbs_end, _ = _der_read_tlv(cert_der, cert_val)
+    if tbs_tag != 0x30:
+        raise ValueError("X.509 tbsCertificate is not a DER SEQUENCE")
+    pos = tbs_val
+    t0, _, _, next0 = _der_read_tlv(cert_der, pos)
+    if t0 == 0xA0:  # optional explicit [0] version
+        pos = next0
+    # Skip: serialNumber, signature, issuer, validity, subject (5 TLVs)
+    for _ in range(5):
+        _, _, _, pos = _der_read_tlv(cert_der, pos)
+        if pos > tbs_end:
+            raise ValueError("Truncated X.509 tbsCertificate before SubjectPublicKeyInfo")
+    spki_tag, _, spki_end, _ = _der_read_tlv(cert_der, pos)
+    if spki_tag != 0x30 or spki_end > tbs_end:
+        raise ValueError("X.509 SubjectPublicKeyInfo is not a valid DER SEQUENCE")
+    return cert_der[pos:spki_end]
+
+
+def compute_cert_pin(cert_der: bytes, pin_mode: str = "spki") -> bytes:
+    """Compute 32-byte raw SHA-256 TLS pin ('spki' -> SiloTls13 pinMode=0, 'cert' -> pinMode=1)."""
+    if pin_mode == "spki":
+        return hashlib.sha256(extract_spki_der_from_cert(cert_der)).digest()
+    if pin_mode == "cert":
+        return hashlib.sha256(cert_der).digest()
+    raise ValueError(f"Unsupported pin mode {pin_mode!r} (expected 'spki' or 'cert')")
+
+
+def parse_pin_hex(pin_hex: str) -> bytes:
+    """Parse a 64-character hex SHA-256 pin into 32 raw bytes."""
+    cleaned = pin_hex.strip().lower().replace(":", "").replace(" ", "")
+    if cleaned.startswith("0x"):
+        cleaned = cleaned[2:]
+    if len(cleaned) != 64:
+        raise ValueError(f"TLS SHA-256 pin must be 64 hex chars (32 B), got {len(cleaned)} chars")
+    try:
+        raw = bytes.fromhex(cleaned)
+    except ValueError as exc:
+        raise ValueError("TLS SHA-256 pin contains non-hex characters") from exc
+    if len(raw) != 32:
+        raise ValueError("TLS SHA-256 pin must decode to exactly 32 bytes")
+    return raw
+
+
+def fetch_tls_pin(
+    host: str,
+    port: int = 443,
+    pin_mode: str = "spki",
+    timeout_s: float = 8.0,
+    cafile: str | None = None,
+    insecure: bool = False,
+) -> tuple[bytes, str]:
+    """Connect to host:port over TLS (SNI=host) and return (32B_sha256_pin, tls_version)."""
+    if insecure:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    else:
+        ctx = ssl.create_default_context(cafile=cafile)
+    with socket.create_connection((host, port), timeout=timeout_s) as raw_sock:
+        with ctx.wrap_socket(raw_sock, server_hostname=host) as ssock:
+            cert_der = ssock.getpeercert(binary_form=True)
+            if not cert_der:
+                raise RuntimeError(f"Peer {host}:{port} did not present a leaf certificate")
+            tls_ver = str(ssock.version() or "unknown")
+            return compute_cert_pin(cert_der, pin_mode=pin_mode), tls_ver
+
+
+def parse_cloudflared_url(line: str) -> tuple[str, int] | None:
+    """Extract (hostname, port) from a cloudflared Quick Tunnel stderr/stdout log line."""
+    m = _TRYCLOUDFLARE_URL_RE.search(line)
+    if not m:
+        return None
+    host = m.group(1).lower()
+    port = int(m.group(2)) if m.group(2) else 443
+    return host, port
 
 
 def build_svl1_unlock_payload(pin_str: str) -> bytes:
@@ -911,6 +1077,145 @@ def run_self_test() -> int:
     assert _redact_error_detail('{"access_token":"secret"}') != '{"access_token":"secret"}'
     tests.append("Atomic 0600 cache write + read-only token probe (200/401) + error redaction")
 
+    # 9. Public HTTPS hostname validation & encoding (Vault slot 6, <= 48 B)
+    assert encode_public_host("beeper.example.com") == ("beeper.example.com", 443, b"beeper.example.com")
+    assert encode_public_host("https://Beeper.Example.com:8443/") == (
+        "beeper.example.com", 8443, b"beeper.example.com:8443"
+    )
+    qc_host = "silo-test-1234.trycloudflare.com"
+    assert encode_public_host(f"https://{qc_host}") == (qc_host, 443, qc_host.encode("ascii"))
+    for bad_h in (
+        "", "http://beeper.example.com", "localhost", "bad..example.com",
+        "-bad.example.com", "user@beeper.example.com", "beeper.example.com/v1",
+        "beeper.example.com:0", "beeper.example.com:70000", "a" * 49 + ".com",
+        "bad host.example.com",
+    ):
+        try:
+            encode_public_host(bad_h)
+            raise AssertionError(f"Should reject public hostname {bad_h!r}")
+        except ValueError:
+            pass
+    tests.append("Public HTTPS hostname validation & Vault slot 6 encoding (<=48 B, rejects http:// & bad FQDNs)")
+
+    # 10. ASN.1 DER SPKI extraction + cross-check with openssl + SVL1 slot 6/7 framing
+    def _tlv(tag: int, body: bytes) -> bytes:
+        n = len(body)
+        if n < 0x80:
+            lb = bytes([n])
+        elif n <= 0xFF:
+            lb = bytes([0x81, n])
+        else:
+            lb = bytes([0x82, (n >> 8) & 0xFF, n & 0xFF])
+        return bytes([tag]) + lb + body
+
+    fake_spki = _tlv(0x30, _tlv(0x30, b"\x06\x03\x2a\x03\x04") + _tlv(0x03, b"\x00\x04" + b"\x11" * 32))
+    fake_tbs = _tlv(
+        0x30,
+        _tlv(0xA0, _tlv(0x02, b"\x02")) + _tlv(0x02, b"\x01") + _tlv(0x30, b"\x05\x00") +
+        _tlv(0x30, b"iss") + _tlv(0x30, b"val") + _tlv(0x30, b"sub") + fake_spki,
+    )
+    fake_cert = _tlv(0x30, fake_tbs + _tlv(0x30, b"\x05\x00") + _tlv(0x03, b"\x00\xaa"))
+    assert extract_spki_der_from_cert(fake_cert) == fake_spki
+    assert compute_cert_pin(fake_cert, "spki") == hashlib.sha256(fake_spki).digest()
+    assert compute_cert_pin(fake_cert, "cert") == hashlib.sha256(fake_cert).digest()
+    try:
+        extract_spki_der_from_cert(b"\x30\x05\x01")
+        raise AssertionError("Should reject truncated DER")
+    except ValueError:
+        pass
+    p6 = build_svl1_put_payload(SLOT_BEEPER_PUB, LABEL_BEEPER_PUB, b"beeper.example.com")
+    p7 = build_svl1_put_payload(SLOT_BEEPER_PIN, LABEL_BEEPER_PIN, compute_cert_pin(fake_cert, "spki"))
+    assert p6[0] == 6 and p6[18:] == b"beeper.example.com"
+    assert p7[0] == 7 and p7[1] == 32 and len(p7[18:]) == 32
+    f6 = pack_svl1(VL_CMD_PUT, 20, p6)
+    f7 = pack_svl1(VL_CMD_PUT, 21, p7)
+    s67 = bytearray(f6 + f7)
+    assert extract_svl1(s67, {VL_CMD_PUT}) == (VL_CMD_PUT, 20, p6)
+    assert extract_svl1(s67, {VL_CMD_PUT}) == (VL_CMD_PUT, 21, p7)
+    tests.append("ASN.1 DER SPKI extraction + SHA-256 pin + SVL1 slots 6/7 framing")
+
+    # 11. Live local TLS loopback fetch_tls_pin() cross-checked against openssl (if available)
+    if shutil.which("openssl"):
+        with tempfile.TemporaryDirectory() as td:
+            key_path = os.path.join(td, "leaf.key")
+            crt_path = os.path.join(td, "leaf.crt")
+            subprocess.run(
+                [
+                    "openssl", "req", "-x509", "-newkey", "ec",
+                    "-pkeyopt", "ec_paramgen_curve:P-256",
+                    "-nodes", "-keyout", key_path, "-out", crt_path,
+                    "-days", "1", "-subj", "/CN=localhost",
+                    "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+                ],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            pub_pem = subprocess.check_output(
+                ["openssl", "x509", "-in", crt_path, "-pubkey", "-noout"],
+                stderr=subprocess.DEVNULL,
+            )
+            spki_der = subprocess.check_output(
+                ["openssl", "pkey", "-pubin", "-outform", "der"],
+                input=pub_pem, stderr=subprocess.DEVNULL,
+            )
+            expected_spki_pin = hashlib.sha256(spki_der).digest()
+            cert_der_ossl = subprocess.check_output(
+                ["openssl", "x509", "-in", crt_path, "-outform", "der"],
+                stderr=subprocess.DEVNULL,
+            )
+            expected_cert_pin = hashlib.sha256(cert_der_ossl).digest()
+
+            sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            sctx.load_cert_chain(certfile=crt_path, keyfile=key_path)
+            raw_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            raw_srv.bind(("127.0.0.1", 0))
+            raw_srv.listen(2)
+            tls_port = raw_srv.getsockname()[1]
+
+            def _tls_once():
+                for _ in range(2):
+                    conn, _ = raw_srv.accept()
+                    try:
+                        with sctx.wrap_socket(conn, server_side=True) as sc:
+                            sc.settimeout(2.0)
+                            try:
+                                sc.recv(16)
+                            except OSError:
+                                pass
+                    except OSError:
+                        conn.close()
+
+            tt = threading.Thread(target=_tls_once, daemon=True)
+            tt.start()
+            try:
+                got_spki, ver_s = fetch_tls_pin("localhost", tls_port, pin_mode="spki", cafile=crt_path)
+                got_cert, _ = fetch_tls_pin("localhost", tls_port, pin_mode="cert", cafile=crt_path)
+                assert got_spki == expected_spki_pin, "SPKI SHA-256 pin mismatch vs openssl!"
+                assert got_cert == expected_cert_pin, "Leaf cert SHA-256 pin mismatch vs openssl!"
+                assert ver_s.startswith("TLSv1.")
+            finally:
+                raw_srv.close()
+                tt.join(timeout=2.0)
+        tests.append("Live TLS loopback fetch_tls_pin() matches openssl SPKI & leaf DER SHA-256")
+    else:
+        tests.append("Live TLS loopback fetch_tls_pin() skipped (openssl not found)")
+
+    # 12. cloudflared Quick Tunnel URL extractor & --pin-hex validator
+    assert parse_cloudflared_url("2026-12-14T17:00Z INF |  https://quiet-river-42.trycloudflare.com  |") == (
+        "quiet-river-42.trycloudflare.com", 443
+    )
+    assert parse_cloudflared_url("no tunnel url here") is None
+    assert parse_cloudflared_url("https://example.com") is None
+    sample_hex = "ab" * 32
+    assert parse_pin_hex(sample_hex) == bytes.fromhex(sample_hex)
+    assert parse_pin_hex("AB:" * 31 + "AB") == bytes.fromhex(sample_hex)
+    for bad_hex in ("abcd", "zz" * 32, "aa" * 33):
+        try:
+            parse_pin_hex(bad_hex)
+            raise AssertionError(f"Should reject pin hex {bad_hex!r}")
+        except ValueError:
+            pass
+    tests.append("cloudflared Quick Tunnel URL parser & 32-byte hex pin validation")
+
     for i, name in enumerate(tests, 1):
         print(f"  [PASS {i}/{len(tests)}] {name}")
     print(f"ALL {len(tests)}/{len(tests)} Silo beeper_direct_setup.py self-tests PASSED!")
@@ -934,6 +1239,16 @@ def main() -> int:
     ap.add_argument("--wifi-port", type=int, default=DEFAULT_WIFI_PROXY_PORT, help=f"Wi-Fi 7 proxy UDP port (default: {DEFAULT_WIFI_PROXY_PORT})")
     ap.add_argument("--oauth-timeout", type=float, default=120.0, help="Seconds to wait for OAuth browser approval (default: 120)")
     ap.add_argument("--allow-empty-token", action="store_true", help="Provision host only (for unauthenticated 401/health probe)")
+    ap.add_argument("--public-host", default="", help="Public HTTPS hostname[:443] (e.g. beeper.example.com or *.trycloudflare.com) -> Vault slot 6")
+    ap.add_argument("--fetch-pin", action="store_true", help="Connect to --public-host[:443] over TLS and compute/seal 32 B SHA-256 pin -> Vault slot 7")
+    ap.add_argument("--pin-mode", choices=("spki", "cert"), default="spki", help="TLS pin hash input: 'spki' (SiloTls13 pinMode=0, default) or 'cert' (pinMode=1)")
+    ap.add_argument("--pin-hex", default="", help="Manual 64-hex-char 32 B SHA-256 pin for Vault slot 7 (skips live TLS fetch)")
+    ap.add_argument("--cafile", default="", help="Optional CA bundle path when verifying --public-host TLS chain")
+    ap.add_argument("--no-verify-tls", action="store_true", help="Allow self-signed leaf certs during --fetch-pin (dev only)")
+    ap.add_argument("--no-usb", action="store_true", help="Fetch/verify public TLS pin without opening USB-C (18d1:5110)")
+    ap.add_argument("--cloudflared", action="store_true", help="Cloudflare Tunnel helper: prints Named Tunnel steps with --public-host, or starts Quick Tunnel without it")
+    ap.add_argument("--cloudflared-timeout", type=float, default=25.0, help="Seconds to wait for Quick Tunnel trycloudflare.com URL (default: 25)")
+    ap.add_argument("--clear-public", action="store_true", help="Delete Vault slots 6 (beeper_pub) and 7 (beeper_pin) to revert to LAN-only")
     ap.add_argument("--no-sync", action="store_true", help="Provision Vault slots without triggering immediate Wi-Fi sync")
     ap.add_argument("--sync-now", action="store_true", help="Trigger direct Wi-Fi 7 Beeper sync on Pixel without re-provisioning")
     ap.add_argument("--trigger", default="y", help="USB ASCII trigger character for direct Beeper sync (default: 'y')")
@@ -943,9 +1258,99 @@ def main() -> int:
     if args.self_test:
         return run_self_test()
 
-    if not args.host and not args.sync_now and not args.oauth:
+    if (
+        not args.host
+        and not args.sync_now
+        and not args.oauth
+        and not args.public_host
+        and not args.cloudflared
+        and not args.clear_public
+    ):
         ap.print_help()
         return 1
+
+    pub_host = ""
+    pub_port = 443
+    pub_bytes = b""
+    pin_bytes = b""
+    cf_proc = None
+
+    if args.cloudflared and args.public_host:
+        ph, pp, _ = encode_public_host(args.public_host)
+        print("[CLOUDFLARED] Named Tunnel setup for your domain:")
+        print("  1. cloudflared tunnel login")
+        print("  2. cloudflared tunnel create silo-beeper")
+        print(f"  3. cloudflared tunnel route dns silo-beeper {ph}")
+        print(f"  4. cloudflared tunnel run --url http://127.0.0.1:{args.port} silo-beeper")
+        if not args.fetch_pin and not args.pin_hex and not args.host and not args.oauth:
+            return 0
+    elif args.cloudflared and not args.public_host:
+        if not shutil.which("cloudflared"):
+            print("ERROR: `cloudflared` binary not found in PATH (install via `brew install cloudflared`).", file=sys.stderr)
+            return 1
+        print(f"[CLOUDFLARED] Starting Quick Tunnel -> http://127.0.0.1:{args.port} ...")
+        cf_proc = subprocess.Popen(
+            ["cloudflared", "tunnel", "--url", f"http://127.0.0.1:{args.port}", "--no-autoupdate"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        deadline = time.monotonic() + args.cloudflared_timeout
+        found = None
+        while time.monotonic() < deadline and cf_proc.poll() is None:
+            line = cf_proc.stdout.readline() if cf_proc.stdout else ""
+            if not line:
+                time.sleep(0.05)
+                continue
+            cand = parse_cloudflared_url(line)
+            if cand is not None:
+                found = cand
+                break
+        if found is None:
+            cf_proc.terminate()
+            print("ERROR: Timed out waiting for cloudflared Quick Tunnel trycloudflare.com URL.", file=sys.stderr)
+            return 1
+        pub_host, pub_port, pub_bytes = encode_public_host(f"{found[0]}:{found[1]}")
+        print(f"[CLOUDFLARED] Quick Tunnel ready: https://{pub_host} ({len(pub_bytes)} B)")
+        args.fetch_pin = True
+
+    if args.public_host:
+        pub_host, pub_port, pub_bytes = encode_public_host(args.public_host)
+
+    if args.pin_hex:
+        pin_bytes = parse_pin_hex(args.pin_hex)
+    elif args.fetch_pin:
+        if not pub_host:
+            print("ERROR: --fetch-pin requires --public-host <hostname>[:443] (or --cloudflared).", file=sys.stderr)
+            return 1
+        try:
+            pin_bytes, tls_ver = fetch_tls_pin(
+                pub_host,
+                pub_port,
+                pin_mode=args.pin_mode,
+                cafile=(args.cafile or None),
+                insecure=args.no_verify_tls,
+            )
+        except Exception as exc:
+            if cf_proc is not None:
+                cf_proc.terminate()
+            print(f"ERROR: TLS pin fetch failed for {pub_host}:{pub_port}: {exc}", file=sys.stderr)
+            return 1
+        pin_fp = pin_bytes[:4].hex()
+        print(
+            f"[TLS-PIN] {pub_host}:{pub_port} ({tls_ver}) mode={args.pin_mode} "
+            f"pin=32 B (prefix={pin_fp}...)"
+        )
+
+    if args.no_usb:
+        if cf_proc is not None:
+            print("[CLOUDFLARED] Running without USB provisioning (--no-usb). Press Ctrl+C to stop.")
+            try:
+                cf_proc.wait()
+            except KeyboardInterrupt:
+                cf_proc.terminate()
+        return 0
 
     token_bytes = b""
     host_bytes = b""
@@ -1056,8 +1461,9 @@ def main() -> int:
     link = SiloUsbDirectLink()
     link.open(timeout_s=args.timeout)
     seq = 1
+    need_unlock = bool(args.host or pub_bytes or pin_bytes or args.clear_public)
     try:
-        if args.host:
+        if need_unlock:
             _, _, upay, urtt = link.svl1_transact(VL_CMD_UNLOCK, seq, build_svl1_unlock_payload(args.pin))
             seq = (seq + 1) & 0xFF
             uok, fp32 = struct.unpack("<II", upay)
@@ -1091,15 +1497,43 @@ def main() -> int:
                     if not okd14:
                         return 3
 
-            p1 = build_svl1_put_payload(SLOT_BEEPER_HOST, LABEL_BEEPER_HOST, host_bytes)
-            _, _, r1, t1 = link.svl1_transact(VL_CMD_PUT, seq, p1)
-            seq = (seq + 1) & 0xFF
-            ok1, _ = struct.unpack("<II", r1)
-            print(f"[VAULT] PUT slot[1] beeper_host ({host_bytes.decode('ascii')}, {t1:.2f} ms): {'STORED' if ok1 else 'FAILED'}")
-            if not ok1:
-                return 3
+            if args.host:
+                p1 = build_svl1_put_payload(SLOT_BEEPER_HOST, LABEL_BEEPER_HOST, host_bytes)
+                _, _, r1, t1 = link.svl1_transact(VL_CMD_PUT, seq, p1)
+                seq = (seq + 1) & 0xFF
+                ok1, _ = struct.unpack("<II", r1)
+                print(f"[VAULT] PUT slot[1] beeper_host ({len(host_bytes)} B, {t1:.2f} ms): {'STORED' if ok1 else 'FAILED'}")
+                if not ok1:
+                    return 3
 
-        if args.sync_now or (args.host and not args.no_sync):
+            if args.clear_public:
+                for sl, lbl in ((SLOT_BEEPER_PUB, "beeper_pub"), (SLOT_BEEPER_PIN, "beeper_pin")):
+                    dp = build_svl1_delete_payload(sl)
+                    _, _, rd, td = link.svl1_transact(VL_CMD_DELETE, seq, dp)
+                    seq = (seq + 1) & 0xFF
+                    okd, _ = struct.unpack("<II", rd)
+                    print(f"[VAULT] DEL slot[{sl}] {lbl} ({td:.2f} ms): {'CLEARED' if okd else 'FAILED'}")
+                    if not okd:
+                        return 3
+            else:
+                if pub_bytes:
+                    p6 = build_svl1_put_payload(SLOT_BEEPER_PUB, LABEL_BEEPER_PUB, pub_bytes)
+                    _, _, r6, t6 = link.svl1_transact(VL_CMD_PUT, seq, p6)
+                    seq = (seq + 1) & 0xFF
+                    ok6, _ = struct.unpack("<II", r6)
+                    print(f"[VAULT] PUT slot[6] beeper_pub ({pub_bytes.decode('ascii')}, {t6:.2f} ms): {'STORED' if ok6 else 'FAILED'}")
+                    if not ok6:
+                        return 3
+                if pin_bytes:
+                    p7 = build_svl1_put_payload(SLOT_BEEPER_PIN, LABEL_BEEPER_PIN, pin_bytes)
+                    _, _, r7, t7 = link.svl1_transact(VL_CMD_PUT, seq, p7)
+                    seq = (seq + 1) & 0xFF
+                    ok7, _ = struct.unpack("<II", r7)
+                    print(f"[VAULT] PUT slot[7] beeper_pin ({len(pin_bytes)} B, mode={args.pin_mode}, {t7:.2f} ms): {'STORED' if ok7 else 'FAILED'}")
+                    if not ok7:
+                        return 3
+
+        if args.sync_now or ((args.host or pub_bytes) and not args.no_sync):
             print(f"[BEEPER] Triggering direct untethered Wi-Fi 7 sync ('{args.trigger}')...")
             log = link.trigger_sync(trigger_char=args.trigger)
             if log.strip():
@@ -1114,9 +1548,21 @@ def main() -> int:
                     )
             else:
                 print("[BEEPER] Sync trigger sent (check Pixel OLED Beeper tab / `silo_ctl.py log`).")
+        if cf_proc is not None and cf_proc.poll() is None:
+            print("[CLOUDFLARED] Quick Tunnel active. Press Ctrl+C to stop.")
+            try:
+                cf_proc.wait()
+            except KeyboardInterrupt:
+                pass
         return 0
     finally:
         link.close()
+        if cf_proc is not None and cf_proc.poll() is None:
+            cf_proc.terminate()
+            try:
+                cf_proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                cf_proc.kill()
 
 
 if __name__ == "__main__":

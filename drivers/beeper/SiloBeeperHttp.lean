@@ -8,6 +8,11 @@ Verified verbatim against live Beeper Desktop Client API v5.0.0 OpenAPI (`GET /v
   - `GET /v1/chats/{localChatID}/messages` (`ListMessagesResponse`: `{"items": [Message, ...]}`)
     with `Message` fields: `"id"`, `"senderName"`, `"timestamp"`, `"text"`, `"isSender"` (bool or uint).
   - `POST /v1/chats/{chatID}/messages` (`{"text": "..."}`) with `Authorization: Bearer <token>` (up to 96 B).
+  - `GET /v1/accounts` (raw JSON array `[{...}]` or `{"items":[...]}`: `accountID`, `network`/`service`/`type`,
+    `fullName`/`displayName`/`username`, up to 6 accounts packed into `tx_buf[0..767]`).
+  - `POST /v1/chats/start` (`{"accountID":"...","user":{"phoneNumber"|"email"|"username":"..."},"allowInvite":true[,"messageText":"..."]}`).
+  - Dynamic-`Host:` plain HTTP/1.0 payload-only builders (`silo_beeper_http_raw_*`) so `@integrator` can
+    send identical requests either over LAN TCP or encrypted inside TLS 1.3 (`SiloTls13.lean`).
 
 Security & Freestanding ARM64 EL2 Invariants:
   - ZERO hardcoded IPs, ports, or Bearer tokens! All host/port/token bytes are passed dynamically at runtime.
@@ -36,29 +41,50 @@ opaque txWrite8 (idx val : UInt32) : BaseIO Unit
 
 def okBit            : UInt64 := (1 : UInt64) <<< 63
 def ethTcpHdrLen     : UInt64 := 54   -- 14 B Ethernet II + 20 B IPv4 + 20 B TCP
-def maxTxFrameLen    : UInt64 := 512  -- strict <= 512 B for direct Wi-Fi 7 single-segment HTTP requests
+def maxTxFrameLen    : UInt64 := 512  -- strict <= 512 B for direct Wi-Fi 7 single-segment GET/POST msg requests
+def maxStartFrameLen : UInt64 := 1024 -- single-segment Ethernet MTU (<= 1514 B) for POST /v1/chats/start worst-case
+def maxHttpOnlyLen   : UInt64 := 1024 -- plain HTTP/1.0 payload-only buffer bound (TLS 1.3 or LAN TCP framing)
 def maxRxScanLen     : UInt64 := 1600 -- matches g_net_rx_buf[1600] in pixel_main.c
 def maxTokenLen      : UInt64 := 96
 def maxChatIdLen     : UInt64 := 48
 def maxMsgLen        : UInt64 := 48
+def maxHostLen       : UInt64 := 48   -- Vault slot 6 (`beeper_pub`): hostname[:port]
+def maxAccountIdLen  : UInt64 := 48
+def maxRecipientLen  : UInt64 := 48
+def maxAccounts      : UInt64 := 6
+def acctRecordSize   : UInt64 := 128  -- 6 * 128 = 768 B <= 1600 B g_net_tx_buf
 def tcpFlagPshAck    : UInt64 := 0x18 -- PSH | ACK
 
--- Input staging offsets inside `rx_buf` for `build_get_messages` / `build_post_msg`
+-- Input staging offsets inside `rx_buf` (all strictly non-overlapping inside [0..1599])
 def rxOffToken       : UInt64 := 0    -- [0..95]    Bearer token (0..96 B; Vault slots 0 + 14)
 def rxOffChatId      : UInt64 := 96   -- [96..143]  URL-encoded chatID / localChatID (1..48 B)
-def rxOffMsg         : UInt64 := 160  -- [160..207] ASCII message body (1..48 B)
+def rxOffMsg         : UInt64 := 160  -- [160..207] ASCII message body (0..48 B for start, 1..48 B for reply)
+def rxOffHost        : UInt64 := 208  -- [208..255] Dynamic HTTP Host header value (1..48 B; Vault slot 6)
+def rxOffAcctId      : UInt64 := 256  -- [256..303] Beeper accountID for POST /v1/chats/start (1..48 B)
+def rxOffRecip       : UInt64 := 304  -- [304..351] Recipient phone/email/username (1..48 B)
 
--- JSON String Key Tags (`0..9`)
-def keyStrId           : UInt64 := 0 -- "id"
-def keyStrTitle        : UInt64 := 1 -- "title"
-def keyStrNetwork      : UInt64 := 2 -- "network"
-def keyStrAccountId    : UInt64 := 3 -- "accountID"
-def keyStrText         : UInt64 := 4 -- "text"
-def keyStrBody         : UInt64 := 5 -- "body"
-def keyStrLastActivity : UInt64 := 6 -- "lastActivity"
-def keyStrLocalChatId  : UInt64 := 7 -- "localChatID"
-def keyStrSenderName   : UInt64 := 8 -- "senderName"
-def keyStrTimestamp    : UInt64 := 9 -- "timestamp"
+-- Recipient classifier tags returned by `silo_beeper_http_classify_recipient`
+def recipKindPhone    : UInt64 := 0 -- "phoneNumber"
+def recipKindEmail    : UInt64 := 1 -- "email"
+def recipKindUsername : UInt64 := 2 -- "username"
+
+-- JSON String Key Tags (`0..15`)
+def keyStrId           : UInt64 := 0  -- "id"
+def keyStrTitle        : UInt64 := 1  -- "title"
+def keyStrNetwork      : UInt64 := 2  -- "network"
+def keyStrAccountId    : UInt64 := 3  -- "accountID"
+def keyStrText         : UInt64 := 4  -- "text"
+def keyStrBody         : UInt64 := 5  -- "body"
+def keyStrLastActivity : UInt64 := 6  -- "lastActivity"
+def keyStrLocalChatId  : UInt64 := 7  -- "localChatID"
+def keyStrSenderName   : UInt64 := 8  -- "senderName"
+def keyStrTimestamp    : UInt64 := 9  -- "timestamp"
+def keyStrService      : UInt64 := 10 -- "service"
+def keyStrFullName     : UInt64 := 11 -- "fullName"
+def keyStrDisplayName  : UInt64 := 12 -- "displayName"
+def keyStrUsername     : UInt64 := 13 -- "username"
+def keyStrType         : UInt64 := 14 -- "type"
+def keyStrChatId       : UInt64 := 15 -- "chatID"
 
 -- JSON UInt / Bool Key Tags (`0..2`)
 def keyUintUnread      : UInt64 := 0 -- "unreadCount"
@@ -158,8 +184,7 @@ def decodeHttpStatus3 (c0 c1 c2 : UInt64) : UInt64 :=
     ((d0 <<< (6 : UInt64)) + (d0 <<< (5 : UInt64)) + (d0 <<< (2 : UInt64))) +
     ((d1 <<< (3 : UInt64)) + (d1 <<< (1 : UInt64))) + d2
 
-/-- Pure JSON string key length table (`0="id"`, `1="title"`, `2="network"`, `3="accountID"`,
-    `4="text"`, `5="body"`, `6="lastActivity"`, `7="localChatID"`, `8="senderName"`, `9="timestamp"`). -/
+/-- Pure JSON string key length table (`0..15`). -/
 def jsonStrKeyLen (tag : UInt64) : UInt64 :=
   if tag == keyStrId then 2
   else if tag == keyStrTitle then 5
@@ -171,6 +196,12 @@ def jsonStrKeyLen (tag : UInt64) : UInt64 :=
   else if tag == keyStrLocalChatId then 11
   else if tag == keyStrSenderName then 10
   else if tag == keyStrTimestamp then 9
+  else if tag == keyStrService then 7
+  else if tag == keyStrFullName then 8
+  else if tag == keyStrDisplayName then 11
+  else if tag == keyStrUsername then 8
+  else if tag == keyStrType then 4
+  else if tag == keyStrChatId then 6
   else 0
 
 /-- Pure JSON string key ASCII byte lookup (zero `String` runtime symbols!). -/
@@ -216,6 +247,35 @@ def jsonStrKeyByte (tag idx : UInt64) : UInt64 :=
     if idx == 0 then 0x74 else if idx == 1 then 0x69 else if idx == 2 then 0x6D
     else if idx == 3 then 0x65 else if idx == 4 then 0x73 else if idx == 5 then 0x74
     else if idx == 6 then 0x61 else if idx == 7 then 0x6D else 0x70
+  else if tag == keyStrService then
+    -- "service"
+    if idx == 0 then 0x73 else if idx == 1 then 0x65 else if idx == 2 then 0x72
+    else if idx == 3 then 0x76 else if idx == 4 then 0x69 else if idx == 5 then 0x63
+    else 0x65
+  else if tag == keyStrFullName then
+    -- "fullName"
+    if idx == 0 then 0x66 else if idx == 1 then 0x75 else if idx == 2 then 0x6C
+    else if idx == 3 then 0x6C else if idx == 4 then 0x4E else if idx == 5 then 0x61
+    else if idx == 6 then 0x6D else 0x65
+  else if tag == keyStrDisplayName then
+    -- "displayName"
+    if idx == 0 then 0x64 else if idx == 1 then 0x69 else if idx == 2 then 0x73
+    else if idx == 3 then 0x70 else if idx == 4 then 0x6C else if idx == 5 then 0x61
+    else if idx == 6 then 0x79 else if idx == 7 then 0x4E else if idx == 8 then 0x61
+    else if idx == 9 then 0x6D else 0x65
+  else if tag == keyStrUsername then
+    -- "username"
+    if idx == 0 then 0x75 else if idx == 1 then 0x73 else if idx == 2 then 0x65
+    else if idx == 3 then 0x72 else if idx == 4 then 0x6E else if idx == 5 then 0x61
+    else if idx == 6 then 0x6D else 0x65
+  else if tag == keyStrType then
+    -- "type"
+    if idx == 0 then 0x74 else if idx == 1 then 0x79 else if idx == 2 then 0x70
+    else 0x65
+  else if tag == keyStrChatId then
+    -- "chatID"
+    if idx == 0 then 0x63 else if idx == 1 then 0x68 else if idx == 2 then 0x61
+    else if idx == 3 then 0x74 else if idx == 4 then 0x49 else 0x44
   else 0
 
 /-- Pure JSON uint/bool key length table (`0="unreadCount"`, `1="unreadMentionsCount"`, `2="isSender"`). -/
@@ -346,10 +406,139 @@ theorem beeper_http_json_sample_layout_exact :
     sampleJsonByte 19 = jsonUintKeyByte keyUintUnread 6 ∧
     sampleJsonByte 23 = jsonUintKeyByte keyUintUnread 10 ∧
     sampleJsonByte 26 = 0x33 ∧
-    -- Verify rx_buf non-overlapping staging slots (token [0..95], chatID [96..143], msg [160..207])
+    -- Verify ALL rx_buf non-overlapping staging slots:
+    -- token [0..95], chatID [96..143], msg [160..207], host [208..255], acctID [256..303], recip [304..351]
     rxOffToken + maxTokenLen <= rxOffChatId ∧
     rxOffChatId + maxChatIdLen <= rxOffMsg ∧
-    rxOffMsg + maxMsgLen <= maxRxScanLen := by
+    rxOffMsg + maxMsgLen <= rxOffHost ∧
+    rxOffHost + maxHostLen <= rxOffAcctId ∧
+    rxOffAcctId + maxAccountIdLen <= rxOffRecip ∧
+    rxOffRecip + maxRecipientLen <= maxRxScanLen ∧
+    -- Verify parsed accounts table fits cleanly inside g_net_tx_buf[1600]: 6 * 128 = 768 B <= 1600 B
+    maxAccounts * acctRecordSize <= maxRxScanLen := by
+  decide
+
+/-! ## 3b. Pure Recipient Classifier, Account Key Specs & v3 Bounds Proofs -/
+
+@[inline]
+private def isAsciiDigit (b : UInt64) : Bool :=
+  b >= 0x30 && b <= 0x39
+
+@[inline]
+private def isPhoneExtraChar (b : UInt64) : Bool :=
+  b == 0x2D || b == 0x20 || b == 0x28 || b == 0x29 -- '-', ' ', '(', ')'
+
+@[inline]
+private def asciiToUpper (b : UInt64) : UInt64 :=
+  if b >= 0x61 && b <= 0x7A then b - 0x20 else b
+
+/-- Pure byte-wise recipient classifier step (used by both runtime loop and `decide` proofs).
+    State bits: `bit 0 = hasAt`, `bit 1 = hasDigit`, `bit 2 = phoneOk` (starts 1), `bit 3 = seenAny`. -/
+@[inline]
+def recipStep (st idx b : UInt64) : UInt64 :=
+  let v := b &&& (0xFF : UInt64)
+  let hasAt : UInt64 := (st &&& (1 : UInt64)) ||| (if v == 0x40 then (1 : UInt64) else 0)
+  let hasDigit : UInt64 := ((st >>> (1 : UInt64)) &&& (1 : UInt64)) ||| (if isAsciiDigit v then (1 : UInt64) else 0)
+  let prevPhoneOk : UInt64 := (st >>> (2 : UInt64)) &&& (1 : UInt64)
+  let charOk :=
+    if idx == 0 then v == 0x2B || isAsciiDigit v || v == 0x28 -- '+', digit, or '('
+    else isAsciiDigit v || isPhoneExtraChar v
+  let phoneOk : UInt64 := if prevPhoneOk == 1 && charOk then (1 : UInt64) else 0
+  hasAt ||| (hasDigit <<< (1 : UInt64)) ||| (phoneOk <<< (2 : UInt64)) ||| ((1 : UInt64) <<< (3 : UInt64))
+
+/-- Finalizes recipient classifier state into `0=phoneNumber`, `1=email`, `2=username`. -/
+@[inline]
+def recipFinish (st : UInt64) : UInt64 :=
+  let hasAt := st &&& 1
+  let hasDigit := (st >>> 1) &&& 1
+  let phoneOk := (st >>> 2) &&& 1
+  if hasAt == 1 then recipKindEmail
+  else if phoneOk == 1 && hasDigit == 1 then recipKindPhone
+  else recipKindUsername
+
+/-- Length of JSON user lookup key for `recipKind ∈ {0,1,2}`. -/
+def recipKeyLen (kind : UInt64) : UInt64 :=
+  if kind == recipKindPhone then 11     -- "phoneNumber"
+  else if kind == recipKindEmail then 5 -- "email"
+  else 8                                -- "username"
+
+/-- Maps the first two network/service ASCII bytes (after optional `"local-"`) to `SiloBeeper`
+    network badge IDs: `0=IMSG`, `1=WAPP`, `2=SGNL`, `3=SMS`, `4=SLCK`, `5=TGRM`, `6=MTRX`, `7=OTHR`, `8=DSCD`. -/
+def inferNetBadge2 (c0 c1 : UInt64) : UInt64 :=
+  let u0 := asciiToUpper (c0 &&& 0xFF)
+  let u1 := asciiToUpper (c1 &&& 0xFF)
+  if u0 == 0x44 then 8      -- 'D' -> Discord
+  else if u0 == 0x49 then 0 -- 'I' -> iMessage
+  else if u0 == 0x57 then 1 -- 'W' -> WhatsApp
+  else if u0 == 0x53 then
+    if u1 == 0x49 then 2    -- "SI" -> Signal
+    else if u1 == 0x4C then 4 -- "SL" -> Slack
+    else 3                  -- SMS
+  else if u0 == 0x54 then 5 -- 'T' -> Telegram
+  else if u0 == 0x4D || u0 == 0x42 then 6 -- 'M'/'B' -> Matrix / Beeper
+  else if u0 == 0x52 then 3 -- 'R' -> RCS/SMS
+  else 7                    -- Other
+
+private def classify4 (b0 b1 b2 b3 : UInt64) : UInt64 :=
+  let s0 := recipStep 4 0 b0
+  let s1 := recipStep s0 1 b1
+  let s2 := recipStep s1 2 b2
+  let s3 := recipStep s2 3 b3
+  recipFinish s3
+
+theorem beeper_http_v3_accounts_start_and_bounds_exact :
+    -- New JSON string keys (10..15)
+    jsonStrKeyLen keyStrService = 7 ∧
+    jsonStrKeyByte keyStrService 0 = 0x73 ∧
+    jsonStrKeyByte keyStrService 6 = 0x65 ∧
+    jsonStrKeyLen keyStrFullName = 8 ∧
+    jsonStrKeyByte keyStrFullName 0 = 0x66 ∧
+    jsonStrKeyByte keyStrFullName 4 = 0x4E ∧
+    jsonStrKeyLen keyStrDisplayName = 11 ∧
+    jsonStrKeyByte keyStrDisplayName 0 = 0x64 ∧
+    jsonStrKeyByte keyStrDisplayName 7 = 0x4E ∧
+    jsonStrKeyLen keyStrUsername = 8 ∧
+    jsonStrKeyByte keyStrUsername 0 = 0x75 ∧
+    jsonStrKeyByte keyStrUsername 7 = 0x65 ∧
+    jsonStrKeyLen keyStrType = 4 ∧
+    jsonStrKeyByte keyStrType 0 = 0x74 ∧
+    jsonStrKeyLen keyStrChatId = 6 ∧
+    jsonStrKeyByte keyStrChatId 4 = 0x49 ∧
+    jsonStrKeyByte keyStrChatId 5 = 0x44 ∧
+    -- Recipient auto-detection: '+'/digits -> phoneNumber(0), '@' -> email(1), else username(2)
+    classify4 0x2B 0x31 0x35 0x35 = recipKindPhone ∧ -- "+155"
+    classify4 0x35 0x35 0x35 0x31 = recipKindPhone ∧ -- "5551"
+    classify4 0x61 0x40 0x62 0x63 = recipKindEmail ∧ -- "a@bc"
+    classify4 0x2B 0x40 0x62 0x63 = recipKindEmail ∧ -- "+@bc" ('@' wins)
+    classify4 0x61 0x6C 0x69 0x63 = recipKindUsername ∧ -- "alic"
+    classify4 0x31 0x32 0x61 0x62 = recipKindUsername ∧ -- "12ab"
+    classify4 0x2B 0x61 0x62 0x63 = recipKindUsername ∧ -- "+abc"
+    recipKeyLen recipKindPhone = 11 ∧
+    recipKeyLen recipKindEmail = 5 ∧
+    recipKeyLen recipKindUsername = 8 ∧
+    -- Network badge inference (incl. Discord = 8)
+    inferNetBadge2 0x64 0x69 = 8 ∧ -- "di" -> Discord
+    inferNetBadge2 0x77 0x68 = 1 ∧ -- "wh" -> WhatsApp
+    inferNetBadge2 0x73 0x69 = 2 ∧ -- "si" -> Signal
+    inferNetBadge2 0x73 0x6C = 4 ∧ -- "sl" -> Slack
+    inferNetBadge2 0x73 0x6D = 3 ∧ -- "sm" -> SMS
+    inferNetBadge2 0x6D 0x61 = 6 ∧ -- "ma" -> Matrix
+    -- Worst-case packet & HTTP-only payload bounds:
+    -- LAN GET /v1/accounts (96 B token): 54 + 27 + 29 + 120 + 47 = 277 B <= 512 B
+    ethTcpHdrLen + 27 + 29 + (22 + maxTokenLen + 2) + 47 <= maxTxFrameLen ∧
+    -- LAN POST /v1/chats/start (96 B token, 3 x 48 B all-escaped -> 96 B each, 80 B fixed JSON):
+    -- 54 + 31 + 29 + 120 + (32 + 21 + 21) + (80 + 96 + 96 + 96) = 676 B <= 1024 B
+    ethTcpHdrLen + 31 + 29 + (22 + maxTokenLen + 2) + 74 + (69 + 11 + 288) <= maxStartFrameLen ∧
+    -- HTTP-only (TLS 1.3) GET /v1/chats?limit=6 (48 B host, 96 B token): 255 B <= 1024 B
+    32 + (6 + maxHostLen + 2) + (22 + maxTokenLen + 2) + 47 <= maxHttpOnlyLen ∧
+    -- HTTP-only GET /v1/accounts (48 B host, 96 B token): 249 B <= 1024 B
+    27 + (6 + maxHostLen + 2) + (22 + maxTokenLen + 2) + 47 <= maxHttpOnlyLen ∧
+    -- HTTP-only GET /v1/chats/<48B>/messages (48 B host, 96 B token): 305 B <= 1024 B
+    (14 + maxChatIdLen + 20) + (6 + maxHostLen + 2) + (22 + maxTokenLen + 2) + 47 <= maxHttpOnlyLen ∧
+    -- HTTP-only POST /v1/chats/<48B>/messages (48 B host, 96 B token, 48 B all-escaped msg): 442 B <= 1024 B
+    (15 + maxChatIdLen + 20) + (6 + maxHostLen + 2) + (22 + maxTokenLen + 2) + 74 + 109 <= maxHttpOnlyLen ∧
+    -- HTTP-only POST /v1/chats/start (48 B host, 96 B token, 3 x 48 B all-escaped): 649 B <= 1024 B
+    31 + (6 + maxHostLen + 2) + (22 + maxTokenLen + 2) + 74 + (69 + 11 + 288) <= maxHttpOnlyLen := by
   decide
 
 /-! ## 4. Low-Level Staging Buffer & Packet Helpers (Zero Alloc) -/
@@ -454,11 +643,11 @@ private partial def sumTxRange16Loop (off endOff acc : UInt64) : BaseIO UInt64 :
 
 /-- Writes 802.3 + IPv4 + TCP `PSH|ACK` headers (`tx_buf[0..53]`) with exact RFC 1071 IPv4
     and RFC 793 TCP checksums over the HTTP payload already written at `tx_buf[54 .. 54 + httpLen - 1]`. -/
-private def finalizeEthIpv4TcpPshAck
-    (srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp dstIp dstPort srcPort seq ack httpLen : UInt64) :
+private def finalizeEthIpv4TcpPshAckMax
+    (srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp dstIp dstPort srcPort seq ack httpLen maxLen : UInt64) :
     BaseIO UInt64 := do
   let totalLen := ethTcpHdrLen + httpLen
-  if totalLen > maxTxFrameLen then return 0
+  if totalLen > maxLen then return 0
   let ipTotalLen := 40 + httpLen
   let tcpLen := 20 + httpLen
 
@@ -499,6 +688,12 @@ private def finalizeEthIpv4TcpPshAck
   txPut16Be 50 (foldCsum16 tcpSum)
   return totalLen
 
+private def finalizeEthIpv4TcpPshAck
+    (srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp dstIp dstPort srcPort seq ack httpLen : UInt64) :
+    BaseIO UInt64 :=
+  finalizeEthIpv4TcpPshAckMax
+    srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp dstIp dstPort srcPort seq ack httpLen maxTxFrameLen
+
 private def writeAuthHeader (off tokenLen : UInt64) : BaseIO UInt64 := do
   if tokenLen == 0 then return off
   -- "Authorization: Bearer " (22 bytes)
@@ -513,13 +708,21 @@ private def writeAuthHeader (off tokenLen : UInt64) : BaseIO UInt64 := do
 
 /-! ## 5. Exported Direct Wi-Fi 7 HTTP/1.0 Request Builders & Zeroizer -/
 
-private def writeGetHeadersTail (startOff dstIp dstPort tokenLen : UInt64) : BaseIO UInt64 := do
+private def writeHostHeaderDyn (off hostLen : UInt64) : BaseIO UInt64 := do
+  let p0 ← txPutWord4 off 0x74736F48 4 -- "Host"
+  let p1 ← txPutWord4 p0  0x0000203A 2 -- ": "
+  let p2 ← txCopySanitizedRxLoop rxOffHost p1 hostLen
+  txPutWord4 p2 0x00000A0D 2 -- "\r\n"
+
+private def writeGetHeadersCommon (startOff useDynHost dstIp dstPort hostLen tokenLen : UInt64) : BaseIO UInt64 := do
   let mut p := startOff
-  -- "Host: <dstIp>:<dstPort>\r\n"
-  p ← txPutWord4 p 0x74736F48 4 -- "Host"
-  p ← txPutWord4 p 0x0000203A 2 -- ": "
-  p ← txPutHostPort p dstIp dstPort
-  p ← txPutWord4 p 0x00000A0D 2 -- "\r\n"
+  if useDynHost == 1 then
+    p ← writeHostHeaderDyn p hostLen
+  else
+    p ← txPutWord4 p 0x74736F48 4 -- "Host"
+    p ← txPutWord4 p 0x0000203A 2 -- ": "
+    p ← txPutHostPort p dstIp dstPort
+    p ← txPutWord4 p 0x00000A0D 2 -- "\r\n"
   -- Optional Authorization: Bearer <token>\r\n
   p ← writeAuthHeader p tokenLen
   -- "Accept: application/json\r\nConnection: close\r\n\r\n" (47 B)
@@ -536,6 +739,45 @@ private def writeGetHeadersTail (startOff dstIp dstPort tokenLen : UInt64) : Bas
   p ← txPutWord4 p 0x736F6C63 4 -- "clos"
   p ← txPutWord4 p 0x0A0D0A65 1 -- "e"
   txPutWord4 p 0x0A0D0A0D 4     -- "\r\n\r\n"
+
+private def writePostHeadersCommon
+    (startOff useDynHost dstIp dstPort hostLen tokenLen bodyLen : UInt64) : BaseIO UInt64 := do
+  let mut p := startOff
+  if useDynHost == 1 then
+    p ← writeHostHeaderDyn p hostLen
+  else
+    p ← txPutWord4 p 0x74736F48 4 -- "Host"
+    p ← txPutWord4 p 0x0000203A 2 -- ": "
+    p ← txPutHostPort p dstIp dstPort
+    p ← txPutWord4 p 0x00000A0D 2 -- "\r\n"
+  p ← writeAuthHeader p tokenLen
+  -- "Content-Type: application/json\r\n" (32 B)
+  p ← txPutWord4 p 0x746E6F43 4 -- "Cont"
+  p ← txPutWord4 p 0x2D746E65 4 -- "ent-"
+  p ← txPutWord4 p 0x65707954 4 -- "Type"
+  p ← txPutWord4 p 0x61203A 3   -- ": a"
+  p ← txPutWord4 p 0x696C7070 4 -- "ppli"
+  p ← txPutWord4 p 0x69746163 4 -- "cati"
+  p ← txPutWord4 p 0x6A2F6E6F 4 -- "on/j"
+  p ← txPutWord4 p 0x0D6E6F73 4 -- "son\r"
+  txPut8 p 0x0A; p := p + 1
+  -- "Content-Length: <bodyLen>\r\n"
+  p ← txPutWord4 p 0x746E6F43 4 -- "Cont"
+  p ← txPutWord4 p 0x2D746E65 4 -- "ent-"
+  p ← txPutWord4 p 0x676E654C 4 -- "Leng"
+  p ← txPutWord4 p 0x203A6874 4 -- "th: "
+  p ← txPutDecU16 p bodyLen
+  p ← txPutWord4 p 0x00000A0D 2 -- "\r\n"
+  -- "Connection: close\r\n\r\n" (21 B)
+  p ← txPutWord4 p 0x6E6E6F43 4 -- "Conn"
+  p ← txPutWord4 p 0x69746365 4 -- "ecti"
+  p ← txPutWord4 p 0x203A6E6F 4 -- "on: "
+  p ← txPutWord4 p 0x736F6C63 4 -- "clos"
+  txPut8 p 0x65; p := p + 1
+  txPutWord4 p 0x0A0D0A0D 4     -- "\r\n\r\n"
+
+private def writeGetHeadersTail (startOff dstIp dstPort tokenLen : UInt64) : BaseIO UInt64 :=
+  writeGetHeadersCommon startOff 0 dstIp dstPort 0 tokenLen
 
 /-- Builds a complete 802.3 + IPv4 + TCP `PSH|ACK` packet (`<= 512 B`) in `tx_buf` sending:
       `GET /v1/chats?limit=6 HTTP/1.0\r\n`
@@ -691,6 +933,252 @@ private partial def zeroTxLoop (off rem : UInt64) : BaseIO Unit := do
   if rem == 0 || off >= maxRxScanLen then return ()
   txPut8 off 0
   zeroTxLoop (off + 1) (rem - 1)
+
+/-! ## 5b. Beeper v3: `GET /v1/accounts`, `POST /v1/chats/start`, & Dynamic-Host Raw HTTP/1.0 Builders -/
+
+private partial def classifyRecipientLoop (rxOff idx rem st : UInt64) : BaseIO UInt64 := do
+  if rem == 0 then return recipFinish st
+  let b := sanitizeAscii (← rxGet8 (rxOff + idx))
+  classifyRecipientLoop rxOff (idx + 1) (rem - 1) (recipStep st idx b)
+
+/-- Classifies recipient staged in `rx_buf[304 .. 304 + recipLen - 1]`:
+    - `0` = `"phoneNumber"` (`+`/digits, optional `-`, space, parens)
+    - `1` = `"email"` (contains `'@'`)
+    - `2` = `"username"` (otherwise)
+    - `0xFF` = invalid length (`0` or `> 48`). -/
+@[export silo_beeper_http_classify_recipient]
+def classifyRecipientExport (recipLen : UInt32) : BaseIO UInt32 := do
+  let rlen := recipLen.toUInt64
+  if rlen == 0 || rlen > maxRecipientLen then return 0xFF
+  let k ← classifyRecipientLoop rxOffRecip 0 rlen 4
+  return k.toUInt32
+
+private def writeGetChatsHttpPayload
+    (startOff useDynHost dstIp dstPort hostLen tokenLen : UInt64) : BaseIO UInt64 := do
+  let mut p := startOff
+  p ← txPutWord4 p 0x20544547 4 -- "GET "
+  p ← txPutWord4 p 0x2F31762F 4 -- "/v1/"
+  p ← txPutWord4 p 0x74616863 4 -- "chat"
+  p ← txPutWord4 p 0x696C3F73 4 -- "s?li"
+  p ← txPutWord4 p 0x3D74696D 4 -- "mit="
+  p ← txPutWord4 p 0x54482036 4 -- "6 HT"
+  p ← txPutWord4 p 0x312F5054 4 -- "TP/1"
+  p ← txPutWord4 p 0x0A0D302E 4 -- ".0\r\n"
+  writeGetHeadersCommon p useDynHost dstIp dstPort hostLen tokenLen
+
+private def writeGetAccountsHttpPayload
+    (startOff useDynHost dstIp dstPort hostLen tokenLen : UInt64) : BaseIO UInt64 := do
+  let mut p := startOff
+  -- "GET /v1/accounts HTTP/1.0\r\n" (27 B)
+  p ← txPutWord4 p 0x20544547 4 -- "GET "
+  p ← txPutWord4 p 0x2F31762F 4 -- "/v1/"
+  p ← txPutWord4 p 0x6F636361 4 -- "acco"
+  p ← txPutWord4 p 0x73746E75 4 -- "unts"
+  p ← txPutWord4 p 0x54544820 4 -- " HTT"
+  p ← txPutWord4 p 0x2E312F50 4 -- "P/1."
+  p ← txPutWord4 p 0x000A0D30 3 -- "0\r\n"
+  writeGetHeadersCommon p useDynHost dstIp dstPort hostLen tokenLen
+
+private def writeGetMessagesHttpPayload
+    (startOff useDynHost dstIp dstPort hostLen tokenLen chatIdLen : UInt64) : BaseIO UInt64 := do
+  let mut p := startOff
+  p ← txPutWord4 p 0x20544547 4 -- "GET "
+  p ← txPutWord4 p 0x2F31762F 4 -- "/v1/"
+  p ← txPutWord4 p 0x74616863 4 -- "chat"
+  p ← txPutWord4 p 0x00002F73 2 -- "s/"
+  p ← txCopySanitizedRxLoop rxOffChatId p chatIdLen
+  p ← txPutWord4 p 0x73656D2F 4 -- "/mes"
+  p ← txPutWord4 p 0x65676173 4 -- "sage"
+  p ← txPutWord4 p 0x54482073 4 -- "s HT"
+  p ← txPutWord4 p 0x312F5054 4 -- "TP/1"
+  p ← txPutWord4 p 0x0A0D302E 4 -- ".0\r\n"
+  writeGetHeadersCommon p useDynHost dstIp dstPort hostLen tokenLen
+
+private def writePostMsgHttpPayload
+    (startOff useDynHost dstIp dstPort hostLen tokenLen chatIdLen msgLen : UInt64) : BaseIO UInt64 := do
+  let escLen ← countEscapedJsonLoop rxOffMsg msgLen 0
+  let bodyLen := 13 + escLen
+  let mut p := startOff
+  p ← txPutWord4 p 0x54534F50 4 -- "POST"
+  p ← txPutWord4 p 0x31762F20 4 -- " /v1"
+  p ← txPutWord4 p 0x6168632F 4 -- "/cha"
+  p ← txPutWord4 p 0x002F7374 3 -- "ts/"
+  p ← txCopySanitizedRxLoop rxOffChatId p chatIdLen
+  p ← txPutWord4 p 0x73656D2F 4 -- "/mes"
+  p ← txPutWord4 p 0x65676173 4 -- "sage"
+  p ← txPutWord4 p 0x54482073 4 -- "s HT"
+  p ← txPutWord4 p 0x312F5054 4 -- "TP/1"
+  p ← txPutWord4 p 0x0A0D302E 4 -- ".0\r\n"
+  p ← writePostHeadersCommon p useDynHost dstIp dstPort hostLen tokenLen bodyLen
+  p ← txPutWord4 p 0x6574227B 4 -- "{\"te"
+  p ← txPutWord4 p 0x3A227478 4 -- "xt\":"
+  txPut8 p 0x22; p := p + 1
+  p ← txWriteEscapedJsonLoop rxOffMsg p msgLen
+  txPutWord4 p 0x0A0D7D22 4 -- "\"}\r\n"
+
+private def writePostStartChatHttpPayload
+    (startOff useDynHost dstIp dstPort hostLen tokenLen acctIdLen recipLen msgLen : UInt64) :
+    BaseIO UInt64 := do
+  let kind ← classifyRecipientLoop rxOffRecip 0 recipLen 4
+  let klen := recipKeyLen kind
+  let escAcct ← countEscapedJsonLoop rxOffAcctId acctIdLen 0
+  let escRecip ← countEscapedJsonLoop rxOffRecip recipLen 0
+  let escMsg ← if msgLen > 0 then countEscapedJsonLoop rxOffMsg msgLen 0 else pure 0
+  -- Fixed JSON: `{"accountID":"`(14) + `","user":{"`(11) + key(klen) + `":"`(3) + `"},"allowInvite":true`(21)
+  let baseLen := 49 + klen + escAcct + escRecip
+  let bodyLen := if msgLen > 0 then baseLen + 16 + escMsg + 4 else baseLen + 3
+  let mut p := startOff
+  -- "POST /v1/chats/start HTTP/1.0\r\n" (31 B)
+  p ← txPutWord4 p 0x54534F50 4 -- "POST"
+  p ← txPutWord4 p 0x31762F20 4 -- " /v1"
+  p ← txPutWord4 p 0x6168632F 4 -- "/cha"
+  p ← txPutWord4 p 0x732F7374 4 -- "ts/s"
+  p ← txPutWord4 p 0x74726174 4 -- "tart"
+  p ← txPutWord4 p 0x54544820 4 -- " HTT"
+  p ← txPutWord4 p 0x2E312F50 4 -- "P/1."
+  p ← txPutWord4 p 0x000A0D30 3 -- "0\r\n"
+  p ← writePostHeadersCommon p useDynHost dstIp dstPort hostLen tokenLen bodyLen
+  -- `{"accountID":"` (14 B)
+  p ← txPutWord4 p 0x6361227B 4 -- "{\"ac"
+  p ← txPutWord4 p 0x6E756F63 4 -- "coun"
+  p ← txPutWord4 p 0x22444974 4 -- "tID\""
+  p ← txPutWord4 p 0x0000223A 2 -- ":\""
+  p ← txWriteEscapedJsonLoop rxOffAcctId p acctIdLen
+  -- `","user":{"` (11 B)
+  p ← txPutWord4 p 0x75222C22 4 -- "\",\"u"
+  p ← txPutWord4 p 0x22726573 4 -- "ser\""
+  p ← txPutWord4 p 0x00227B3A 3 -- ":{\""
+  -- `"phoneNumber"` | `"email"` | `"username"`
+  if kind == recipKindPhone then
+    p ← txPutWord4 p 0x6E6F6870 4 -- "phon"
+    p ← txPutWord4 p 0x6D754E65 4 -- "eNum"
+    p ← txPutWord4 p 0x00726562 3 -- "ber"
+  else if kind == recipKindEmail then
+    p ← txPutWord4 p 0x69616D65 4 -- "emai"
+    txPut8 p 0x6C; p := p + 1   -- "l"
+  else
+    p ← txPutWord4 p 0x72657375 4 -- "user"
+    p ← txPutWord4 p 0x656D616E 4 -- "name"
+  -- `":"` (3 B)
+  p ← txPutWord4 p 0x00223A22 3 -- "\":\""
+  p ← txWriteEscapedJsonLoop rxOffRecip p recipLen
+  -- `"},"allowInvite":true` (21 B)
+  p ← txPutWord4 p 0x222C7D22 4 -- "\"},\""
+  p ← txPutWord4 p 0x6F6C6C61 4 -- "allo"
+  p ← txPutWord4 p 0x766E4977 4 -- "wInv"
+  p ← txPutWord4 p 0x22657469 4 -- "ite\""
+  p ← txPutWord4 p 0x7572743A 4 -- ":tru"
+  txPut8 p 0x65; p := p + 1     -- "e"
+  if msgLen > 0 then
+    -- `,"messageText":"` (16 B) + escaped msg + `"}\r\n` (4 B)
+    p ← txPutWord4 p 0x656D222C 4 -- ",\"me"
+    p ← txPutWord4 p 0x67617373 4 -- "ssag"
+    p ← txPutWord4 p 0x78655465 4 -- "eTex"
+    p ← txPutWord4 p 0x223A2274 4 -- "t\":\""
+    p ← txWriteEscapedJsonLoop rxOffMsg p msgLen
+    txPutWord4 p 0x0A0D7D22 4     -- "\"}\r\n"
+  else
+    -- `}\r\n` (3 B)
+    txPutWord4 p 0x000A0D7D 3
+
+/-- Builds a complete 802.3 + IPv4 + TCP `PSH|ACK` packet (`<= 512 B`) for `GET /v1/accounts HTTP/1.0`.
+    Reads optional Bearer token from `rx_buf[0 .. tokenLen - 1]` (0..96 B). -/
+@[export silo_beeper_http_build_get_accounts]
+def buildGetAccounts
+    (srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp dstIp dstPort srcPort seq ack tokenLen : UInt32) :
+    BaseIO UInt64 := do
+  let tlen := tokenLen.toUInt64
+  if tlen > maxTokenLen then return 0
+  let pEnd ← writeGetAccountsHttpPayload ethTcpHdrLen 0 dstIp.toUInt64 dstPort.toUInt64 0 tlen
+  finalizeEthIpv4TcpPshAck
+    srcMacHi16.toUInt64 srcMacLo32.toUInt64 dstMacHi16.toUInt64 dstMacLo32.toUInt64
+    srcIp.toUInt64 dstIp.toUInt64 dstPort.toUInt64 srcPort.toUInt64
+    seq.toUInt64 ack.toUInt64 (pEnd - ethTcpHdrLen)
+
+/-- Builds a complete 802.3 + IPv4 + TCP `PSH|ACK` packet (`<= 1024 B`, single Ethernet MTU) for
+    `POST /v1/chats/start HTTP/1.0` with auto-detected `phoneNumber`/`email`/`username` and JSON escaping.
+    Reads `token` `[0..95]`, optional `msg` `[160..207]` (0..48 B), `accountID` `[256..303]` (1..48 B),
+    and `recipient` `[304..351]` (1..48 B) from `rx_buf`. -/
+@[export silo_beeper_http_build_post_start_chat]
+def buildPostStartChat
+    (srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp dstIp dstPort srcPort seq ack
+     tokenLen acctIdLen recipLen msgLen : UInt32) : BaseIO UInt64 := do
+  let tlen := tokenLen.toUInt64
+  let alen := acctIdLen.toUInt64
+  let rlen := recipLen.toUInt64
+  let mlen := msgLen.toUInt64
+  if tlen > maxTokenLen || alen == 0 || alen > maxAccountIdLen ||
+     rlen == 0 || rlen > maxRecipientLen || mlen > maxMsgLen then
+    return 0
+  let pEnd ← writePostStartChatHttpPayload
+    ethTcpHdrLen 0 dstIp.toUInt64 dstPort.toUInt64 0 tlen alen rlen mlen
+  finalizeEthIpv4TcpPshAckMax
+    srcMacHi16.toUInt64 srcMacLo32.toUInt64 dstMacHi16.toUInt64 dstMacLo32.toUInt64
+    srcIp.toUInt64 dstIp.toUInt64 dstPort.toUInt64 srcPort.toUInt64
+    seq.toUInt64 ack.toUInt64 (pEnd - ethTcpHdrLen) maxStartFrameLen
+
+/-- Plain HTTP/1.0 payload-only builder for `GET /v1/chats?limit=6` with dynamic `Host:` (`rx_buf[208..255]`)
+    and optional Bearer token (`rx_buf[0..95]`). Writes to `tx_buf[0 .. httpLen - 1]` for TLS 1.3 or LAN TCP. -/
+@[export silo_beeper_http_raw_get_chats]
+def rawGetChats (tokenLen hostLen : UInt32) : BaseIO UInt32 := do
+  let tlen := tokenLen.toUInt64
+  let hlen := hostLen.toUInt64
+  if tlen > maxTokenLen || hlen == 0 || hlen > maxHostLen then return 0
+  let n ← writeGetChatsHttpPayload 0 1 0 0 hlen tlen
+  if n > maxHttpOnlyLen then return 0
+  return n.toUInt32
+
+/-- Plain HTTP/1.0 payload-only builder for `GET /v1/accounts` with dynamic `Host:` (`rx_buf[208..255]`). -/
+@[export silo_beeper_http_raw_get_accounts]
+def rawGetAccounts (tokenLen hostLen : UInt32) : BaseIO UInt32 := do
+  let tlen := tokenLen.toUInt64
+  let hlen := hostLen.toUInt64
+  if tlen > maxTokenLen || hlen == 0 || hlen > maxHostLen then return 0
+  let n ← writeGetAccountsHttpPayload 0 1 0 0 hlen tlen
+  if n > maxHttpOnlyLen then return 0
+  return n.toUInt32
+
+/-- Plain HTTP/1.0 payload-only builder for `GET /v1/chats/<chatID>/messages` with dynamic `Host:` (`rx_buf[208..255]`). -/
+@[export silo_beeper_http_raw_get_messages]
+def rawGetMessages (tokenLen chatIdLen hostLen : UInt32) : BaseIO UInt32 := do
+  let tlen := tokenLen.toUInt64
+  let clen := chatIdLen.toUInt64
+  let hlen := hostLen.toUInt64
+  if tlen > maxTokenLen || clen == 0 || clen > maxChatIdLen || hlen == 0 || hlen > maxHostLen then
+    return 0
+  let n ← writeGetMessagesHttpPayload 0 1 0 0 hlen tlen clen
+  if n > maxHttpOnlyLen then return 0
+  return n.toUInt32
+
+/-- Plain HTTP/1.0 payload-only builder for `POST /v1/chats/<chatID>/messages` with dynamic `Host:` (`rx_buf[208..255]`). -/
+@[export silo_beeper_http_raw_post_msg]
+def rawPostMsg (tokenLen chatIdLen msgLen hostLen : UInt32) : BaseIO UInt32 := do
+  let tlen := tokenLen.toUInt64
+  let clen := chatIdLen.toUInt64
+  let mlen := msgLen.toUInt64
+  let hlen := hostLen.toUInt64
+  if tlen > maxTokenLen || clen == 0 || clen > maxChatIdLen ||
+     mlen == 0 || mlen > maxMsgLen || hlen == 0 || hlen > maxHostLen then
+    return 0
+  let n ← writePostMsgHttpPayload 0 1 0 0 hlen tlen clen mlen
+  if n > maxHttpOnlyLen then return 0
+  return n.toUInt32
+
+/-- Plain HTTP/1.0 payload-only builder for `POST /v1/chats/start` with dynamic `Host:` (`rx_buf[208..255]`). -/
+@[export silo_beeper_http_raw_post_start_chat]
+def rawPostStartChat (tokenLen acctIdLen recipLen msgLen hostLen : UInt32) : BaseIO UInt32 := do
+  let tlen := tokenLen.toUInt64
+  let alen := acctIdLen.toUInt64
+  let rlen := recipLen.toUInt64
+  let mlen := msgLen.toUInt64
+  let hlen := hostLen.toUInt64
+  if tlen > maxTokenLen || alen == 0 || alen > maxAccountIdLen ||
+     rlen == 0 || rlen > maxRecipientLen || mlen > maxMsgLen ||
+     hlen == 0 || hlen > maxHostLen then
+    return 0
+  let n ← writePostStartChatHttpPayload 0 1 0 0 hlen tlen alen rlen mlen
+  if n > maxHttpOnlyLen then return 0
+  return n.toUInt32
 
 /-- Explicitly zeroes `tx_buf[startOff .. startOff + len - 1]` (wipes Bearer token after TX!). -/
 @[export silo_beeper_http_zeroize_tx]
@@ -1050,5 +1538,181 @@ theorem beeper_http_json_depth_state_exact :
     sEnd = 3 ∧
     sPop = 2 := by
   decide
+
+/-! ## 8. Zero-Alloc `GET /v1/accounts` JSON Parser (`tx_buf[0 .. count*128 - 1]`)
+
+Fixed `128 B` record stride (`slot ∈ 0..5`, `6 * 128 = 768 B <= 1600 B`):
+  - `[0..47]`   : `accountID` (up to 47 printable ASCII chars + NUL)
+  - `[48..71]`  : `network`   (`"network"` > `"service"` > `"type"`, up to 23 chars + NUL)
+  - `[72..103]` : `displayName` (`"fullName"` > `"displayName"` > `"username"`, up to 31 chars + NUL)
+  - `[104]`     : `accountIdLen`
+  - `[105]`     : `networkLen`
+  - `[106]`     : `displayNameLen`
+  - `[107]`     : `netBadgeId` (`0..8`, matching `SiloBeeper.lean`)
+  - `[108..127]`: reserved zero bytes. -/
+
+private def matchQuotedKey (pos blen keyTag : UInt64) : BaseIO Bool := do
+  let kLen := jsonStrKeyLen keyTag
+  if kLen == 0 || pos + kLen + 4 >= blen then return false
+  let ok ← matchStrKeyLoop (pos + 1) keyTag 0 kLen
+  if !ok then return false
+  return (← rxGet8 (pos + 1 + kLen)) == 0x22
+
+private partial def copyJsonStrToTxLoop
+    (rxPos valEnd txOff written maxWrite : UInt64) : BaseIO UInt64 := do
+  if rxPos >= valEnd || written >= maxWrite then return written
+  let b ← rxGet8 rxPos
+  if b == 0x5C && rxPos + 1 < valEnd then
+    let nxt ← rxGet8 (rxPos + 1)
+    let out := if nxt == 0x22 || nxt == 0x5C || nxt == 0x2F then nxt else sanitizeAscii nxt
+    txPut8 (txOff + written) out
+    copyJsonStrToTxLoop (rxPos + 2) valEnd txOff (written + 1) maxWrite
+  else
+    txPut8 (txOff + written) (sanitizeAscii b)
+    copyJsonStrToTxLoop (rxPos + 1) valEnd txOff (written + 1) maxWrite
+
+private partial def zeroSlotTx (base idx rem : UInt64) : BaseIO Unit := do
+  if rem == 0 then return ()
+  txPut8 (base + idx) 0
+  zeroSlotTx base (idx + 1) (rem - 1)
+
+private def isLocalPrefixTx (base len : UInt64) : BaseIO Bool := do
+  if len < 8 then return false
+  let c0 := asciiToUpper (← txGet8 base)
+  let c1 := asciiToUpper (← txGet8 (base + 1))
+  let c2 := asciiToUpper (← txGet8 (base + 2))
+  let c3 := asciiToUpper (← txGet8 (base + 3))
+  let c4 := asciiToUpper (← txGet8 (base + 4))
+  let c5 ← txGet8 (base + 5)
+  return c0 == 0x4C && c1 == 0x4F && c2 == 0x43 && c3 == 0x41 && c4 == 0x4C && c5 == 0x2D
+
+private def inferNetBadgeFromTx (base len : UInt64) : BaseIO UInt64 := do
+  if len == 0 then return 7
+  let skipLocal ← isLocalPrefixTx base len
+  let off := if skipLocal then base + 6 else base
+  let c0 ← txGet8 off
+  let c1 ← if (if skipLocal then len - 6 else len) >= 2 then txGet8 (off + 1) else pure 0
+  return inferNetBadge2 c0 c1
+
+private def writeAccountField
+    (base fieldOff maxChars lenOff priOff pri valOff valEnd : UInt64) : BaseIO Unit := do
+  if valEnd <= valOff then return ()
+  if priOff != 0 then
+    let curPri ← txGet8 (base + priOff)
+    if pri < curPri then return ()
+  zeroSlotTx (base + fieldOff) 0 (maxChars + 1)
+  let n ← copyJsonStrToTxLoop valOff valEnd (base + fieldOff) 0 maxChars
+  txPut8 (base + fieldOff + n) 0
+  txPut8 (base + lenOff) n
+  if priOff != 0 && n > 0 then
+    txPut8 (base + priOff) pri
+
+private def tryMatchAccountField (pos blen depth acctDepth slotBase : UInt64) : BaseIO UInt64 := do
+  let mut matched := false
+  let mut keyLen : UInt64 := 0
+  let mut fieldOff : UInt64 := 0
+  let mut maxChars : UInt64 := 0
+  let mut lenOff : UInt64 := 0
+  let mut priOff : UInt64 := 0
+  let mut pri : UInt64 := 0
+  if depth == acctDepth && (← matchQuotedKey pos blen keyStrAccountId) then
+    matched := true; keyLen := 9; fieldOff := 0; maxChars := 47; lenOff := 104; priOff := 0; pri := 0
+  else if depth == acctDepth && (← matchQuotedKey pos blen keyStrNetwork) then
+    matched := true; keyLen := 7; fieldOff := 48; maxChars := 23; lenOff := 105; priOff := 108; pri := 3
+  else if depth == acctDepth && (← matchQuotedKey pos blen keyStrService) then
+    matched := true; keyLen := 7; fieldOff := 48; maxChars := 23; lenOff := 105; priOff := 108; pri := 2
+  else if (depth == acctDepth || depth == acctDepth + 1) && (← matchQuotedKey pos blen keyStrType) then
+    matched := true; keyLen := 4; fieldOff := 48; maxChars := 23; lenOff := 105; priOff := 108; pri := 1
+  else if (depth == acctDepth || depth == acctDepth + 1) && (← matchQuotedKey pos blen keyStrFullName) then
+    matched := true; keyLen := 8; fieldOff := 72; maxChars := 31; lenOff := 106; priOff := 109; pri := 3
+  else if (depth == acctDepth || depth == acctDepth + 1) && (← matchQuotedKey pos blen keyStrDisplayName) then
+    matched := true; keyLen := 11; fieldOff := 72; maxChars := 31; lenOff := 106; priOff := 109; pri := 2
+  else if (depth == acctDepth || depth == acctDepth + 1) && (← matchQuotedKey pos blen keyStrUsername) then
+    matched := true; keyLen := 8; fieldOff := 72; maxChars := 31; lenOff := 106; priOff := 109; pri := 1
+  if !matched then return 0
+  let pColon ← skipJsonWsLoop (pos + 2 + keyLen) blen
+  if pColon >= blen || (← rxGet8 pColon) != 0x3A then return 0
+  let pValQ ← skipJsonWsLoop (pColon + 1) blen
+  if pValQ >= blen || (← rxGet8 pValQ) != 0x22 then return 0
+  let valOff := pValQ + 1
+  let valEnd ← scanJsonStrEndLoop valOff blen
+  if valEnd >= blen then return 0
+  writeAccountField slotBase fieldOff maxChars lenOff priOff pri valOff valEnd
+  return okBit ||| ((valEnd + 1) &&& (0xFFFFFFFF : UInt64))
+
+private partial def parseAccountsLoop
+    (pos blen st acctDepth slot maxAccts : UInt64) : BaseIO UInt64 := do
+  if pos >= blen || slot >= maxAccts then return slot
+  let b ← rxGet8 pos
+  let depth := st &&& (0xFFFF : UInt64)
+  let inStr := (st >>> (16 : UInt64)) &&& (1 : UInt64)
+  if inStr == 1 then
+    parseAccountsLoop (pos + 1) blen (jsonStepState st b) acctDepth slot maxAccts
+  else if b == 0x22 then
+    let slotBase := slot <<< (7 : UInt64)
+    if depth == acctDepth || depth == acctDepth + 1 then
+      let m ← tryMatchAccountField pos blen depth acctDepth slotBase
+      if (m &&& okBit) != 0 then
+        let nextPos := m &&& (0xFFFFFFFF : UInt64)
+        parseAccountsLoop nextPos blen st acctDepth slot maxAccts
+      else
+        let strEnd ← scanJsonStrEndLoop (pos + 1) blen
+        if strEnd < blen then
+          parseAccountsLoop (strEnd + 1) blen st acctDepth slot maxAccts
+        else
+          return slot
+    else
+      let strEnd ← scanJsonStrEndLoop (pos + 1) blen
+      if strEnd < blen then
+        parseAccountsLoop (strEnd + 1) blen st acctDepth slot maxAccts
+      else
+        return slot
+  else
+    let st' := jsonStepState st b
+    let d' := st' &&& (0xFFFF : UInt64)
+    if b == 0x7B && d' == acctDepth then
+      zeroSlotTx (slot <<< (7 : UInt64)) 0 acctRecordSize
+      parseAccountsLoop (pos + 1) blen st' acctDepth slot maxAccts
+    else if b == 0x7D && d' == acctDepth - 1 then
+      let slotBase := slot <<< (7 : UInt64)
+      let alen ← txGet8 (slotBase + 104)
+      if alen > 0 then
+        let nlen ← txGet8 (slotBase + 105)
+        let badge ←
+          if nlen > 0 then inferNetBadgeFromTx (slotBase + 48) nlen
+          else inferNetBadgeFromTx slotBase alen
+        txPut8 (slotBase + 107) badge
+        txPut8 (slotBase + 108) 0
+        txPut8 (slotBase + 109) 0
+        let slot' := slot + 1
+        parseAccountsLoop (pos + 1) blen st' acctDepth slot' maxAccts
+      else
+        parseAccountsLoop (pos + 1) blen st' acctDepth slot maxAccts
+    else if d' == 0 then
+      return slot
+    else if b == 0x5D && acctDepth == 3 && d' == 1 && slot > 0 then
+      return slot
+    else
+      parseAccountsLoop (pos + 1) blen st' acctDepth slot maxAccts
+
+/-- Parses up to `min(maxAccts, 6)` Beeper `Account` objects from `rx_buf[startOff .. bufLen - 1]`.
+    Supports BOTH raw JSON array `[{...}]` and wrapped `{"items":[{...}]}`, key-order independent,
+    extracting `accountID`, `network`/`service`/`type`, and `fullName`/`displayName`/`username`.
+    Writes fixed `128 B` NUL-terminated records to `tx_buf[0 .. count*128 - 1]` and returns `count`. -/
+@[export silo_beeper_http_parse_accounts]
+def parseAccounts (bufLen startOff maxAccts : UInt32) : BaseIO UInt32 := do
+  let blen := if bufLen.toUInt64 <= maxRxScanLen then bufLen.toUInt64 else maxRxScanLen
+  let lim := if maxAccts.toUInt64 <= maxAccounts then maxAccts.toUInt64 else maxAccounts
+  if lim == 0 || startOff.toUInt64 >= blen then return 0
+  let p0 ← skipJsonWsLoop startOff.toUInt64 blen
+  if p0 >= blen then return 0
+  let first ← rxGet8 p0
+  let acctDepth : UInt64 :=
+    if first == 0x5B then 2      -- '[' -> raw array of Account objects
+    else if first == 0x7B then 3 -- '{' -> {"items": [Account, ...]}
+    else 0
+  if acctDepth == 0 then return 0
+  let count ← parseAccountsLoop p0 blen 0 acctDepth 0 lim
+  return count.toUInt32
 
 end SiloBeeperHttp

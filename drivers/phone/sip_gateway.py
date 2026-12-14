@@ -8,13 +8,16 @@ Google Pixel 9 Pro XL (`komodo`).
 Modes:
   python3 sip_gateway.py --self-test
   python3 sip_gateway.py --echo-server [--bind 0.0.0.0] [--port 5060] [--rtp-port 5062]
+  python3 sip_gateway.py --echo-server --require-auth --user alice --password secret [--auth-code 401|407]
   SIP_PASSWORD=... python3 sip_gateway.py --trunk-host sip.example.net --trunk-user myuser
 """
 import argparse
 import hashlib
+import hmac
 import math
 import os
 import re
+import secrets
 import socket
 import struct
 import sys
@@ -224,7 +227,45 @@ def parse_www_authenticate(header_val: str) -> dict:
     out = {}
     for k, v in re.findall(r'(\w+)="([^"]*)"', header_val):
         out[k.lower()] = v
+    for k, v in re.findall(r'(\w+)=([^",\s]+)', header_val):
+        out.setdefault(k.lower(), v)
     return out
+
+
+def verify_digest_auth(
+    header_val: str,
+    expected_user: str,
+    expected_password: str,
+    expected_realm: str,
+    valid_nonces: set[str],
+    method: str,
+) -> tuple[bool, str]:
+    """Verify RFC 2617 MD5 Digest Authorization/Proxy-Authorization header (constant-time)."""
+    if not header_val or not header_val.strip().lower().startswith("digest "):
+        return False, "missing_digest"
+    params = parse_www_authenticate(header_val)
+    user = params.get("username", "")
+    realm = params.get("realm", "")
+    nonce = params.get("nonce", "")
+    uri = params.get("uri", "")
+    got_resp = params.get("response", "").lower()
+    if not (user and realm and nonce and uri and len(got_resp) == 32):
+        return False, "missing_fields"
+    if user != expected_user:
+        return False, "bad_user"
+    if realm != expected_realm:
+        return False, "bad_realm"
+    if nonce not in valid_nonces:
+        return False, "bad_nonce"
+    alg = params.get("algorithm", "MD5").upper()
+    if alg != "MD5":
+        return False, "bad_alg"
+    ha1 = hashlib.md5(f"{user}:{realm}:{expected_password}".encode("utf-8")).hexdigest()
+    ha2 = hashlib.md5(f"{method.upper()}:{uri}".encode("utf-8")).hexdigest()
+    expected_resp = hashlib.md5(f"{ha1}:{nonce}:{ha2}".encode("utf-8")).hexdigest()
+    if not hmac.compare_digest(got_resp, expected_resp):
+        return False, "bad_response"
+    return True, "ok"
 
 
 # ============================================================================
@@ -242,8 +283,15 @@ class SiloSipEchoServer:
         tone_hz: float = 440.0,
         greeting_ms: int = 0,
         bridge_peer: tuple[str, int] | None = None,
+        require_auth: bool = False,
+        auth_user: str = "",
+        auth_password: str = "",
+        auth_realm: str = "silo.local",
+        auth_code: int = 401,
         quiet: bool = False,
     ):
+        if auth_code not in (401, 407):
+            raise ValueError(f"auth_code must be 401 or 407, got {auth_code}")
         self.bind_ip = bind_ip
         self.sip_port = sip_port
         self.rtp_port = rtp_port
@@ -252,6 +300,11 @@ class SiloSipEchoServer:
         self.tone_hz = tone_hz
         self.greeting_ms = max(0, greeting_ms)
         self.bridge_peer = bridge_peer
+        self.require_auth = bool(require_auth)
+        self.auth_user = auth_user
+        self.auth_password = auth_password
+        self.auth_realm = auth_realm
+        self.auth_code = auth_code
         self.quiet = quiet
         self._stop = threading.Event()
         self._lock = threading.Lock()
@@ -266,6 +319,9 @@ class SiloSipEchoServer:
         self.actual_sip_port = self.sip_sock.getsockname()[1]
         self.actual_rtp_port = self.rtp_sock.getsockname()[1]
         self.active_calls: dict[str, dict] = {}
+        self.registrations: dict[str, dict] = {}
+        self._nonces: set[str] = set()
+        self._nonce_order: list[str] = []
         self.rtp_rx_count = 0
         self.rtp_tx_count = 0
         self.last_rtp_ts = 0.0
@@ -273,6 +329,45 @@ class SiloSipEchoServer:
         self._tx_seq = 1
         self._tx_ts = 160
         self._threads: list[threading.Thread] = []
+
+    def _issue_nonce(self) -> str:
+        nonce = secrets.token_hex(12)
+        with self._lock:
+            self._nonces.add(nonce)
+            self._nonce_order.append(nonce)
+            if len(self._nonce_order) > 128:
+                old = self._nonce_order.pop(0)
+                self._nonces.discard(old)
+        return nonce
+
+    def _check_or_challenge(self, msg: dict, addr: tuple[str, int], local_ip: str, method: str) -> bool:
+        if not self.require_auth:
+            return True
+        auth_hdr_name = "proxy-authorization" if self.auth_code == 407 else "authorization"
+        hdr_val = msg["headers"].get(auth_hdr_name, "")
+        if not hdr_val:
+            alt_name = "authorization" if self.auth_code == 407 else "proxy-authorization"
+            hdr_val = msg["headers"].get(alt_name, "")
+        with self._lock:
+            nonces_snap = set(self._nonces)
+        ok, reason = verify_digest_auth(
+            hdr_val, self.auth_user, self.auth_password, self.auth_realm, nonces_snap, method
+        )
+        if ok:
+            return True
+        nonce = self._issue_nonce()
+        ch_hdr = (
+            f'Proxy-Authenticate: Digest realm="{self.auth_realm}", nonce="{nonce}", algorithm=MD5'
+            if self.auth_code == 407
+            else f'WWW-Authenticate: Digest realm="{self.auth_realm}", nonce="{nonce}", algorithm=MD5'
+        )
+        phrase = "Proxy Authentication Required" if self.auth_code == 407 else "Unauthorized"
+        resp = make_sip_response(
+            msg, self.auth_code, phrase, local_ip, self.actual_sip_port, extra_headers=[ch_hdr]
+        )
+        self._send_sip(resp, addr)
+        self._log(f"[SIP] {self.auth_code} Digest challenge for {method} ({reason}) -> {addr[0]}:{addr[1]}")
+        return False
 
     def _log(self, msg: str) -> None:
         if not self.quiet:
@@ -401,10 +496,33 @@ class SiloSipEchoServer:
                 self._send_sip(
                     make_sip_response(
                         msg, 200, "OK", local_ip, self.actual_sip_port,
-                        extra_headers=["Allow: INVITE, ACK, CANCEL, BYE, OPTIONS"],
+                        extra_headers=["Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, REGISTER"],
                     ),
                     addr,
                 )
+            elif method == "REGISTER":
+                if not self._check_or_challenge(msg, addr, local_ip, "REGISTER"):
+                    continue
+                exp_s = msg["headers"].get("expires", "300").strip()
+                expires = int(exp_s) if exp_s.isdigit() else 300
+                contact = msg["headers"].get("contact", f"<sip:s@{addr[0]}:{addr[1]}>")
+                aor = msg["headers"].get("to", f"<sip:s@{local_ip}>").split(";", 1)[0]
+                with self._lock:
+                    if expires == 0:
+                        self.registrations.pop(aor, None)
+                    else:
+                        self.registrations[aor] = {
+                            "contact": contact,
+                            "addr": addr,
+                            "expires": expires,
+                            "updated": time.monotonic(),
+                        }
+                extra = [f"Expires: {expires}"]
+                self._send_sip(
+                    make_sip_response(msg, 200, "OK", local_ip, self.actual_sip_port, extra_headers=extra),
+                    addr,
+                )
+                self._log(f"[SIP] REGISTER 200 OK aor={aor} expires={expires} from {addr[0]}:{addr[1]}")
             elif method == "INVITE":
                 with self._lock:
                     existing = self.active_calls.get(cid)
@@ -415,6 +533,8 @@ class SiloSipEchoServer:
                     elif existing["state"] == "answered":
                         sdp = make_sdp_body(existing["local_ip"], self.actual_rtp_port)
                         self._send_sip(make_sip_response(existing["invite_msg"], 200, "OK", existing["local_ip"], self.actual_sip_port, sdp_body=sdp), addr)
+                    continue
+                if not self._check_or_challenge(msg, addr, local_ip, "INVITE"):
                     continue
                 sdp_ip = msg["sdp_ip"]
                 if not sdp_ip or sdp_ip == "0.0.0.0":
@@ -521,23 +641,23 @@ class SiloSipEchoServer:
                 self.rtp_rx_count += 1
                 rx_n = self.rtp_rx_count
                 jit = self.jitter_ms
+                is_from_bridge = (self.mode == "bridge" and self.bridge_peer is not None and addr == self.bridge_peer)
                 target_call = None
-                for c in self.active_calls.values():
-                    if c["peer_rtp"][0] == addr[0] or addr == c["peer_rtp"]:
-                        target_call = c
-                        break
-                if target_call is not None:
-                    target_call["rtp_rx"] += 1
-                    target_call["peer_rtp"] = addr  # Symmetric RTP (RFC 4961)
-                    if peak > target_call["peak_max"]:
-                        target_call["peak_max"] = peak
+                if not is_from_bridge:
+                    for c in self.active_calls.values():
+                        if addr == c["peer_rtp"] or c["peer_rtp"][0] == addr[0]:
+                            target_call = c
+                            break
+                    if target_call is not None:
+                        target_call["rtp_rx"] += 1
+                        target_call["peer_rtp"] = addr  # Symmetric RTP (RFC 4961)
+                        if peak > target_call["peak_max"]:
+                            target_call["peak_max"] = peak
                 bridge_target = None
                 if self.mode == "bridge" and self.bridge_peer is not None:
-                    if addr == self.bridge_peer:
-                        if target_call is None and self.active_calls:
+                    if is_from_bridge:
+                        if self.active_calls:
                             bridge_target = next(iter(self.active_calls.values()))["peer_rtp"]
-                        elif target_call is not None:
-                            bridge_target = target_call["peer_rtp"]
                     else:
                         bridge_target = self.bridge_peer
             if self.mode == "echo":
@@ -597,7 +717,20 @@ def run_trunk_proxy(bind_ip: str, local_port: int, trunk_host: str, trunk_port: 
                         uri = f"sip:{last_invite_num}@{trunk_host}"
                         auth_val = compute_digest_auth(trunk_user, password, ch["realm"], ch["nonce"], "INVITE", uri)
                         hdr_name = "Proxy-Authorization" if msg["status"] == 407 else "Authorization"
-                        authed = last_req_raw.decode("latin-1").replace("\r\n\r\n", f"\r\n{hdr_name}: {auth_val}\r\n\r\n", 1)
+                        authed_txt = last_req_raw.decode("latin-1")
+                        authed_txt = re.sub(
+                            r"(?im)^CSeq:\s*(\d+)\s+INVITE",
+                            lambda m: f"CSeq: {int(m.group(1)) + 1} INVITE",
+                            authed_txt,
+                            count=1,
+                        )
+                        authed_txt = re.sub(
+                            r"(?im)(;branch=z9hG4bK[A-Za-z0-9._-]+)",
+                            r"\1a",
+                            authed_txt,
+                            count=1,
+                        )
+                        authed = authed_txt.replace("\r\n\r\n", f"\r\n{hdr_name}: {auth_val}\r\n\r\n", 1)
                         sock.sendto(authed.encode("latin-1"), (trunk_ip, trunk_port))
                         print(f"[TRUNK] Responded to {msg['status']} Digest challenge for {last_invite_num}", flush=True)
                         continue
@@ -630,10 +763,22 @@ def run_self_test() -> int:
         assert abs(dp - amp) <= max(32, amp // 16)
     tests.append("ITU-T G.711 u-law encode/decode symmetry & accuracy")
 
-    # 2. RFC 2617 Digest auth helper
+    # 2. RFC 1321 MD5 + RFC 2617 Section 3.5 Digest vector + verify_digest_auth negative tests
+    assert hashlib.md5(b"").hexdigest() == "d41d8cd98f00b204e9800998ecf8427e"
+    assert hashlib.md5(b"abc").hexdigest() == "900150983cd24fb0d6963f7d28e17f72"
+    r_ha1 = hashlib.md5(b"Mufasa:testrealm@host.com:Circle Of Life").hexdigest()
+    r_ha2 = hashlib.md5(b"GET:/dir/index.html").hexdigest()
+    assert r_ha1 == "939e7578ed9e3c518a452acee763bce9"
+    assert r_ha2 == "39aff3a2bab6126f332b942af96d3366"
+    assert hashlib.md5(f"{r_ha1}:dcd98b7102dd2f0e8b11d0f600bfb0c093:{r_ha2}".encode()).hexdigest() == "670fd8c2df070c60b045671b8b24ff02"
     auth = compute_digest_auth("alice", "secret", "sip.test", "abcdef12", "INVITE", "sip:+17875551234@sip.test")
     assert 'username="alice"' in auth and 'realm="sip.test"' in auth and 'response="' in auth
-    tests.append("RFC 2617 SIP MD5 Digest authentication header generation")
+    ok_d, why_d = verify_digest_auth(auth, "alice", "secret", "sip.test", {"abcdef12"}, "INVITE")
+    assert ok_d and why_d == "ok"
+    assert not verify_digest_auth(auth, "alice", "wrong", "sip.test", {"abcdef12"}, "INVITE")[0]
+    assert not verify_digest_auth(auth, "alice", "secret", "sip.test", {"other"}, "INVITE")[0]
+    assert not verify_digest_auth(auth, "alice", "secret", "sip.test", {"abcdef12"}, "REGISTER")[0]
+    tests.append("RFC 1321 MD5 + RFC 2617 Digest KAT & constant-time verify_digest_auth rejection")
 
     # 3. Full live loopback SIP + RTP call (INVITE -> 100 -> 180 -> 200 -> ACK -> 10 RTP PCMU -> BYE -> 200)
     srv = SiloSipEchoServer(bind_ip="127.0.0.1", sip_port=0, rtp_port=0, ring_ms=20, quiet=True)
@@ -830,6 +975,216 @@ def run_self_test() -> int:
         c3r.close()
         srv3.stop()
 
+    # 6. REGISTER -> 401 -> authed REGISTER -> 200 OK (+ bad password rejection) + INVITE -> 401 -> 180 -> 200 -> RTP -> BYE
+    for auth_code, ch_hdr_name, rsp_hdr_name in (
+        (401, "www-authenticate", "Authorization"),
+        (407, "proxy-authenticate", "Proxy-Authorization"),
+    ):
+        srv_a = SiloSipEchoServer(
+            bind_ip="127.0.0.1", sip_port=0, rtp_port=0, ring_ms=10, mode="echo",
+            require_auth=True, auth_user="alice", auth_password="test-only-password",
+            auth_realm="silo.test", auth_code=auth_code, quiet=True,
+        )
+        srv_a.start()
+        cs = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        cs.bind(("127.0.0.1", 0))
+        cs.settimeout(2.0)
+        cr = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        cr.bind(("127.0.0.1", 0))
+        cr.settimeout(2.0)
+        try:
+            sp = cs.getsockname()[1]
+            rp = cr.getsockname()[1]
+            if auth_code == 401:
+                reg1 = (
+                    f"REGISTER sip:silo.test SIP/2.0\r\n"
+                    f"Via: SIP/2.0/UDP 127.0.0.1:{sp};branch=z9hG4bKreg1\r\n"
+                    f"From: <sip:alice@silo.test>;tag=r1\r\n"
+                    f"To: <sip:alice@silo.test>\r\n"
+                    f"Call-ID: regcall1@127.0.0.1\r\n"
+                    f"CSeq: 1 REGISTER\r\n"
+                    f"Contact: <sip:alice@127.0.0.1:{sp}>\r\n"
+                    f"Expires: 300\r\n"
+                    f"Content-Length: 0\r\n\r\n"
+                ).encode("ascii")
+                cs.sendto(reg1, ("127.0.0.1", srv_a.actual_sip_port))
+                m_ch = parse_sip_message(cs.recvfrom(4096)[0])
+                assert m_ch["status"] == 401
+                ch = parse_www_authenticate(m_ch["headers"][ch_hdr_name])
+                assert ch["realm"] == "silo.test" and ch["nonce"]
+
+                bad_val = compute_digest_auth("alice", "wrong-pw", ch["realm"], ch["nonce"], "REGISTER", "sip:silo.test")
+                reg_bad = (
+                    f"REGISTER sip:silo.test SIP/2.0\r\n"
+                    f"Via: SIP/2.0/UDP 127.0.0.1:{sp};branch=z9hG4bKregb\r\n"
+                    f"From: <sip:alice@silo.test>;tag=r1\r\n"
+                    f"To: <sip:alice@silo.test>\r\n"
+                    f"Call-ID: regcall1@127.0.0.1\r\n"
+                    f"CSeq: 2 REGISTER\r\n"
+                    f"Contact: <sip:alice@127.0.0.1:{sp}>\r\n"
+                    f"Expires: 300\r\n"
+                    f"{rsp_hdr_name}: {bad_val}\r\n"
+                    f"Content-Length: 0\r\n\r\n"
+                ).encode("ascii")
+                cs.sendto(reg_bad, ("127.0.0.1", srv_a.actual_sip_port))
+                assert parse_sip_message(cs.recvfrom(4096)[0])["status"] == 401
+
+                ok_val = compute_digest_auth("alice", "test-only-password", ch["realm"], ch["nonce"], "REGISTER", "sip:silo.test")
+                reg2 = (
+                    f"REGISTER sip:silo.test SIP/2.0\r\n"
+                    f"Via: SIP/2.0/UDP 127.0.0.1:{sp};branch=z9hG4bKreg2\r\n"
+                    f"From: <sip:alice@silo.test>;tag=r1\r\n"
+                    f"To: <sip:alice@silo.test>\r\n"
+                    f"Call-ID: regcall1@127.0.0.1\r\n"
+                    f"CSeq: 3 REGISTER\r\n"
+                    f"Contact: <sip:alice@127.0.0.1:{sp}>\r\n"
+                    f"Expires: 300\r\n"
+                    f"{rsp_hdr_name}: {ok_val}\r\n"
+                    f"Content-Length: 0\r\n\r\n"
+                ).encode("ascii")
+                cs.sendto(reg2, ("127.0.0.1", srv_a.actual_sip_port))
+                m_reg_ok = parse_sip_message(cs.recvfrom(4096)[0])
+                assert m_reg_ok["status"] == 200 and m_reg_ok["headers"].get("expires") == "300"
+                assert "<sip:alice@silo.test>" in srv_a.registrations
+                tests.append("SIP REGISTER -> 401 -> wrong-pass 401 -> authed REGISTER -> 200 OK")
+
+            sdp_a = make_sdp_body("127.0.0.1", rp)
+            uri_a = "sip:+17875550100@silo.test"
+            inv_unauth = (
+                f"INVITE {uri_a} SIP/2.0\r\n"
+                f"Via: SIP/2.0/UDP 127.0.0.1:{sp};branch=z9hG4bKinv1\r\n"
+                f"From: <sip:alice@silo.test>;tag=i1\r\n"
+                f"To: <{uri_a}>\r\n"
+                f"Call-ID: authinv{auth_code}@127.0.0.1\r\n"
+                f"CSeq: 1 INVITE\r\n"
+                f"Contact: <sip:alice@127.0.0.1:{sp}>\r\n"
+                f"Content-Type: application/sdp\r\n"
+                f"Content-Length: {len(sdp_a)}\r\n\r\n"
+            ).encode("ascii") + sdp_a
+            cs.sendto(inv_unauth, ("127.0.0.1", srv_a.actual_sip_port))
+            m_ic = parse_sip_message(cs.recvfrom(4096)[0])
+            assert m_ic["status"] == auth_code
+            ch_i = parse_www_authenticate(m_ic["headers"][ch_hdr_name])
+            dval = compute_digest_auth("alice", "test-only-password", ch_i["realm"], ch_i["nonce"], "INVITE", uri_a)
+            inv_auth = (
+                f"INVITE {uri_a} SIP/2.0\r\n"
+                f"Via: SIP/2.0/UDP 127.0.0.1:{sp};branch=z9hG4bKinv2\r\n"
+                f"From: <sip:alice@silo.test>;tag=i1\r\n"
+                f"To: <{uri_a}>\r\n"
+                f"Call-ID: authinv{auth_code}@127.0.0.1\r\n"
+                f"CSeq: 2 INVITE\r\n"
+                f"Contact: <sip:alice@127.0.0.1:{sp}>\r\n"
+                f"{rsp_hdr_name}: {dval}\r\n"
+                f"Content-Type: application/sdp\r\n"
+                f"Content-Length: {len(sdp_a)}\r\n\r\n"
+            ).encode("ascii") + sdp_a
+            cs.sendto(inv_auth, ("127.0.0.1", srv_a.actual_sip_port))
+            st_a = []
+            rtp_p_a = 0
+            for _ in range(3):
+                ma = parse_sip_message(cs.recvfrom(4096)[0])
+                st_a.append(ma["status"])
+                if ma["status"] == 200:
+                    rtp_p_a = ma["sdp_audio_port"]
+            assert st_a == [100, 180, 200] and rtp_p_a == srv_a.actual_rtp_port
+            ack_a = (
+                f"ACK {uri_a} SIP/2.0\r\n"
+                f"Via: SIP/2.0/UDP 127.0.0.1:{sp};branch=z9hG4bKack1\r\n"
+                f"From: <sip:alice@silo.test>;tag=i1\r\n"
+                f"To: <{uri_a}>;tag=silo99\r\n"
+                f"Call-ID: authinv{auth_code}@127.0.0.1\r\n"
+                f"CSeq: 2 ACK\r\n"
+                f"Content-Length: 0\r\n\r\n"
+            ).encode("ascii")
+            cs.sendto(ack_a, ("127.0.0.1", srv_a.actual_sip_port))
+            tone_a = make_pcmu_sine_frame(440.0, 0, 160, 12000.0)
+            cr.sendto(build_rtp_packet(1, 160, 0xCAFEBABE, tone_a, pt=0), ("127.0.0.1", rtp_p_a))
+            ep_a = parse_rtp_packet(cr.recvfrom(2048)[0])
+            assert ep_a["payload"] == tone_a
+            bye_a = (
+                f"BYE {uri_a} SIP/2.0\r\n"
+                f"Via: SIP/2.0/UDP 127.0.0.1:{sp};branch=z9hG4bKbye1\r\n"
+                f"From: <sip:alice@silo.test>;tag=i1\r\n"
+                f"To: <{uri_a}>;tag=silo99\r\n"
+                f"Call-ID: authinv{auth_code}@127.0.0.1\r\n"
+                f"CSeq: 3 BYE\r\n"
+                f"Content-Length: 0\r\n\r\n"
+            ).encode("ascii")
+            cs.sendto(bye_a, ("127.0.0.1", srv_a.actual_sip_port))
+            assert parse_sip_message(cs.recvfrom(4096)[0])["status"] == 200
+            tests.append(f"SIP INVITE -> {auth_code} Digest ({rsp_hdr_name}) -> 100/180/200 -> ACK -> RTP echo -> BYE")
+        finally:
+            cs.close()
+            cr.close()
+            srv_a.stop()
+
+    # 8. Greeting confirmation burst in echo mode (440/660 Hz burst on ACK)
+    srv_g = SiloSipEchoServer(bind_ip="127.0.0.1", sip_port=0, rtp_port=0, ring_ms=0, mode="echo", greeting_ms=100, quiet=True)
+    srv_g.start()
+    cgs = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); cgs.bind(("127.0.0.1", 0)); cgs.settimeout(2.0)
+    cgr = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); cgr.bind(("127.0.0.1", 0)); cgr.settimeout(2.0)
+    try:
+        gsp, grp = cgs.getsockname()[1], cgr.getsockname()[1]
+        gsdp = make_sdp_body("127.0.0.1", grp)
+        ginv = (
+            f"INVITE sip:100@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:{gsp};branch=z9hG4bKg1\r\n"
+            f"From: <sip:s@127.0.0.1>;tag=g1\r\nTo: <sip:100@127.0.0.1>\r\nCall-ID: greet1@127.0.0.1\r\n"
+            f"CSeq: 1 INVITE\r\nContent-Type: application/sdp\r\nContent-Length: {len(gsdp)}\r\n\r\n"
+        ).encode("ascii") + gsdp
+        cgs.sendto(ginv, ("127.0.0.1", srv_g.actual_sip_port))
+        assert [parse_sip_message(cgs.recvfrom(4096)[0])["status"] for _ in range(3)] == [100, 180, 200]
+        gack = (
+            f"ACK sip:100@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:{gsp};branch=z9hG4bKg2\r\n"
+            f"From: <sip:s@127.0.0.1>;tag=g1\r\nTo: <sip:100@127.0.0.1>;tag=silo99\r\nCall-ID: greet1@127.0.0.1\r\n"
+            f"CSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n"
+        ).encode("ascii")
+        cgs.sendto(gack, ("127.0.0.1", srv_g.actual_sip_port))
+        for _ in range(5):
+            eg = parse_rtp_packet(cgr.recvfrom(2048)[0])
+            assert eg["pt"] == 0 and len(eg["payload"]) == 160 and rtp_peak_amplitude(eg["payload"]) > 10000
+        tests.append("Echo mode --greeting-ms confirmation burst (5 x 160B PCMU frames on ACK)")
+    finally:
+        cgs.close(); cgr.close(); srv_g.stop()
+
+    # 9. Bidirectional RTP bridge mode (client A <-> SiloSipEchoServer bridge <-> peer B)
+    peer_b = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    peer_b.bind(("127.0.0.1", 0))
+    peer_b.settimeout(2.0)
+    srv_b = SiloSipEchoServer(
+        bind_ip="127.0.0.1", sip_port=0, rtp_port=0, ring_ms=0, mode="bridge",
+        bridge_peer=("127.0.0.1", peer_b.getsockname()[1]), quiet=True,
+    )
+    srv_b.start()
+    cbs = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); cbs.bind(("127.0.0.1", 0)); cbs.settimeout(2.0)
+    cbr = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); cbr.bind(("127.0.0.1", 0)); cbr.settimeout(2.0)
+    try:
+        bsp, brp = cbs.getsockname()[1], cbr.getsockname()[1]
+        bsdp = make_sdp_body("127.0.0.1", brp)
+        binv = (
+            f"INVITE sip:100@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:{bsp};branch=z9hG4bKb1\r\n"
+            f"From: <sip:s@127.0.0.1>;tag=b1\r\nTo: <sip:100@127.0.0.1>\r\nCall-ID: bridge1@127.0.0.1\r\n"
+            f"CSeq: 1 INVITE\r\nContent-Type: application/sdp\r\nContent-Length: {len(bsdp)}\r\n\r\n"
+        ).encode("ascii") + bsdp
+        cbs.sendto(binv, ("127.0.0.1", srv_b.actual_sip_port))
+        assert [parse_sip_message(cbs.recvfrom(4096)[0])["status"] for _ in range(3)] == [100, 180, 200]
+        back = (
+            f"ACK sip:100@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:{bsp};branch=z9hG4bKb2\r\n"
+            f"From: <sip:s@127.0.0.1>;tag=b1\r\nTo: <sip:100@127.0.0.1>;tag=silo99\r\nCall-ID: bridge1@127.0.0.1\r\n"
+            f"CSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n"
+        ).encode("ascii")
+        cbs.sendto(back, ("127.0.0.1", srv_b.actual_sip_port))
+        p_ab = build_rtp_packet(10, 1600, 0x11111111, make_pcmu_sine_frame(440.0, 0, 160, 12000.0), pt=0)
+        p_ba = build_rtp_packet(20, 3200, 0x22222222, make_pcmu_sine_frame(880.0, 0, 160, 12000.0), pt=0)
+        cbr.sendto(p_ab, ("127.0.0.1", srv_b.actual_rtp_port))
+        got_b, _ = peer_b.recvfrom(2048)
+        assert got_b == p_ab
+        peer_b.sendto(p_ba, ("127.0.0.1", srv_b.actual_rtp_port))
+        got_a, _ = cbr.recvfrom(2048)
+        assert got_a == p_ba
+        tests.append("Bidirectional RTP --mode bridge raw UDP PCMU relay (A <-> bridge <-> B)")
+    finally:
+        peer_b.close(); cbs.close(); cbr.close(); srv_b.stop()
+
     for i, name in enumerate(tests, 1):
         print(f"  [PASS {i}/{len(tests)}] {name}")
     print(f"ALL {len(tests)}/{len(tests)} Silo SIP/RTP sip_gateway.py self-tests PASSED!")
@@ -848,6 +1203,11 @@ def main() -> int:
     ap.add_argument("--tone-hz", type=float, default=440.0, help="Tone frequency Hz for --mode tone (default: 440)")
     ap.add_argument("--greeting-ms", type=int, default=0, help="Optional 440/660 Hz confirmation burst ms on ACK in echo mode (e.g. 600)")
     ap.add_argument("--bridge-peer", help="Optional IP:PORT peer for --mode bridge raw UDP PCMU relay")
+    ap.add_argument("--require-auth", action="store_true", help="Require RFC 2617 MD5 Digest Auth on REGISTER and INVITE")
+    ap.add_argument("--user", default="", help="Expected SIP auth username for --require-auth")
+    ap.add_argument("--password", default="", help="Expected SIP auth password for --require-auth (or set SIP_PASSWORD env)")
+    ap.add_argument("--realm", default="silo.local", help="SIP Digest realm for --require-auth (default: silo.local)")
+    ap.add_argument("--auth-code", type=int, choices=(401, 407), default=401, help="SIP Digest challenge code: 401 or 407 (default: 401)")
     ap.add_argument("--pixel-ip", help="Optional Pixel Wi-Fi 7 IP: send SIP OPTIONS every 10s so Pixel auto-learns gateway IP/MAC")
     ap.add_argument("--trunk-host", help="Optional PSTN SIP trunk hostname (reads SIP_PASSWORD from env)")
     ap.add_argument("--trunk-port", type=int, default=5060, help="PSTN SIP trunk UDP port (default: 5060)")
@@ -861,6 +1221,9 @@ def main() -> int:
             ap.error("--trunk-host requires --trunk-user")
         return run_trunk_proxy(args.bind, args.port, args.trunk_host, args.trunk_port, args.trunk_user)
     if args.echo_server:
+        auth_password = args.password or os.environ.get("SIP_PASSWORD", "")
+        if args.require_auth and (not args.user or not auth_password):
+            ap.error("--require-auth requires --user and --password (or SIP_PASSWORD env)")
         bridge_peer = None
         if args.mode == "bridge":
             if not args.bridge_peer or ":" not in args.bridge_peer:
@@ -876,11 +1239,17 @@ def main() -> int:
             tone_hz=args.tone_hz,
             greeting_ms=args.greeting_ms,
             bridge_peer=bridge_peer,
+            require_auth=args.require_auth,
+            auth_user=args.user,
+            auth_password=auth_password,
+            auth_realm=args.realm,
+            auth_code=args.auth_code,
         )
         srv.start()
+        auth_desc = f"auth={args.auth_code} realm={args.realm}" if args.require_auth else "auth=off"
         print(
             f"[SILO SIP] Server live on SIP UDP {args.bind}:{srv.actual_sip_port}, "
-            f"RTP UDP {args.bind}:{srv.actual_rtp_port} mode={args.mode} greeting={args.greeting_ms}ms (Ctrl-C to stop)",
+            f"RTP UDP {args.bind}:{srv.actual_rtp_port} mode={args.mode} greeting={args.greeting_ms}ms {auth_desc} (Ctrl-C to stop)",
             flush=True,
         )
         last_opt = 0.0

@@ -87,6 +87,8 @@ def dnsPortClient        : UInt64 := 53051 -- 0xCF3B
 def dnsHdrLen            : UInt64 := 12
 def dnsTypeA             : UInt64 := 1
 def dnsClassIn           : UInt64 := 1
+def dnsMaxHostLen        : UInt64 := 253   -- RFC 1035 max ASCII hostname length (ethLen <= 313 <= 512)
+def dnsMaxLabelLen       : UInt64 := 63    -- RFC 1035 max single label length
 def dnsExampleFrameLen   : UInt64 := 71    -- 14 Eth + 20 IPv4 + 8 UDP + 12 DNS + 13 QNAME + 4 QTYPE/CLASS
 def dnsIpifyFrameLen     : UInt64 := 73    -- 14 Eth + 20 IPv4 + 8 UDP + 12 DNS + 15 QNAME + 4 QTYPE/CLASS
 
@@ -794,6 +796,94 @@ def buildDnsQuery (srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp dnsIp txId 
   txWriteU16BE 40 (foldUdpCsum16 acc)
   return ethLen
 
+/-- Allowed RFC 1035 / SRV hostname label character (`A-Z`, `a-z`, `0-9`, `-`, `_`). -/
+def isDnsLabelChar (c : UInt64) : Bool :=
+  (c >= 0x30 && c <= 0x39) || -- '0'..'9'
+  (c >= 0x41 && c <= 0x5A) || -- 'A'..'Z'
+  (c >= 0x61 && c <= 0x7A) || -- 'a'..'z'
+  c == 0x2D || c == 0x5F      -- '-' or '_'
+
+/-- Pure 1-step validator state for ASCII hostnames:
+    returns next `curLabelLen` (`1..63` on label char, `0` right after `.`), or `0xFF` on error. -/
+def dnsHostStep (curLabelLen c : UInt64) : UInt64 :=
+  if c == 0x2E then -- '.'
+    if curLabelLen == 0 || curLabelLen > dnsMaxLabelLen then 0xFF else 0
+  else if isDnsLabelChar c then
+    let nxt := curLabelLen + 1
+    if nxt > dnsMaxLabelLen then 0xFF else nxt
+  else
+    0xFF
+
+private partial def validateDnsHostLoop (idx hostLen curLabelLen : UInt64) : BaseIO Bool := do
+  if idx >= hostLen then
+    return curLabelLen >= 1 && curLabelLen <= dnsMaxLabelLen
+  let c ← rxByte idx
+  let nxt := dnsHostStep curLabelLen c
+  if nxt == 0xFF then return false
+  validateDnsHostLoop (idx + 1) hostLen nxt
+
+private partial def txWriteDnsQnameFromRxLoop
+    (dstBase idx hostLen lenPos curLen : UInt64) : BaseIO Unit := do
+  if idx >= hostLen then
+    txByte lenPos curLen
+    txByte (dstBase + hostLen + 1) 0
+    return ()
+  let c ← rxByte idx
+  if c == 0x2E then
+    txByte lenPos curLen
+    txWriteDnsQnameFromRxLoop dstBase (idx + 1) hostLen (dstBase + idx + 1) 0
+  else
+    txByte (dstBase + idx + 1) c
+    txWriteDnsQnameFromRxLoop dstBase (idx + 1) hostLen lenPos (curLen + 1)
+
+/-- Build a complete 802.3 + IPv4 + UDP (`53051 -> 53`) + RFC 1035 DNS A query in `tx_buf`
+    from an arbitrary ASCII hostname placed in `rx_buf[0 .. hostLen-1]`:
+    - Validates `1 <= hostLen <= 253`, labels `1..63 B`, chars `[A-Za-z0-9._-]`, no leading/trailing `.` or `..`.
+    - Writes QNAME at `tx_buf[54 .. 54 + hostLen + 1]` (`qnameLen = hostLen + 2`).
+    - Computes exact RFC 1071 IPv4 header checksum and RFC 768 UDP checksum.
+    - Returns total Ethernet frame length (`60 + hostLen`, `<= 313 <= 512`), or `0` on invalid hostname.
+    - For LTE `rmnet` (raw IPv4 without Ethernet header), transmit `tx_buf[14 .. ethLen-1]`. -/
+@[export silo_wifinet_build_dns_query_rx]
+def buildDnsQueryRx (srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp dnsIp txId hostLen : UInt32) : BaseIO UInt64 := do
+  let hlen := hostLen.toUInt64
+  if hlen == 0 || hlen > dnsMaxHostLen then return 0
+  let ok ← validateDnsHostLoop 0 hlen 0
+  if !ok then return 0
+  let qnameLen : UInt64 := hlen + 2
+  let dnsLen   : UInt64 := dnsHdrLen + qnameLen + 4
+  let udpLen   : UInt64 := udpHdrLen + dnsLen
+  let ipLen    : UInt64 := ipv4MinHdrLen + udpLen
+  let ethLen   : UInt64 := ethHdrLen + ipLen
+  let sip := srcIp.toUInt64
+  let dip := dnsIp.toUInt64
+  let tid := txId.toUInt64 &&& 0xFFFF
+  -- 1. 802.3 Ethernet II header (0..13)
+  txWriteMac 0 dstMacHi16.toUInt64 dstMacLo32.toUInt64
+  txWriteMac 6 srcMacHi16.toUInt64 srcMacLo32.toUInt64
+  txWriteU16BE 12 ethTypeIpv4
+  -- 2. IPv4 header (14..33)
+  let ipCsum := ipv4HdrCsumPure ipLen tid 0x4000 ipv4DefaultTtl ipv4ProtoUdp sip dip
+  txByte 14 0x45; txByte 15 0x00
+  txWriteU16BE 16 ipLen; txWriteU16BE 18 tid; txWriteU16BE 20 0x4000
+  txByte 22 ipv4DefaultTtl; txByte 23 ipv4ProtoUdp
+  txWriteU16BE 24 ipCsum
+  txWriteU32BE 26 sip; txWriteU32BE 30 dip
+  -- 3. UDP header (34..41)
+  txWriteU16BE 34 dnsPortClient; txWriteU16BE 36 dnsPortServer
+  txWriteU16BE 38 udpLen; txWriteU16BE 40 0x0000
+  -- 4. RFC 1035 DNS Header (42..53): RD=1 (`0x0100`), QDCOUNT=1
+  txWriteU16BE 42 tid; txWriteU16BE 44 0x0100
+  txWriteU16BE 46 1; txWriteU16BE 48 0; txWriteU16BE 50 0; txWriteU16BE 52 0
+  -- 5. Question: dynamic QNAME + QTYPE=A(1) + QCLASS=IN(1)
+  txWriteDnsQnameFromRxLoop 54 0 hlen 54 0
+  txWriteU16BE (54 + qnameLen) dnsTypeA
+  txWriteU16BE (54 + qnameLen + 2) dnsClassIn
+  -- 6. RFC 768 UDP checksum over pseudo-header + UDP header/payload
+  let pseudo := csumAddIp32 (csumAddIp32 0 sip) dip + ipv4ProtoUdp + udpLen
+  let acc ← csumTxRangeLoop 34 ethLen pseudo
+  txWriteU16BE 40 (foldUdpCsum16 acc)
+  return ethLen
+
 /-- Skip a DNS domain name starting at `rx_buf[pos]` (supports RFC 1035 label chains AND `0xC0xx` pointers).
     Returns next byte offset (`> pos` and `<= limit`), or `0` on malformed/truncated name. -/
 private partial def skipDnsNameLoop (pos limit fuel : UInt64) : BaseIO UInt64 := do
@@ -1373,6 +1463,27 @@ theorem saved_wifi_best_rssi_selector_verified :
     ((b4 >>> 16) &&& 0xFF) == 0xD8 &&
     ((b4 >>> 8) &&& 0xFF) == 4 &&
     (b4 &&& 0xFF) == 3 := by
+  decide
+
+/-- Proof 8: Dynamic ASCII hostname DNS A-record validation (`dnsHostStep` / `isDnsLabelChar`)
+    and exact Ethernet frame length bound (`60 + hostLen <= 313 <= 512`). -/
+theorem dns_dynamic_rx_qname_verified :
+    let s1 := dnsHostStep 0 0x61  -- 'a' -> 1
+    let s2 := dnsHostStep s1 0x2D -- '-' -> 2
+    let s3 := dnsHostStep s2 0x31 -- '1' -> 3
+    let s4 := dnsHostStep s3 0x2E -- '.' -> 0
+    let s5 := dnsHostStep s4 0x5F -- '_' -> 1
+    let s6 := dnsHostStep s5 0x5A -- 'Z' -> 2
+    s1 == 1 && s2 == 2 && s3 == 3 && s4 == 0 && s5 == 1 && s6 == 2 &&
+    dnsHostStep 0 0x2E == 0xFF &&      -- leading '.' rejected
+    dnsHostStep 3 0x2F == 0xFF &&      -- '/' rejected
+    dnsHostStep 63 0x61 == 0xFF &&     -- 64-byte label rejected
+    dnsHostStep 62 0x61 == 63 &&       -- 63-byte label accepted
+    dnsHostStep 63 0x2E == 0 &&        -- '.' after 63-byte label accepted
+    ethHdrLen + ipv4MinHdrLen + udpHdrLen + dnsHdrLen + (11 + 2) + 4 == dnsExampleFrameLen &&
+    ethHdrLen + ipv4MinHdrLen + udpHdrLen + dnsHdrLen + (13 + 2) + 4 == dnsIpifyFrameLen &&
+    ethHdrLen + ipv4MinHdrLen + udpHdrLen + dnsHdrLen + (dnsMaxHostLen + 2) + 4 == 313 &&
+    313 <= 512 := by
   decide
 
 end SiloWifiNet

@@ -1,4 +1,4 @@
-/-! # SiloCameraSensor — Pure-Lean 4 `Sony IMX858` (Front 42 MP `0x0858`) & `Samsung S5KGNK` (Rear 50 MP `0x08EF`) MCLK, MIPI CSI-2 Streaming, Live Reg Peek/Poke & `SCM1` USB-C Inspector
+/-! # SiloCameraSensor — Pure-Lean 4 `Sony IMX858` (Front 42 MP & Rear UW 48 MP `0x0858`) & `Samsung S5KGNK` (Rear 50 MP `0x08EF`) MCLK, MIPI CSI-2 Streaming, Live Reg Peek/Poke & `SCM1` USB-C Inspector
 
 Target: Google Pixel 9 Pro XL (`komodo`, Tensor G4 / `zumapro`, zero Linux).
 Verified verbatim against AOSP `android-gs-caimito-6.1-android16`:
@@ -9,6 +9,9 @@ Verified verbatim against AOSP `android-gs-caimito-6.1-android16`:
     - **Front 42 MP `Sony IMX858`** (`sensorSel=1`, `sensor-taotie-front`): `hsi2c_3@0x108A0000` (`addr=0x1A`),
       `reg-addr-bitwidth=16`, **`reg-value-bitwidth=8`** (strict 8-bit writes to odd CCS PLL dividers `0x0301/0x0303/0x0305/0x0309/0x030B/0x030D`!),
       MCLK = `CIS_CLK1` on `gpp5-0` (`0x108400A0`, `EXYNOS_PIN_FUNC_2`, `PULL_NONE`, `ZUMA_PIN_DRV_X3`), Model ID `0x0016=0x0858`.
+    - **Rear 48 MP Ultra-Wide `Sony IMX858`** (`sensorSel=2`, `sensor-taotie-uw`): `hsi2c_2@0x10890000` (`addr=0x1A`),
+      `reg-addr-bitwidth=16`, **`reg-value-bitwidth=8`**, exact same `taotie` IMX858 silicon (`writeImx858TaotieMode4`),
+      MCLK = `CIS_CLK0` on `gpp3-0` (`0x10840060`, `EXYNOS_PIN_FUNC_2`, `PULL_NONE`, `ZUMA_PIN_DRV_X3`), Model ID `0x0016=0x0858`.
   - `drivers/soc/google/cal-if/zuma/cmucal-sfr.c`, `cmucal-node.c`, `cmucal-qch.c`, `ra.c`, `drivers/clk/gs/clk-zuma.c`:
     - `CMU_TOP = 0x26040000`:
       - `CIS_CLK1`: `MUX=+0x1014`, `DIV=+0x1814`, `GAT=+0x203C` (`MANUAL=bit20 | CG_VAL=bit21` -> `0x00300000`),
@@ -63,9 +66,14 @@ def frontErrStandbyFail  : UInt64 := 0x04
 -- Sensor selector IDs
 def sensorSelRearGnk     : UInt64 := 0 -- Rear 50 MP Samsung S5KGNK @ hsi2c_5 (0x3D)
 def sensorSelFrontImx858 : UInt64 := 1 -- Front 42 MP Sony IMX858 @ hsi2c_3 (0x1A)
+def sensorSelRearUw      : UInt64 := 2 -- Rear 48 MP Ultra-Wide Sony IMX858 @ hsi2c_2 (0x1A)
 
--- Verbatim AOSP `CMU_TOP@0x26040000` CIS_CLK1 (Front) & CIS_CLK3 (Rear) (`cmucal-sfr.c`)
+-- Verbatim AOSP `CMU_TOP@0x26040000` CIS_CLK0 (Rear UW, uniform -0x04 stride), CIS_CLK1 (Front) & CIS_CLK3 (Rear) (`cmucal-sfr.c`)
 def cmuTopBase           : UInt64 := 0x26040000
+def cmuTopCis0Mux        : UInt64 := 0x26041010 -- Rear UW IMX858 CIS_CLK0 (MCLK1, confirm live in Phase C)
+def cmuTopCis0Div        : UInt64 := 0x26041810
+def cmuTopCis0Gat        : UInt64 := 0x26042038
+def cmuTopCis0Qch        : UInt64 := 0x26043004
 def cmuTopCis1Mux        : UInt64 := 0x26041014
 def cmuTopCis1Div        : UInt64 := 0x26041814
 def cmuTopCis1Gat        : UInt64 := 0x2604203C
@@ -78,16 +86,20 @@ def cmuGatManualPass     : UInt64 := 0x00300000 -- MANUAL(20)=1 | CG_VAL(21)=1 |
 def cmuQchForceOn        : UInt64 := 0x00000006 -- ENABLE(0)=0 | CLOCK_REQ(1)=1 | IGNORE_FORCE_PM_EN(2)=1
 
 -- `GPIO_PERIC0` MCLK pinmux (`zumapro-pinctrl.dtsi` + `zuma-komodo-camera.dtsi`)
+def gpioGpp3Con          : UInt64 := 0x10840060 -- gpp3-0 = CAM_MCLK1 (Rear UW IMX858, FUNC_2, DRV_X3)
 def gpioGpp5Con          : UInt64 := 0x108400A0 -- gpp5-0 = CAM_MCLK2 (Front IMX858, FUNC_2, DRV_X3)
 def gpioGpp9Con          : UInt64 := 0x10840120 -- gpp9-0 = CAM_MCLK4 (Rear S5KGNK, FUNC_2, DRV_X3)
 
 -- Always-on PERIC0 HSI2C bases (`zumapro-usi.dtsi`)
+def hsi2c2Base           : UInt64 := 0x10890000 -- Rear UW IMX858
 def hsi2c3Base           : UInt64 := 0x108A0000 -- Front IMX858
 def hsi2c5Base           : UInt64 := 0x108C0000 -- Rear S5KGNK
 def addrRearGnk          : UInt64 := 0x3D
 def addrFrontImx858      : UInt64 := 0x1A
+def addrRearUw           : UInt64 := 0x1A
 def chipIdRearGnk        : UInt64 := 0x08EF
 def chipIdFrontImx858    : UInt64 := 0x0858
+def chipIdRearUw         : UInt64 := 0x0858
 
 -- MIPI CCS / SMIA Standard Register Map (16-bit BE addresses)
 def regS5kModelId        : UInt64 := 0x0000 -- 16b BE: 0x08EF (S5KGNK)
@@ -257,11 +269,19 @@ def crc16Scm1Prefix (cmdType seq payloadLen : UInt64) : UInt64 :=
   let c4 := crc16Byte c3 (payloadLen &&& 0xFF)
   crc16Byte c4 ((payloadLen >>> 8) &&& 0xFF)
 
+@[inline]
+def isImx858Sel (sensorSel : UInt64) : Bool :=
+  sensorSel == sensorSelFrontImx858 || sensorSel == sensorSelRearUw
+
 def sensorBusBasePure (sensorSel : UInt64) : UInt64 :=
-  if sensorSel == sensorSelRearGnk then hsi2c5Base else hsi2c3Base
+  if sensorSel == sensorSelRearGnk then hsi2c5Base
+  else if sensorSel == sensorSelRearUw then hsi2c2Base
+  else hsi2c3Base
 
 def sensorI2cAddrPure (sensorSel : UInt64) : UInt64 :=
-  if sensorSel == sensorSelRearGnk then addrRearGnk else addrFrontImx858
+  if sensorSel == sensorSelRearGnk then addrRearGnk
+  else if sensorSel == sensorSelRearUw then addrRearUw
+  else addrFrontImx858
 
 def sensorModelRegPure (sensorSel : UInt64) : UInt64 :=
   if sensorSel == sensorSelRearGnk then regS5kModelId else regSonyModelId
@@ -301,7 +321,7 @@ def packWriteFail (step reg16 : UInt64) : UInt64 :=
   0xBAD0
 
 def isSafeSensorBus (busBase : UInt64) : Bool :=
-  busBase == hsi2c3Base || busBase == hsi2c5Base
+  busBase == hsi2c2Base || busBase == hsi2c3Base || busBase == hsi2c5Base
 
 /-- True iff `addr` lies in any forbidden register window (`CMU_ISPFE`/`D_TZPC`, `S2MPU_ISPFE`,
     or `CSIS_CORE`/`ebuf_fifo_intf*_ctl_0/1`). -/
@@ -418,12 +438,12 @@ private partial def waitCmuNotBusy (addr : UInt64) (fuel : UInt32) : BaseIO Unit
 @[export silo_cam_sensor_enable_mclk]
 def enableMclk (sensorSel32 : UInt32) : BaseIO UInt64 := do
   let sel := sensorSel32.toUInt64
-  if sel > 1 then return 0
-  let muxReg := if sel == sensorSelRearGnk then cmuTopCis3Mux else cmuTopCis1Mux
-  let divReg := if sel == sensorSelRearGnk then cmuTopCis3Div else cmuTopCis1Div
-  let gatReg := if sel == sensorSelRearGnk then cmuTopCis3Gat else cmuTopCis1Gat
-  let qchReg := if sel == sensorSelRearGnk then cmuTopCis3Qch else cmuTopCis1Qch
-  let pinCon := if sel == sensorSelRearGnk then gpioGpp9Con   else gpioGpp5Con
+  if sel > 2 then return 0
+  let muxReg := if sel == sensorSelRearGnk then cmuTopCis3Mux else if sel == sensorSelRearUw then cmuTopCis0Mux else cmuTopCis1Mux
+  let divReg := if sel == sensorSelRearGnk then cmuTopCis3Div else if sel == sensorSelRearUw then cmuTopCis0Div else cmuTopCis1Div
+  let gatReg := if sel == sensorSelRearGnk then cmuTopCis3Gat else if sel == sensorSelRearUw then cmuTopCis0Gat else cmuTopCis1Gat
+  let qchReg := if sel == sensorSelRearGnk then cmuTopCis3Qch else if sel == sensorSelRearUw then cmuTopCis0Qch else cmuTopCis1Qch
+  let pinCon := if sel == sensorSelRearGnk then gpioGpp9Con   else if sel == sensorSelRearUw then gpioGpp3Con   else gpioGpp5Con
   hwWrite32 muxReg 0x00000000
   waitCmuNotBusy muxReg 10000
   hwWrite32 divReg 0x00000000
@@ -576,7 +596,7 @@ private def i2cRead16 (busBase addr7 reg16 numBytes : UInt64) : BaseIO UInt64 :=
 @[export silo_cam_sensor_probe_info]
 def probeInfo (sensorSel32 : UInt32) : BaseIO UInt64 := do
   let sel := sensorSel32.toUInt64
-  if sel > 1 then return 0
+  if sel > 2 then return 0
   let bus := sensorBusBasePure sel
   let addr := sensorI2cAddrPure sel
   i2cInitBus bus
@@ -1019,8 +1039,8 @@ private def programSensorStrict (bus addr sel patFlags : UInt64) : BaseIO UInt64
   let opMpy       := opPllMpyFor lowRate
   let linkRateH   := reqLinkBitRateFor2 cphy twoLane lowRate
   let phyCtrlVal  := phyCtrlFor autoPhy
-  if sel == sensorSelFrontImx858 && cphy then
-    -- Verbatim Pixel 9 Pro XL taotie_front IMX858 MODE_4 (1920x1080 C-PHY v1.2 low-rate)
+  if isImx858Sel sel && cphy then
+    -- Verbatim Pixel 9 Pro XL taotie IMX858 MODE_4 (1920x1080 C-PHY v1.2 low-rate; shared by Front & Rear UW!)
     let e1 ← wr8Step bus addr 1 regModeSelect 0x00; if e1 != 0 then return e1
     let _  ← i2cWrite16Val8 bus addr regSwReset 0x01
     delayMs 10
@@ -1028,7 +1048,7 @@ private def programSensorStrict (bus addr sel patFlags : UInt64) : BaseIO UInt64
     let e26 ← wr16Step bus addr 26 regTestPatternMode (testPattern &&& 0xFFFF)
     if e26 != 0 then return e26
     return 0
-  else if sel == sensorSelFrontImx858 then
+  else if isImx858Sel sel then
     -- Sony IMX858 (`reg-value-bitwidth = 8`): SW_RESET + strict 8-bit writes to odd PLL dividers!
     let e1 ← wr8Step bus addr 1 regModeSelect 0x00; if e1 != 0 then return e1
     let _  ← i2cWrite16Val8 bus addr regSwReset 0x01
@@ -1111,7 +1131,7 @@ private def programSensorStrict (bus addr sel patFlags : UInt64) : BaseIO UInt64
   let e22 ← wr16Step bus addr 22 regDigCropWidth     previewOutW;       if e22 != 0 then return e22
   let e23 ← wr16Step bus addr 23 regDigCropHeight    previewOutH;       if e23 != 0 then return e23
   let e24 ← wr16Step bus addr 24 regCoarseIntegTime  0x0C00;            if e24 != 0 then return e24
-  let e25 ← wr16Step bus addr 25 regAnaGainGlobal    (if sel == sensorSelFrontImx858 then 0x0100 else 0x0080)
+  let e25 ← wr16Step bus addr 25 regAnaGainGlobal    (if isImx858Sel sel then 0x0100 else 0x0080)
   if e25 != 0 then return e25
   let e26 ← wr16Step bus addr 26 regTestPatternMode  (testPattern &&& 0xFFFF)
   if e26 != 0 then return e26
@@ -1125,7 +1145,7 @@ private def programSensorStrict (bus addr sel patFlags : UInt64) : BaseIO UInt64
 @[export silo_cam_sensor_start_stream]
 def startStream (sensorSel32 testPattern32 : UInt32) : BaseIO UInt64 := do
   let sel := sensorSel32.toUInt64
-  if sel > 1 then return 0
+  if sel > 2 then return 0
   -- 1. Guarantee MCLK is actively ticking on gpp5-0 / gpp9-0 before touching sensor PLLs!
   let _ ← enableMclk sensorSel32
   let bus := sensorBusBasePure sel
@@ -1163,7 +1183,7 @@ def startStream (sensorSel32 testPattern32 : UInt32) : BaseIO UInt64 := do
 @[export silo_cam_sensor_stop_stream]
 def stopStream (sensorSel32 : UInt32) : BaseIO UInt32 := do
   let sel := sensorSel32.toUInt64
-  if sel > 1 then return 0
+  if sel > 2 then return 0
   let bus := sensorBusBasePure sel
   let addr := sensorI2cAddrPure sel
   i2cInitBus bus
@@ -1226,7 +1246,7 @@ def frontStopStream : BaseIO UInt64 := do
 @[export silo_cam_sensor_set_pattern]
 def setPattern (sensorSel32 patMode32 : UInt32) : BaseIO UInt32 := do
   let sel := sensorSel32.toUInt64
-  if sel > 1 then return 0
+  if sel > 2 then return 0
   let pat := patMode32.toUInt64 &&& 0xFFFF
   let bus := sensorBusBasePure sel
   let addr := sensorI2cAddrPure sel
@@ -1241,7 +1261,7 @@ def setPattern (sensorSel32 patMode32 : UInt32) : BaseIO UInt32 := do
 def readReg (sensorSel32 reg1632 widthBytes32 : UInt32) : BaseIO UInt64 := do
   let sel := sensorSel32.toUInt64
   let wb := widthBytes32.toUInt64
-  if sel > 1 || (wb != 1 && wb != 2) then return 0
+  if sel > 2 || (wb != 1 && wb != 2) then return 0
   let bus := sensorBusBasePure sel
   let addr := sensorI2cAddrPure sel
   i2cInitBus bus
@@ -1253,7 +1273,7 @@ def readReg (sensorSel32 reg1632 widthBytes32 : UInt32) : BaseIO UInt64 := do
 def writeReg (sensorSel32 reg1632 val1632 widthBytes32 : UInt32) : BaseIO UInt32 := do
   let sel := sensorSel32.toUInt64
   let wb := widthBytes32.toUInt64
-  if sel > 1 || (wb != 1 && wb != 2) then return 0
+  if sel > 2 || (wb != 1 && wb != 2) then return 0
   let bus := sensorBusBasePure sel
   let addr := sensorI2cAddrPure sel
   let reg := reg1632.toUInt64 &&& 0xFFFF
@@ -1267,7 +1287,7 @@ def writeReg (sensorSel32 reg1632 val1632 widthBytes32 : UInt32) : BaseIO UInt32
 @[export silo_cam_sensor_dump_mipi_regs]
 def dumpMipiRegs (sensorSel32 : UInt32) : BaseIO UInt64 := do
   let sel := sensorSel32.toUInt64
-  if sel > 1 then return 0
+  if sel > 2 then return 0
   let bus := sensorBusBasePure sel
   let addr := sensorI2cAddrPure sel
   i2cInitBus bus
@@ -1299,7 +1319,7 @@ def dumpMipiRegs (sensorSel32 : UInt32) : BaseIO UInt64 := do
 @[export silo_cam_sensor_set_cphy_timing]
 def setCphyTiming (sensorSel32 autoMode32 t3Prebegin32 t3Prepare32 : UInt32) : BaseIO UInt32 := do
   let sel := sensorSel32.toUInt64
-  if sel > 1 then return 0
+  if sel > 2 then return 0
   let bus := sensorBusBasePure sel
   let addr := sensorI2cAddrPure sel
   i2cInitBus bus
@@ -1610,6 +1630,31 @@ theorem taotie_front_selfie_constants_and_safety_verified :
     packFrontProbe 0 0 0 0 == 0 &&
     ((sOk >>> 63) &&& 1) == 1 && (sOk &&& 0x7FFFFFFFFFFFFFFF) == 0x01000858 &&
     ((sErr >>> 63) &&& 1) == 0 && sErr == 0x02 := by
+  decide
+
+/-- Proof 8: Rear Ultra-Wide 48 MP (`sensor-taotie-uw` / Sony IMX858 @ `hsi2c_2 0x1A`, `sensorSel = 2`)
+    reuses `taotie` IMX858 register map + `CIS_CLK0` (`gpp3-0`) safely with zero forbidden accesses. -/
+theorem rear_uw_imx858_constants_and_selectors_verified :
+    sensorSelRearUw == 2 &&
+    isImx858Sel sensorSelRearGnk == false &&
+    isImx858Sel sensorSelFrontImx858 == true &&
+    isImx858Sel sensorSelRearUw == true &&
+    isSafeSensorBus (sensorBusBasePure sensorSelRearUw) &&
+    sensorBusBasePure sensorSelRearUw == 0x10890000 &&
+    sensorI2cAddrPure sensorSelRearUw == 0x1A &&
+    sensorModelRegPure sensorSelRearUw == 0x0016 &&
+    sensorRevRegPure sensorSelRearUw == 0x0018 &&
+    chipIdRearUw == 0x0858 &&
+    cmuTopCis0Mux == cmuTopBase + 0x1010 &&
+    cmuTopCis0Div == cmuTopBase + 0x1810 &&
+    cmuTopCis0Gat == cmuTopBase + 0x2038 &&
+    cmuTopCis0Qch == cmuTopBase + 0x3004 &&
+    gpioGpp3Con == 0x10840060 &&
+    (hsi2c2Base &&& 0xFFF) == 0 &&
+    !isForbiddenCameraReg hsi2c2Base &&
+    !isForbiddenCameraReg cmuTopCis0Mux &&
+    !isForbiddenCameraReg cmuTopCis0Qch &&
+    !isForbiddenCameraReg gpioGpp3Con := by
   decide
 
 end SiloCameraSensor

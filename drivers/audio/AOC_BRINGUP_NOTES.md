@@ -1,0 +1,173 @@
+# AoC DSP, Trusty `hwmgr.aoc` & CS35L41 Live Audio Bring-Up Notes (`komodo` / Pixel 9 Pro XL)
+
+**Files owned by `@audio-aoc`:**
+- `drivers/security/SiloTrustyTipc.lean` (`19` exports, `+silo_trusty_tipc_call_hwmgr`)
+- `drivers/audio/SiloAudio.lean` (`12` exports, `+3` opt-in CS35L41 TDM/volume/playback APIs; boot default stays muted)
+- `drivers/audio/SiloMic.lean` (`25` exports, verbatim `gsa.ko`+`aoc_core.ko` `hwmgr.aoc` codec + split load + 22-TLV `aoc_pass_fw_information` patch + superbin/IPC/PCM ring helpers)
+- `drivers/audio/mic_ctl.py` (`13/13` offline self-tests + `--superbin-info` + `build_aoc_param_tlv22`)
+- `drivers/audio/AOC_BRINGUP_NOTES.md` (this file)
+
+---
+
+## 1. CRITICAL Hardware Ordering Invariant
+
+- **NEVER** call Trusty TIPC (`'t'`, `SFP1`, `silo_trusty_tipc_probe_*`, or `silo_trusty_tipc_call_hwmgr`) **before** `AUTO-NET` / cold `CELL-UP`.
+- Live silicon proof: running Trusty `'t'` before `AUTO-NET` deterministically breaks Exynos 5400 Stage 3/5 (`cpAct=0`, 3/3). Running `'t'` **after** `AUTO-NET` passes 100% (`cmd=2 remote=1000 status=0 verified=1`).
+- All AoC/Trusty bring-up MUST execute strictly **after** `AUTO-NET` completes (or on-demand when entering an audio/call action after network bring-up).
+
+---
+
+## 2. Live Extraction Findings & Honest Blocker Status
+
+### A. Verified from Live `vendor_a:/firmware/aoc.bin` (`15231849-polygon`, `29,076,160 B = 0x01BBA4C0`)
+Extracted read-only via `SMD1 cmd=12 target=9` (`/tmp/silo_aoc_ext/aoc_bin_head4k.bin`, `aoc_bin_mid4k.bin`):
+
+| Offset | Field / Value | Meaning |
+|---|---|---|
+| `+0x0000` | 512 B RSA signature + 512 B RSA key | Signed image envelope |
+| `+0x0400` | `magic = 0x00434F41` (`"AOC\0"`), `ver = 2`, `flags = 0`, `signed_size = 0x01BB9AC0` | `aoc_auth_header` |
+| `+0x0600` | ARM32 code (`0xE5903000`...) | Signed AoC bootloader stub |
+| `+0x100C` | `ipc_offset = 0x01C00000` (28 MiB!) | Exact `_aoc_fw_ipc_offset` (`aoc_core.ko:0x83f0`): `ipc_va = 0x94000000 + 0x01C00000 = 0x95C00000`! (Firmware occupies `0x94000000..0x95BFFFFF`; IPC/rings/heap occupy `0x95C00000..0x96FFFFFF`.) |
+| `+0x1014` | `va_base = 0x98000000` | AoC internal virtual DRAM link address |
+| `+0x1018` | `bl_off = 0x00001000`, `bl_sz = 0x00007000` | Bootloader offset/size |
+| `+0x1020` | `str_off = 0x00008000`, `str_sz = 0x00002290` | Version metadata (`"version\015231849-polygon"`) |
+| `+0x1070` | `info_off = 0x0000C000` | Firmware info / IPC offset |
+
+### B. Verified Verbatim from Live `vendor_dlkm_a:/lib/modules/snd-soc-cs35l41.ko` (`156,961 B`)
+Disassembled `cs35l41_main_amp_event` (`0x3d88`), `cs35l41_asprx1_event` (`0x3c50`), `cs35l41_set_vol` (`0x5ca8`), `cs35l41_pcm_hw_params` (`0x2250`), `cs35l41_set_dai_fmt` (`0x1ffc`), `cs35l41_component_set_sysclk` (`0x3830`), and `.rodata` tables:
+
+- **`PLL_CLK_CTRL` (`0x2C04`) 6-step sequence** (corrects prior audit comment — `BIT(11) = 0x0800` **is** `PLL_OPENLOOP` in Pixel's `cs35l41.c`!):
+  1. Set `0x0800` (`PLL_OPENLOOP = 1`)
+  2. Set `cfg << 5` in mask `0x07E0`: `1.536 MHz -> 0x1B (0x360)`, `3.072 MHz -> 0x21 (0x420)`, `6.144 MHz -> 0x28 (0x500)`, `12.288 MHz -> 0x33 (0x660)`
+  3. Clear `0x0010` (`PLL_REFCLK_EN = 0`)
+  4. Clear `[2:0]` (`0x0007`, `clk_sel = 0 = BCLK`)
+  5. Clear `0x0800` (`PLL_OPENLOOP = 0`)
+  6. Set `0x0010` (`PLL_REFCLK_EN = 1`) -> e.g. `3.072 MHz` gives `0x0430`!
+- **`GLOBAL_CLK_CTRL` (`0x2C0C` `[4:0]`):** `8 kHz = 0x11`, `16 kHz = 0x12`, `48 kHz = 0x03`.
+- **`ASP_ENABLES1` (`0x4800`):** `ASP_RX1_EN = 0x00010000` (bit 16), `ASP_RX2_EN = 0x00020000` (bit 17), `ASP_TX1..4_EN = bits 0..3`.
+- **`ASP_CONTROL2` (`0x4808`):** `TX_WIDTH[31:24]`, `RX_WIDTH[23:16]`, `FMT[10:8]` (`0` = DSP_A/TDM, `2` = I2S), `BCLK_MSTR[4]`, `FSYNC_MSTR[0]` (`0` = slave).
+- **`ASP_FRAME_CONTROL5` (`0x4820`):** `RX1_SLOT[5:0]`, `RX2_SLOT[13:8]`.
+- **`ASP_DATA_CONTROL5/1` (`0x4830`/`0x4840`):** `RX_WL`/`TX_WL` `[5:0]` (`min(slotWidth, 24)`).
+- **`AMP_DIG_VOL_CTRL` (`0x6000`, mask `0x3FF8`):** `HPF_EN (0x8000)` + 11-bit signed 0.125 dB steps: `0xA678` (mute `-102.125 dB`), `0xBA00` (`-24 dB`), `0xBD00` (`-12 dB`), `0xBE80` (`-6 dB`), `0x8000` (`0 dB`). Positive gain (`0x001..0x4CE`) and `HPF_EN = 0` are strictly rejected by `isSafeCs35VolCode`.
+- **`AMP_OUT_MUTE` (`0x2024`):** `0x10` = muted, `0x00` = unmuted.
+- **`PWR_CTRL1` (`0x2014`):** `0x01` = `GLOBAL_EN = 1` (+ `>= 1 ms` settle), `0x00` = standby.
+- **`PWR_CTRL2` (`0x2018`):** `BST_EN[5:4]` (`0x20` = active boost), `AMP_EN[0]`.
+
+### C. Verbatim `com.android.trusty.gsa.hwmgr.aoc` & GSA Mailbox Protocol (`gsa.ko` + `aoc_core.ko`)
+Unpacked from `vendor_kernel_boot_a` (`/tmp/silo_aoc_ext/vkb/lib/modules/{gsa.ko,aoc_core.ko}`) — **blocker resolved, 100% verbatim!**
+
+1. **`gsa_send_aoc_cmd(cmd)` (`gsa.ko:0x14b0`)** over Trusty port `com.android.trusty.gsa.hwmgr.aoc`:
+   - **Request (`8 B` LE):** `{ uint32_t msg_cmd = 1; uint32_t aoc_cmd = cmd; }`
+     - `GSA_AOC_START = 1` (`aoc_core.ko:aoc_fw_callback:0x2e18`) -> **`0x0000000100000001`** (`01 00 00 00 01 00 00 00`)
+     - `GSA_AOC_SHUTDOWN = 4` (`aoc_core.ko:aoc_take_offline:0x12d8`, expects `result == 1`) -> **`0x0000000400000001`** (`01 00 00 00 04 00 00 00`)
+   - **Response (`12 B` LE):** `{ uint32_t rsp_cmd = 0x80000001; uint32_t err; uint32_t result; }` (`err == 0` -> OK, returns `result`).
+2. **`gsa_unload_aoc_fw_image()` (`gsa.ko:0x0b30`)** over Trusty port `com.android.trusty.gsa.hwmgr.aoc` (**NOT** GSA NS mailbox cmd `92`!):
+   - **Request (`4 B` LE):** `{ uint32_t msg_cmd = 2; }` (`02 00 00 00`)
+   - **Response (`8 B` LE):** `{ uint32_t rsp_cmd = 0x80000002; uint32_t err; }` (`err == 0` -> OK).
+   - `silo_aoc_gsa_unload_fw()` now fails closed (`err=0xE4`) and mailbox cmd `92` is rejected by `isAllowedAocGsaCmd`.
+3. **`gsa_load_aoc_fw_image(hdr_dma_addr, body_dma_addr)` (`gsa.ko:0x166c` + `aoc_core.ko:aoc_fw_authenticate:0x2f1c`):**
+   - GSA NS mailbox `0x16490000`, `SR0 = 0x5A (90)`, `SR1 = 4`, `SR2..5 = {hdrLo, hdrHi, bodyLo, bodyHi}`, `INTCR0(+0x24) = 1`, `INTGR1(+0x40) = 1`, response `SR0 = 0x8000005A`, `SR1 = err (0=OK)`, `SR2 = rspArgc`.
+   - `aoc_core.ko` stages `aoc.bin[0..4095]` (`0x00434F41` at `+0x400`) in a separate 4 KiB DMA page (`hdr_dma_addr`) and `aoc.bin[0x1000..]` (`0xAABBCCDD` at `+0x0000`) at `aoc_reserve` (`0x94000000`, `body_dma_addr`). Use `silo_aoc_gsa_load_fw_split(hdrPhys, bodyPhys, bodySize)`!
+    - **`aoc_pass_fw_information` (`aoc_core.ko:0x3398`) + `aoc_fw_callback` (`0x269c..0x28ec`) + `aoc_create_dma_buf_heaps` (`0x40bc..0x41dc`):**
+      - Header (`12 B` LE): `{ magic = 0x0A0CDA7A, count = 22 (0x16), totalBytes = 276 (0x114) }`.
+      - Each entry (`12 B` LE): `{ uint32_t key, uint32_t len = 4, uint32_t val }` at `ipcPhysBase + 12 + 12*i` (key `0x1004` is genuinely skipped!).
+      - DMA-buf heaps carved from the top of `aoc_reserve` (`0x94000000..0x96FFFFFF`, requires `size >= 0x00414000`, `vaBase = 0x98000000`):
+        - `heap0` (`sensor_direct_heap`, `0x1007`/`0x1008`): PA `0x96C00000`, VA **`0x9AC00000`**, size `0x00400000` (4 MiB).
+        - `heap1` (`aaudio_playback_heap`, `0x100C`/`0x100D`): PA `0x96BFC000`, VA **`0x9ABFC000`**, size `0x00004000` (16 KiB).
+        - `heap2` (`aaudio_capture_heap`, `0x100E`/`0x100F`): PA `0x96BEC000`, VA **`0x9ABEC000`**, size `0x00010000` (64 KiB).
+      - Exact 22-entry order:
+        `0x1001` (`boardId=0x40802`), `0x1002` (`boardRev=0x10000`), `0x1003` (`0`), `0x1005` (`0x94000000`), `0x1006` (`0x03000000`), `0x1007` (`0x9AC00000`), `0x1008` (`0x00400000`), `0x100C` (`0x9ABFC000`), `0x100D` (`0x00004000`), `0x100E` (`0x9ABEC000`), `0x100F` (`0x00010000`), `0x1009` (`force-vnom`, defaults to **`1`** per `aoc_core.ko:0x269c` unless DT sets `<0>`), `0x100A` (`0`, disable monitor mode), `0x100B` (`0`, UART logging), `0x1010` (`0`, speaker ultrasonic), `0x1011` (`randSeed`, default `0x5110A0C1` if 0), `0x1012` (`socRev=0`), `0x1013` (`socType=0`), `0x1014` (`gnssType=0`), `0x1015` (`0`), `0x1016` (`socProdId=0`), `0x1017` (`wifiChip=0`).
+    - Note: `gsa_send_mbox_cmd_locked` unmasks `INTMR0 (+0x28)` bit 0 for IRQ delivery (`gsa_mb_irq_handler` checks `INTMSR0 +0x30`); `SiloMic.lean` keeps `INTMR0 |= 1` and polls raw `INTSR0 (+0x2C)` cleanly without AP IRQ.
+
+### D. Wave 1, Wave 2 & Live `src=0` Silicon Results (`#43`, `#53`, `#60`, RAM-only boot, `FAULTS total=0`)
+- **Wave 1 (`#43`, 5-TLV patch):** `CELL-UP` PASS (`reg=1 rat=14`), Trusty `'t'` PASS (`cmd=2 remote=1000 status=0 verified=1`), AoC `'a'` `load=0x80008000005a0000` (GSA authenticated live 29.07 MiB `aoc.bin`!), `patch=0x8000000500000048`, `hw=0x83e800000000000f`, `ipc=0x0`.
+- **Wave 2 (`#53`, full verbatim 22-TLV patch):** `patch=0x8000001600000114`, `ih=0x0000000000000000/0x0000000000041a53` (2.0 s after `START`!), and `xr=3/2/3/2/0x0 rx=0->1024:0xc` revealed Trusty `hwmgr.aoc` replied with 12 B (`0xc`) to `dst=1024` using `src=0` (not `1000`).
+- **Wave 2b (`#60`, `SiloTrustyTipc.lean` `src==0` fix — LIVE PASS!):**
+  - `load=0x80008000005a0000`, `patch=0x8000001600000114`, **`hw=0xc000000c80000001`**, **`rsp=0x8000000100000000` (`cmd=0x80000001, err=0`)**, **`val=2`**, **`parsed=0x8000000000000002`**, `pd=0x8000010100000000`, `rx=0->1024:0xc`, **`FAULTS total=0`**!
+  - Immediately upon `hwmgr` returning (0 ms), `0x95C00000..0x95C00008` still held `0x0A0CDA7A / 22 / 276` (`ipc=0x8000001600000114`); in `#53` after 2.0 s it had been overwritten to `0 / 0 / 0x00041A53` (consistent with `aoc_core.ko:2dc8` `"preventing AP from sleep for 2 sec for aoc boot"`).
+  - Note: post-boot `aoc_control` magic checked by `aoc_core_suspend`/`resume` (`aoc_core.ko:0xef0`/`0x10c0`) is **`0xA0C00A0C`** (not `0x0A0CDA7A`).
+  - Next milestone for live TDM audio: poll `0x95C00000` up to 2–3 s post-`START` for `0xA0C00A0C` (and AoC IPC rings), then validate live TDM `BCLK`/`FSYNC` before calling opt-in `silo_audio_set_tdm_config` + `silo_audio_set_playback_enable(0/1, 1, 0xBD00)`.
+
+---
+
+## 3. Exact C Prototypes (New + Preserved Exports)
+
+All existing exports in `SiloTrustyTipc.lean` (`18`), `SiloAudio.lean` (`9`), and `SiloMic.lean` (`16`) keep identical ABIs. **Zero** new C externs, **zero** `include/lean/lean.h` changes.
+
+```c
+/* SiloTrustyTipc.lean (19 exports total — NEW #19):
+ * Request/reply slices MUST lie inside g_trusty_shm [0x9200, 0xA000) (max 1024 B each).
+ * Wrap in el2_guard_enter() + el2_dcache_civac_range(); call strictly AFTER AUTO-NET! */
+extern uint64_t silo_trusty_tipc_call_hwmgr(uint64_t shmPhys, uint32_t shmSize,
+                                            uint32_t reqOff, uint32_t reqLen,
+                                            uint32_t rspOff, uint32_t rspCap);
+/* Return:
+ *   bit63=0, bit62=0: transport error ([59:56]=apiVer, [55:48]=errStep 0x01..0x19, [31:0]=err32)
+ *   bit63=0, bit62=1: CONN_RSP refused ([31:0]=tipcStatus32)
+ *   bit63=1, bit62=0: sent OK, no reply (rspCap==0 -> low32=0, timeout -> low32=0x0F)
+ *   bit63=1, bit62=1: reply received ([61:48]=remote14, [47:32]=payLen16, [31:0]=firstLeWord32)
+ * Scratch metadata in g_trusty_shm:
+ *   +0x9000 status, +0x9004 remote, +0x9008 maxMsgSz, +0x900C maxMsgCnt,
+ *   +0x901C rspPayLen, +0x9020 rspSrc, +0x9024 rspDst, +0x9028 rspTruncated,
+ *   +0x9050 lastRxId, +0x9054 lastRxLen (pollDataRspLoopV5 accepts src==expectRemote || src==0) */
+
+/* SiloAudio.lean (12 exports total — boot default stays MUTED; 3 NEW opt-in APIs): */
+extern uint64_t silo_audio_set_tdm_config(uint64_t ampIdx, uint64_t sampleRateHz,
+                                          uint64_t bclkHz, uint64_t slotWidthBits, uint64_t rxSlot);
+extern uint64_t silo_audio_set_volume(uint64_t ampIdx, uint64_t volRegCode);
+extern uint64_t silo_audio_set_playback_enable(uint64_t ampIdx, uint64_t enable, uint64_t volRegCode);
+
+/* SiloMic.lean (25 exports total — verbatim gsa.ko + aoc_core.ko hwmgr/split-load/22-TLV + superbin/IPC/PCM): */
+extern uint64_t silo_aoc_parse_superbin_info(uint64_t imgPhys, uint32_t imgSize);
+extern uint64_t silo_aoc_patch_header(uint64_t ipcPhysBase, uint32_t boardId, uint32_t boardRev,
+                                      uint32_t carveoutAddr, uint32_t carveoutSize); /* 5-arg ABI preserved; writes 22 TLVs -> 0x8000001600000114 */
+extern uint64_t silo_aoc_patch_header_full(uint64_t ipcPhysBase, uint32_t boardId, uint32_t boardRev,
+                                           uint32_t carveoutAddr, uint32_t carveoutSize,
+                                           uint32_t randSeed, uint32_t socRev, uint32_t socType,
+                                           uint32_t socProdId, uint32_t gnssType, uint32_t wifiChip,
+                                           uint32_t forceVnom); /* returns 0x8000001600000114 or 0xE1/0xE2 */
+extern uint64_t silo_aoc_gsa_load_fw_split(uint64_t hdrPhys, uint64_t bodyPhys, uint32_t bodySize);
+extern uint64_t silo_aoc_build_hwmgr_msg(uint32_t stateCmd); /* 1->0x0000000100000001, 4->0x0000000400000001 */
+extern uint64_t silo_aoc_build_hwmgr_unload_msg(uint32_t unused); /* pass 0 -> 0x2 (4 B LE) */
+extern uint64_t silo_aoc_parse_hwmgr_state_rsp(uint32_t rspCmd, uint32_t rspErr, uint32_t rspResult);
+extern uint32_t silo_aoc_parse_hwmgr_unload_rsp(uint32_t rspCmd, uint32_t rspErr);
+extern uint64_t silo_aoc_ring_ipc_probe(uint64_t ipcPhys);
+extern uint64_t silo_mic_pcm_ring_read_sample(uint64_t ringPhys, uint32_t idx);
+extern uint64_t silo_mic_pcm_ring_write_frame(uint64_t ringPhys, uint32_t numSamples);
+```
+
+---
+
+## 4. `pixel_main.c` Post-`AUTO-NET` Wiring Spec & SIP RTP <-> PCM16 Bridge
+
+1. **No new `mmio_window_allowed()` windows needed!**
+   - `g_trusty_shm` (`0x84E00000`, `0x10000 B`), `GSA` mailbox (`0x16490000..0x16490FFC`), `pd_aoc` (`0x15462280/84`), `aoc_req` (`0x154B0000..0x154B0FFC`), `aoc_reserve` (`0x94000000..0x96FFFFFC`), and `spi_19` (`0x111C0000`) are already allowlisted!
+2. **Post-`AUTO-NET` AoC bring-up gate (add once `hwmgr` wire struct is disassembled from `gsa*.ko`):**
+   - Step 1: Verify `AUTO-NET` succeeded (`net_is_wifi_ready() || net_is_cell_v4_ready()`).
+   - Step 2: Stage `vendor_a:/firmware/aoc.bin` (29,076,160 B) into `0x94000000`, validate with `silo_aoc_parse_superbin_info(0x94000000ULL, sz)` (expects `0x810001C00000C000`), patch `KM4` TLV via `silo_aoc_patch_header(...)`, call `el2_dcache_civac_range(0x94000000ULL, sz)`.
+   - Step 3: Submit `silo_aoc_gsa_load_fw_split(hdr_pa, body_pa, body_sz)` (or `silo_aoc_gsa_load_fw(0x94000000ULL, sz)` if contiguous) inside `el2_guard_enter`.
+   - Step 4: Write `uint64_t req = silo_aoc_build_hwmgr_msg(1u);` (`0x0000000100000001`, 8 B LE `{1, 1}`) to `g_trusty_shm + 0x9200`, call `silo_trusty_tipc_call_hwmgr(shm_pa, 0x10000u, 0x9200u, 8u, 0x9400u, 12u)` inside `el2_guard_enter` + `el2_dcache_civac_range`, then validate the 12 B reply at `g_trusty_shm + 0x9400` with `silo_aoc_parse_hwmgr_state_rsp(rspCmd, rspErr, rspResult)`! (For shutdown/unload: `silo_aoc_build_hwmgr_msg(4u)` 8B/12B -> `result==1`, then `silo_aoc_build_hwmgr_unload_msg(0u)` 4B/8B -> `silo_aoc_parse_hwmgr_unload_rsp`!)
+   - Step 5: Once `silo_aoc_power_probe()` reports `pdOn=1` and AoC IPC header (`silo_aoc_ring_ipc_probe`) responds + live TDM `BCLK`/`FSYNC` is confirmed, call `silo_audio_set_tdm_config(0/1, 48000, 3072000, 32, 0)` and opt-in `silo_audio_set_playback_enable(0/1, 1, 0xBD00)` (`-12 dB`).
+3. **SIP RTP <-> PCM16 Bridge (with haptic/VU fallback kept intact until TDM locks):**
+   - **Speaker downlink (`pixel_main.c:12233`):** After decoding 160 µ-law bytes into `g_call_rx_pcm[0..159]`:
+     - If `g_aoc_audio_locked`: copy little-endian PCM16 bytes to `g_net_rx_buf[0..319]`, call `silo_mic_pcm_ring_write_frame(g_aoc_spk_ring_pa, n)`.
+     - Always keep `g_call_vu_level = (peak * 15u) / 32767u` updated for the Call UI VU meter (fallback when AoC TDM is not yet locked).
+   - **Mic uplink (`pixel_main.c:12138`):** Before `silo_sip_build_rtp_pcmu`:
+     - If `g_aoc_audio_locked`: call `silo_mic_read_pcm_frame(g_aoc_mic_ring_pa, 160u)` (writes LE PCM16 to `g_net_tx_buf[0..319]`), encode each sample via `silo_mic_pcm16_to_ulaw(s16)` for live RTP PCMU uplink!
+     - Otherwise keep the existing DTMF/haptic cue fallback (`tone = (g_call_flags & 1u) ? 3u : g_call_dtmf_tone`).
+4. **Boot-default note:** Keep `pixel_main.c:15739` calling `silo_audio_init()` (safely muted standby). Never auto-unmute at boot!
+
+---
+
+## 5. Offline Verification Metrics
+
+| Target | Exports | `.o` Size | Stripped PIE `.elf` Size | `UNDEF` | Bad RT Syms |
+|---|---:|---:|---:|---:|---|
+| `SiloTrustyTipc.lean` | 19 | 189,000 B | 22,600 B (`-s`, `37,176 B` unstripped) | `0` | `NONE` |
+| `SiloAudio.lean` | 12 | 73,912 B | 11,376 B | `0` | `NONE` |
+| `SiloMic.lean` | 25 | 102,704 B | 9,992 B (`-s`, `16,040 B` unstripped) | `0` | `NONE` |
+
+- Lean 4 compiler (`lean4-stack-v4 -c`): **0 errors, 0 warnings**; all kernel-checked `decide` proof bundles PASS (including `aoc_tlv22_heap_layout_verified`, `hwmgr` slice bounds/packing proofs, `cs35_tdm_pll_vol_safety_verified`, and `packAocSuperbinInfo`/`isValidPcmFrameRange` proofs).
+- Host C smoke test (`/tmp/silo_aoc_build/host_smoke`, `-Wall -Wextra -Werror`, trapping `initialize_Init`/`lean_alloc_ctor`/`lean_dec_ref`): **`AOC_TRUSTY_AUDIO_HOST_SMOKE_ALL_PASS`** (including real `aoc_bin_head4k.bin` + `aoc_bin_mid4k.bin` -> `0x810001C00000C000`, all 22 TLV entries + heap VAs + `silo_aoc_patch_header_full` custom overrides + `0x96FFFF00` rejection).
+- `python3 drivers/audio/mic_ctl.py --self-test`: **13/13 PASS**.
+- Zero edits to `pixel_main.c`, `build_pixel.sh`, or git state; zero USB-C calls by `@audio-aoc`.

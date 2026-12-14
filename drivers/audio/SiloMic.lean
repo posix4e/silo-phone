@@ -98,19 +98,65 @@ def pmuPdAocStatus     : UInt64 := 0x15462284
 def aocReqBase         : UInt64 := 0x154B0000 -- BLK_ALIVE `aoc_req`
 def aocBlkBase         : UInt64 := 0x17000000 -- 32 MiB BLK_AOC (ONLY when pd_aoc ON!)
 def aocPcuRevAddr      : UInt64 := 0x1840F000 -- 0x17000000 + pcu-base(0x1400000) + 0xF000
+-- Optional free EL2 Arena page window for detached 4 KiB AoC auth header (`hdr_dma`, matching
+-- Linux `dma_alloc_attrs` outside `aoc_reserve`, disjoint from Trusty/Modem/Beeper/TLS 1.3!).
+def aocHdrArenaMin     : UInt64 := 0x84E50000
+def aocHdrArenaMax     : UInt64 := 0x84E60000
+
 def aocReserveBase     : UInt64 := 0x94000000 -- `aoc_reserve` DRAM carveout (48 MiB)
 def aocReserveSize     : UInt64 := 0x03000000
 def aocReserveEnd      : UInt64 := 0x97000000
+-- Verbatim `aoc.bin` (`15231849-polygon`, `29,076,160 B = 0x01BBA4C0`) header layout verified on Pixel 9 Pro XL:
+--   `+0x0400`: `0x00434F41` ("AOC\0"), ver=2, flags=0, signed_size=0x01BB9AC0
+--   `+0x0600`: ARM32 bootloader stub (`0xE5903000`...)
+--   `+0x1000`: `0xAABBCCDD` (superbin), ver=1, dram_size=0x01C00000 (28 MiB), aoc_va_base=0x98000000,
+--              bl_off=0x1000, bl_sz=0x7000, str_off=0x8000, str_sz=0x2290, info_off=0xC000
 def aocAuthHdrOffMagic : UInt64 := 0x0400     -- 512B sig + 512B key = 1024 (`0x00434F41` "AOC\0")
+def aocAuthHdrOffSize  : UInt64 := 0x040C     -- signed payload size (0x01BB9AC0)
 def aocSuperbinOff     : UInt64 := 0x1000     -- 4096B auth header (`0xAABBCCDD`)
+def aocSupOffVer       : UInt64 := 0x1004     -- superbin format version (1)
+def aocSupOffDramSize  : UInt64 := 0x100C     -- AoC DRAM footprint (0x01C00000 = 28 MiB)
+def aocSupOffVaBase    : UInt64 := 0x1014     -- AoC virtual DRAM link base (0x98000000)
+def aocSupOffBlOff     : UInt64 := 0x1018     -- bootloader offset (0x1000)
+def aocSupOffBlSize    : UInt64 := 0x101C     -- bootloader size (0x7000)
+def aocSupOffInfoOff   : UInt64 := 0x1070     -- firmware info / IPC offset (0xC000)
+def aocMinSuperbinHdr  : UInt64 := 0x1080     -- full superbin header fields read safely
 def aocAuthMagic       : UInt32 := 0x00434F41 -- "AOC\0"
 def aocSuperbinMagic   : UInt32 := 0xAABBCCDD
 def aocParamMagic      : UInt32 := 0x0A0CDA7A -- `AOC_PARAMETER_MAGIC` (`aoc.h:322`)
+-- Verbatim 22-entry TLV parameter table (`aoc_core.ko:aoc_fw_callback:0x27cc..0x28ec`, `aoc_pass_fw_information:0x3398`):
+--   Header (12 B): { magic = 0x0A0CDA7A, count = 22 (0x16), totalBytes = 276 (0x114) }
+--   Note: key 0x1004 is genuinely skipped in `aoc_fw_callback`.
+def aocVaBase          : UInt64 := 0x98000000 -- AoC internal virtual DRAM link base
+def aocHeap0Size       : UInt32 := 0x00400000 -- `sensor_direct_heap` (4 MiB, `aoc_create_dma_buf_heaps:0x4124`)
+def aocHeap1Size       : UInt32 := 0x00004000 -- `aaudio_playback_heap` (16 KiB, `aoc_create_dma_buf_heaps:0x416c`)
+def aocHeap2Size       : UInt32 := 0x00010000 -- `aaudio_capture_heap` (64 KiB, `aoc_create_dma_buf_heaps:0x41b0`)
+def aocMinHeapCarveout : UInt64 := 0x00414000 -- `aoc_create_dma_buf_heaps:0x40e8` minimum carveout size
+def aocParamCount22    : UInt32 := 22
+def aocParamTotal276   : UInt64 := 276        -- 12 + 22 * 12 = 0x114
+def aocDefaultRandSeed : UInt32 := 0x5110A0C1 -- deterministic non-zero fallback when caller passes 0
 def kAocBoardId        : UInt32 := 0x00001001
 def kAocBoardRev       : UInt32 := 0x00001002
+def kAocReserved0      : UInt32 := 0x00001003
 def kAocCarveoutAddr   : UInt32 := 0x00001005
 def kAocCarveoutSize   : UInt32 := 0x00001006
-def kAocForceVnom      : UInt32 := 0x00001009
+def kAocHeap0Addr      : UInt32 := 0x00001007 -- `sensor_direct_heap` VA (0x9AC00000)
+def kAocHeap0Size      : UInt32 := 0x00001008 -- 0x00400000
+def kAocForceVnom      : UInt32 := 0x00001009 -- `force-vnom` (defaults to 1 in `aoc_core.ko:0x269c`)
+def kAocFlag0          : UInt32 := 0x0000100A -- `dev+0x380` (disable monitor mode, default 0)
+def kAocFlag1          : UInt32 := 0x0000100B -- `dev+0x384` (UART logging, default 0)
+def kAocHeap1Addr      : UInt32 := 0x0000100C -- `aaudio_playback_heap` VA (0x9ABFC000)
+def kAocHeap1Size      : UInt32 := 0x0000100D -- 0x00004000
+def kAocHeap2Addr      : UInt32 := 0x0000100E -- `aaudio_capture_heap` VA (0x9ABEC000)
+def kAocHeap2Size      : UInt32 := 0x0000100F -- 0x00010000
+def kAocFlag2          : UInt32 := 0x00001010 -- `dev+0x390` (force speaker ultrasonic, default 0)
+def kAocRandomSeed     : UInt32 := 0x00001011 -- `get_random_u32()`
+def kAocSocRevision    : UInt32 := 0x00001012 -- `gs_chipid_get_revision()`
+def kAocSocType        : UInt32 := 0x00001013 -- `gs_chipid_get_type()`
+def kAocGnssType       : UInt32 := 0x00001014 -- DT `gnss-type`
+def kAocFlag3          : UInt32 := 0x00001015 -- `dev+0x394` (default 0)
+def kAocSocProductId   : UInt32 := 0x00001016 -- `gs_chipid_get_product_id()`
+def kAocWifiChip       : UInt32 := 0x00001017 -- DT `wifi-chip`
 def komodoBoardId      : UInt32 := 0x00040802 -- `zuma-komodo-audio.dtsi` ("KM4")
 def komodoBoardRev     : UInt32 := 0x00010000
 
@@ -123,21 +169,35 @@ abbrev gsaRegIntgr1         : UInt64 := 0x0040
 abbrev gsaRegSrBase         : UInt64 := 0x0080
 abbrev gsaRspBit            : UInt64 := 0x80000000
 
--- `GSA` AoC mailbox command IDs (`gsa_mbox.h`; strictly disjoint from forbidden 60, 61, 70)
+-- `GSA` AoC mailbox command IDs (VERBATIM from Pixel 9 Pro XL `vendor_kernel_boot_a:/lib/modules/gsa.ko`):
+--   - `gsa_load_aoc_fw_image` (`0x166c`): NS mailbox cmd `0x5A (90)`, argc=4 `{hdrLo, hdrHi, bodyLo, bodyHi}`.
+--   - `gsa_unload_aoc_fw_image` (`0x0b30`): NOT a mailbox cmd! Goes over Trusty `hwmgr.aoc` cmd `2` (4B req, 8B rsp).
+--   - Strictly disjoint from forbidden cmds `60`, `61`, `70` (and bogus mailbox cmd `92` removed!).
 abbrev gsaCmdLoadAocFwImg   : UInt64 := 90   -- 0x5A: `GSA_MB_CMD_LOAD_AOC_FW_IMG`
-abbrev gsaCmdAocCmd         : UInt64 := 91   -- 0x5B: `GSA_MB_CMD_AOC_CMD`
-abbrev gsaCmdUnloadAocFwImg : UInt64 := 92   -- 0x5C: `GSA_MB_CMD_UNLOAD_AOC_FW_IMG` (provisional; verify against target gsa_mbox.h)
+abbrev gsaCmdAocCmd         : UInt64 := 91   -- 0x5B: legacy ref (unused; AoC cmds go via Trusty hwmgr)
 
 abbrev aocMinFwSize         : UInt64 := 0x1020 -- 4 KiB auth header + 32 B superbin header
 abbrev aocPageAlignMask     : UInt64 := 0x0FFF -- 4 KiB page alignment mask
 
--- Silo encoding for Trusty `com.android.trusty.gsa.hwmgr.aoc` `GSA_AOC_START`/`GSA_AOC_STOP` words
-abbrev hwmgrMagic           : UInt64 := 0x484D -- "HM" tag in [63:48]
-abbrev hwmgrSubsysAoc       : UInt64 := 0x01   -- AoC target subsystem in [47:40]
-abbrev hwmgrReqSetState     : UInt64 := 0x01   -- SET_STATE request code in [39:32]
-abbrev hwmgrPayloadLen4     : UInt64 := 0x0004 -- 4-byte u32 state payload in [31:16]
-abbrev aocStateStop         : UInt64 := 0      -- `GSA_AOC_STOP`
-abbrev aocStateStart        : UInt64 := 1      -- `GSA_AOC_START`
+-- VERBATIM Trusty `com.android.trusty.gsa.hwmgr.aoc` wire protocol (disassembled from `gsa.ko` & `aoc_core.ko`):
+--   1. `gsa_send_aoc_cmd(cmd)` (`0x14b0`):
+--        req (8 B LE):  { u32 msg_cmd = 1, u32 aoc_cmd = cmd }
+--        rsp (12 B LE): { u32 rsp_cmd = 0x80000001, u32 err (0=OK), u32 result }
+--        Verified callers in `aoc_core.ko`:
+--          `aoc_fw_callback:0x2e18` -> `GSA_AOC_START = 1`
+--          `aoc_take_offline:0x12d8` -> `GSA_AOC_SHUTDOWN = 4` (expects result == 1)
+--   2. `gsa_unload_aoc_fw_image()` (`0x0b30`):
+--        req (4 B LE):  { u32 msg_cmd = 2 }
+--        rsp (8 B LE):  { u32 rsp_cmd = 0x80000002, u32 err (0=OK) }
+abbrev hwmgrMsgCmdState     : UInt64 := 1
+abbrev hwmgrMsgCmdUnload    : UInt64 := 2
+abbrev hwmgrRspBit          : UInt64 := 0x80000000
+abbrev hwmgrStateReqLen     : UInt64 := 8
+abbrev hwmgrStateRspLen     : UInt64 := 12
+abbrev hwmgrUnloadReqLen    : UInt64 := 4
+abbrev hwmgrUnloadRspLen    : UInt64 := 8
+abbrev aocCmdStart          : UInt64 := 1 -- `aoc_fw_callback:0x2e18`
+abbrev aocCmdShutdown       : UInt64 := 4 -- `aoc_take_offline:0x12d8`
 
 -- Structured GSA AoC return reason codes (`[15:0]`)
 abbrev gsaReasonOk          : UInt64 := 0x0000
@@ -175,6 +235,26 @@ def isValidAocDramRange (addr size : UInt64) : Bool :=
   size > 0 && size <= aocReserveSize &&
   addr < addr + size &&
   addr >= aocReserveBase && (addr + size) <= aocReserveEnd
+
+/-- Computes AoC virtual address for DMA-buf heaps carved from the top of `aoc_reserve`
+    (verbatim `aoc_core.ko:aoc_create_dma_buf_heaps:0x40dc..0x41dc` + `aoc_fw_callback:0x27cc..0x288c`):
+      - `heapKind = 0`: `sensor_direct_heap`   (`resEnd - 0x3FFFFF`, size `0x00400000` -> `0x9AC00000`)
+      - `heapKind = 1`: `aaudio_playback_heap` (`resEnd - 0x403FFF`, size `0x00004000` -> `0x9ABFC000`)
+      - `heapKind = 2`: `aaudio_capture_heap`  (`resEnd - 0x413FFF`, size `0x00010000` -> `0x9ABEC000`)
+    Uses 64-bit arithmetic internally to avoid `lean_uint32_add`/`dec_lt` runtime symbols. -/
+def aocHeapVa (carveoutAddr carveoutSize heapKind : UInt32) : UInt32 :=
+  let base := carveoutAddr.toUInt64
+  let sz   := carveoutSize.toUInt64
+  if sz < aocMinHeapCarveout then 0
+  else
+    let resEnd := base + sz - 1
+    let heapPa : UInt64 :=
+      if heapKind == 0 then resEnd - 0x3FFFFF
+      else if heapKind == 1 then resEnd - 0x403FFF
+      else if heapKind == 2 then resEnd - 0x413FFF
+      else 0
+    if heapPa == 0 || heapPa < base then 0
+    else ((aocVaBase + (heapPa - base)) &&& (0xFFFFFFFF : UInt64)).toUInt32
 
 def packMfdCmd0 (seqNum pmicCh slaveType reg : UInt64) : UInt64 :=
   ((seqNum &&& (0x3F : UInt64)) <<< 16) |||
@@ -300,10 +380,10 @@ def isValidSmicCmd (cmd plen : UInt64) : Bool :=
   else if cmd == smicCmdTestDsp then plen == 4
   else false
 
-/-- Explicit safety allowlist for GSA AoC mailbox commands: NEVER permits 60, 61, or 70. -/
+/-- Explicit safety allowlist for GSA NS mailbox AoC commands (verified from `gsa.ko`).
+    Unload goes over Trusty `hwmgr.aoc` cmd `2`, NOT mailbox cmd `92`! NEVER permits 60, 61, 70, or 92. -/
 def isAllowedAocGsaCmd (cmd : UInt64) : Bool :=
-  cmd != 60 && cmd != 61 && cmd != 70 &&
-  (cmd == gsaCmdLoadAocFwImg || cmd == gsaCmdUnloadAocFwImg)
+  cmd != 60 && cmd != 61 && cmd != 70 && cmd == gsaCmdLoadAocFwImg
 
 /-- Strictly validates a staged `aoc.bin` image inside `aoc_reserve` (`0x94000000..0x97000000`):
     4 KiB aligned, `imgSize >= 0x1020`, non-wrapping, and bounded to 48 MiB carveout. -/
@@ -316,6 +396,11 @@ def isValidAocFwImage (imgPhys : UInt64) (imgSize : UInt32) : Bool :=
   imgPhys < imgPhys + sz &&
   (imgPhys + sz) <= aocReserveEnd
 
+def isValidAocHdrPage (hdrPhys : UInt64) : Bool :=
+  (hdrPhys &&& aocPageAlignMask) == 0 &&
+  (isValidAocDramRange hdrPhys 0x1000 ||
+   (hdrPhys >= aocHdrArenaMin && hdrPhys + 0x1000 <= aocHdrArenaMax))
+
 /-- Packs structured GSA AoC mailbox result:
     `(ok <<< 63) | ((err & 0x7FFF) <<< 48) | ((rspCmd & 0xFFFFFFFF) <<< 16) | (reason & 0xFFFF)`. -/
 def packGsaAocRet (ok : Bool) (err rspCmd reason : UInt64) : UInt64 :=
@@ -324,18 +409,29 @@ def packGsaAocRet (ok : Bool) (err rspCmd reason : UInt64) : UInt64 :=
   ((rspCmd &&& 0xFFFFFFFF) <<< 16) |||
   (reason &&& 0xFFFF)
 
-/-- Pure encoding of Trusty `hwmgr` start/stop command words for `GSA_AOC_STOP` (0) and
-    `GSA_AOC_START` (1). Returns `0` for any unsupported `stateCmd`. Zero MMIO. -/
+/-- VERBATIM `gsa_send_aoc_cmd` 8-byte LE wire encoding for Trusty `com.android.trusty.gsa.hwmgr.aoc`:
+    `{ u32 msg_cmd = 1, u32 aoc_cmd = stateCmd }` (disassembled from `gsa.ko:0x14b0` + `aoc_core.ko`).
+      - `stateCmd = 1` (`GSA_AOC_START`)    -> `0x0000000100000001` (`01 00 00 00 01 00 00 00`)
+      - `stateCmd = 4` (`GSA_AOC_SHUTDOWN`) -> `0x0000000400000001` (`01 00 00 00 04 00 00 00`)
+      - anything else -> `0` (fail-closed; no unverified enums!). -/
 def aocBuildHwmgrMsgPure (stateCmd : UInt32) : UInt64 :=
   let sc := stateCmd.toUInt64
-  if sc == aocStateStop || sc == aocStateStart then
-    (hwmgrMagic <<< 48) |||
-    (hwmgrSubsysAoc <<< 40) |||
-    (hwmgrReqSetState <<< 32) |||
-    (hwmgrPayloadLen4 <<< 16) |||
-    sc
+  if sc == aocCmdStart || sc == aocCmdShutdown then
+    (sc <<< 32) ||| hwmgrMsgCmdState
   else
     0
+
+/-- VERBATIM `gsa_send_aoc_cmd` 12-byte LE response validator (`rsp_cmd==0x80000001 && err==0`).
+    Returns `(1 <<< 63) | result` on success, `0` on mismatch or non-zero `err`. -/
+def aocParseHwmgrStateRspPure (rspCmd rspErr rspResult : UInt32) : UInt64 :=
+  if rspCmd.toUInt64 == (hwmgrMsgCmdState ||| hwmgrRspBit) && rspErr == 0 then
+    okBit ||| rspResult.toUInt64
+  else
+    0
+
+/-- VERBATIM `gsa_unload_aoc_fw_image` 8-byte LE response validator (`rsp_cmd==0x80000002 && err==0`). -/
+def aocParseHwmgrUnloadRspPure (rspCmd rspErr : UInt32) : UInt32 :=
+  if rspCmd.toUInt64 == (hwmgrMsgCmdUnload ||| hwmgrRspBit) && rspErr == 0 then 1 else 0
 
 @[inline]
 private def mulBit16 (acc a b bit : UInt64) : UInt64 :=
@@ -495,20 +591,70 @@ theorem aoc_gsa_fw_bounds_and_cmd_safety_verified :
     isAllowedAocGsaCmd 61 = false ∧
     isAllowedAocGsaCmd 70 = false ∧
     isAllowedAocGsaCmd 3 = false ∧
+    isAllowedAocGsaCmd 92 = false ∧ -- unload goes via Trusty hwmgr cmd 2, NOT mbox 92!
     isAllowedAocGsaCmd gsaCmdLoadAocFwImg = true ∧
-    isAllowedAocGsaCmd gsaCmdUnloadAocFwImg = true ∧
     packGsaAocRet true 0 0x8000005A 0 = 0x80008000005A0000 ∧
     packGsaAocRet false 0xE1 0 0x0001 = 0x00E1000000000001 ∧
     packGsaAocRet false 0x07 0x8000005A 0x0006 = 0x00078000005A0006 := by
   decide
 
+/-- Packs validated `aoc.bin` superbin summary:
+    `(1 <<< 63) | ((ver & 0xF) <<< 56) | ((dramSize >> 16) <<< 32) | (infoOff & 0xFFFFFFFF)`
+    (for `15231849-polygon`: `ver=1`, `dramSize=0x01C00000` -> `0x01C0`, `infoOff=0x0000C000`). -/
+def packAocSuperbinInfo (ver dramSize infoOff : UInt64) : UInt64 :=
+  okBit ||| ((ver &&& 0xF) <<< 56) ||| (((dramSize >>> 16) &&& 0xFFFF) <<< 32) ||| (infoOff &&& 0xFFFFFFFF)
+
+/-- Validates `[ringPhys, ringPhys + 2*numSamples)` is aligned, non-wrapping, strictly inside
+    `aoc_reserve`, and `numSamples ∈ 1..256`. -/
+def isValidPcmFrameRange (ringPhys : UInt64) (numSamples : UInt32) : Bool :=
+  let n := numSamples.toUInt64
+  if n == 0 || n > 256 then false
+  else
+    let bytesAligned := ((n <<< 1) + 3) &&& (0xFFFFFFFFFFFFFFFC : UInt64)
+    isValidAocDramRange ringPhys bytesAligned
+
+theorem aoc_tlv22_heap_layout_verified :
+    (12 : UInt64) + aocParamCount22.toUInt64 * 12 = aocParamTotal276 ∧
+    aocParamTotal276 = 0x114 ∧
+    aocHeapVa 0x94000000 0x03000000 0 = 0x9AC00000 ∧ -- sensor_direct_heap (4 MiB)
+    aocHeapVa 0x94000000 0x03000000 1 = 0x9ABFC000 ∧ -- aaudio_playback_heap (16 KiB)
+    aocHeapVa 0x94000000 0x03000000 2 = 0x9ABEC000 ∧ -- aaudio_capture_heap (64 KiB)
+    aocHeapVa 0x94000000 0x03000000 3 = 0 ∧
+    aocHeapVa 0x94000000 0x00413FFF 0 = 0 ∧          -- below minimum 0x414000
+    aocHeapVa 0x94000000 0x00414000 2 = 0x98000000 ∧ -- exact minimum boundary
+    aocHeapVa 0x94000000 0x00414000 1 = 0x98010000 ∧
+    aocHeapVa 0x94000000 0x00414000 0 = 0x98014000 := by
+  decide
+
 theorem aoc_hwmgr_msg_verified :
-    aocBuildHwmgrMsgPure 0 = 0x484D010100040000 ∧
-    aocBuildHwmgrMsgPure 1 = 0x484D010100040001 ∧
+    -- Verbatim `gsa.ko:0x14b0` + `aoc_core.ko` (`START=1`, `SHUTDOWN=4`)
+    aocBuildHwmgrMsgPure 1 = 0x0000000100000001 ∧
+    aocBuildHwmgrMsgPure 4 = 0x0000000400000001 ∧
+    aocBuildHwmgrMsgPure 0 = 0 ∧
     aocBuildHwmgrMsgPure 2 = 0 ∧
     aocBuildHwmgrMsgPure 0xFFFFFFFF = 0 ∧
-    aocBuildHwmgrMsgPure 0 ≠ aocBuildHwmgrMsgPure 1 ∧
-    aocBuildHwmgrMsgPure 1 ≠ 0 := by
+    aocBuildHwmgrMsgPure 1 ≠ aocBuildHwmgrMsgPure 4 ∧
+    -- Verbatim `gsa.ko` response validators
+    aocParseHwmgrStateRspPure 0x80000001 0 1 = 0x8000000000000001 ∧
+    aocParseHwmgrStateRspPure 0x80000001 0 0 = 0x8000000000000000 ∧
+    aocParseHwmgrStateRspPure 0x80000001 1 1 = 0 ∧
+    aocParseHwmgrStateRspPure 0x80000002 0 1 = 0 ∧
+    aocParseHwmgrUnloadRspPure 0x80000002 0 = 1 ∧
+    aocParseHwmgrUnloadRspPure 0x80000002 5 = 0 ∧
+    aocParseHwmgrUnloadRspPure 0x80000001 0 = 0 ∧
+    hwmgrMsgCmdUnload = 2 ∧
+    packAocSuperbinInfo 1 0x01C00000 0x0000C000 = 0x810001C00000C000 ∧
+    isValidAocHdrPage 0x96FFF000 = true ∧
+    isValidAocHdrPage 0x84E50000 = true ∧
+    isValidAocHdrPage 0x84E40000 = false ∧ -- TLS 1.3 arena rejected
+    isValidAocHdrPage 0x84E50004 = false ∧ -- unaligned rejected
+    isValidAocHdrPage 0x80080000 = false ∧ -- EL2 image rejected
+    isValidPcmFrameRange 0x94000000 160 = true ∧
+    isValidPcmFrameRange 0x94000000 256 = true ∧
+    isValidPcmFrameRange 0x94000000 0 = false ∧
+    isValidPcmFrameRange 0x94000000 257 = false ∧
+    isValidPcmFrameRange 0x96FFFF00 160 = false ∧
+    isValidPcmFrameRange 0x80080000 160 = false := by
   decide
 
 theorem audio_tone_and_ring_write_verified :
@@ -699,28 +845,59 @@ private def writeAocTlvEntry (addr : UInt64) (key val : UInt32) : BaseIO Bool :=
   let f2 ← probeWrite32 (addr + 8) val
   return f0 == 0 && f1 == 0 && f2 == 0
 
-/-- Writes verbatim `aoc.c:384-399` `AOC_PARAMETER_MAGIC (0x0A0CDA7A)` TLV config table into
-    `aoc_reserve` (`0x94000000..0x96FFFFFF`) using fault-recovering `el2_probe_write32`!
-    Defaults to Pixel 9 Pro XL `KM4` (`boardId=0x40802`, `boardRev=0x10000`, `0x94000000`, `48 MiB`) when 0.
-    Returns `(1 <<< 63) | (5 <<< 32) | 72` (`5` entries, `72 B`) on OK, or `0xE1`/`0xE2` on error. -/
-@[export silo_aoc_patch_header]
-def aocPatchHeader (ipcPhysBase : UInt64) (boardId boardRev carveoutAddr carveoutSize : UInt32) : BaseIO UInt64 := do
-  if !isValidAocDramRange ipcPhysBase 72 then return 0xE1
-  let bid := if boardId == 0 then komodoBoardId else boardId
-  let brv := if boardRev == 0 then komodoBoardRev else boardRev
-  let ca  := if carveoutAddr == 0 then aocReserveBase.toUInt32 else carveoutAddr
-  let cs  := if carveoutSize == 0 then aocReserveSize.toUInt32 else carveoutSize
+/-- Writes the full verbatim 22-entry `aoc_core.ko:aoc_pass_fw_information:0x3398` /
+    `aoc_fw_callback:0x27cc..0x28ec` TLV table (`magic=0x0A0CDA7A`, `count=22`, `total=276`)
+    into `aoc_reserve` (`0x94000000..0x96FFFFFF`) using fault-recovering `el2_probe_write32`.
+    Note: key `0x1004` is intentionally skipped to match `aoc_core.ko` byte-for-byte.
+    Returns `(1 <<< 63) | (22 <<< 32) | 276` (`0x8000001600000114`) on OK, or `0xE1`/`0xE2`. -/
+@[export silo_aoc_patch_header_full]
+def aocPatchHeaderFull (ipcPhysBase : UInt64)
+    (boardId boardRev carveoutAddr carveoutSize randSeed socRev socType socProdId gnssType wifiChip forceVnom : UInt32)
+    : BaseIO UInt64 := do
+  if !isValidAocDramRange ipcPhysBase aocParamTotal276 then return 0xE1
+  let bid  := if boardId == 0 then komodoBoardId else boardId
+  let brv  := if boardRev == 0 then komodoBoardRev else boardRev
+  let ca   := if carveoutAddr == 0 then aocReserveBase.toUInt32 else carveoutAddr
+  let cs   := if carveoutSize == 0 then aocReserveSize.toUInt32 else carveoutSize
+  let seed := if randSeed == 0 then aocDefaultRandSeed else randSeed
+  let fv   : UInt32 := if forceVnom != 0 then 1 else 0
+  let h0Va := aocHeapVa ca cs 0
+  let h1Va := aocHeapVa ca cs 1
+  let h2Va := aocHeapVa ca cs 2
   let f0 ← probeWrite32 (ipcPhysBase + 0) aocParamMagic
-  let f1 ← probeWrite32 (ipcPhysBase + 4) 5
-  let f2 ← probeWrite32 (ipcPhysBase + 8) 72 -- 12 + 5 * 12
+  let f1 ← probeWrite32 (ipcPhysBase + 4) aocParamCount22
+  let f2 ← probeWrite32 (ipcPhysBase + 8) aocParamTotal276.toUInt32
   if f0 != 0 || f1 != 0 || f2 != 0 then return 0xE2
-  let ok0 ← writeAocTlvEntry (ipcPhysBase + 12) kAocBoardId      bid
-  let ok1 ← writeAocTlvEntry (ipcPhysBase + 24) kAocBoardRev     brv
-  let ok2 ← writeAocTlvEntry (ipcPhysBase + 36) kAocCarveoutAddr ca
-  let ok3 ← writeAocTlvEntry (ipcPhysBase + 48) kAocCarveoutSize cs
-  let ok4 ← writeAocTlvEntry (ipcPhysBase + 60) kAocForceVnom    0
-  if !(ok0 && ok1 && ok2 && ok3 && ok4) then return 0xE2
-  return okBit ||| ((5 : UInt64) <<< 32) ||| 72
+  if !(← writeAocTlvEntry (ipcPhysBase + 12)  kAocBoardId      bid)        then return 0xE2
+  if !(← writeAocTlvEntry (ipcPhysBase + 24)  kAocBoardRev     brv)        then return 0xE2
+  if !(← writeAocTlvEntry (ipcPhysBase + 36)  kAocReserved0    0)          then return 0xE2
+  if !(← writeAocTlvEntry (ipcPhysBase + 48)  kAocCarveoutAddr ca)         then return 0xE2
+  if !(← writeAocTlvEntry (ipcPhysBase + 60)  kAocCarveoutSize cs)         then return 0xE2
+  if !(← writeAocTlvEntry (ipcPhysBase + 72)  kAocHeap0Addr    h0Va)       then return 0xE2
+  if !(← writeAocTlvEntry (ipcPhysBase + 84)  kAocHeap0Size    aocHeap0Size) then return 0xE2
+  if !(← writeAocTlvEntry (ipcPhysBase + 96)  kAocHeap1Addr    h1Va)       then return 0xE2
+  if !(← writeAocTlvEntry (ipcPhysBase + 108) kAocHeap1Size    aocHeap1Size) then return 0xE2
+  if !(← writeAocTlvEntry (ipcPhysBase + 120) kAocHeap2Addr    h2Va)       then return 0xE2
+  if !(← writeAocTlvEntry (ipcPhysBase + 132) kAocHeap2Size    aocHeap2Size) then return 0xE2
+  if !(← writeAocTlvEntry (ipcPhysBase + 144) kAocForceVnom    fv)         then return 0xE2
+  if !(← writeAocTlvEntry (ipcPhysBase + 156) kAocFlag0        0)          then return 0xE2
+  if !(← writeAocTlvEntry (ipcPhysBase + 168) kAocFlag1        0)          then return 0xE2
+  if !(← writeAocTlvEntry (ipcPhysBase + 180) kAocFlag2        0)          then return 0xE2
+  if !(← writeAocTlvEntry (ipcPhysBase + 192) kAocRandomSeed   seed)       then return 0xE2
+  if !(← writeAocTlvEntry (ipcPhysBase + 204) kAocSocRevision  socRev)     then return 0xE2
+  if !(← writeAocTlvEntry (ipcPhysBase + 216) kAocSocType      socType)    then return 0xE2
+  if !(← writeAocTlvEntry (ipcPhysBase + 228) kAocGnssType     gnssType)   then return 0xE2
+  if !(← writeAocTlvEntry (ipcPhysBase + 240) kAocFlag3        0)          then return 0xE2
+  if !(← writeAocTlvEntry (ipcPhysBase + 252) kAocSocProductId socProdId)  then return 0xE2
+  if !(← writeAocTlvEntry (ipcPhysBase + 264) kAocWifiChip     wifiChip)   then return 0xE2
+  return okBit ||| (aocParamCount22.toUInt64 <<< 32) ||| aocParamTotal276
+
+/-- ABI-compatible 5-arg wrapper delegating to `silo_aoc_patch_header_full` with verbatim
+    `aoc_core.ko` defaults (`forceVnom=1` per `0x269c`, deterministic seed `0x5110A0C1`, zero SoC/DT IDs).
+    Returns `(1 <<< 63) | (22 <<< 32) | 276` (`0x8000001600000114`) on OK, or `0xE1`/`0xE2`. -/
+@[export silo_aoc_patch_header]
+def aocPatchHeader (ipcPhysBase : UInt64) (boardId boardRev carveoutAddr carveoutSize : UInt32) : BaseIO UInt64 :=
+  aocPatchHeaderFull ipcPhysBase boardId boardRev carveoutAddr carveoutSize 0 0 0 0 0 0 1
 
 /-- Validates a staged `/vendor/firmware/aoc.bin` image inside `aoc_reserve` (`0x94000000`) and
     patches `KM4` (`0x40802`/`0x10000`) firmware parameters at `dramBase + ipcOff`!
@@ -895,18 +1072,58 @@ def aocGsaLoadFw (imgPhys : UInt64) (imgSize : UInt32) : BaseIO UInt64 := do
     (imgPhys &&& 0xFFFFFFFF) (imgPhys >>> 32)
     (bodyPa &&& 0xFFFFFFFF)  (bodyPa >>> 32)
 
-/-- Cleanly requests AoC firmware unload via GSA mailbox (`GSA_MB_CMD_UNLOAD_AOC_FW_IMG`, provisional
-    cmd ID `92`; never `60`, `61`, or `70`).
-    Returns `(ok <<< 63) | ((err & 0x7FFF) <<< 48) | ((rspCmd & 0xFFFFFFFF) <<< 16) | reason`. -/
+/-- Split-buffer variant matching `aoc_core.ko:aoc_fw_authenticate` (`0x2f1c`) verbatim:
+    `hdrPhys` points to a 4 KiB-aligned page holding `aoc.bin[0..4095]` (`0x00434F41` at `+0x400`),
+    `bodyPhys` points to a 4 KiB-aligned region (`0x94000000` in Android) holding `aoc.bin[0x1000..]`
+    (`0xAABBCCDD` at `+0x0000`), both strictly inside `aoc_reserve` (`0x94000000..0x96FFFFFF`). -/
+@[export silo_aoc_gsa_load_fw_split]
+def aocGsaLoadFwSplit (hdrPhys bodyPhys : UInt64) (bodySize : UInt32) : BaseIO UInt64 := do
+  if !isValidAocHdrPage hdrPhys then
+    return packGsaAocRet false 0xE1 0 gsaReasonBadRange
+  let sz := bodySize.toUInt64
+  if (bodyPhys &&& aocPageAlignMask) != 0 || sz < 0x20 || !isValidAocDramRange bodyPhys sz then
+    return packGsaAocRet false 0xE1 0 gsaReasonBadRange
+  let mAuth ← probeRead32 (hdrPhys + aocAuthHdrOffMagic)
+  if mAuth == faultSentinel || mAuth != aocAuthMagic then
+    return packGsaAocRet false 0xE2 0 gsaReasonBadAuth
+  let mSup ← probeRead32 bodyPhys
+  if mSup == faultSentinel || mSup != aocSuperbinMagic then
+    return packGsaAocRet false 0xE3 0 gsaReasonBadSuperbin
+  gsaAocMboxSend gsaCmdLoadAocFwImg 4
+    (hdrPhys &&& 0xFFFFFFFF)  (hdrPhys >>> 32)
+    (bodyPhys &&& 0xFFFFFFFF) (bodyPhys >>> 32)
+
+/-- Disabled fail-closed stub: `gsa.ko:0x0b30` proves `gsa_unload_aoc_fw_image()` uses Trusty
+    `com.android.trusty.gsa.hwmgr.aoc` cmd `2` (4 B LE req `{2}`, 8 B LE rsp `{0x80000002, err}`),
+    NOT a GSA NS mailbox command! Use `silo_trusty_tipc_call_hwmgr` with
+    `silo_aoc_build_hwmgr_unload_msg()` instead. -/
 @[export silo_aoc_gsa_unload_fw]
 def aocGsaUnloadFw : BaseIO UInt64 :=
-  gsaAocMboxSend gsaCmdUnloadAocFwImg 0 0 0 0 0
+  gsaAocMboxSend 92 0 0 0 0 0
 
-/-- Pure-Lean Trusty `hwmgr` message encoder for `GSA_AOC_STOP` (0) / `GSA_AOC_START` (1).
-    Zero MMIO; returns `0x484D010100040000` (STOP), `0x484D010100040001` (START), or `0` (invalid). -/
+/-- VERBATIM Trusty `com.android.trusty.gsa.hwmgr.aoc` `gsa_send_aoc_cmd` 8-byte LE wire encoder
+    (`gsa.ko:0x14b0` + `aoc_core.ko`). Zero MMIO.
+      - `stateCmd = 1` (`GSA_AOC_START`)    -> `0x0000000100000001`
+      - `stateCmd = 4` (`GSA_AOC_SHUTDOWN`) -> `0x0000000400000001`
+      - anything else -> `0`. -/
 @[export silo_aoc_build_hwmgr_msg]
 def aocBuildHwmgrMsg (stateCmd : UInt32) : UInt64 :=
   aocBuildHwmgrMsgPure stateCmd
+
+/-- VERBATIM Trusty `com.android.trusty.gsa.hwmgr.aoc` `gsa_unload_aoc_fw_image` 4-byte LE request
+    word (`0x00000002`, `gsa.ko:0x0b30`). Pass `0` for `unused`; expect 8-byte LE reply `{0x80000002, err}`. -/
+@[export silo_aoc_build_hwmgr_unload_msg]
+def aocBuildHwmgrUnloadMsg (unused : UInt32) : UInt64 :=
+  let _ := unused
+  hwmgrMsgCmdUnload
+
+@[export silo_aoc_parse_hwmgr_state_rsp]
+def aocParseHwmgrStateRsp (rspCmd rspErr rspResult : UInt32) : UInt64 :=
+  aocParseHwmgrStateRspPure rspCmd rspErr rspResult
+
+@[export silo_aoc_parse_hwmgr_unload_rsp]
+def aocParseHwmgrUnloadRsp (rspCmd rspErr : UInt32) : UInt32 :=
+  aocParseHwmgrUnloadRspPure rspCmd rspErr
 
 /-- Pure-Lean deterministic triangle-wave signed 16-bit PCM sample generator (`[-32766, +32766]`).
     Zero division, zero `Nat`, zero multiply helper symbols. -/
@@ -926,5 +1143,79 @@ def micPcmRingWrite (ringPhys : UInt64) (idx sample : UInt32) : BaseIO UInt32 :=
   let next := mergePcm16Lane cur idx sample
   let err ← probeWrite32 wordAddr next
   if err != 0 then return 0 else return 1
+
+/-- Reads one signed 16-bit PCM sample at `idx` from `aoc_reserve` (`0x94000000..0x96FFFFFC`).
+    Returns `(1 <<< 32) | sample16` on success, or `0` if out of range, unaligned, or fault. -/
+@[export silo_mic_pcm_ring_read_sample]
+def micPcmRingReadSample (ringPhys : UInt64) (idx : UInt32) : BaseIO UInt64 := do
+  if !isValidPcmRingSlot ringPhys idx then return 0
+  let wordAddr := ringPhys + ((idx.toUInt64 >>> 1) <<< 2)
+  let w ← probeRead32 wordAddr
+  if w == faultSentinel then return 0
+  let s :=
+    if (idx.toUInt64 &&& 1) == 0 then w.toUInt64 &&& 0xFFFF
+    else (w.toUInt64 >>> 16) &&& 0xFFFF
+  return ((1 : UInt64) <<< 32) ||| s
+
+private partial def writePcmFrameLoop (ringPhys idx count : UInt64) : BaseIO UInt64 := do
+  if idx >= count then return count
+  let lo ← rxRead8 (idx <<< 1).toUInt32
+  let hi ← rxRead8 ((idx <<< 1) + 1).toUInt32
+  let s : UInt64 := (lo.toUInt64 &&& (0xFF : UInt64)) ||| ((hi.toUInt64 &&& (0xFF : UInt64)) <<< 8)
+  let ok ← micPcmRingWrite ringPhys idx.toUInt32 s.toUInt32
+  if ok == 0 then return 0
+  writePcmFrameLoop ringPhys (idx + 1) count
+
+/-- Writes `1..256` little-endian PCM16 samples from `rx_buf[0 .. 2*numSamples-1]` into an AoC
+    playback ring strictly inside `aoc_reserve` (`0x94000000..0x96FFFFFC`).
+    Gated on `pd_aoc` ON so speaker RTP->AoC writes never touch an uninitialized carveout.
+    Returns `(1 <<< 63) | numSamples` on success, `0` if offline/out-of-bounds/fault. -/
+@[export silo_mic_pcm_ring_write_frame]
+def micPcmRingWriteFrame (ringPhys : UInt64) (numSamples : UInt32) : BaseIO UInt64 := do
+  if !isValidPcmFrameRange ringPhys numSamples then return 0
+  let pdSt ← probeRead32 pmuPdAocStatus
+  if pdSt == faultSentinel || !isPdAocOn pdSt then return 0
+  let written ← writePcmFrameLoop ringPhys 0 numSamples.toUInt64
+  if written != numSamples.toUInt64 then return 0
+  return okBit ||| written
+
+/-- Parses & validates a staged `aoc.bin` auth + superbin header (`+0x400` `"AOC\0"`, `+0x1000`
+    `0xAABBCCDD`, `dram_size <= 48 MiB`, non-zero `bl_size`) strictly inside `aoc_reserve`.
+    Returns `packAocSuperbinInfo` (`bit63=1 | [59:56]=ver | [47:32]=dramSize>>16 | [31:0]=infoOff`)
+    on success, or structured `packGsaAocRet false err 0 reason` (`bit63=0`) on failure. -/
+@[export silo_aoc_parse_superbin_info]
+def aocParseSuperbinInfo (imgPhys : UInt64) (imgSize : UInt32) : BaseIO UInt64 := do
+  if !isValidAocFwImage imgPhys imgSize || imgSize.toUInt64 < aocMinSuperbinHdr then
+    return packGsaAocRet false 0xE1 0 gsaReasonBadRange
+  let mAuth ← probeRead32 (imgPhys + aocAuthHdrOffMagic)
+  if mAuth == faultSentinel || mAuth != aocAuthMagic then
+    return packGsaAocRet false 0xE2 0 gsaReasonBadAuth
+  let mSup ← probeRead32 (imgPhys + aocSuperbinOff)
+  if mSup == faultSentinel || mSup != aocSuperbinMagic then
+    return packGsaAocRet false 0xE3 0 gsaReasonBadSuperbin
+  let ver ← probeRead32 (imgPhys + aocSupOffVer)
+  let dramSz ← probeRead32 (imgPhys + aocSupOffDramSize)
+  let blSz ← probeRead32 (imgPhys + aocSupOffBlSize)
+  let infoOff ← probeRead32 (imgPhys + aocSupOffInfoOff)
+  if ver == faultSentinel || dramSz == faultSentinel || blSz == faultSentinel || infoOff == faultSentinel then
+    return packGsaAocRet false 0xE7 0 gsaReasonFault
+  if dramSz.toUInt64 == 0 || dramSz.toUInt64 > aocReserveSize || blSz == 0 then
+    return packGsaAocRet false 0xE3 0 gsaReasonBadSuperbin
+  return packAocSuperbinInfo ver.toUInt64 dramSz.toUInt64 infoOff.toUInt64
+
+/-- Read-only probe of an AoC IPC parameter TLV header (`0x0A0CDA7A`) inside `aoc_reserve`.
+    Returns `(1 <<< 63) | ((numEntries & 0xFFFF) <<< 32) | (totalBytes & 0xFFFFFFFF)` if valid,
+    or `0` if out of range, fault, or magic mismatch. -/
+@[export silo_aoc_ring_ipc_probe]
+def aocRingIpcProbe (ipcPhys : UInt64) : BaseIO UInt64 := do
+  if !isValidAocDramRange ipcPhys 12 then return 0
+  let magic ← probeRead32 ipcPhys
+  if magic == faultSentinel || magic != aocParamMagic then return 0
+  let cnt ← probeRead32 (ipcPhys + 4)
+  let tot ← probeRead32 (ipcPhys + 8)
+  let cnt64 := cnt.toUInt64
+  if cnt == faultSentinel || tot == faultSentinel || cnt64 == 0 || cnt64 > 64 || tot.toUInt64 < 12 then return 0
+  if !isValidAocDramRange ipcPhys ((tot.toUInt64 + 3) &&& (0xFFFFFFFFFFFFFFFC : UInt64)) then return 0
+  return okBit ||| ((cnt.toUInt64 &&& 0xFFFF) <<< 32) ||| tot.toUInt64
 
 end SiloMic

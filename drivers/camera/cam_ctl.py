@@ -10,7 +10,10 @@ Usage:
   python3 cam_ctl.py --probe
   python3 cam_ctl.py --stream rear [--colorbar] [--cphy] [--auto-phy] [--2lane] [--low-rate]
   python3 cam_ctl.py --stream front [--colorbar] [--cphy] [--auto-phy] [--2lane] [--low-rate] [--golden-cphy]
-  python3 cam_ctl.py --reg-rd rear 0x0000 2
+  python3 cam_ctl.py --stream uw [--colorbar] [--golden-cphy]
+  python3 cam_ctl.py --rear-uw [--colorbar] [--save-png uw.png]
+  python3 cam_ctl.py --scan-uw [--colorbar]
+  python3 cam_ctl.py --reg-rd rear|front|uw 0x0000 2
   python3 cam_ctl.py --reg-wr front 0x0600 0x0002 2
   python3 cam_ctl.py --ispfe-rd 0x1c320000 64 [--nonzero-only]
   python3 cam_ctl.py --ispfe-wr 0x1c320400 0x00000001
@@ -145,7 +148,9 @@ def sensor_sel_id(name: str) -> int:
         return 0
     if s in ("front", "1", "imx858", "taotie"):
         return 1
-    raise ValueError(f"Unknown sensor {name!r} (use 'rear' or 'front')")
+    if s in ("uw", "rear-uw", "rear_uw", "ultrawide", "taotie-uw", "2"):
+        return 2
+    raise ValueError(f"Unknown sensor {name!r} (use 'rear', 'front', or 'uw')")
 
 
 def decode_sensor_probe_word(w: int) -> dict:
@@ -437,9 +442,50 @@ STREAM_FLAG_AUTO_PHY = 0x20
 STREAM_FLAG_2LANE = 0x40
 STREAM_FLAG_LOW_RATE = 0x80
 
-# Front 42 MP selfie (Taotie) hardware constants (must match SiloCameraSensor.lean)
+def is_imx858_sensor(name: str) -> bool:
+    return sensor_sel_id(name) in (1, 2)
+
+
+def pack_csis_diag_word(int0: int, int1: int, fs: int, fe: int, fcnt: int, phy_st: int) -> int:
+    """Inverse of `decode_csis_diag_port` matching `SiloCameraCsis.lean:packCsisDiagPort`."""
+    w0 = int0 & 0xFFFF
+    sot8 = (int0 >> 16) & 0xFF
+    pte = ((int0 >> 24) & 1) << 7
+    w1 = (((int1 & 0x7F) | pte) << 8) | sot8
+    fsfe = ((fe & 0xFF) << 8) | (fs & 0xFF)
+    return (w0 << 48) | (w1 << 32) | (fsfe << 16) | ((fcnt & 0xFF) << 8) | (phy_st & 0xFF)
+
+
+def csis_port_is_active(diag: dict) -> bool:
+    """True if a CSIS link shows HS transition, FS/FE, frame counter, or CSI-2 errors."""
+    return (
+        diag["clk_hs"]
+        or diag["dat_hs_mask"] != 0
+        or diag["fs_fe"] != 0
+        or diag["frm_cnt"] > 0
+        or diag["int_src0"] != 0
+        or diag["int_src1"] != 0
+    )
+
+
+def format_csis_scan_row(port: int, diag: dict) -> str:
+    tag = "  <-- LOCK!" if is_csis_locked(diag) else ("  <-- ACTIVE" if csis_port_is_active(diag) else "")
+    fstr = ",".join(diag["flags"]) if diag["flags"] else "none"
+    return (
+        f"  CSIS{port} (0x{CSIS_LINK_BASE0 + port * CSIS_LINK_STRIDE:08x}) | "
+        f"0x{diag['int_src0']:04x} | 0x{diag['int_src1']:04x} | "
+        f"0x{diag['fs_fe']:04x} | {diag['frm_cnt']:4d} | "
+        f"{decode_phy_status_bits(diag['phy_status'])} | {fstr}{tag}"
+    )
+
+
+# Front 42 MP selfie (Taotie) & Rear 48 MP Ultra-Wide (Taotie-UW) hardware constants
 TAOTIE_HSI2C3_BASE = 0x108A0000
+TAOTIE_UW_HSI2C2_BASE = 0x10890000
 TAOTIE_I2C_ADDR = 0x1A
+SENSOR_SEL_REAR_UW = 2
+CSIS_LINK_BASE0 = 0x1C040000
+CSIS_LINK_STRIDE = 0x10000
 TAOTIE_REG_SONY_MODEL_ID = 0x0016
 TAOTIE_REG_S5K_MODEL_ID = 0x0000
 TAOTIE_REG_MODE_SELECT = 0x0100
@@ -978,6 +1024,24 @@ def run_self_test() -> int:
     assert m_clamp == {"magic": 0x53, "version": 1, "flags": 0x7, "sensor_id": 2, "width": 16383, "height": 16383, "awb_lo16": 0x00C0}
     tests.append("Snapshot metadata 64-bit header pack/unpack round-trip & dim clamping")
 
+    # 13. Rear Ultra-Wide (sensor-taotie-uw / IMX858 @ hsi2c_2 0x1A, sel=2) & 9-port CSIS scan helpers
+    for alias in ("uw", "rear-uw", "rear_uw", "ultrawide", "taotie-uw", "2"):
+        assert sensor_sel_id(alias) == SENSOR_SEL_REAR_UW
+        assert is_imx858_sensor(alias)
+    assert not is_imx858_sensor("rear") and is_imx858_sensor("front")
+    assert TAOTIE_UW_HSI2C2_BASE == 0x10890000 and (TAOTIE_UW_HSI2C2_BASE & 0xFFF) == 0
+    assert not is_forbidden_camera_reg(TAOTIE_UW_HSI2C2_BASE)
+    assert not is_forbidden_camera_reg(TAOTIE_UW_HSI2C2_BASE + 0x70)
+    uw_stream_req = encode_scm1(CM_CMD_STREAM, 21, struct.pack("<BBH", SENSOR_SEL_REAR_UW, 0xB0, 0))
+    assert decode_scm1(uw_stream_req) == (CM_CMD_STREAM, 21, struct.pack("<BBH", 2, 0xB0, 0))
+    idle_d = decode_csis_diag_port(pack_csis_diag_word(0, 0, 0, 0, 0, 0xF1))
+    act_d = decode_csis_diag_port(pack_csis_diag_word(0x00000000, 0x00000006, 1, 1, 5, 0x70))
+    assert not csis_port_is_active(idle_d) and not is_csis_locked(idle_d)
+    assert csis_port_is_active(act_d) and is_csis_locked(act_d)
+    row = format_csis_scan_row(2, act_d)
+    assert "CSIS2 (0x1c060000)" in row and "LOCK!" in row and "FCNT" not in row
+    tests.append("Rear UW IMX858 (sel=2, hsi2c_2 0x1A) aliases, golden C-PHY & 9-port scan helpers")
+
     for i, name in enumerate(tests, 1):
         print(f"  [PASS {i}/{len(tests)}] {name}")
     print(f"ALL {len(tests)}/{len(tests)} Silo Camera cam_ctl.py self-tests PASSED!")
@@ -1162,6 +1226,47 @@ def is_csis_locked(diag: dict) -> bool:
     return (diag["fs_fe"] != 0) or (diag["frm_cnt"] > 0)
 
 
+def _csis_rd32(link: SiloUsbCamLink, seq: int, addr: int) -> int:
+    rcmd, _, rpay, _ = link.exchange_scm1(CM_CMD_CSIS_RD, seq & 0xFF, struct.pack("<I", addr & 0xFFFFFFFF), timeout_s=3.0)
+    if rcmd != CM_ACK_CSIS_RD or len(rpay) != 8:
+        raise RuntimeError(f"Expected CM_ACK_CSIS_RD (0x87, 8B) at 0x{addr:08x}, got 0x{rcmd:02x}")
+    _, val = struct.unpack("<II", rpay)
+    return val
+
+
+def cmd_scan_uw(link: SiloUsbCamLink, colorbar: bool = False) -> int:
+    """Stop Front IMX858 (sel=1), stream Rear UW IMX858 (sel=2, golden C-PHY), and read all 9 CSIS0..8 ports."""
+    print("=== Silo Rear Ultra-Wide IMX858 (hsi2c_2 0x1A, sel=2) 9-Port CSIS Scan ===")
+    stop_pay = struct.pack("<BBH", 1, 0, 1)  # arg0 = sel=1 | stop=1 (bit 16)
+    try:
+        link.exchange_scm1(CM_CMD_STREAM, 0x40, stop_pay, timeout_s=4.0)
+    except Exception as exc:
+        print(f"  [warn] stop front sel=1 failed: {exc}")
+    rc = cmd_stream(link, "uw", colorbar=colorbar, cphy=True, auto_phy=True, low_rate=True)
+    print("  PORT                |  INT0  |  INT1  |  FSFE  | FCNT | PHY STATUS                        | FLAGS")
+    print("  --------------------+--------+--------+--------+------+-----------------------------------+---------------------")
+    active_ports = []
+    locked_ports = []
+    seq = 0x60
+    for p in range(9):
+        base = CSIS_LINK_BASE0 + p * CSIS_LINK_STRIDE
+        int0 = _csis_rd32(link, seq + 0, base + 0x0014)
+        int1 = _csis_rd32(link, seq + 1, base + 0x001C)
+        fs = _csis_rd32(link, seq + 2, base + 0x0024)
+        fe = _csis_rd32(link, seq + 3, base + 0x002C)
+        fcnt = _csis_rd32(link, seq + 4, base + 0x0500)
+        phy = _csis_rd32(link, seq + 5, base + 0x0700)
+        seq = (seq + 6) & 0xFF
+        d = decode_csis_diag_port(pack_csis_diag_word(int0, int1, fs, fe, fcnt, phy))
+        print(format_csis_scan_row(p, d))
+        if csis_port_is_active(d):
+            active_ports.append(p)
+        if is_csis_locked(d):
+            locked_ports.append(p)
+    print(f"\nScan summary: active={active_ports} locked={locked_ports}")
+    return rc
+
+
 def cmd_sweep_cphy(
     link: SiloUsbCamLink,
     settles: list[int],
@@ -1211,15 +1316,17 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Silo EL2 Live Camera Inspector & RAW10 Dumper (SCM1 over USB-C)")
     ap.add_argument("--self-test", action="store_true", help="Run offline SCM1 / telemetry / PNG unit tests")
     ap.add_argument("--probe", action="store_true", help="Probe rails, SLG51002, pd_ispfe, S5KGNK, IMX858 & CSIS")
-    ap.add_argument("--stream", metavar="rear|front", help="Power on + CSIS + stream Rear S5KGNK or Front IMX858")
+    ap.add_argument("--stream", metavar="rear|front|uw", help="Power on + CSIS + stream Rear S5KGNK, Front IMX858, or Rear UW IMX858")
+    ap.add_argument("--rear-uw", dest="rear_uw", action="store_true", help="Shortcut for Rear Ultra-Wide IMX858 (sel=2, golden 1080p 3T C-PHY)")
+    ap.add_argument("--scan-uw", dest="scan_uw", action="store_true", help="Stop front, stream Rear UW IMX858 (sel=2), and read all 9 CSIS0..8 ports")
     ap.add_argument("--colorbar", action="store_true", help="Enable hardware 100%% color-bar test pattern with --stream")
     ap.add_argument("--cphy", action="store_true", help="Select 3-trio MIPI C-PHY (0x0111=0x03, 0x0114=0x02) with --stream")
     ap.add_argument("--auto-phy", action="store_true", help="Use CCS AUTO PHY_CTRL (0x0808=0x00) instead of MANUAL (0x02)")
     ap.add_argument("--2lane", dest="two_lane", action="store_true", help="Select 2-lane D-PHY (0x0114=0x01, patFlags|=0x40)")
     ap.add_argument("--low-rate", dest="low_rate", action="store_true", help="Conservative ~393 Mbps/lane OP PLL (MPY=64, patFlags|=0x80)")
     ap.add_argument("--golden-cphy", action="store_true", help="Golden zero-CRC CSIS6 C-PHY tuple (--cphy --auto-phy --low-rate)")
-    ap.add_argument("--reg-rd", nargs="+", metavar="ARG", help="Read sensor reg: <rear|front> <regHex> [1|2]")
-    ap.add_argument("--reg-wr", nargs="+", metavar="ARG", help="Write sensor reg: <rear|front> <regHex> <valHex> [1|2]")
+    ap.add_argument("--reg-rd", nargs="+", metavar="ARG", help="Read sensor reg: <rear|front|uw> <regHex> [1|2]")
+    ap.add_argument("--reg-wr", nargs="+", metavar="ARG", help="Write sensor reg: <rear|front|uw> <regHex> <valHex> [1|2]")
     ap.add_argument("--ispfe-rd", nargs="+", metavar="ARG", help="Read ISPFE/CSIS_CORE regs: <addrHex> [countWords]")
     ap.add_argument("--nonzero-only", action="store_true", help="Only print non-zero words in --ispfe-rd")
     ap.add_argument("--ispfe-wr", nargs=2, metavar=("ADDR", "VAL"), help="Write guarded ISPFE reg: <addrHex> <valHex>")
@@ -1266,19 +1373,20 @@ def main() -> int:
         )
         return 0
 
-    if not (args.probe or args.stream or args.reg_rd or args.reg_wr or args.ispfe_rd or args.ispfe_wr
+    if not (args.probe or args.stream or args.rear_uw or args.scan_uw or args.reg_rd or args.reg_wr or args.ispfe_rd or args.ispfe_wr
             or args.dump_frame or args.save_png or args.capture_png or args.sweep_cphy or args.discover_wdma):
         ap.print_help()
         return 1
 
-    cphy = args.cphy or args.golden_cphy
-    auto_phy = args.auto_phy or args.golden_cphy
-    low_rate = args.low_rate or args.golden_cphy
-    is_front_cphy = bool(args.capture_png or (args.stream == "front" and cphy))
-    width = args.width if args.width is not None else (1920 if is_front_cphy else 640)
-    height = args.height if args.height is not None else (1080 if is_front_cphy else 480)
-    bayer = args.bayer if args.bayer is not None else ("rggb" if is_front_cphy else "bggr")
-    stretch = (args.stretch or (is_front_cphy and not args.colorbar)) and not args.no_stretch
+    stream_target = args.stream or ("uw" if args.rear_uw else None)
+    cphy = args.cphy or args.golden_cphy or args.rear_uw
+    auto_phy = args.auto_phy or args.golden_cphy or args.rear_uw
+    low_rate = args.low_rate or args.golden_cphy or args.rear_uw
+    is_imx_cphy = bool(args.capture_png or args.rear_uw or args.scan_uw or (stream_target and is_imx858_sensor(stream_target) and cphy))
+    width = args.width if args.width is not None else (1920 if is_imx_cphy else 640)
+    height = args.height if args.height is not None else (1080 if is_imx_cphy else 480)
+    bayer = args.bayer if args.bayer is not None else ("rggb" if is_imx_cphy else "bggr")
+    stretch = (args.stretch or (is_imx_cphy and not args.colorbar)) and not args.no_stretch
 
     dump_size = args.size if args.size is not None else (
         width * 2 * height if args.raw_fmt == "raw16" else (width * 5 // 4) * height
@@ -1290,9 +1398,11 @@ def main() -> int:
         rc = 0
         if args.probe:
             rc |= cmd_probe(link)
-        if args.stream:
+        if args.scan_uw:
+            rc |= cmd_scan_uw(link, colorbar=args.colorbar)
+        elif stream_target:
             rc |= cmd_stream(
-                link, args.stream, colorbar=args.colorbar, cphy=cphy,
+                link, stream_target, colorbar=args.colorbar, cphy=cphy,
                 auto_phy=auto_phy, two_lane=args.two_lane, low_rate=low_rate,
             )
         elif args.capture_png:

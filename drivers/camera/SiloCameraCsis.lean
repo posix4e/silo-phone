@@ -272,6 +272,27 @@ def csisCoreLochBase (ch : UInt64) : UInt64 :=
 def isFull4LanePhy (ctx : UInt64) : Bool :=
   ctx == 0 || ctx == 1 || ctx == 2 || ctx == 3 || ctx == 5 || ctx == 7
 
+/-- Returns `true` iff `ctx` is a `0x100`-byte overlay PHY node flanked by two full 4-lane blocks
+    in Group 1 (`csis4` by `csis2/3`) or Group 2 (`csis6` by `csis5/7`, `csis8` by `csis5/7`). -/
+@[inline]
+def isOverlayComboCsis (ctx : UInt64) : Bool :=
+  ctx == 4 || ctx == 6 || ctx == 8
+
+/-- Returns `SYSREG_CSIS_RESET` bitmask for port `ctx` (multi-lane overlay ports reset their
+    adjacent Group 1/2 combo DCPHY neighbors coherently). -/
+@[inline]
+def csisRstMaskForPort (ctx : UInt64) : UInt32 :=
+  if ctx == 4 then 0x0000001C -- bits 2,3,4 (Group 1: csis2/3/4)
+  else if ctx == 6 then 0x000000E0 -- bits 5,6,7 (Group 2: csis5/6/7)
+  else if ctx == 8 then 0x000001A0 -- bits 5,7,8 (Group 2: csis5/7/8)
+  else ((1 : UInt64) <<< (ctx &&& 0xF)).toUInt32
+
+/-- Encodes `CSIS_CORE` `LOCH + 0x008C` link routing value using the **actual CSIS link index**
+    (`idx <<< 24 | 0x200`), fixing `CSIS7`/`CSIS8` fallback to `LOCH0`! -/
+@[inline]
+def csisCoreLinkCtl (linkIdx : UInt64) : UInt32 :=
+  (((linkIdx &&& 0xF) <<< 24) ||| 0x00000200).toUInt32
+
 /-- Returns `true` iff the port's BIAS group has a dedicated `+0x100` PLL register window.
     Group 0 (`0x1C101000`: `csis0` at `+0x200`) and Group 1 (`0x1C102000`: `csis2` at `+0x200`) have PLL
     at `+0x100`, whereas Group 2 (`0x1C103000`) places `mipi_phy_csis5` directly at `+0x100` (`0x1C103100`)! -/
@@ -280,13 +301,15 @@ def mipiPhyGroupHasPll (ctx : UInt64) : Bool :=
   ctx <= 4
 
 /-- Decodes `sensorSel` into target `CSIS_LINK` index (`0..8`, or `0xFF` if invalid):
-    - `0` -> `0` (Rear `S5KGNK`), `1` -> `6` (live-verified Front `IMX858` on `CSIS6 @ 0x1C0A0000`)
+    - `0` -> `0` (Rear `S5KGNK`), `1` -> `6` (live-verified Front `IMX858` on `CSIS6 @ 0x1C0A0000`),
+      `2` -> `1` (live-verified Rear Ultra-Wide `IMX858` on `CSIS1 @ 0x1C050000`)
     - `0x10..0x18` (4L D-PHY), `0x20..0x28` (3T C-PHY), `0x30..0x38` (2L D-PHY),
       `0x40..0x48` (4L D-PHY low-rate), `0x50..0x58` (2L D-PHY low-rate),
       `0x60..0x68` (3T C-PHY low-rate), `0x70..0x78` (4L D-PHY >=1.5 Gbps deskew). -/
 def decodeSensorSelPort (sel : UInt64) : UInt64 :=
   if sel == 0 then 0
   else if sel == 1 then 6
+  else if sel == 2 then 1
   else
     let mode := sel >>> 4
     let port := sel &&& 0xF
@@ -626,8 +649,8 @@ theorem cmu_ispfe_mipi_clocks_and_all9_ports_verified :
   decide
 
 theorem csis6_full_lane_diag_and_group2_bounds_verified :
-    -- Front `IMX858` (`sensorSel = 1`) defaults directly to live-verified `CSIS6 @ 0x1C0A0000`
-    decodeSensorSelPort 0 = 0 ∧ decodeSensorSelPort 1 = 6 ∧
+    -- Front `IMX858` (`sensorSel = 1`) -> `CSIS6`, Rear UW `IMX858` (`sensorSel = 2`) -> `CSIS1`
+    decodeSensorSelPort 0 = 0 ∧ decodeSensorSelPort 1 = 6 ∧ decodeSensorSelPort 2 = 1 ∧
     decodeSensorSelPort 0x16 = 6 ∧ decodeSensorSelLanes 0x16 = 4 ∧ decodeSensorSelCphy 0x16 = false ∧
     decodeSensorSelPort 0x26 = 6 ∧ decodeSensorSelLanes 0x26 = 3 ∧ decodeSensorSelCphy 0x26 = true ∧
     decodeSensorSelPort 0x36 = 6 ∧ decodeSensorSelLanes 0x36 = 2 ∧ decodeSensorSelCphy 0x36 = false ∧
@@ -675,6 +698,21 @@ theorem ispfe_write_guard_and_wdma_subblocks_verified :
     isSafeIspfeWriteAddr 0x1C320400 = true ∧
     isSafeIspfeWriteAddr 0x1C321C00 = true ∧
     isSafeIspfeWriteAddr 0x1C395580 = true := by
+  decide
+
+theorem csis_overlay_ports_and_link_ctl_verified :
+    -- All 3 overlay `0x100`-byte combo ports (`4, 6, 8`) reset their exact neighbor blocks
+    isOverlayComboCsis 4 = true ∧ isOverlayComboCsis 6 = true ∧ isOverlayComboCsis 8 = true ∧
+    isOverlayComboCsis 0 = false ∧ isOverlayComboCsis 5 = false ∧
+    csisRstMaskForPort 0 = 0x00000001 ∧
+    csisRstMaskForPort 4 = 0x0000001C ∧
+    csisRstMaskForPort 6 = 0x000000E0 ∧
+    csisRstMaskForPort 8 = 0x000001A0 ∧
+    -- `CSIS_CORE` `LOCH + 0x008C` routes actual CSIS link ID (fixing `CSIS7`/`CSIS8` on `LOCH0`!)
+    csisCoreLinkCtl 0 = 0x00000200 ∧
+    csisCoreLinkCtl 6 = 0x06000200 ∧
+    csisCoreLinkCtl 7 = 0x07000200 ∧
+    csisCoreLinkCtl 8 = 0x08000200 := by
   decide
 
 /-! ## 5. Low-Level Helpers (`PMU_ALIVE` SMC, `CMU_ISPFE`, `S2MPU_ISPFE`, `MIPI DCPHY`) -/
@@ -875,49 +913,65 @@ private def initMipiDcphyV8 (csisIdx phyBase numLanes : UInt64) (useCphy lowRate
   if biasBase != 0 then
     initMipiDcphyBiasV8 biasBase (mipiPhyGroupHasPll csisIdx) useCphy
 
-  -- 2. Live-verified Front `IMX858` port `CSIS6` (`0x1C0A0000`):
-  --    Because Tensor G4 pairs 12 CSIS_LINKs with 9 PHY nodes (Group 2 has 4-lane `csis5@1C103100`
-  --    and `csis7@1C103700` flanking 0x100-byte `csis6@1C103600`), initialize ALL THREE Group 2
-  --    DCPHY blocks coherently in the exact requested `(numLanes, useCphy, hsSettle)` mode while
-  --    strictly respecting every `zuma-isp.dtsi` `reg` bound!
+  -- 2. Overlay `0x100`-byte combo ports flanked by 4-lane neighbors in Groups 1/2:
+  --    - `CSIS4` (Group 1: `csis2@1C102200`, `csis3@1C102700`, `csis4@1C102C00`)
+  --    - `CSIS6` (Group 2: `csis5@1C103100`, `csis6@1C103600`, `csis7@1C103700`, live-verified Front `IMX858`!)
+  --    - `CSIS8` (Group 2: `csis5@1C103100`, `csis7@1C103700`, `csis8@1C103C00`)
+  --    Every write stays strictly inside each `zuma-isp.dtsi` `reg` bound.
+  if csisIdx == 4 then
+    initFull4LanePhyBlockV8   (mipiPhyBase 2) numLanes useCphy lowRate highSpeed hsSettle
+    initFull4LanePhyBlockV8   (mipiPhyBase 3) numLanes useCphy lowRate highSpeed hsSettle
+    initSingleLanePhyBlockV8  (mipiPhyBase 4) useCphy lowRate highSpeed hsSettle
+    return ()
   if csisIdx == 6 then
     initFull4LanePhyBlockV8   (mipiPhyBase 5) numLanes useCphy lowRate highSpeed hsSettle
     initSingleLanePhyBlockV8  (mipiPhyBase 6) useCphy lowRate highSpeed hsSettle
     initFull4LanePhyBlockV8   (mipiPhyBase 7) numLanes useCphy lowRate highSpeed hsSettle
     return ()
-
-  -- 3. Other 0x100-byte single-lane PHY nodes (`csis4@1C102C00`, `csis8@1C103C00`)
-  if !isFull4LanePhy csisIdx then
-    initSingleLanePhyBlockV8 phyBase useCphy lowRate highSpeed hsSettle
+  if csisIdx == 8 then
+    initFull4LanePhyBlockV8   (mipiPhyBase 5) numLanes useCphy lowRate highSpeed hsSettle
+    initFull4LanePhyBlockV8   (mipiPhyBase 7) numLanes useCphy lowRate highSpeed hsSettle
+    initSingleLanePhyBlockV8  (mipiPhyBase 8) useCphy lowRate highSpeed hsSettle
     return ()
 
-  -- 4. Full 0x500-byte 4-lane D-PHY / 3-trio C-PHY ports (`csis0,1,2,3,5,7`)
+  -- 3. Full 0x500-byte 4-lane D-PHY / 3-trio C-PHY ports (`csis0,1,2,3,5,7`)
   initFull4LanePhyBlockV8 phyBase numLanes useCphy lowRate highSpeed hsSettle
 
-/-- Scans a single CSIS port (`0..8`), lazily powering its DCPHY + CSIS enable if idle,
-    and returns a 16-bit packed status slot (`flags8 << 8 | phyStatus[7:0]`).
-    NEVER downgrades `CSIS6` to 1-lane C-PHY and NEVER overwrites Group 1/2 BIAS to C-PHY during scan! -/
-private def scanOnePort16 (idx : UInt64) : BaseIO UInt64 := do
+/-- Scans a single CSIS port (`0..8`), lazily powering its own DCPHY + CSIS enable if idle
+    (preserving already-active ports and keeping `0x100`-byte nodes strictly in-bounds),
+    and returns a 16-bit packed status slot (`flags8 << 8 | phyStatus[7:0]`). -/
+private def scanOnePortMode16 (idx : UInt64) (useCphy : Bool) : BaseIO UInt64 := do
   if idx > 8 then return 0
   let b := csisLinkBase idx
   let phyCmn ← hwRead32 (b + csisRegPhyCmnCtrl)
   if phyCmn == 0 then
     let phyBase := mipiPhyBase idx
     let full4 := isFull4LanePhy idx
+    let combo := full4 || isOverlayComboCsis idx
+    let hsSettle : UInt32 := if useCphy then 0x00000014 else 0x0000000C
     if phyBase != 0 then
-      if full4 then
+      if useCphy then
+        let biasBase := mipiPhyBiasBaseFor idx
+        if biasBase != 0 then
+          initMipiDcphyBiasV8 biasBase (mipiPhyGroupHasPll idx) true
+        if full4 then
+          initFull4LanePhyBlockV8 phyBase 3 true true false hsSettle
+        else
+          initSingleLanePhyBlockV8 phyBase true true false hsSettle
+      else if full4 then
         initMipiDcphyV8 idx phyBase 4 false false false
       else
         -- Keep Group 1/2 BIAS in D-PHY (`false`) and keep `0x100`-byte nodes strictly in-bounds
-        initSingleLanePhyBlockV8 phyBase false false false 0x0000000C
+        initSingleLanePhyBlockV8 phyBase false false false hsSettle
     hwWrite32 (b + csisRegIntMsk0) 0x01FFF1FF
     hwWrite32 (b + csisRegIntMsk1) 0x0000007F
     hwWrite32 (b + csisRegFsIntMsk) 0xFFFFFFFF
     hwWrite32 (b + csisRegFeIntMsk) 0xFFFFFFFF
-    let enMask : UInt32 := if full4 || idx == 6 then 0x0000001F else 0x00000003
-    let lnNum  : UInt64 := if full4 || idx == 6 then 3 else 0
+    let enMask : UInt32 := if combo then 0x0000001F else 0x00000003
+    let lnNum  : UInt64 := if useCphy then 2 else if combo then 3 else 0
     hwWrite32 (b + csisRegPhyCmnCtrl) enMask
-    hwWrite32 (b + csisRegCmnCtrl) (buildCsisCmnCtrl lnNum false)
+    hwWrite32 (b + csisRegCmnCtrl) (buildCsisCmnCtrl lnNum useCphy)
+    hwWrite32 (b + csisRegUpdSdw) 0xFFFFFFFF
   let st   ← hwRead32 (b + csisRegPhyStatus)
   let int0 ← hwRead32 (b + csisRegIntSrc0)
   let int1 ← hwRead32 (b + csisRegIntSrc1)
@@ -935,6 +989,9 @@ private def scanOnePort16 (idx : UInt64) : BaseIO UInt64 := do
   let anyAct : UInt64 := if (clkHs ||| datHs ||| fsBit ||| feBit ||| erBit ||| fcBit) != 0 then 128 else 0
   let flg : UInt64 := (1 : UInt64) ||| clkHs ||| datHs ||| fsBit ||| feBit ||| erBit ||| fcBit ||| anyAct
   return (flg <<< 8) ||| (s64 &&& (0xFF : UInt64))
+
+private def scanOnePort16 (idx : UInt64) : BaseIO UInt64 :=
+  scanOnePortMode16 idx false
 
 private def scanOneCsisPort (idx : UInt64) : BaseIO UInt64 := do
   let b := csisLinkBase idx
@@ -1226,7 +1283,7 @@ def camCsisInit (sensorSel width height : UInt32) (dstPhys : UInt64) : BaseIO UI
   let highSpeed := decodeSensorSelHighSpeed sel
   let reqLanes  := decodeSensorSelLanes sel
   let numLanes : UInt64 :=
-    if isFull4LanePhy csisIdx || csisIdx == 6 then reqLanes else 1
+    if isFull4LanePhy csisIdx || isOverlayComboCsis csisIdx then reqLanes else 1
   let csisBase := csisLinkBase csisIdx
   let phyBase  := mipiPhyBase csisIdx
   if phyBase == 0 then return 0xE2
@@ -1235,11 +1292,9 @@ def camCsisInit (sensorSel width height : UInt32) (dstPhys : UInt64) : BaseIO UI
   let h : UInt64 := if height.toUInt64 == 0 then 480 else height.toUInt64
 
   -- 1. Verbatim `is-hw-phy.c:181-213` / `s5e9925-hw-phy-mipi.c:951-976` exact 3-step PHY reset sequence:
-  --    (a) ASSERT `SYSREG_CSIS_RESET` (bit = 0; for `CSIS6`, bits 5,6,7 = 0xE0) BEFORE programming DCPHY!
+  --    (a) ASSERT `SYSREG_CSIS_RESET` (bit = 0; overlay ports `4/6/8` include neighbor bits) BEFORE DCPHY!
   let rst0 ← hwRead32 sysregCsisReset
-  let rstMask : UInt32 :=
-    if csisIdx == 6 then 0x000000E0
-    else ((1 : UInt64) <<< csisIdx).toUInt32
+  let rstMask : UInt32 := csisRstMaskForPort csisIdx
   let rstClrMask : UInt32 := 0xFFFFFFFF - rstMask
   hwWrite32 sysregCsisReset (rst0 &&& rstClrMask)
   delayMs 1
@@ -1283,7 +1338,7 @@ def camCsisInit (sensorSel width height : UInt32) (dstPhys : UInt64) : BaseIO UI
   --    then enable `CSI_EN = 1` (`UPDATE_SHADOW_CTRL = 0`, `QCHANNEL_EN = 0`) and latch `CSIS_UPD_SDW`!
   let cmnRun : UInt32 := buildCsisCmnCtrl (numLanes - 1) useCphy
   let phyEnMask : UInt32 :=
-    if useCphy || csisIdx == 6 || numLanes >= 4 then 0x0000001F
+    if useCphy || isOverlayComboCsis csisIdx || numLanes >= 4 then 0x0000001F
     else if numLanes == 2 then 0x00000007
     else 0x00000003
   hwWrite32 (csisBase + csisRegUpdSdw)      0xFFFFFFFF
@@ -1334,7 +1389,8 @@ def camCsisPollFrame (csisIdx : UInt32) : BaseIO UInt64 := do
   let fs    ← hwRead32 (b + csisRegFsIntSrc)
   let fe    ← hwRead32 (b + csisRegFeIntSrc)
   let fcnt  ← hwRead32 (b + csisRegFrmCntCh0)
-  let lochP ← hwRead32 csisCoreLoch0Proc
+  let loch : UInt64 := if idx <= 6 then idx else 0
+  let lochP ← hwRead32 (csisCoreLochBase loch + csisCoreOffProcSrc)
   -- Clear latched W1C status bits
   if int0 != 0 then hwWrite32 (b + csisRegIntSrc0) int0
   if int1 != 0 then hwWrite32 (b + csisRegIntSrc1) int1
@@ -1471,7 +1527,7 @@ def camCsisWdmaArm (csisIdx width height : UInt32) (dstPhys : UInt64) : BaseIO U
   hwWrite32 (lochBase + csisCoreOffSyncIntv0)      0x00002000
   hwWrite32 (lochBase + csisCoreOffSyncIntv1)      0x00000180
   hwWrite32 (lochBase + csisCoreOffBatchCtl)       0x00000000
-  hwWrite32 (lochBase + csisCoreOffCtl)            (((loch <<< 24) ||| 0x00000200).toUInt32)
+  hwWrite32 (lochBase + csisCoreOffCtl)            (csisCoreLinkCtl idx)
   hwWrite32 (lochBase + csisCoreOffBayerCropEn)    0x00000000
   hwWrite32 (lochBase + csisCoreOffBayerCropResol) resol
   hwWrite32 (lochBase + csisCoreOffBayerCropOfst)  0x00000000
@@ -1599,6 +1655,22 @@ def camCsisScanAll9 (startPort : UInt32) : BaseIO UInt64 := do
   let s3 ← scanOnePort16 (sp + 3)
   return s0 ||| (s1 <<< 16) ||| (s2 <<< 32) ||| (s3 <<< 48)
 
+/-- C-PHY-aware 9-port activity scanner (`startPort = 0, 4, 8`) for locating Rear Ultra-Wide `IMX858`
+    (`sensor-taotie-uw` 3-trio C-PHY) without flipping shared Group 0/1/2 BIAS back to D-PHY! -/
+@[export silo_cam_csis_scan_all9_cphy]
+def camCsisScanAll9Cphy (startPort : UInt32) : BaseIO UInt64 := do
+  let on ← isIspfePoweredOn
+  if !on then return 0
+  let sp := startPort.toUInt64
+  if sp > 8 then return 0
+  let rst0 ← hwRead32 sysregCsisReset
+  hwWrite32 sysregCsisReset (rst0 ||| 0x000001FF)
+  let s0 ← scanOnePortMode16 sp true
+  let s1 ← scanOnePortMode16 (sp + 1) true
+  let s2 ← scanOnePortMode16 (sp + 2) true
+  let s3 ← scanOnePortMode16 (sp + 3) true
+  return s0 ||| (s1 <<< 16) ||| (s2 <<< 32) ||| (s3 <<< 48)
+
 /-- `pd_ispfe`-guarded non-destructive raw CSI-2 / D-PHY / C-PHY diagnostic snapshot for `csisIdx ∈ 0..8`.
     Reads raw unmasked `INT_SRC0 (+0x14)`, `INT_SRC1 (+0x1C)`, `FS_INT_SRC (+0x24)`, `FE_INT_SRC (+0x2C)`,
     `FRM_CNT_CH0 (+0x500)`, and `PHY_STATUS (+0x700)` WITHOUT clearing W1C latches so transient SOT/ECC/CRC/FS/FE
@@ -1660,11 +1732,9 @@ def camCsisCphySetSettle (csisIdx hsSettle calMode : UInt32) : BaseIO UInt64 := 
   if phyBase == 0 then return 0
   let m := calMode &&& 0x3
 
-  -- 1. Assert `SYSREG_CSIS_RESET` low (for `CSIS6`, bits 5,6,7 = 0xE0) BEFORE touching DCPHY!
+  -- 1. Assert `SYSREG_CSIS_RESET` low (overlay ports 4/6/8 include neighbors) BEFORE touching DCPHY!
   let rst0 ← hwRead32 sysregCsisReset
-  let rstMask : UInt32 :=
-    if idx == 6 then 0x000000E0
-    else ((1 : UInt64) <<< idx).toUInt32
+  let rstMask : UInt32 := csisRstMaskForPort idx
   let rstClrMask : UInt32 := 0xFFFFFFFF - rstMask
   hwWrite32 sysregCsisReset (rst0 &&& rstClrMask)
   delayMs 1
@@ -1673,13 +1743,27 @@ def camCsisCphySetSettle (csisIdx hsSettle calMode : UInt32) : BaseIO UInt64 := 
   let biasBase := mipiPhyBiasBaseFor idx
   if biasBase != 0 then
     initMipiDcphyBiasV8 biasBase (mipiPhyGroupHasPll idx) true
-  if idx == 6 then
+  if idx == 4 then
+    initFullCphyBlockCalV8 (mipiPhyBase 2) hsSettle m
+    initFullCphyBlockCalV8 (mipiPhyBase 3) hsSettle m
+    hwWrite32 ((mipiPhyBase 4) + 0x0000) 0x00000000
+    delayMs 1
+    initMipiDcphyCphyLaneCalV8 (mipiPhyBase 4) 0x0000 hsSettle m
+    delayMs 1
+  else if idx == 6 then
     initFullCphyBlockCalV8 (mipiPhyBase 5) hsSettle m
     hwWrite32 ((mipiPhyBase 6) + 0x0000) 0x00000000
     delayMs 1
     initMipiDcphyCphyLaneCalV8 (mipiPhyBase 6) 0x0000 hsSettle m
     delayMs 1
     initFullCphyBlockCalV8 (mipiPhyBase 7) hsSettle m
+  else if idx == 8 then
+    initFullCphyBlockCalV8 (mipiPhyBase 5) hsSettle m
+    initFullCphyBlockCalV8 (mipiPhyBase 7) hsSettle m
+    hwWrite32 ((mipiPhyBase 8) + 0x0000) 0x00000000
+    delayMs 1
+    initMipiDcphyCphyLaneCalV8 (mipiPhyBase 8) 0x0000 hsSettle m
+    delayMs 1
   else if isFull4LanePhy idx then
     initFullCphyBlockCalV8 phyBase hsSettle m
   else

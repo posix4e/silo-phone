@@ -251,6 +251,9 @@ el2_probe_read32:
 1:
     msr  daifset, #4
     isb
+    adrp x2, el2_probe_resume_pc
+    add  x2, x2, :lo12:el2_probe_resume_pc
+    str  xzr, [x2]
     ldr  w0, =0xDEADFA17
     ret
 
@@ -274,6 +277,9 @@ el2_probe_write32:
 2:
     msr  daifset, #4
     isb
+    adrp x2, el2_probe_resume_pc
+    add  x2, x2, :lo12:el2_probe_resume_pc
+    str  xzr, [x2]
     mov  w0, #1
     ret
 

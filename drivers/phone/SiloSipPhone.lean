@@ -23,9 +23,17 @@ Provides a complete, standalone, freestanding VoIP phone engine riding directly 
 
 Freestanding ARM64 EL2 invariants:
   - Zero Linux, zero `Nat` / `Int` / `String` runtime symbols, zero heap allocations, zero floats,
-    zero `lean_uint64_mul`, zero changes to `include/lean/lean.h`, **zero new C externs**
-    (reuses existing `el2_net_rx_read8`, `el2_net_tx_read8`, `el2_net_tx_write8`).
-  - 5 kernel-checked `decide` proof bundles.
+    zero `lean_uint64_mul`, zero `lean_uint64_div`, zero changes to `include/lean/lean.h`,
+    **zero new C externs** (reuses existing `el2_net_rx_read8`, `el2_net_tx_read8`, `el2_net_tx_write8`).
+  - 4. **RFC 1321 MD5 + RFC 2617 HTTP/SIP Digest Auth + `REGISTER` + Auth `INVITE`**:
+       - `silo_sip_md5`, `silo_sip_build_digest_auth` (`HA1=MD5(user:realm:pass)`,
+         `HA2=MD5(method:uri)`, `response=MD5(HA1:nonce:HA2)`).
+       - `silo_sip_parse_auth_challenge`: parses `401`/`407` `WWW-Authenticate` / `Proxy-Authenticate`
+         `realm="..."` and `nonce="..."`.
+       - `silo_sip_build_register` & `silo_sip_build_invite_auth`: full `REGISTER` and authenticated
+         `INVITE` builders supporting custom username, domain, port, and `Authorization:` /
+         `Proxy-Authorization:` headers.
+  - 8 kernel-checked `decide` proof bundles (including `MD5("")`, `MD5("abc")`, and RFC 2617 Digest!).
 -/
 
 namespace SiloSipPhone
@@ -869,7 +877,838 @@ def parseRtpPcmu (ethLen32 expectedDstPort32 : UInt32) : BaseIO UInt64 := do
   let peak ← rtpPeakAmpLoop payOff rtpEnd 0
   return packRtpRxResult peak payLen seq ssrcLo16
 
-/-! ## 7. Kernel-Checked `decide` Proof Bundles (5 Suites) -/
+/-! ## 6b. Pure-Lean 4 RFC 1321 MD5 & RFC 2617 SIP Digest Auth + `REGISTER` / Auth `INVITE` -/
+
+-- Staging layout inside `g_net_rx_buf[1600]` (for Digest / REGISTER / Auth INVITE builders):
+--   [0..31]    num    (dialed extension/number, max 32 B)
+--   [32..63]   user   (SIP username/auth ID, max 32 B)
+--   [64..127]  domain (SIP registrar domain or IPv4 ASCII, max 64 B)
+--   [128..175] pass   (SIP password, max 48 B; zeroized by caller after use)
+--   [176..239] realm  (401/407 challenge realm, max 64 B)
+--   [240..303] nonce  (401/407 challenge nonce, max 64 B)
+--
+-- Internal scratch layout inside `g_net_tx_buf[1600]` (wiped to 0x00 before returning):
+--   [1424..1455] HA1 hex (32 B)
+--   [1456..1487] HA2 hex (32 B)
+--   [1488..1519] Digest response hex (32 B)
+--   [1520..1535] MD5 state A,B,C,D (16 B LE u32)
+--   [1536..1599] MD5 64-byte block buffer (64 B)
+def sipRxNumOff     : UInt64 := 0
+def sipRxNumMax     : UInt64 := 32
+def sipRxUserOff    : UInt64 := 32
+def sipRxUserMax    : UInt64 := 32
+def sipRxDomOff     : UInt64 := 64
+def sipRxDomMax     : UInt64 := 64
+def sipRxPassOff    : UInt64 := 128
+def sipRxPassMax    : UInt64 := 48
+def sipRxRealmOff   : UInt64 := 176
+def sipRxRealmMax   : UInt64 := 64
+def sipRxNonceOff   : UInt64 := 240
+def sipRxNonceMax   : UInt64 := 64
+
+def sipTxHa1HexOff  : UInt64 := 1424
+def sipTxHa2HexOff  : UInt64 := 1456
+def sipTxRespHexOff : UInt64 := 1488
+def sipTxFrameMax   : UInt64 := 1420 -- strictly below scratch [1424..1599] and MTU 1518
+def md5StateOff     : UInt64 := 1520
+def md5BlockOff     : UInt64 := 1536
+def sipScratchEnd   : UInt64 := 1600
+
+def md5Mask32       : UInt64 := 0xFFFFFFFF
+def md5IvA          : UInt64 := 0x67452301
+def md5IvB          : UInt64 := 0xEFCDAB89
+def md5IvC          : UInt64 := 0x98BADCFE
+def md5IvD          : UInt64 := 0x10325476
+
+def md5MsgIdx (i : UInt64) : UInt64 :=
+  if i < 16 then i
+  else if i < 32 then ((i <<< 2) + i + 1) &&& 0x0F
+  else if i < 48 then ((i <<< 1) + i + 5) &&& 0x0F
+  else ((i <<< 3) - i) &&& 0x0F
+
+def md5Shift (i : UInt64) : UInt64 :=
+  let k := i &&& 3
+  if i < 16 then
+    if k == 0 then 7 else if k == 1 then 12 else if k == 2 then 17 else 22
+  else if i < 32 then
+    if k == 0 then 5 else if k == 1 then 9 else if k == 2 then 14 else 20
+  else if i < 48 then
+    if k == 0 then 4 else if k == 1 then 11 else if k == 2 then 16 else 23
+  else
+    if k == 0 then 6 else if k == 1 then 10 else if k == 2 then 15 else 21
+
+def md5Const (i : UInt64) : UInt64 :=
+  if i < 16 then
+    if i < 8 then
+      if i == 0 then 0xD76AA478 else if i == 1 then 0xE8C7B756 else if i == 2 then 0x242070DB else if i == 3 then 0xC1BDCEEE
+      else if i == 4 then 0xF57C0FAF else if i == 5 then 0x4787C62A else if i == 6 then 0xA8304613 else 0xFD469501
+    else
+      if i == 8 then 0x698098D8 else if i == 9 then 0x8B44F7AF else if i == 10 then 0xFFFF5BB1 else if i == 11 then 0x895CD7BE
+      else if i == 12 then 0x6B901122 else if i == 13 then 0xFD987193 else if i == 14 then 0xA679438E else 0x49B40821
+  else if i < 32 then
+    if i < 24 then
+      if i == 16 then 0xF61E2562 else if i == 17 then 0xC040B340 else if i == 18 then 0x265E5A51 else if i == 19 then 0xE9B6C7AA
+      else if i == 20 then 0xD62F105D else if i == 21 then 0x02441453 else if i == 22 then 0xD8A1E681 else 0xE7D3FBC8
+    else
+      if i == 24 then 0x21E1CDE6 else if i == 25 then 0xC33707D6 else if i == 26 then 0xF4D50D87 else if i == 27 then 0x455A14ED
+      else if i == 28 then 0xA9E3E905 else if i == 29 then 0xFCEFA3F8 else if i == 30 then 0x676F02D9 else 0x8D2A4C8A
+  else if i < 48 then
+    if i < 40 then
+      if i == 32 then 0xFFFA3942 else if i == 33 then 0x8771F681 else if i == 34 then 0x6D9D6122 else if i == 35 then 0xFDE5380C
+      else if i == 36 then 0xA4BEEA44 else if i == 37 then 0x4BDECFA9 else if i == 38 then 0xF6BB4B60 else 0xBEBFBC70
+    else
+      if i == 40 then 0x289B7EC6 else if i == 41 then 0xEAA127FA else if i == 42 then 0xD4EF3085 else if i == 43 then 0x04881D05
+      else if i == 44 then 0xD9D4D039 else if i == 45 then 0xE6DB99E5 else if i == 46 then 0x1FA27CF8 else 0xC4AC5665
+  else
+    if i < 56 then
+      if i == 48 then 0xF4292244 else if i == 49 then 0x432AFF97 else if i == 50 then 0xAB9423A7 else if i == 51 then 0xFC93A039
+      else if i == 52 then 0x655B59C3 else if i == 53 then 0x8F0CCC92 else if i == 54 then 0xFFEFF47D else 0x85845DD1
+    else
+      if i == 56 then 0x6FA87E4F else if i == 57 then 0xFE2CE6E0 else if i == 58 then 0xA3014314 else if i == 59 then 0x4E0811A1
+      else if i == 60 then 0xF7537E82 else if i == 61 then 0xBD3AF235 else if i == 62 then 0x2AD7D2BB else 0xEB86D391
+
+/-- Single RFC 1321 MD5 round step returning updated register `b'`. -/
+def md5Step (a b c d x s k rnd : UInt64) : UInt64 :=
+  let f : UInt64 :=
+    if rnd == 0 then ((b &&& c) ||| (((b ^^^ md5Mask32) &&& d) &&& md5Mask32)) &&& md5Mask32
+    else if rnd == 1 then ((d &&& b) ||| (((d ^^^ md5Mask32) &&& c) &&& md5Mask32)) &&& md5Mask32
+    else if rnd == 2 then (b ^^^ c ^^^ d) &&& md5Mask32
+    else (c ^^^ (b ||| ((d ^^^ md5Mask32) &&& md5Mask32))) &&& md5Mask32
+  let t := (a + f + k + x) &&& md5Mask32
+  let r := ((t <<< s) ||| (t >>> (32 - s))) &&& md5Mask32
+  (b + r) &&& md5Mask32
+
+def isValidSipUserChar (b : UInt64) : Bool :=
+  (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) ||
+  b == 0x2B || b == 0x2D || b == 0x2E || b == 0x5F || b == 0x2A || b == 0x23
+
+def isValidSipHostChar (b : UInt64) : Bool :=
+  (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) ||
+  b == 0x2D || b == 0x2E
+
+def isValidAuthQuotedChar (b : UInt64) : Bool :=
+  b >= 0x20 && b <= 0x7E && b != 0x22
+
+/-- Pack `silo_sip_parse_auth_challenge` return value:
+    `(1 <<< 63) | (isProxy <<< 48) | (statusCode <<< 32) | (nonceLen <<< 8) | realmLen`. -/
+def packAuthChallengeResult (isProxy statusCode realmLen nonceLen : UInt64) : UInt64 :=
+  okBit |||
+  ((isProxy &&& 1) <<< 48) |||
+  ((statusCode &&& 0xFFFF) <<< 32) |||
+  ((nonceLen &&& 0xFF) <<< 8) |||
+  (realmLen &&& 0xFF)
+
+/-- Pack `lens64` parameter for `silo_sip_build_digest_auth`, `silo_sip_build_register`,
+    and `silo_sip_build_invite_auth`. -/
+def packSipAuthLens (numLen userLen domLen passLen realmLen nonceLen isProxy includeAuth : UInt64) : UInt64 :=
+  (numLen &&& (0xFF : UInt64)) |||
+  ((userLen &&& (0xFF : UInt64)) <<< (8 : UInt64)) |||
+  ((domLen &&& (0xFF : UInt64)) <<< (16 : UInt64)) |||
+  ((passLen &&& (0xFF : UInt64)) <<< (24 : UInt64)) |||
+  ((realmLen &&& (0xFF : UInt64)) <<< (32 : UInt64)) |||
+  ((nonceLen &&& (0xFF : UInt64)) <<< (40 : UInt64)) |||
+  ((isProxy &&& (1 : UInt64)) <<< (48 : UInt64)) |||
+  ((includeAuth &&& (1 : UInt64)) <<< (49 : UInt64))
+
+private def txReadU32LE (off : UInt64) : BaseIO UInt64 := do
+  let b0 ← txReadByte off
+  let b1 ← txReadByte (off + 1)
+  let b2 ← txReadByte (off + 2)
+  let b3 ← txReadByte (off + 3)
+  return b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24)
+
+private def txWriteU32LE (off val : UInt64) : BaseIO Unit := do
+  txByte off (val &&& 0xFF)
+  txByte (off + 1) ((val >>> 8) &&& 0xFF)
+  txByte (off + 2) ((val >>> 16) &&& 0xFF)
+  txByte (off + 3) ((val >>> 24) &&& 0xFF)
+
+private partial def zeroTxRangeLoop (pos stop : UInt64) : BaseIO Unit := do
+  if pos >= stop then return ()
+  txByte pos 0
+  zeroTxRangeLoop (pos + 1) stop
+
+private def md5InitState : BaseIO Unit := do
+  txWriteU32LE md5StateOff md5IvA
+  txWriteU32LE (md5StateOff + 4) md5IvB
+  txWriteU32LE (md5StateOff + 8) md5IvC
+  txWriteU32LE (md5StateOff + 12) md5IvD
+
+private partial def md5RoundsIo (i a b c d : UInt64) : BaseIO Unit := do
+  if i >= 64 then
+    let a0 ← txReadU32LE md5StateOff
+    let b0 ← txReadU32LE (md5StateOff + 4)
+    let c0 ← txReadU32LE (md5StateOff + 8)
+    let d0 ← txReadU32LE (md5StateOff + 12)
+    txWriteU32LE md5StateOff ((a0 + a) &&& md5Mask32)
+    txWriteU32LE (md5StateOff + 4) ((b0 + b) &&& md5Mask32)
+    txWriteU32LE (md5StateOff + 8) ((c0 + c) &&& md5Mask32)
+    txWriteU32LE (md5StateOff + 12) ((d0 + d) &&& md5Mask32)
+    return ()
+  let g := md5MsgIdx i
+  let x ← txReadU32LE (md5BlockOff + (g <<< 2))
+  let nb := md5Step a b c d x (md5Shift i) (md5Const i) (i >>> 4)
+  md5RoundsIo (i + 1) d nb b c
+
+private def md5CompressBlock : BaseIO Unit := do
+  let a ← txReadU32LE md5StateOff
+  let b ← txReadU32LE (md5StateOff + 4)
+  let c ← txReadU32LE (md5StateOff + 8)
+  let d ← txReadU32LE (md5StateOff + 12)
+  md5RoundsIo 0 a b c d
+
+private def md5PushByte (bpos byte : UInt64) : BaseIO UInt64 := do
+  txByte (md5BlockOff + bpos) byte
+  let nxt := bpos + 1
+  if nxt == 64 then
+    md5CompressBlock
+    return 0
+  return nxt
+
+private partial def md5PushRxRange (pos rem bpos : UInt64) : BaseIO UInt64 := do
+  if rem == 0 then return bpos
+  let ch ← rxByte pos
+  let nb ← md5PushByte bpos ch
+  md5PushRxRange (pos + 1) (rem - 1) nb
+
+private partial def md5PushTxRange (pos rem bpos : UInt64) : BaseIO UInt64 := do
+  if rem == 0 then return bpos
+  let ch ← txReadByte pos
+  let nb ← md5PushByte bpos ch
+  md5PushTxRange (pos + 1) (rem - 1) nb
+
+private partial def md5ZeroBlockRange (pos stop : UInt64) : BaseIO Unit := do
+  if pos >= stop then return ()
+  txByte (md5BlockOff + pos) 0
+  md5ZeroBlockRange (pos + 1) stop
+
+private def txWriteByteHexLo (off b : UInt64) : BaseIO Unit := do
+  txByte off (hexCharPure (b >>> 4))
+  txByte (off + 1) (hexCharPure b)
+
+private partial def md5EmitHexLoop (idx dstHexOff : UInt64) : BaseIO Unit := do
+  if idx >= 16 then return ()
+  let b ← txReadByte (md5StateOff + idx)
+  txWriteByteHexLo (dstHexOff + (idx <<< 1)) b
+  md5EmitHexLoop (idx + 1) dstHexOff
+
+private partial def md5EmitRawLoop (idx dstRawOff : UInt64) : BaseIO Unit := do
+  if idx >= 16 then return ()
+  let b ← txReadByte (md5StateOff + idx)
+  txByte (dstRawOff + idx) b
+  md5EmitRawLoop (idx + 1) dstRawOff
+
+private def md5Finish (bpos totalLen dstHexOff writeRaw dstRawOff : UInt64) : BaseIO Unit := do
+  let p1 ← md5PushByte bpos 0x80
+  let p2 : UInt64 ←
+    if p1 > 56 then
+      md5ZeroBlockRange p1 64
+      md5CompressBlock
+      pure 0
+    else
+      pure p1
+  md5ZeroBlockRange p2 56
+  let bitLen := totalLen <<< 3
+  txWriteU32LE (md5BlockOff + 56) (bitLen &&& md5Mask32)
+  txWriteU32LE (md5BlockOff + 60) ((bitLen >>> 32) &&& md5Mask32)
+  md5CompressBlock
+  if writeRaw != 0 then
+    md5EmitRawLoop 0 dstRawOff
+  md5EmitHexLoop 0 dstHexOff
+
+private def md5PushDecU16 (bpos totalLen val : UInt64) : BaseIO UInt64 := do
+  -- Returns packed (totalLen' <<< 8) | bpos'
+  let v := if val > 65535 then (65535 : UInt64) else val
+  let p4 := countSubLoop v 10000 0; let d4 := p4 >>> 32; let r4 := p4 &&& 0xFFFFFFFF
+  let p3 := countSubLoop r4 1000 0; let d3 := p3 >>> 32; let r3 := p3 &&& 0xFFFFFFFF
+  let p2 := countSubLoop r3 100 0;  let d2 := p2 >>> 32; let r2 := p2 &&& 0xFFFFFFFF
+  let p1 := countSubLoop r2 10 0;   let d1 := p1 >>> 32; let d0 := p1 &&& 0xFFFFFFFF
+  let mut bp := bpos
+  let mut tl := totalLen
+  let mut started := false
+  if d4 != 0 then bp ← md5PushByte bp (0x30 + d4); tl := tl + 1; started := true
+  if started || d3 != 0 then bp ← md5PushByte bp (0x30 + d3); tl := tl + 1; started := true
+  if started || d2 != 0 then bp ← md5PushByte bp (0x30 + d2); tl := tl + 1; started := true
+  if started || d1 != 0 then bp ← md5PushByte bp (0x30 + d1); tl := tl + 1
+  bp ← md5PushByte bp (0x30 + d0); tl := tl + 1
+  return (tl <<< 8) ||| (bp &&& 0xFF)
+
+private def md5PushIpDotted (bpos totalLen ip : UInt64) : BaseIO UInt64 := do
+  let mut bp := bpos
+  let mut tl := totalLen
+  let r0 ← md5PushDecU16 bp tl ((ip >>> 24) &&& 0xFF); bp := r0 &&& 0xFF; tl := r0 >>> 8
+  bp ← md5PushByte bp 0x2E; tl := tl + 1
+  let r1 ← md5PushDecU16 bp tl ((ip >>> 16) &&& 0xFF); bp := r1 &&& 0xFF; tl := r1 >>> 8
+  bp ← md5PushByte bp 0x2E; tl := tl + 1
+  let r2 ← md5PushDecU16 bp tl ((ip >>> 8) &&& 0xFF); bp := r2 &&& 0xFF; tl := r2 >>> 8
+  bp ← md5PushByte bp 0x2E; tl := tl + 1
+  md5PushDecU16 bp tl (ip &&& 0xFF)
+
+private def md5PushMethod (methodKind bpos : UInt64) : BaseIO UInt64 := do
+  -- Returns packed (len <<< 8) | bpos'
+  let mut bp := bpos
+  if methodKind == 0 then -- "INVITE"
+    bp ← md5PushByte bp 0x49; bp ← md5PushByte bp 0x4E; bp ← md5PushByte bp 0x56
+    bp ← md5PushByte bp 0x49; bp ← md5PushByte bp 0x54; bp ← md5PushByte bp 0x45
+    return ((6 : UInt64) <<< 8) ||| bp
+  else if methodKind == 1 then -- "REGISTER"
+    bp ← md5PushByte bp 0x52; bp ← md5PushByte bp 0x45; bp ← md5PushByte bp 0x47; bp ← md5PushByte bp 0x49
+    bp ← md5PushByte bp 0x53; bp ← md5PushByte bp 0x54; bp ← md5PushByte bp 0x45; bp ← md5PushByte bp 0x52
+    return ((8 : UInt64) <<< 8) ||| bp
+  else if methodKind == 2 then -- "ACK"
+    bp ← md5PushByte bp 0x41; bp ← md5PushByte bp 0x43; bp ← md5PushByte bp 0x4B
+    return ((3 : UInt64) <<< 8) ||| bp
+  else -- "BYE"
+    bp ← md5PushByte bp 0x42; bp ← md5PushByte bp 0x59; bp ← md5PushByte bp 0x45
+    return ((3 : UInt64) <<< 8) ||| bp
+
+private partial def md5PushSanitizedUser (srcOff rem bpos : UInt64) : BaseIO UInt64 := do
+  if rem == 0 then return bpos
+  let b ← rxByte srcOff
+  let c : UInt64 := if isValidSipUserChar b then b else 0x30
+  let nb ← md5PushByte bpos c
+  md5PushSanitizedUser (srcOff + 1) (rem - 1) nb
+
+private partial def md5PushSanitizedHost (srcOff rem bpos : UInt64) : BaseIO UInt64 := do
+  if rem == 0 then return bpos
+  let b ← rxByte srcOff
+  let c : UInt64 := if isValidSipHostChar b then b else 0x2D
+  let nb ← md5PushByte bpos c
+  md5PushSanitizedHost (srcOff + 1) (rem - 1) nb
+
+private partial def txCopySanitizedUserLoop (dst src rem : UInt64) : BaseIO UInt64 := do
+  if rem == 0 then return dst
+  let b ← rxByte src
+  let c : UInt64 := if isValidSipUserChar b then b else 0x30
+  txByte dst c
+  txCopySanitizedUserLoop (dst + 1) (src + 1) (rem - 1)
+
+private partial def txCopySanitizedHostLoop (dst src rem : UInt64) : BaseIO UInt64 := do
+  if rem == 0 then return dst
+  let b ← rxByte src
+  let c : UInt64 := if isValidSipHostChar b then b else 0x2D
+  txByte dst c
+  txCopySanitizedHostLoop (dst + 1) (src + 1) (rem - 1)
+
+private partial def txCopySanitizedQuotedLoop (dst src rem : UInt64) : BaseIO UInt64 := do
+  if rem == 0 then return dst
+  let b ← rxByte src
+  let c : UInt64 := if isValidAuthQuotedChar b then b else 0x20
+  txByte dst c
+  txCopySanitizedQuotedLoop (dst + 1) (src + 1) (rem - 1)
+
+private partial def txCopyTxRangeLoop (dst src rem : UInt64) : BaseIO UInt64 := do
+  if rem == 0 then return dst
+  let b ← txReadByte src
+  txByte dst b
+  txCopyTxRangeLoop (dst + 1) (src + 1) (rem - 1)
+
+private def clampLen (v maxV : UInt64) : UInt64 :=
+  if v > maxV then maxV else v
+
+private def txWriteUserOrS (off userLen : UInt64) : BaseIO UInt64 := do
+  let ul := clampLen userLen sipRxUserMax
+  if ul == 0 then
+    txByte off 0x73 -- 's'
+    return off + 1
+  txCopySanitizedUserLoop off sipRxUserOff ul
+
+private def txWriteNumOr100 (off numLen : UInt64) : BaseIO UInt64 := do
+  let nl := clampLen numLen sipRxNumMax
+  if nl == 0 then
+    txByte off 0x31; txByte (off + 1) 0x30; txByte (off + 2) 0x30 -- "100"
+    return off + 3
+  txCopySanitizedUserLoop off sipRxNumOff nl
+
+private def txWriteDomOrIp (off domLen dstIp : UInt64) : BaseIO UInt64 := do
+  let dl := clampLen domLen sipRxDomMax
+  if dl == 0 then
+    txWriteIpDotted off dstIp
+  else
+    txCopySanitizedHostLoop off sipRxDomOff dl
+
+/-- Compute RFC 2617 Digest `HA1` -> `tx[1424..1455]`, `HA2` -> `tx[1456..1487]`,
+    and `response` -> `tx[1488..1519]`. -/
+private def computeSipDigestToScratch (methodKind dstIp dstPort lens64 : UInt64) : BaseIO Unit := do
+  let nLen := clampLen (lens64 &&& 0xFF) sipRxNumMax
+  let uLen := clampLen ((lens64 >>> 8) &&& 0xFF) sipRxUserMax
+  let dLen := clampLen ((lens64 >>> 16) &&& 0xFF) sipRxDomMax
+  let pLen := clampLen ((lens64 >>> 24) &&& 0xFF) sipRxPassMax
+  let rLen := clampLen ((lens64 >>> 32) &&& 0xFF) sipRxRealmMax
+  let ncLen := clampLen ((lens64 >>> 40) &&& 0xFF) sipRxNonceMax
+  let dport := normalizeSipPort dstPort
+  -- 1. HA1 = MD5(user ":" realm ":" pass)
+  md5InitState
+  let mut bp : UInt64 := 0
+  let mut tl : UInt64 := 0
+  bp ← md5PushRxRange sipRxUserOff uLen bp; tl := tl + uLen
+  bp ← md5PushByte bp 0x3A; tl := tl + 1
+  bp ← md5PushRxRange sipRxRealmOff rLen bp; tl := tl + rLen
+  bp ← md5PushByte bp 0x3A; tl := tl + 1
+  bp ← md5PushRxRange sipRxPassOff pLen bp; tl := tl + pLen
+  md5Finish bp tl sipTxHa1HexOff 0 0
+  -- 2. HA2 = MD5(method ":" "sip:" [num "@"] (domain|ip) [":" port])
+  md5InitState
+  bp := 0; tl := 0
+  let mr ← md5PushMethod methodKind bp; bp := mr &&& 0xFF; tl := tl + (mr >>> 8)
+  bp ← md5PushByte bp 0x3A; tl := tl + 1
+  bp ← md5PushByte bp 0x73; bp ← md5PushByte bp 0x69; bp ← md5PushByte bp 0x70; bp ← md5PushByte bp 0x3A -- "sip:"
+  tl := tl + 4
+  if methodKind != 1 then
+    if nLen == 0 then
+      bp ← md5PushByte bp 0x31; bp ← md5PushByte bp 0x30; bp ← md5PushByte bp 0x30 -- "100"
+      tl := tl + 3
+    else
+      bp ← md5PushSanitizedUser sipRxNumOff nLen bp
+      tl := tl + nLen
+    bp ← md5PushByte bp 0x40; tl := tl + 1 -- '@'
+  if dLen == 0 then
+    let ir ← md5PushIpDotted bp tl dstIp; bp := ir &&& 0xFF; tl := ir >>> 8
+  else
+    bp ← md5PushSanitizedHost sipRxDomOff dLen bp; tl := tl + dLen
+  if dport != sipPortDefault then
+    bp ← md5PushByte bp 0x3A; tl := tl + 1
+    let pr ← md5PushDecU16 bp tl dport; bp := pr &&& 0xFF; tl := pr >>> 8
+  md5Finish bp tl sipTxHa2HexOff 0 0
+  -- 3. response = MD5(HA1 ":" nonce ":" HA2)
+  md5InitState
+  bp := 0; tl := 0
+  bp ← md5PushTxRange sipTxHa1HexOff 32 bp; tl := tl + 32
+  bp ← md5PushByte bp 0x3A; tl := tl + 1
+  bp ← md5PushRxRange sipRxNonceOff ncLen bp; tl := tl + ncLen
+  bp ← md5PushByte bp 0x3A; tl := tl + 1
+  bp ← md5PushTxRange sipTxHa2HexOff 32 bp; tl := tl + 32
+  md5Finish bp tl sipTxRespHexOff 0 0
+
+private def txWriteAuthHeader (off methodKind dstIp dstPort lens64 : UInt64) : BaseIO UInt64 := do
+  let nLen := clampLen (lens64 &&& 0xFF) sipRxNumMax
+  let uLen := clampLen ((lens64 >>> 8) &&& 0xFF) sipRxUserMax
+  let dLen := clampLen ((lens64 >>> 16) &&& 0xFF) sipRxDomMax
+  let rLen := clampLen ((lens64 >>> 32) &&& 0xFF) sipRxRealmMax
+  let ncLen := clampLen ((lens64 >>> 40) &&& 0xFF) sipRxNonceMax
+  let isProxy := ((lens64 >>> 48) &&& 1) != 0
+  let mut p := off
+  if isProxy then
+    -- "Proxy-Authorization: Digest "
+    txByte p 0x50; txByte (p+1) 0x72; txByte (p+2) 0x6F; txByte (p+3) 0x78; txByte (p+4) 0x79; txByte (p+5) 0x2D
+    p := p + 6
+  -- "Authorization: Digest username=\""
+  txByte p 0x41; txByte (p+1) 0x75; txByte (p+2) 0x74; txByte (p+3) 0x68; txByte (p+4) 0x6F
+  txByte (p+5) 0x72; txByte (p+6) 0x69; txByte (p+7) 0x7A; txByte (p+8) 0x61; txByte (p+9) 0x74
+  txByte (p+10) 0x69; txByte (p+11) 0x6F; txByte (p+12) 0x6E; txByte (p+13) 0x3A; txByte (p+14) 0x20
+  txByte (p+15) 0x44; txByte (p+16) 0x69; txByte (p+17) 0x67; txByte (p+18) 0x65; txByte (p+19) 0x73
+  txByte (p+20) 0x74; txByte (p+21) 0x20
+  txByte (p+22) 0x75; txByte (p+23) 0x73; txByte (p+24) 0x65; txByte (p+25) 0x72; txByte (p+26) 0x6E
+  txByte (p+27) 0x61; txByte (p+28) 0x6D; txByte (p+29) 0x65; txByte (p+30) 0x3D; txByte (p+31) 0x22
+  p ← txCopySanitizedQuotedLoop (p + 32) sipRxUserOff uLen
+  -- "\", realm=\""
+  txByte p 0x22; txByte (p+1) 0x2C; txByte (p+2) 0x20
+  txByte (p+3) 0x72; txByte (p+4) 0x65; txByte (p+5) 0x61; txByte (p+6) 0x6C; txByte (p+7) 0x6D
+  txByte (p+8) 0x3D; txByte (p+9) 0x22
+  p ← txCopySanitizedQuotedLoop (p + 10) sipRxRealmOff rLen
+  -- "\", nonce=\""
+  txByte p 0x22; txByte (p+1) 0x2C; txByte (p+2) 0x20
+  txByte (p+3) 0x6E; txByte (p+4) 0x6F; txByte (p+5) 0x6E; txByte (p+6) 0x63; txByte (p+7) 0x65
+  txByte (p+8) 0x3D; txByte (p+9) 0x22
+  p ← txCopySanitizedQuotedLoop (p + 10) sipRxNonceOff ncLen
+  -- "\", uri=\"sip:"
+  txByte p 0x22; txByte (p+1) 0x2C; txByte (p+2) 0x20
+  txByte (p+3) 0x75; txByte (p+4) 0x72; txByte (p+5) 0x69; txByte (p+6) 0x3D; txByte (p+7) 0x22
+  p ← txWriteSipColon (p + 8)
+  if methodKind != 1 then
+    p ← txWriteNumOr100 p nLen
+    txByte p 0x40; p := p + 1
+  p ← txWriteDomOrIp p dLen dstIp
+  p ← txWriteDstPortIfCustom p dstPort
+  -- "\", response=\""
+  txByte p 0x22; txByte (p+1) 0x2C; txByte (p+2) 0x20
+  txByte (p+3) 0x72; txByte (p+4) 0x65; txByte (p+5) 0x73; txByte (p+6) 0x70
+  txByte (p+7) 0x6F; txByte (p+8) 0x6E; txByte (p+9) 0x73; txByte (p+10) 0x65
+  txByte (p+11) 0x3D; txByte (p+12) 0x22
+  p ← txCopyTxRangeLoop (p + 13) sipTxRespHexOff 32
+  -- "\", algorithm=MD5\r\n"
+  txByte p 0x22; txByte (p+1) 0x2C; txByte (p+2) 0x20
+  txByte (p+3) 0x61; txByte (p+4) 0x6C; txByte (p+5) 0x67; txByte (p+6) 0x6F
+  txByte (p+7) 0x72; txByte (p+8) 0x69; txByte (p+9) 0x74; txByte (p+10) 0x68
+  txByte (p+11) 0x6D; txByte (p+12) 0x3D; txByte (p+13) 0x4D; txByte (p+14) 0x44; txByte (p+15) 0x35
+  txWriteCrlf (p + 16)
+
+private def txWriteViaLine (off srcIp branchId : UInt64) : BaseIO UInt64 := do
+  let mut p := off
+  txByte p 0x56; txByte (p+1) 0x69; txByte (p+2) 0x61; txByte (p+3) 0x3A; txByte (p+4) 0x20 -- "Via: "
+  txByte (p+5) 0x53; txByte (p+6) 0x49; txByte (p+7) 0x50; txByte (p+8) 0x2F; txByte (p+9) 0x32
+  txByte (p+10) 0x2E; txByte (p+11) 0x30; txByte (p+12) 0x2F; txByte (p+13) 0x55; txByte (p+14) 0x44
+  txByte (p+15) 0x50; txByte (p+16) 0x20 -- "SIP/2.0/UDP "
+  p ← txWriteIpDotted (p + 17) srcIp
+  p ← txWritePort5060 p
+  txByte p 0x3B; txByte (p+1) 0x62; txByte (p+2) 0x72; txByte (p+3) 0x61; txByte (p+4) 0x6E
+  txByte (p+5) 0x63; txByte (p+6) 0x68; txByte (p+7) 0x3D; txByte (p+8) 0x7A; txByte (p+9) 0x39
+  txByte (p+10) 0x68; txByte (p+11) 0x47; txByte (p+12) 0x34; txByte (p+13) 0x62; txByte (p+14) 0x4B
+  p ← txWriteHex16 (p + 15) branchId
+  txWriteCrlf p
+
+private def txWriteMaxForwards (off : UInt64) : BaseIO UInt64 := do
+  txByte off 0x4D; txByte (off+1) 0x61; txByte (off+2) 0x78; txByte (off+3) 0x2D
+  txByte (off+4) 0x46; txByte (off+5) 0x6F; txByte (off+6) 0x72; txByte (off+7) 0x77
+  txByte (off+8) 0x61; txByte (off+9) 0x72; txByte (off+10) 0x64; txByte (off+11) 0x73
+  txByte (off+12) 0x3A; txByte (off+13) 0x20; txByte (off+14) 0x37; txByte (off+15) 0x30
+  txWriteCrlf (off + 16)
+
+private def txWriteCallIdLine (off srcIp callId : UInt64) : BaseIO UInt64 := do
+  txByte off 0x43; txByte (off+1) 0x61; txByte (off+2) 0x6C; txByte (off+3) 0x6C; txByte (off+4) 0x2D
+  txByte (off+5) 0x49; txByte (off+6) 0x44; txByte (off+7) 0x3A; txByte (off+8) 0x20
+  let p ← txWriteHex32 (off + 9) callId
+  txByte p 0x40
+  let p2 ← txWriteIpDotted (p + 1) srcIp
+  txWriteCrlf p2
+
+private def txWriteContactUserLine (off srcIp userLen : UInt64) : BaseIO UInt64 := do
+  txByte off 0x43; txByte (off+1) 0x6F; txByte (off+2) 0x6E; txByte (off+3) 0x74
+  txByte (off+4) 0x61; txByte (off+5) 0x63; txByte (off+6) 0x74; txByte (off+7) 0x3A
+  txByte (off+8) 0x20; txByte (off+9) 0x3C
+  let mut p ← txWriteSipColon (off + 10)
+  p ← txWriteUserOrS p userLen
+  txByte p 0x40
+  p ← txWriteIpDotted (p + 1) srcIp
+  p ← txWritePort5060 p
+  txByte p 0x3E
+  txWriteCrlf (p + 1)
+
+/-- Exported Pure-Lean RFC 1321 MD5 hash over `rx_buf[0..inLen-1]` (`inLen <= 1024`).
+    Writes 16-byte raw digest to `tx_buf[0..15]` and 32-byte lowercase hex to `tx_buf[16..47]`,
+    wipes scratch `tx_buf[1520..1599]`, and returns `32` (or `0` if `inLen > 1024`). -/
+@[export silo_sip_md5]
+def sipMd5Export (inLen32 : UInt32) : BaseIO UInt32 := do
+  let n := inLen32.toUInt64
+  if n > 1024 then return 0
+  md5InitState
+  let bp ← md5PushRxRange 0 n 0
+  md5Finish bp n 16 1 0
+  zeroTxRangeLoop md5StateOff sipScratchEnd
+  return 32
+
+/-- Exported Pure-Lean RFC 2617 Digest calculator (`HA1 = MD5(user:realm:pass)`,
+    `HA2 = MD5(method:uri)`, `response = MD5(HA1:nonce:HA2)`).
+    Reads `num/user/domain/pass/realm/nonce` from `rx_buf[0..303]` per `lens64`.
+    Writes 32-byte lowercase ASCII hex `response` to `tx_buf[0..31]`, wipes scratch
+    `tx_buf[1424..1599]`, and returns `32` (or `0` on invalid args). -/
+@[export silo_sip_build_digest_auth]
+def buildDigestAuthExport (methodKind32 dstIp32 dstPort32 : UInt32) (lens64 : UInt64) : BaseIO UInt32 := do
+  let mk := methodKind32.toUInt64
+  if mk > 3 then return 0
+  let rLen := clampLen ((lens64 >>> 32) &&& 0xFF) sipRxRealmMax
+  let ncLen := clampLen ((lens64 >>> 40) &&& 0xFF) sipRxNonceMax
+  if rLen == 0 || ncLen == 0 then return 0
+  computeSipDigestToScratch mk dstIp32.toUInt64 dstPort32.toUInt64 lens64
+  let _ ← txCopyTxRangeLoop 0 sipTxRespHexOff 32
+  zeroTxRangeLoop sipTxHa1HexOff sipScratchEnd
+  return 32
+
+-- Case-insensitive header & quoted parameter scanners for `401` / `407` auth challenges.
+private partial def matchAsciiLowerRx (pos : UInt64) (p0 p1 p2 p3 p4 p5 p6 p7 : UInt64) : BaseIO Bool := do
+  let b0 ← rxByte pos; let b1 ← rxByte (pos+1); let b2 ← rxByte (pos+2); let b3 ← rxByte (pos+3)
+  let b4 ← rxByte (pos+4); let b5 ← rxByte (pos+5); let b6 ← rxByte (pos+6); let b7 ← rxByte (pos+7)
+  return asciiLower b0 == p0 && asciiLower b1 == p1 && asciiLower b2 == p2 && asciiLower b3 == p3 &&
+         asciiLower b4 == p4 && asciiLower b5 == p5 && asciiLower b6 == p6 && asciiLower b7 == p7
+
+private partial def matchWwwAuthHdr (pos limit : UInt64) : BaseIO Bool := do
+  if pos + 17 > limit then return false
+  let m0 ← matchAsciiLowerRx pos 0x77 0x77 0x77 0x2D 0x61 0x75 0x74 0x68 -- "www-auth"
+  if !m0 then return false
+  let m1 ← matchAsciiLowerRx (pos + 8) 0x65 0x6E 0x74 0x69 0x63 0x61 0x74 0x65 -- "enticate"
+  if !m1 then return false
+  let colon ← rxByte (pos + 16)
+  return colon == 0x3A
+
+private partial def matchProxyAuthHdr (pos limit : UInt64) : BaseIO Bool := do
+  if pos + 19 > limit then return false
+  let m0 ← matchAsciiLowerRx pos 0x70 0x72 0x6F 0x78 0x79 0x2D 0x61 0x75 -- "proxy-au"
+  if !m0 then return false
+  let m1 ← matchAsciiLowerRx (pos + 8) 0x74 0x68 0x65 0x6E 0x74 0x69 0x63 0x61 -- "thentica"
+  if !m1 then return false
+  let b16 ← rxByte (pos + 16); let b17 ← rxByte (pos + 17); let b18 ← rxByte (pos + 18)
+  return asciiLower b16 == 0x74 && asciiLower b17 == 0x65 && b18 == 0x3A
+
+private partial def findLineEnd (pos limit : UInt64) : BaseIO UInt64 := do
+  if pos >= limit then return limit
+  let b ← rxByte pos
+  if b == 0x0D || b == 0x0A then return pos
+  findLineEnd (pos + 1) limit
+
+private partial def copyQuotedParamVal (src limit dst maxLen written : UInt64) : BaseIO UInt64 := do
+  if src >= limit || written >= maxLen then return written
+  let b ← rxByte src
+  if b == 0x22 then return written
+  if !isValidAuthQuotedChar b then return 0
+  txByte (dst + written) b
+  copyQuotedParamVal (src + 1) limit dst maxLen (written + 1)
+
+private partial def findRealmOrNonceParam (pos limit isNonce dst maxLen : UInt64) : BaseIO UInt64 := do
+  if pos + 7 > limit then return 0
+  let prevOk : Bool ←
+    if pos == 0 then pure true
+    else do
+      let pb ← rxByte (pos - 1)
+      pure (pb == 0x20 || pb == 0x09 || pb == 0x2C || pb == 0x3A)
+  if prevOk then
+    let b0 ← rxByte pos; let b1 ← rxByte (pos+1); let b2 ← rxByte (pos+2)
+    let b3 ← rxByte (pos+3); let b4 ← rxByte (pos+4); let b5 ← rxByte (pos+5); let b6 ← rxByte (pos+6)
+    let hit :=
+      if isNonce == 0 then
+        asciiLower b0 == 0x72 && asciiLower b1 == 0x65 && asciiLower b2 == 0x61 &&
+        asciiLower b3 == 0x6C && asciiLower b4 == 0x6D && b5 == 0x3D && b6 == 0x22
+      else
+        asciiLower b0 == 0x6E && asciiLower b1 == 0x6F && asciiLower b2 == 0x6E &&
+        asciiLower b3 == 0x63 && asciiLower b4 == 0x65 && b5 == 0x3D && b6 == 0x22
+    if hit then
+      return ← copyQuotedParamVal (pos + 7) limit dst maxLen 0
+  findRealmOrNonceParam (pos + 1) limit isNonce dst maxLen
+
+private partial def findAuthHdrValueStart (pos limit wantProxy : UInt64) : BaseIO UInt64 := do
+  if pos >= limit then return 0
+  if wantProxy != 0 then
+    let mp ← matchProxyAuthHdr pos limit
+    if mp then return pos + 19
+  else
+    let mw ← matchWwwAuthHdr pos limit
+    if mw then return pos + 17
+  let eol ← findLineEnd pos limit
+  let nxt : UInt64 ←
+    if eol < limit then
+      let b ← rxByte eol
+      if b == 0x0D && eol + 1 < limit then
+        let b2 ← rxByte (eol + 1)
+        pure (if b2 == 0x0A then eol + 2 else eol + 1)
+      else pure (eol + 1)
+    else pure limit
+  if nxt == eol then return 0
+  findAuthHdrValueStart nxt limit wantProxy
+
+/-- Parse `401 Unauthorized` / `407 Proxy Authentication Required` Digest challenge from an incoming
+    802.3 + IPv4 + UDP SIP response in `rx_buf[0..ethLen-1]`.
+    Writes `realm` to `tx_buf[0..realmLen-1]` and `nonce` to `tx_buf[64..64+nonceLen-1]`.
+    Returns `(1 <<< 63) | (isProxy <<< 48) | (statusCode <<< 32) | (nonceLen <<< 8) | realmLen`,
+    or `0` if not a valid `401`/`407` with both `realm="..."` and `nonce="..."`. -/
+@[export silo_sip_parse_auth_challenge]
+def parseAuthChallenge (ethLen32 : UInt32) : BaseIO UInt64 := do
+  let rlen := ethLen32.toUInt64
+  if rlen < ethIpUdpLen + 24 || rlen > ethMaxFrameLen then return 0
+  let etype ← rxReadU16BE 12
+  if etype != ethTypeIpv4 then return 0
+  let verIhl ← rxByte 14
+  if (verIhl >>> 4) != 4 then return 0
+  let ihl := verIhl &&& 0xF
+  if ihl < 5 then return 0
+  let ipHdrLen := ihl <<< 2
+  let ipTotalLen ← rxReadU16BE 16
+  if ipTotalLen < ipHdrLen + udpHdrLen + 24 || ethHdrLen + ipTotalLen > rlen then return 0
+  let proto ← rxByte 23
+  if proto != ipv4ProtoUdp then return 0
+  let ipAcc ← csumRxRangeLoop ethHdrLen (ethHdrLen + ipHdrLen) 0
+  if foldCsum16 ipAcc != 0 then return 0
+  let udpOff := ethHdrLen + ipHdrLen
+  let sport ← rxReadU16BE udpOff
+  let dport ← rxReadU16BE (udpOff + 2)
+  if sport != sipPortDefault && dport != sipPortDefault then return 0
+  let udpLen ← rxReadU16BE (udpOff + 4)
+  if udpLen < udpHdrLen + 24 || udpOff + udpLen > ethHdrLen + ipTotalLen then return 0
+  let udpCsum ← rxReadU16BE (udpOff + 6)
+  if udpCsum != 0 then
+    let srcIp ← rxReadU32BE 26
+    let dstIp ← rxReadU32BE 30
+    let pseudo := csumAddIp32 (csumAddIp32 0 srcIp) dstIp + ipv4ProtoUdp + udpLen
+    let uAcc ← csumRxRangeLoop udpOff (udpOff + udpLen) pseudo
+    if foldCsum16 uAcc != 0 then return 0
+  let sipOff := udpOff + udpHdrLen
+  let sipEnd := udpOff + udpLen
+  let b0 ← rxByte sipOff; let b1 ← rxByte (sipOff+1); let b2 ← rxByte (sipOff+2); let b3 ← rxByte (sipOff+3)
+  let b4 ← rxByte (sipOff+4); let b5 ← rxByte (sipOff+5); let b6 ← rxByte (sipOff+6); let b7 ← rxByte (sipOff+7)
+  if b0 != 0x53 || b1 != 0x49 || b2 != 0x50 || b3 != 0x2F ||
+     b4 != 0x32 || b5 != 0x2E || b6 != 0x30 || b7 != 0x20 then
+    return 0
+  let d0 ← rxByte (sipOff + 8); let d1 ← rxByte (sipOff + 9); let d2 ← rxByte (sipOff + 10)
+  let status := parseDec3Pure d0 d1 d2
+  if status != 401 && status != 407 then return 0
+  let wantProxy : UInt64 := if status == 407 then 1 else 0
+  let mut valStart ← findAuthHdrValueStart (sipOff + 12) sipEnd wantProxy
+  let mut isProxy := wantProxy
+  if valStart == 0 then
+    let altProxy : UInt64 := if wantProxy == 1 then 0 else 1
+    valStart ← findAuthHdrValueStart (sipOff + 12) sipEnd altProxy
+    isProxy := altProxy
+  if valStart == 0 then return 0
+  let lineEnd ← findLineEnd valStart sipEnd
+  let realmLen ← findRealmOrNonceParam valStart lineEnd 0 0 sipRxRealmMax
+  if realmLen == 0 then return 0
+  let nonceLen ← findRealmOrNonceParam valStart lineEnd 1 64 sipRxNonceMax
+  if nonceLen == 0 then return 0
+  return packAuthChallengeResult isProxy status realmLen nonceLen
+
+/-- Build a complete 802.3 + IPv4 + UDP (`5060 -> dstPort`) `SIP REGISTER` frame in `tx_buf`
+    with optional RFC 2617 MD5 Digest `Authorization:` / `Proxy-Authorization:` header.
+    Reads `user/domain/pass/realm/nonce` from `rx_buf[32..303]` per `lens64`.
+    Returns total Ethernet frame length (or `0` on invalid args / overflow). -/
+@[export silo_sip_build_register]
+def buildSipRegister
+    (srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp32 dstIp32 dstPort32 callId32 cseq32 expires32 : UInt32)
+    (lens64 : UInt64) : BaseIO UInt64 := do
+  let sip := srcIp32.toUInt64; let dip := dstIp32.toUInt64
+  let dport := normalizeSipPort dstPort32.toUInt64
+  let cid := callId32.toUInt64; let csq := cseq32.toUInt64
+  let exp := expires32.toUInt64
+  let uLen := clampLen ((lens64 >>> 8) &&& 0xFF) sipRxUserMax
+  let dLen := clampLen ((lens64 >>> 16) &&& 0xFF) sipRxDomMax
+  let rLen := clampLen ((lens64 >>> 32) &&& 0xFF) sipRxRealmMax
+  let ncLen := clampLen ((lens64 >>> 40) &&& 0xFF) sipRxNonceMax
+  let doAuth := (((lens64 >>> 49) &&& 1) != 0) && rLen > 0 && ncLen > 0
+  if doAuth then
+    computeSipDigestToScratch 1 dip dport lens64
+  let branchId := (cid ^^^ ((csq &&& 0x0FFF) <<< 4) ^^^ 0x5245) &&& 0xFFFF
+  let mut p : UInt64 := ethIpUdpLen
+  -- "REGISTER sip:<dom>[:<port>] SIP/2.0\r\n"
+  txByte p 0x52; txByte (p+1) 0x45; txByte (p+2) 0x47; txByte (p+3) 0x49
+  txByte (p+4) 0x53; txByte (p+5) 0x54; txByte (p+6) 0x45; txByte (p+7) 0x52; txByte (p+8) 0x20
+  p ← txWriteSipColon (p + 9)
+  p ← txWriteDomOrIp p dLen dip
+  p ← txWriteDstPortIfCustom p dport
+  p ← txWriteSip20Crlf p
+  p ← txWriteViaLine p sip branchId
+  -- From: <sip:<user>@<dom>[:<port>]>;tag=<cidLo16>\r\n
+  txByte p 0x46; txByte (p+1) 0x72; txByte (p+2) 0x6F; txByte (p+3) 0x6D
+  txByte (p+4) 0x3A; txByte (p+5) 0x20; txByte (p+6) 0x3C
+  p ← txWriteSipColon (p + 7)
+  p ← txWriteUserOrS p uLen
+  txByte p 0x40
+  p ← txWriteDomOrIp (p + 1) dLen dip
+  p ← txWriteDstPortIfCustom p dport
+  txByte p 0x3E; txByte (p+1) 0x3B; txByte (p+2) 0x74; txByte (p+3) 0x61; txByte (p+4) 0x67; txByte (p+5) 0x3D
+  p ← txWriteHex16 (p + 6) (cid &&& 0xFFFF)
+  p ← txWriteCrlf p
+  -- To: <sip:<user>@<dom>[:<port>]>\r\n
+  txByte p 0x54; txByte (p+1) 0x6F; txByte (p+2) 0x3A; txByte (p+3) 0x20; txByte (p+4) 0x3C
+  p ← txWriteSipColon (p + 5)
+  p ← txWriteUserOrS p uLen
+  txByte p 0x40
+  p ← txWriteDomOrIp (p + 1) dLen dip
+  p ← txWriteDstPortIfCustom p dport
+  txByte p 0x3E; p ← txWriteCrlf (p + 1)
+  p ← txWriteCallIdLine p sip cid
+  -- CSeq: <cseq> REGISTER\r\n
+  txByte p 0x43; txByte (p+1) 0x53; txByte (p+2) 0x65; txByte (p+3) 0x71; txByte (p+4) 0x3A; txByte (p+5) 0x20
+  p ← txWriteDecU16 (p + 6) csq
+  txByte p 0x20; txByte (p+1) 0x52; txByte (p+2) 0x45; txByte (p+3) 0x47; txByte (p+4) 0x49
+  txByte (p+5) 0x53; txByte (p+6) 0x54; txByte (p+7) 0x45; txByte (p+8) 0x52
+  p ← txWriteCrlf (p + 9)
+  p ← txWriteMaxForwards p
+  p ← txWriteContactUserLine p sip uLen
+  -- Expires: <exp>\r\n
+  txByte p 0x45; txByte (p+1) 0x78; txByte (p+2) 0x70; txByte (p+3) 0x69
+  txByte (p+4) 0x72; txByte (p+5) 0x65; txByte (p+6) 0x73; txByte (p+7) 0x3A; txByte (p+8) 0x20
+  p ← txWriteDecU16 (p + 9) exp
+  p ← txWriteCrlf p
+  if doAuth then
+    p ← txWriteAuthHeader p 1 dip dport lens64
+  -- Content-Length: 0\r\n\r\n
+  txByte p 0x43; txByte (p+1) 0x6F; txByte (p+2) 0x6E; txByte (p+3) 0x74; txByte (p+4) 0x65
+  txByte (p+5) 0x6E; txByte (p+6) 0x74; txByte (p+7) 0x2D; txByte (p+8) 0x4C; txByte (p+9) 0x65
+  txByte (p+10) 0x6E; txByte (p+11) 0x67; txByte (p+12) 0x74; txByte (p+13) 0x68
+  txByte (p+14) 0x3A; txByte (p+15) 0x20; txByte (p+16) 0x30
+  p ← txWriteCrlf (p + 17)
+  p ← txWriteCrlf p
+  if doAuth then zeroTxRangeLoop sipTxHa1HexOff sipScratchEnd
+  if p > sipTxFrameMax then return 0
+  finalizeEthIpv4Udp
+    srcMacHi16.toUInt64 srcMacLo32.toUInt64 dstMacHi16.toUInt64 dstMacLo32.toUInt64
+    sip dip sipPortDefault dport (branchId &&& 0xFFFF) p
+
+/-- Build a complete 802.3 + IPv4 + UDP (`5060 -> dstPort`) authenticated `SIP INVITE` + `SDP`
+    frame in `tx_buf`, supporting custom username, domain, port, and RFC 2617 Digest
+    `Authorization:` / `Proxy-Authorization:` header.
+    Reads `num/user/domain/pass/realm/nonce` from `rx_buf[0..303]` per `lens64`.
+    Returns total Ethernet frame length (or `0` on invalid args / overflow). -/
+@[export silo_sip_build_invite_auth]
+def buildSipInviteAuth
+    (srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp32 dstIp32 dstPort32 callId32 cseq32 : UInt32)
+    (lens64 : UInt64) : BaseIO UInt64 := do
+  let sip := srcIp32.toUInt64; let dip := dstIp32.toUInt64
+  let dport := normalizeSipPort dstPort32.toUInt64
+  let cid := callId32.toUInt64; let csq := cseq32.toUInt64
+  let nLen := clampLen (lens64 &&& 0xFF) sipRxNumMax
+  let uLen := clampLen ((lens64 >>> 8) &&& 0xFF) sipRxUserMax
+  let dLen := clampLen ((lens64 >>> 16) &&& 0xFF) sipRxDomMax
+  let rLen := clampLen ((lens64 >>> 32) &&& 0xFF) sipRxRealmMax
+  let ncLen := clampLen ((lens64 >>> 40) &&& 0xFF) sipRxNonceMax
+  let doAuth := (((lens64 >>> 49) &&& 1) != 0) && rLen > 0 && ncLen > 0
+  if doAuth then
+    computeSipDigestToScratch 0 dip dport lens64
+  let cOff := if csq > 0 then csq - 1 else 0
+  let branchId := (cid ^^^ ((cOff &&& 0xFF) <<< 8) ^^^ (cOff &&& 0xFF)) &&& 0xFFFF
+  let mut p : UInt64 := ethIpUdpLen
+  -- "INVITE sip:<num>@<dom>[:<port>] SIP/2.0\r\n"
+  txByte p 0x49; txByte (p+1) 0x4E; txByte (p+2) 0x56; txByte (p+3) 0x49
+  txByte (p+4) 0x54; txByte (p+5) 0x45; txByte (p+6) 0x20
+  p ← txWriteSipColon (p + 7)
+  p ← txWriteNumOr100 p nLen
+  txByte p 0x40
+  p ← txWriteDomOrIp (p + 1) dLen dip
+  p ← txWriteDstPortIfCustom p dport
+  p ← txWriteSip20Crlf p
+  p ← txWriteViaLine p sip branchId
+  -- From: <sip:<user>@<dom>[:<port>]>;tag=<cidLo16>\r\n
+  txByte p 0x46; txByte (p+1) 0x72; txByte (p+2) 0x6F; txByte (p+3) 0x6D
+  txByte (p+4) 0x3A; txByte (p+5) 0x20; txByte (p+6) 0x3C
+  p ← txWriteSipColon (p + 7)
+  p ← txWriteUserOrS p uLen
+  txByte p 0x40
+  p ← txWriteDomOrIp (p + 1) dLen dip
+  p ← txWriteDstPortIfCustom p dport
+  txByte p 0x3E; txByte (p+1) 0x3B; txByte (p+2) 0x74; txByte (p+3) 0x61; txByte (p+4) 0x67; txByte (p+5) 0x3D
+  p ← txWriteHex16 (p + 6) (cid &&& 0xFFFF)
+  p ← txWriteCrlf p
+  -- To: <sip:<num>@<dom>[:<port>]>\r\n
+  txByte p 0x54; txByte (p+1) 0x6F; txByte (p+2) 0x3A; txByte (p+3) 0x20; txByte (p+4) 0x3C
+  p ← txWriteSipColon (p + 5)
+  p ← txWriteNumOr100 p nLen
+  txByte p 0x40
+  p ← txWriteDomOrIp (p + 1) dLen dip
+  p ← txWriteDstPortIfCustom p dport
+  txByte p 0x3E; p ← txWriteCrlf (p + 1)
+  p ← txWriteCallIdLine p sip cid
+  -- CSeq: <cseq> INVITE\r\n
+  txByte p 0x43; txByte (p+1) 0x53; txByte (p+2) 0x65; txByte (p+3) 0x71; txByte (p+4) 0x3A; txByte (p+5) 0x20
+  p ← txWriteDecU16 (p + 6) csq
+  txByte p 0x20; txByte (p+1) 0x49; txByte (p+2) 0x4E; txByte (p+3) 0x56
+  txByte (p+4) 0x49; txByte (p+5) 0x54; txByte (p+6) 0x45
+  p ← txWriteCrlf (p + 7)
+  p ← txWriteMaxForwards p
+  p ← txWriteContactUserLine p sip uLen
+  if doAuth then
+    p ← txWriteAuthHeader p 0 dip dport lens64
+  -- Content-Type: application/sdp\r\n
+  txByte p 0x43; txByte (p+1) 0x6F; txByte (p+2) 0x6E; txByte (p+3) 0x74; txByte (p+4) 0x65
+  txByte (p+5) 0x6E; txByte (p+6) 0x74; txByte (p+7) 0x2D; txByte (p+8) 0x54; txByte (p+9) 0x79
+  txByte (p+10) 0x70; txByte (p+11) 0x65; txByte (p+12) 0x3A; txByte (p+13) 0x20
+  txByte (p+14) 0x61; txByte (p+15) 0x70; txByte (p+16) 0x70; txByte (p+17) 0x6C
+  txByte (p+18) 0x69; txByte (p+19) 0x63; txByte (p+20) 0x61; txByte (p+21) 0x74
+  txByte (p+22) 0x69; txByte (p+23) 0x6F; txByte (p+24) 0x6E; txByte (p+25) 0x2F
+  txByte (p+26) 0x73; txByte (p+27) 0x64; txByte (p+28) 0x70
+  p ← txWriteCrlf (p + 29)
+  -- Content-Length: <sdpLen>\r\n\r\n
+  txByte p 0x43; txByte (p+1) 0x6F; txByte (p+2) 0x6E; txByte (p+3) 0x74; txByte (p+4) 0x65
+  txByte (p+5) 0x6E; txByte (p+6) 0x74; txByte (p+7) 0x2D; txByte (p+8) 0x4C; txByte (p+9) 0x65
+  txByte (p+10) 0x6E; txByte (p+11) 0x67; txByte (p+12) 0x74; txByte (p+13) 0x68
+  txByte (p+14) 0x3A; txByte (p+15) 0x20
+  p ← txWriteDecU16 (p + 16) (sdpBodyLenPure sip)
+  p ← txWriteCrlf p
+  p ← txWriteCrlf p
+  p ← txWriteSdpBody p sip
+  if doAuth then zeroTxRangeLoop sipTxHa1HexOff sipScratchEnd
+  if p > sipTxFrameMax then return 0
+  finalizeEthIpv4Udp
+    srcMacHi16.toUInt64 srcMacLo32.toUInt64 dstMacHi16.toUInt64 dstMacLo32.toUInt64
+    sip dip sipPortDefault dport (branchId &&& 0xFFFF) p
+
+/-! ## 7. Kernel-Checked `decide` Proof Bundles (8 Suites) -/
 
 set_option maxRecDepth 16384
 
@@ -946,6 +1785,86 @@ theorem rtp_phase_continuity_and_port_verified :
     mulU16Mod 160 10945 == ((160 * 10945) &&& 0xFFFF) &&
     normalizeSipPort 0 == 5060 &&
     normalizeSipPort 5080 == 5080 := by
+  decide
+
+/-! ### Pure MD5 & RFC 2617 Reference Evaluator (Kernel `Prop` Only — 100% Erased, Zero C Code) -/
+
+private def md5KatProp : Prop :=
+  let md5WordLePure (bs : List UInt64) (idx : Nat) : UInt64 :=
+    let off := idx * 4
+    let b0 := bs.getD off 0
+    let b1 := bs.getD (off + 1) 0
+    let b2 := bs.getD (off + 2) 0
+    let b3 := bs.getD (off + 3) 0
+    b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24)
+  let md5CompressBlockPure (st : UInt64 × UInt64 × UInt64 × UInt64) (blk : List UInt64) : UInt64 × UInt64 × UInt64 × UInt64 :=
+    let (a0, b0, c0, d0) := st
+    let (a1, b1, c1, d1) :=
+      (List.range 64).foldl (fun (a, b, c, d) idx =>
+        let i := UInt64.ofNat idx
+        let g := md5MsgIdx i
+        let nb := md5Step a b c d (md5WordLePure blk g.toNat) (md5Shift i) (md5Const i) (i >>> 4)
+        (d, nb, b, c)) (a0, b0, c0, d0)
+    ((a0 + a1) &&& md5Mask32, (b0 + b1) &&& md5Mask32, (c0 + c1) &&& md5Mask32, (d0 + d1) &&& md5Mask32)
+  let md5PadBytesPure (msg : List UInt64) : List UInt64 :=
+    let len := msg.length
+    let withOne := msg ++ [0x80]
+    let rem := withOne.length % 64
+    let padZeros := if rem <= 56 then 56 - rem else 120 - rem
+    let bitLen : UInt64 := UInt64.ofNat len <<< 3
+    let lenBytes : List UInt64 := [
+      bitLen &&& 0xFF, (bitLen >>> 8) &&& 0xFF, (bitLen >>> 16) &&& 0xFF, (bitLen >>> 24) &&& 0xFF,
+      (bitLen >>> 32) &&& 0xFF, (bitLen >>> 40) &&& 0xFF, (bitLen >>> 48) &&& 0xFF, (bitLen >>> 56) &&& 0xFF
+    ]
+    withOne ++ List.replicate padZeros 0 ++ lenBytes
+  let md5WordToHexPure (w : UInt64) : List UInt64 :=
+    [hexCharPure ((w >>> 4) &&& 0xF),  hexCharPure (w &&& 0xF),
+     hexCharPure ((w >>> 12) &&& 0xF), hexCharPure ((w >>> 8) &&& 0xF),
+     hexCharPure ((w >>> 20) &&& 0xF), hexCharPure ((w >>> 16) &&& 0xF),
+     hexCharPure ((w >>> 28) &&& 0xF), hexCharPure ((w >>> 24) &&& 0xF)]
+  let md5HexBytesPure (msg : List UInt64) : List UInt64 :=
+    let padded := md5PadBytesPure msg
+    let nBlks := padded.length / 64
+    let (a, b, c, d) :=
+      (List.range nBlks).foldl (fun st bi =>
+        md5CompressBlockPure st ((padded.drop (bi * 64)).take 64)) (md5IvA, md5IvB, md5IvC, md5IvD)
+    md5WordToHexPure a ++ md5WordToHexPure b ++ md5WordToHexPure c ++ md5WordToHexPure d
+  let asciiBytes (s : String) : List UInt64 :=
+    s.toList.map (fun ch => UInt64.ofNat ch.toNat &&& 0xFF)
+  let ha1 := md5HexBytesPure (asciiBytes "Mufasa:testrealm@host.com:Circle Of Life")
+  let ha2 := md5HexBytesPure (asciiBytes "GET:/dir/index.html")
+  let rsp := md5HexBytesPure (ha1 ++ asciiBytes ":dcd98b7102dd2f0e8b11d0f600bfb0c093:" ++ ha2)
+  (md5HexBytesPure [] == asciiBytes "d41d8cd98f00b204e9800998ecf8427e" &&
+   md5HexBytesPure (asciiBytes "abc") == asciiBytes "900150983cd24fb0d6963f7d28e17f72" &&
+   ha1 == asciiBytes "939e7578ed9e3c518a452acee763bce9" &&
+   ha2 == asciiBytes "39aff3a2bab6126f332b942af96d3366" &&
+   rsp == asciiBytes "670fd8c2df070c60b045671b8b24ff02") = true
+
+set_option maxRecDepth 524288 in
+/-- Proofs 6 & 7: Canonical RFC 1321 MD5 KAT vectors (`MD5("")`, `MD5("abc")`) AND
+    RFC 2617 Section 3.5 Digest Auth KAT (`HA1`, `HA2`, and multi-block `MD5(HA1:nonce:HA2)`
+    over 100-byte 2-block input) using the exact exported `md5Step`, `md5MsgIdx`, `md5Shift`,
+    `md5Const`, and `md5IvA..D` definitions. -/
+theorem md5_rfc1321_and_rfc2617_kat_verified : md5KatProp := by
+  unfold md5KatProp
+  decide
+
+/-- Proof 8: SIP Auth challenge packing, `lens64` bit layout, and input sanitizers
+    (CRLF/quote rejection). -/
+theorem sip_auth_packing_and_sanitizers_verified :
+    let ch := packAuthChallengeResult 1 407 18 32
+    let ln := packSipAuthLens 12 10 15 16 18 32 1 1
+    (ch &&& okBit) != 0 && ((ch >>> 48) &&& 1) == 1 &&
+    ((ch >>> 32) &&& 0xFFFF) == 407 && ((ch >>> 8) &&& 0xFF) == 32 && (ch &&& 0xFF) == 18 &&
+    (ln &&& 0xFF) == 12 && ((ln >>> 8) &&& 0xFF) == 10 &&
+    ((ln >>> 16) &&& 0xFF) == 15 && ((ln >>> 24) &&& 0xFF) == 16 &&
+    ((ln >>> 32) &&& 0xFF) == 18 && ((ln >>> 40) &&& 0xFF) == 32 &&
+    ((ln >>> 48) &&& 1) == 1 && ((ln >>> 49) &&& 1) == 1 &&
+    isValidSipUserChar 0x61 && isValidSipUserChar 0x5F && !isValidSipUserChar 0x0D && !isValidSipUserChar 0x22 &&
+    isValidSipHostChar 0x2E && isValidSipHostChar 0x2D && !isValidSipHostChar 0x3A &&
+    isValidAuthQuotedChar 0x20 && !isValidAuthQuotedChar 0x22 && !isValidAuthQuotedChar 0x0A &&
+    sipTxFrameMax < sipTxHa1HexOff && sipTxRespHexOff + 32 == md5StateOff &&
+    md5BlockOff + 64 == sipScratchEnd := by
   decide
 
 end SiloSipPhone

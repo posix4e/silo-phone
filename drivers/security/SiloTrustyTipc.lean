@@ -153,6 +153,9 @@ abbrev errFfaFeatures  : UInt64 := 0x13
 abbrev errFfaIdGet     : UInt64 := 0x14
 abbrev errFfaRxtxMap   : UInt64 := 0x15
 abbrev errFfaMemShare  : UInt64 := 0x16
+abbrev errBadReqLen    : UInt64 := 0x17
+abbrev errTxTimeout    : UInt64 := 0x18
+abbrev errBadReply     : UInt64 := 0x19
 
 /-! ## 3. Verbatim Remoteproc / Virtio Ring / Trusty IPC Constants -/
 
@@ -218,6 +221,9 @@ abbrev shmMaxSlots       : UInt64 := 16
 abbrev shmV5MaxVringNum  : UInt64 := 64
 abbrev shmScratchOff     : UInt64 := 0x00009000  -- 4 KiB status / parsed CONN_RSP / sweep results
 abbrev shmSweepOff       : UInt64 := 0x00009100  -- per-port status words (4 B each)
+abbrev shmCallerOff      : UInt64 := 0x00009200  -- caller staging region [0x9200, 0xA000) (3584 B)
+abbrev shmCallerEnd      : UInt64 := 0x0000A000
+abbrev shmMaxHwmgrLen    : UInt64 := 1024        -- max TIPC payload len in hwmgr call
 abbrev shmFfaTxOff       : UInt64 := 0x0000A000  -- 4 KiB FF-A TX buffer (1 page)
 abbrev shmFfaRxOff       : UInt64 := 0x0000B000  -- 4 KiB FF-A RX buffer (1 page)
 abbrev shmSmc8Off        : UInt64 := 0x0000C000  -- 64 B smc8 register frame (8 x u64)
@@ -510,6 +516,20 @@ def packConnRspMeta (status remote maxMsgCnt maxMsgSize : UInt64) : UInt64 :=
   let cnt8 := if maxMsgCnt > 255 then 255 else maxMsgCnt
   let _ := maxMsgSize
   okConn ||| parsedBit ||| (rem14 <<< 48) ||| (cnt8 <<< 40) ||| (status &&& 0xFFFFFFFF)
+
+def validateHwmgrSlice (shmPhys shmSize reqOff reqLen rspOff rspCap : UInt64) : UInt64 :=
+  let sErr := validateShmBuf shmPhys shmSize
+  if sErr != 0 then sErr
+  else if reqLen == 0 || reqLen > shmMaxHwmgrLen then errBadReqLen
+  else if reqOff < shmCallerOff || reqOff + reqLen < reqOff || reqOff + reqLen > shmCallerEnd then errBadReqLen
+  else if rspCap == 0 then 0
+  else if rspCap > shmMaxHwmgrLen then errBadReqLen
+  else if rspOff < shmCallerOff || rspOff + rspCap < rspOff || rspOff + rspCap > shmCallerEnd then errBadReqLen
+  else 0
+
+def packHwmgrReplyMeta (gotReply remote rspLen low32 : UInt64) : UInt64 :=
+  let repBit : UInt64 := if gotReply != 0 then (1 : UInt64) <<< 62 else 0
+  okBit ||| repBit ||| ((remote &&& 0x3FFF) <<< 48) ||| ((rspLen &&& 0xFFFF) <<< 32) ||| (low32 &&& 0xFFFFFFFF)
 
 /-! ## 5. Fail-Closed DMA Memory & SMC Helpers -/
 
@@ -1297,6 +1317,294 @@ private def probePortV5
   ffaReclaimAll shmPhys
   return rsp
 
+private def writeTipcDataHdr (slotPa localAddr remoteAddr payloadLen : UInt64) : BaseIO Bool := do
+  let ok0 ← dmaWrite32 slotPa localAddr
+  let ok1 ← dmaWrite32 (slotPa + 4) remoteAddr
+  let ok2 ← dmaWrite32 (slotPa + 8) 0
+  let ok3 ← dmaWrite32 (slotPa + 12) (tipcMsgHdrWord3 payloadLen 0) -- flags=0 (shm_cnt=0)
+  return ok0 && ok1 && ok2 && ok3
+
+private def repostRxSlotV5 (shmPhys vr0UsedOff vr0Num vdevNotify rxNotify rxId : UInt64) : BaseIO Unit := do
+  let _ := vr0UsedOff
+  let vr0Pa := shmPhys + shmVring0Off
+  let avBase := vr0Pa + vringAvailOff vr0Num
+  let availIdx ← dmaRead16 (avBase + 2)
+  let avPos := availIdx &&& (vr0Num - 1)
+  let _ ← dmaWrite16 (avBase + (4 : UInt64) + (avPos <<< 1)) rxId
+  let _ ← dmaWrite16 (avBase + 2) ((availIdx + 1) &&& (0xFFFF : UInt64))
+  let _ ← trustyStdCall smcScVdevKickVq vdevNotify rxNotify 0
+
+private partial def pollConnRspWithNextV5
+    (shmPhys vr0UsedOff vr0Num vdevNotify rxNotify lastUsed expectLocal rem : UInt64) : BaseIO UInt64 := do
+  if rem == 0 then return errRxTimeout
+  let _ ← trustyStdCall smcScNop 0 0 0
+  let vr0Pa := shmPhys + shmVring0Off
+  let usedIdx ← dmaRead16 (vr0Pa + vr0UsedOff + 2)
+  if usedIdx == lastUsed then
+    delayMs 2
+    pollConnRspWithNextV5 shmPhys vr0UsedOff vr0Num vdevNotify rxNotify lastUsed expectLocal (rem - 1)
+  else
+    let slotPos := lastUsed &&& (vr0Num - 1)
+    let elemAddr := vr0Pa + vr0UsedOff + (4 : UInt64) + (slotPos <<< 3)
+    let rxId ← dmaRead32 elemAddr
+    let rxLen ← dmaRead32 (elemAddr + 4)
+    let nextUsed := (lastUsed + 1) &&& (0xFFFF : UInt64)
+    let slotPa := if rxId.toUInt64 == 0 then shmPhys + shmRx0Off else shmPhys + shmRx1Off
+    let pr ← parseConnRspAtAddr shmPhys slotPa rxLen.toUInt64 expectLocal
+    repostRxSlotV5 shmPhys vr0UsedOff vr0Num vdevNotify rxNotify rxId.toUInt64
+    if ((pr >>> 62) &&& 1) == 1 then
+      let _ ← dmaWrite32 (shmPhys + shmScratchOff + 0x2C) nextUsed
+      return pr
+    pollConnRspWithNextV5 shmPhys vr0UsedOff vr0Num vdevNotify rxNotify nextUsed expectLocal (rem - 1)
+
+private def readFirstLeWord (addr len : UInt64) : BaseIO UInt64 := do
+  let b0 ← if len >= 1 then dmaRead8 addr else pure 0
+  let b1 ← if len >= 2 then dmaRead8 (addr + 1) else pure 0
+  let b2 ← if len >= 3 then dmaRead8 (addr + 2) else pure 0
+  let b3 ← if len >= 4 then dmaRead8 (addr + 3) else pure 0
+  return (b0 &&& (0xFF : UInt64)) ||| ((b1 &&& (0xFF : UInt64)) <<< 8) ||| ((b2 &&& (0xFF : UInt64)) <<< 16) ||| ((b3 &&& (0xFF : UInt64)) <<< 24)
+
+private partial def pollDataRspLoopV5
+    (shmPhys vr0UsedOff vr1UsedOff vr0Num vr1Num vdevNotify rxNotify lastUsed expectLocal expectRemote rspOff rspCap rem : UInt64) :
+    BaseIO UInt64 := do
+  if rem == 0 then
+    let vr0Pa := shmPhys + shmVring0Off
+    let vr1Pa := shmPhys + shmVring1Off
+    let u0 ← dmaRead16 (vr0Pa + vr0UsedOff + 2)
+    let u1 ← dmaRead16 (vr1Pa + vr1UsedOff + 2)
+    let a1 ← dmaRead16 (vr1Pa + vringAvailOff vr1Num + 2)
+    let _ ← dmaWrite32 (shmPhys + shmScratchOff + 0x30) u0
+    let _ ← dmaWrite32 (shmPhys + shmScratchOff + 0x34) u1
+    let _ ← dmaWrite32 (shmPhys + shmScratchOff + 0x44) lastUsed
+    let _ ← dmaWrite32 (shmPhys + shmScratchOff + 0x48) a1
+    return packHwmgrReplyMeta 0 expectRemote 0 errRxTimeout
+  let _ ← trustyStdCall smcScNop 0 0 0
+  let vr0Pa := shmPhys + shmVring0Off
+  let usedIdx ← dmaRead16 (vr0Pa + vr0UsedOff + 2)
+  if usedIdx == lastUsed then
+    delayMs 4
+    pollDataRspLoopV5 shmPhys vr0UsedOff vr1UsedOff vr0Num vr1Num vdevNotify rxNotify lastUsed expectLocal expectRemote rspOff rspCap (rem - 1)
+  else
+    let slotPos := lastUsed &&& (vr0Num - 1)
+    let elemAddr := vr0Pa + vr0UsedOff + (4 : UInt64) + (slotPos <<< 3)
+    let rxId ← dmaRead32 elemAddr
+    let rxLenW ← dmaRead32 (elemAddr + 4)
+    let rxLen := rxLenW.toUInt64
+    let nextUsed := (lastUsed + 1) &&& (0xFFFF : UInt64)
+    let slotPa := if rxId.toUInt64 == 0 then shmPhys + shmRx0Off else shmPhys + shmRx1Off
+    let src ← dmaRead32 slotPa
+    let dst ← dmaRead32 (slotPa + 4)
+    let lenFlags ← dmaRead32 (slotPa + 12)
+    let payLen := lenFlags.toUInt64 &&& 0xFFFF
+    let shmCnt := (lenFlags.toUInt64 >>> 16) &&& 0xFFFF
+    let _ ← dmaWrite32 (shmPhys + shmScratchOff + 0x38) src.toUInt64
+    let _ ← dmaWrite32 (shmPhys + shmScratchOff + 0x3C) dst.toUInt64
+    let _ ← dmaWrite32 (shmPhys + shmScratchOff + 0x40) lenFlags.toUInt64
+    let _ ← dmaWrite32 (shmPhys + shmScratchOff + 0x50) rxId.toUInt64
+    let _ ← dmaWrite32 (shmPhys + shmScratchOff + 0x54) rxLen
+    let matched :=
+      rxLen >= tipcMsgHdrSize && rxLen <= ffaPageSize &&
+      (src.toUInt64 == expectRemote || src.toUInt64 == 0) &&
+      dst.toUInt64 == expectLocal &&
+      shmCnt == 0 && tipcMsgHdrSize + payLen <= rxLen
+    if matched then
+      let copyLen := if payLen > rspCap then rspCap else payLen
+      let truncFlag : UInt64 := if payLen > rspCap then 1 else 0
+      let okCopy ← if copyLen > 0 then copyBytesLoop (slotPa + tipcMsgHdrSize) (shmPhys + rspOff) 0 copyLen else pure true
+      let word0 ← readFirstLeWord (slotPa + tipcMsgHdrSize) copyLen
+      let _ ← dmaWrite32 (shmPhys + shmScratchOff + 0x1C) payLen
+      let _ ← dmaWrite32 (shmPhys + shmScratchOff + 0x20) src.toUInt64
+      let _ ← dmaWrite32 (shmPhys + shmScratchOff + 0x24) dst.toUInt64
+      let _ ← dmaWrite32 (shmPhys + shmScratchOff + 0x28) truncFlag
+      repostRxSlotV5 shmPhys vr0UsedOff vr0Num vdevNotify rxNotify rxId.toUInt64
+      if !okCopy then return (errFaultWrite <<< 48)
+      return packHwmgrReplyMeta 1 src.toUInt64 payLen word0
+    repostRxSlotV5 shmPhys vr0UsedOff vr0Num vdevNotify rxNotify rxId.toUInt64
+    pollDataRspLoopV5 shmPhys vr0UsedOff vr1UsedOff vr0Num vr1Num vdevNotify rxNotify nextUsed expectLocal expectRemote rspOff rspCap (rem - 1)
+
+private partial def waitTxSlotConsumed (vr1Pa vr1UsedOff vr1Num targetSlot idx rem : UInt64) : BaseIO Bool := do
+  if rem == 0 then return false
+  let _ ← trustyStdCall smcScNop 0 0 0
+  let usedIdx ← dmaRead16 (vr1Pa + vr1UsedOff + 2)
+  if idx < usedIdx then
+    let elemAddr := vr1Pa + vr1UsedOff + (4 : UInt64) + ((idx &&& (vr1Num - 1)) <<< 3)
+    let id ← dmaRead32 elemAddr
+    if id.toUInt64 == targetSlot then return true
+    waitTxSlotConsumed vr1Pa vr1UsedOff vr1Num targetSlot (idx + 1) rem
+  else
+    delayMs 1
+    waitTxSlotConsumed vr1Pa vr1UsedOff vr1Num targetSlot idx (rem - 1)
+
+/-- Connects strictly to verified port 0 (`com.android.trusty.gsa.hwmgr.aoc`), sends `reqLen`
+    bytes from `shm + reqOff`, optionally receives up to `rspCap` reply bytes into `shm + rspOff`,
+    then cleanly sends `DISC_REQ` + `VDEV_RESET` + `VIRTIO_STOP` + FF-A reclaim.
+    Caller MUST run strictly AFTER `AUTO-NET` / cold `CELL-UP` (hardware modem invariant). -/
+private def callHwmgrV5 (shmPhys shmSize reqOff reqLen rspOff rspCap ver : UInt64) : BaseIO UInt64 := do
+  let fi ← ffaInit shmPhys
+  if fi != 0 then
+    let fErr ← dmaRead32 (shmPhys + shmFfaDiagOff + 0x0C)
+    return ((ver &&& 0xF) <<< 56) ||| (fi <<< 48) ||| fErr.toUInt64
+  let lidW ← dmaRead32 (shmPhys + shmFfaDiagOff + 0x04)
+  let localId := lidW.toUInt64
+  let s0 ← ffaShareRegion shmPhys localId (shmPhys + shmDescrOff) 1 0x10
+  if s0 != 0 then
+    let fErr ← dmaRead32 (shmPhys + shmFfaDiagOff + 0x0C)
+    ffaUnmap shmPhys
+    return ((ver &&& 0xF) <<< 56) ||| (s0 <<< 48) ||| fErr.toUInt64
+  let d := shmPhys + shmFfaDiagOff
+  let descrId ← dmaRead64 (d + 0x10)
+  let _ ← dmaZeroRange (shmPhys + shmDescrOff) shmDescrSize
+  let dsz ← getDescrV5WithRetry descrId
+  if isSmErr dsz || dsz == 0 || dsz > shmDescrSize then
+    if !isSmErr dsz then
+      let _ ← stopVirtioV5 descrId shmDescrSize
+    ffaReclaimAll shmPhys
+    return ((ver &&& 0xF) <<< 56) ||| (errGetDescrFail <<< 48) ||| (dsz &&& 0xFFFFFFFF)
+  let parsed ← parseDescrInternal shmPhys shmSize dsz
+  if (parsed >>> 63) == 0 then
+    let _ ← stopVirtioV5 descrId dsz
+    ffaReclaimAll shmPhys
+    return ((ver &&& 0xF) <<< 56) ||| ((parsed &&& 0xFF) <<< 48) ||| (dsz &&& 0xFFFF)
+  let _ ← dmaWrite32 (shmPhys + shmScratchOff + 0x14) dsz
+  let _ ← dmaWrite32 (shmPhys + shmScratchOff + 0x18) (parsed &&& 0xFFFF)
+  let _ ← dmaWrite32 (shmPhys + shmScratchOff + 0x1C) 0
+  let _ ← dmaWrite32 (shmPhys + shmScratchOff + 0x28) 0
+  let rscOff := parsed &&& 0xFFFF
+  let vr0Num := (parsed >>> 32) &&& 0xFF
+  let vr1Num := (parsed >>> 24) &&& 0xFF
+  let alLog  := (parsed >>> 16) &&& 0xFF
+  let vrAlign := (1 : UInt64) <<< alLog
+  if vr0Num < 2 || vr1Num < 4 then
+    let _ ← stopVirtioV5 descrId dsz
+    ffaReclaimAll shmPhys
+    return ((ver &&& 0xF) <<< 56) ||| (errVringNoFit <<< 48)
+  let rscBase := shmPhys + shmDescrOff + rscOff
+  let vdevNotify := (← dmaRead32 (rscBase + 8)).toUInt64
+  let rxNotify   := (← dmaRead32 (rscBase + 28 + 12)).toUInt64
+  let txNotify   := (← dmaRead32 (rscBase + 28 + fwRscVringSize + 12)).toUInt64
+  let _ ← dmaWrite32 (d + 0x48) vdevNotify
+  let _ ← dmaWrite32 (d + 0x4C) rxNotify
+  let _ ← dmaWrite32 (d + 0x50) txNotify
+  let s1 ← ffaShareRegion shmPhys localId (shmPhys + shmVring0Off) 2 0x18
+  let s2 ← if s1 == 0 then ffaShareRegion shmPhys localId (shmPhys + shmVring1Off) 2 0x20 else pure s1
+  let s3 ← if s2 == 0 then ffaShareRegion shmPhys localId (shmPhys + shmRx0Off) 1 0x28 else pure s2
+  let s4 ← if s3 == 0 then ffaShareRegion shmPhys localId (shmPhys + shmRx1Off) 1 0x30 else pure s3
+  let s5 ← if s4 == 0 then ffaShareRegion shmPhys localId (shmPhys + shmTx0Off) 1 0x38 else pure s4
+  let s6 ← if s5 == 0 then ffaShareRegion shmPhys localId (shmPhys + shmTx1Off) 1 0x40 else pure s5
+  if s6 != 0 then
+    let fErr ← dmaRead32 (shmPhys + shmFfaDiagOff + 0x0C)
+    let _ ← stopVirtioV5 descrId dsz
+    ffaReclaimAll shmPhys
+    return ((ver &&& 0xF) <<< 56) ||| (s6 <<< 48) ||| fErr.toUInt64
+  let vr0Id ← dmaRead64 (d + 0x18)
+  let vr1Id ← dmaRead64 (d + 0x20)
+  let rx0Id ← dmaRead64 (d + 0x28)
+  let rx1Id ← dmaRead64 (d + 0x30)
+  let tx0Id ← dmaRead64 (d + 0x38)
+  let tx1Id ← dmaRead64 (d + 0x40)
+  let ir ← initRingsV5 shmPhys vr0Num vr1Num vrAlign rx0Id rx1Id
+  if (ir >>> 63) == 0 then
+    let _ ← stopVirtioV5 descrId dsz
+    ffaReclaimAll shmPhys
+    return ((ver &&& 0xF) <<< 56) ||| ((ir &&& 0xFF) <<< 48)
+  let vr0UsedOff := (ir >>> 16) &&& 0xFFFF
+  let vr1UsedOff := vringUsedOff vr1Num vrAlign
+  let okDa ← writeVringDaV5 shmPhys rscOff vr0Id vr1Id
+  if !okDa then
+    let _ ← stopVirtioV5 descrId dsz
+    ffaReclaimAll shmPhys
+    return ((ver &&& 0xF) <<< 56) ||| (errFaultWrite <<< 48)
+  let stErr ← trustyStdCall smcScVirtioStart (descrId &&& (0xFFFFFFFF : UInt64)) (descrId >>> 32) dsz
+  if isSmErr stErr then
+    let _ ← trustyStdCall smcScVdevReset vdevNotify 0 0
+    let _ ← stopVirtioV5 descrId dsz
+    ffaReclaimAll shmPhys
+    return ((ver &&& 0xF) <<< 56) ||| (errStartFail <<< 48) ||| (stErr &&& 0xFFFFFFFF)
+  let _ ← trustyStdCall smcScVdevKickVq vdevNotify rxNotify 0
+  let _ ← trustyStdCall smcScNop 0 0 0
+  let localAddr := tipcMinLocalAddr
+  let tx0Pa := shmPhys + shmTx0Off
+  let bodyLen : UInt64 := tipcMaxSrvNameLen
+  let connTotalLen := tipcMsgHdrSize + tipcCtrlMsgHdrSz + bodyLen
+  let okHdr ← writeTipcCtrlHdr tx0Pa localAddr tipcCtrlAddr tipcCtrlConnReq bodyLen
+  let okZero ← dmaZeroRange (tx0Pa + 24) tipcMaxSrvNameLen
+  let okName ← writeBuiltInPortWords (tx0Pa + 24) 0 0 ((portNameLen 0 + 1 + 3) >>> 2)
+  if !(okHdr && okZero && okName) then
+    let _ ← trustyStdCall smcScVdevReset vdevNotify 0 0
+    let _ ← stopVirtioV5 descrId dsz
+    ffaReclaimAll shmPhys
+    return ((ver &&& 0xF) <<< 56) ||| (errFaultWrite <<< 48)
+  let eq0 ← enqueueTxSlotV5 shmPhys vr1Num 0 tx0Id connTotalLen
+  if (eq0 >>> 63) == 0 then
+    let _ ← trustyStdCall smcScVdevReset vdevNotify 0 0
+    let _ ← stopVirtioV5 descrId dsz
+    ffaReclaimAll shmPhys
+    return ((ver &&& 0xF) <<< 56) ||| ((eq0 &&& 0xFF) <<< 48)
+  let k0 ← trustyStdCall smcScVdevKickVq vdevNotify txNotify 0
+  if isSmErr k0 then
+    let _ ← trustyStdCall smcScVdevReset vdevNotify 0 0
+    let _ ← stopVirtioV5 descrId dsz
+    ffaReclaimAll shmPhys
+    return ((ver &&& 0xF) <<< 56) ||| (errKickFail <<< 48) ||| (k0 &&& 0xFFFFFFFF)
+  let rsp ← pollConnRspWithNextV5 shmPhys vr0UsedOff vr0Num vdevNotify rxNotify 0 localAddr 32
+  if (rsp >>> 63) == 0 then
+    let _ ← trustyStdCall smcScVdevReset vdevNotify 0 0
+    let _ ← stopVirtioV5 descrId dsz
+    ffaReclaimAll shmPhys
+    return rsp
+  let remoteAddr := (rsp >>> 48) &&& 0x3FFF
+  let maxMsgSz := (← dmaRead32 (shmPhys + shmScratchOff + 0x08)).toUInt64
+  let nextRxUsed := (← dmaRead32 (shmPhys + shmScratchOff + 0x2C)).toUInt64
+  -- Copy caller payload to tx1 BEFORE writing reply into shm+rspOff (safe even if req/rsp overlap)
+  let mutRes ←
+    if maxMsgSz != 0 && reqLen > maxMsgSz then
+      pure (((ver &&& 0xF) <<< 56) ||| (errBadReqLen <<< 48) ||| (maxMsgSz &&& 0xFFFFFFFF))
+    else do
+      let tx1Pa := shmPhys + shmTx1Off
+      let okDh ← writeTipcDataHdr tx1Pa localAddr remoteAddr reqLen
+      let okPay ← copyBytesLoop (shmPhys + reqOff) (tx1Pa + tipcMsgHdrSize) 0 reqLen
+      if !(okDh && okPay) then
+        pure (((ver &&& 0xF) <<< 56) ||| (errFaultWrite <<< 48))
+      else do
+        let eq1 ← enqueueTxSlotV5 shmPhys vr1Num 1 tx1Id (tipcMsgHdrSize + reqLen)
+        if (eq1 >>> 63) == 0 then
+          pure (((ver &&& 0xF) <<< 56) ||| ((eq1 &&& 0xFF) <<< 48))
+        else do
+          let k1 ← trustyStdCall smcScVdevKickVq vdevNotify txNotify 0
+          let _ ← dmaWrite32 (shmPhys + shmScratchOff + 0x4C) (k1 &&& 0xFFFFFFFF)
+          if isSmErr k1 then
+            pure (((ver &&& 0xF) <<< 56) ||| (errKickFail <<< 48) ||| (k1 &&& 0xFFFFFFFF))
+          else if rspCap == 0 then do
+            let _ ← trustyStdCall smcScNop 0 0 0
+            pure (packHwmgrReplyMeta 0 remoteAddr 0 0)
+          else
+            pollDataRspLoopV5 shmPhys vr0UsedOff vr1UsedOff vr0Num vr1Num vdevNotify rxNotify nextRxUsed localAddr remoteAddr rspOff rspCap 500
+  -- Reuse tx0 (via vr1 slot 2) for DISC_REQ only after Trusty consumed tx0 (slot 0)
+  let tx0Free ← waitTxSlotConsumed (shmPhys + shmVring1Off) vr1UsedOff vr1Num 0 0 16
+  if tx0Free then
+    let okDh ← writeTipcCtrlHdr tx0Pa localAddr tipcCtrlAddr tipcCtrlDiscReq tipcDiscReqBodySz
+    let okDb ← dmaWrite32 (tx0Pa + 24) remoteAddr
+    if okDh && okDb then
+      let dEq ← enqueueTxSlotV5 shmPhys vr1Num 2 tx0Id (tipcMsgHdrSize + tipcCtrlMsgHdrSz + tipcDiscReqBodySz)
+      if (dEq >>> 63) == 1 then
+        let _ ← trustyStdCall smcScVdevKickVq vdevNotify txNotify 0
+        let _ ← trustyStdCall smcScNop 0 0 0
+  let _ ← trustyStdCall smcScVdevReset vdevNotify 0 0
+  let _ ← stopVirtioV5 descrId dsz
+  ffaReclaimAll shmPhys
+  return mutRes
+
+private def callHwmgrCommon (shmPhys shmSize reqOff reqLen rspOff rspCap : UInt64) : BaseIO UInt64 := do
+  let err := validateHwmgrSlice shmPhys shmSize reqOff reqLen rspOff rspCap
+  if err != 0 then return (err <<< 48)
+  let ver ← guardedSmc smcFcApiVersion trustyApiVerMemObj 0 0
+  if isSmErr ver || ver > 16 then
+    return (errApiVerFail <<< 48) ||| (ver &&& 0xFFFFFFFF)
+  let _ ← dmaWrite32 (shmPhys + shmScratchOff + 0x10) ver
+  if ver < trustyApiVerMemObj then
+    return ((ver &&& 0xF) <<< 56) ||| (errApiVerFail <<< 48) ||| (ver &&& 0xFFFFFFFF)
+  callHwmgrV5 shmPhys shmSize reqOff reqLen rspOff rspCap ver
+
 private def probePortCommon
     (shmPhys shmSize useBuf portId nameOff nameLen : UInt64) : BaseIO UInt64 := do
   let err := validateShmBuf shmPhys shmSize
@@ -1458,6 +1766,15 @@ private partial def sweepFpLoop
 def siloTrustyTipcProbeFpCandidates (shmPhys : UInt64) (shmSize : UInt32) : BaseIO UInt64 :=
   sweepFpLoop shmPhys shmSize.toUInt64 1 0 0 0
 
+/-- Bounds-checked TIPC request/reply transaction locked strictly to verified port 0
+    (`com.android.trusty.gsa.hwmgr.aoc`). Request/reply slices MUST lie inside
+    `[0x9200, 0xA000)` inside `shmPhys` (e.g. `g_trusty_shm` at `0x84E00000`, 64 KiB).
+    Call strictly AFTER `AUTO-NET` / cold `CELL-UP` (Exynos 5400 Stage 3/5 invariant). -/
+@[export silo_trusty_tipc_call_hwmgr]
+def siloTrustyTipcCallHwmgr
+    (shmPhys : UInt64) (shmSize reqOff reqLen rspOff rspCap : UInt32) : BaseIO UInt64 :=
+  callHwmgrCommon shmPhys shmSize.toUInt64 reqOff.toUInt64 reqLen.toUInt64 rspOff.toUInt64 rspCap.toUInt64
+
 /-! ## 9. Kernel-Checked `decide` Proof Bundles -/
 
 /-- Exact AOSP `smcall.h` SMC IDs (verifying entity 50 vs entity 60!) and fail-closed allowlist. -/
@@ -1605,6 +1922,18 @@ theorem trusty_port_encoders_verified :
     forbiddenSubLen 0 = 7 ∧ -- "storage"
     forbiddenSubLen 1 = 4 ∧ -- "rpmb"
     forbiddenSubLen 2 = 7 ∧ -- "keymint"
-    forbiddenSubLen 6 = 3 := by decide
+    forbiddenSubLen 6 = 3 ∧
+    -- hwmgr caller staging slice bounds & reply packing
+    validateHwmgrSlice 0x84E00000 0x10000 0x9200 16 0x9400 64 = 0 ∧
+    validateHwmgrSlice 0x84E00000 0x10000 0x9200 8 0 0 = 0 ∧
+    validateHwmgrSlice 0x84E00000 0x10000 0x9000 16 0x9400 64 = errBadReqLen ∧
+    validateHwmgrSlice 0x84E00000 0x10000 0x9FF8 16 0x9400 64 = errBadReqLen ∧
+    validateHwmgrSlice 0x84E00000 0x10000 0x9200 0 0x9400 64 = errBadReqLen ∧
+    validateHwmgrSlice 0x84E00000 0x10000 0x9200 16 0x9FF0 32 = errBadReqLen ∧
+    validateHwmgrSlice 0x84E00000 0x10000 0x9200 1025 0x9400 64 = errBadReqLen ∧
+    validateHwmgrSlice 0x84E00001 0x10000 0x9200 16 0x9400 64 = errBadShm ∧
+    packHwmgrReplyMeta 1 1000 8 0x12345678 =
+      (okBit ||| ((1 : UInt64) <<< 62) ||| ((1000 : UInt64) <<< 48) ||| ((8 : UInt64) <<< 32) ||| 0x12345678) ∧
+    ((packHwmgrReplyMeta 0 1000 0 errRxTimeout) >>> 62) = 2 := by decide
 
 end SiloTrustyTipc

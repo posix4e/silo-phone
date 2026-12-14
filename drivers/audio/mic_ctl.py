@@ -51,17 +51,44 @@ AOC_RESERVE_END = 0x97000000
 AOC_MIN_FW_SIZE = 0x1020
 AOC_PAGE_ALIGN_MASK = 0x0FFF
 
-GSA_CMD_LOAD_AOC_FW_IMG = 90    # 0x5A: GSA_MB_CMD_LOAD_AOC_FW_IMG
-GSA_CMD_AOC_CMD = 91            # 0x5B: GSA_MB_CMD_AOC_CMD
-GSA_CMD_UNLOAD_AOC_FW_IMG = 92  # 0x5C: provisional; verify against target gsa_mbox.h
-FORBIDDEN_GSA_CMDS = (60, 61, 70)
+AOC_SUPERBIN_MAGIC = 0xAABBCCDD
+AOC_AUTH_MAGIC = 0x00434F41
+AOC_PARAM_MAGIC = 0x0A0CDA7A
+AOC_MIN_SUPERBIN_HDR = 0x1080
+AOC_VA_BASE = 0x98000000
+AOC_HEAP0_SIZE = 0x00400000     # sensor_direct_heap (4 MiB)
+AOC_HEAP1_SIZE = 0x00004000     # aaudio_playback_heap (16 KiB)
+AOC_HEAP2_SIZE = 0x00010000     # aaudio_capture_heap (64 KiB)
+AOC_MIN_HEAP_CARVEOUT = 0x00414000
+AOC_DEFAULT_RAND_SEED = 0x5110A0C1
+AOC_PARAM_COUNT_22 = 22
+AOC_PARAM_TOTAL_276 = 276       # 12 + 22 * 12 = 0x114
+AOC_TLV22_KEYS = (
+    0x1001, 0x1002, 0x1003, 0x1005, 0x1006,
+    0x1007, 0x1008, 0x100C, 0x100D, 0x100E, 0x100F,
+    0x1009, 0x100A, 0x100B, 0x1010, 0x1011, 0x1012,
+    0x1013, 0x1014, 0x1015, 0x1016, 0x1017,
+)
 
-HWMGR_MAGIC = 0x484D
-HWMGR_SUBSYS_AOC = 0x01
-HWMGR_REQ_SET_STATE = 0x01
-HWMGR_PAYLOAD_LEN4 = 0x0004
-AOC_STATE_STOP = 0
-AOC_STATE_START = 1
+# Verified verbatim from Pixel 9 Pro XL vendor_dlkm_a:/lib/modules/snd-soc-cs35l41.ko
+CS35_GLOBAL_FS = {8000: 0x11, 16000: 0x12, 48000: 0x03}
+CS35_PLL_BCLK = {1536000: 0x0370, 3072000: 0x0430, 6144000: 0x0510, 12288000: 0x0670}
+CS35_VOL_MUTE = 0xA678
+CS35_VOL_NEG24DB = 0xBA00
+CS35_VOL_NEG12DB = 0xBD00
+CS35_VOL_NEG6DB = 0xBE80
+CS35_VOL_0DB = 0x8000
+
+GSA_CMD_LOAD_AOC_FW_IMG = 90    # 0x5A: GSA_MB_CMD_LOAD_AOC_FW_IMG (verified gsa.ko:0x166c)
+GSA_CMD_AOC_CMD = 91            # 0x5B: legacy ref (unused; AoC cmds go via Trusty hwmgr)
+FORBIDDEN_GSA_CMDS = (60, 61, 70, 92)
+
+# VERBATIM Trusty com.android.trusty.gsa.hwmgr.aoc wire protocol (gsa.ko + aoc_core.ko):
+HWMGR_MSG_CMD_STATE = 1         # req 8B LE {1, aoc_cmd}, rsp 12B LE {0x80000001, err, result}
+HWMGR_MSG_CMD_UNLOAD = 2        # req 4B LE {2}, rsp 8B LE {0x80000002, err}
+HWMGR_RSP_BIT = 0x80000000
+AOC_CMD_START = 1               # aoc_fw_callback:0x2e18
+AOC_CMD_SHUTDOWN = 4            # aoc_take_offline:0x12d8 (expects result == 1)
 
 
 def is_valid_aoc_fw_image(img_phys: int, img_size: int) -> bool:
@@ -79,10 +106,7 @@ def is_valid_aoc_fw_image(img_phys: int, img_size: int) -> bool:
 
 
 def is_allowed_aoc_gsa_cmd(cmd: int) -> bool:
-    return (
-        cmd not in FORBIDDEN_GSA_CMDS
-        and cmd in (GSA_CMD_LOAD_AOC_FW_IMG, GSA_CMD_UNLOAD_AOC_FW_IMG)
-    )
+    return cmd not in FORBIDDEN_GSA_CMDS and cmd == GSA_CMD_LOAD_AOC_FW_IMG
 
 
 def pack_gsa_aoc_ret(ok: bool, err: int, rsp_cmd: int, reason: int) -> int:
@@ -103,17 +127,113 @@ def unpack_gsa_aoc_ret(word: int) -> dict:
     }
 
 
-def build_hwmgr_msg(state_cmd: int) -> int:
-    sc = state_cmd & 0xFFFFFFFF
-    if sc not in (AOC_STATE_STOP, AOC_STATE_START):
+def parse_aoc_superbin_info(buf: bytes) -> dict:
+    """Mirror of `SiloMic.aocParseSuperbinInfo` for host-side `aoc.bin` header inspection."""
+    if len(buf) < AOC_MIN_SUPERBIN_HDR:
+        raise ValueError(f"aoc.bin buffer too short: {len(buf)} < {AOC_MIN_SUPERBIN_HDR}")
+    m_auth, auth_ver, _, signed_sz = struct.unpack_from("<IIII", buf, 0x400)
+    if m_auth != AOC_AUTH_MAGIC:
+        raise ValueError(f"bad AOC auth magic: 0x{m_auth:08x}")
+    m_sup, sup_ver, _, dram_sz, _, va_base, bl_off, bl_sz = struct.unpack_from("<IIIIIIII", buf, 0x1000)
+    if m_sup != AOC_SUPERBIN_MAGIC:
+        raise ValueError(f"bad superbin magic: 0x{m_sup:08x}")
+    info_off = struct.unpack_from("<I", buf, 0x1070)[0]
+    if dram_sz == 0 or dram_sz > AOC_RESERVE_SIZE or bl_sz == 0:
+        raise ValueError(f"invalid superbin bounds: dram_sz=0x{dram_sz:x} bl_sz=0x{bl_sz:x}")
+    return {
+        "auth_ver": auth_ver,
+        "signed_size": signed_sz,
+        "ver": sup_ver,
+        "dram_size": dram_sz,
+        "va_base": va_base,
+        "bl_off": bl_off,
+        "bl_size": bl_sz,
+        "info_off": info_off,
+        "packed": (1 << 63) | ((sup_ver & 0xF) << 56) | (((dram_sz >> 16) & 0xFFFF) << 32) | info_off,
+    }
+
+
+def aoc_heap_va(carveout_addr: int, carveout_size: int, heap_kind: int) -> int:
+    """Mirror of `SiloMic.aocHeapVa` / `aoc_core.ko:aoc_create_dma_buf_heaps:0x40dc..0x41dc`."""
+    if carveout_size < AOC_MIN_HEAP_CARVEOUT:
         return 0
-    return (
-        (HWMGR_MAGIC << 48)
-        | (HWMGR_SUBSYS_AOC << 40)
-        | (HWMGR_REQ_SET_STATE << 32)
-        | (HWMGR_PAYLOAD_LEN4 << 16)
-        | sc
+    res_end = carveout_addr + carveout_size - 1
+    offsets = {0: 0x3FFFFF, 1: 0x403FFF, 2: 0x413FFF}
+    if heap_kind not in offsets:
+        return 0
+    heap_pa = res_end - offsets[heap_kind]
+    if heap_pa <= 0 or heap_pa < carveout_addr:
+        return 0
+    return (AOC_VA_BASE + (heap_pa - carveout_addr)) & 0xFFFFFFFF
+
+
+def build_aoc_param_tlv22(
+    board_id: int = 0x00040802,
+    board_rev: int = 0x00010000,
+    carveout_addr: int = AOC_RESERVE_BASE,
+    carveout_size: int = AOC_RESERVE_SIZE,
+    rand_seed: int = 0,
+    soc_rev: int = 0,
+    soc_type: int = 0,
+    soc_prod_id: int = 0,
+    gnss_type: int = 0,
+    wifi_chip: int = 0,
+    force_vnom: int = 1,
+) -> bytes:
+    """Bit-exact 276 B mirror of `SiloMic.aocPatchHeaderFull` / `aoc_core.ko:0x3398`."""
+    bid = board_id or 0x00040802
+    brv = board_rev or 0x00010000
+    ca = carveout_addr or AOC_RESERVE_BASE
+    cs = carveout_size or AOC_RESERVE_SIZE
+    seed = rand_seed or AOC_DEFAULT_RAND_SEED
+    fv = 1 if force_vnom else 0
+    vals = (
+        bid, brv, 0, ca, cs,
+        aoc_heap_va(ca, cs, 0), AOC_HEAP0_SIZE,
+        aoc_heap_va(ca, cs, 1), AOC_HEAP1_SIZE,
+        aoc_heap_va(ca, cs, 2), AOC_HEAP2_SIZE,
+        fv, 0, 0, 0, seed, soc_rev,
+        soc_type, gnss_type, 0, soc_prod_id, wifi_chip,
     )
+    out = bytearray(struct.pack("<III", AOC_PARAM_MAGIC, AOC_PARAM_COUNT_22, AOC_PARAM_TOTAL_276))
+    for k, v in zip(AOC_TLV22_KEYS, vals):
+        out.extend(struct.pack("<III", k, 4, v & 0xFFFFFFFF))
+    assert len(out) == AOC_PARAM_TOTAL_276
+    return bytes(out)
+
+
+def is_safe_cs35_vol_code(code: int) -> bool:
+    """Mirror of `SiloAudio.isSafeCs35VolCode` (HPF_EN=1, aligned, <= 0 dB)."""
+    if (code & ~0xBFF8) != 0 or (code & 0x8000) == 0:
+        return False
+    pcm = (code >> 3) & 0x7FF
+    return pcm == 0x000 or (0x4CF <= pcm <= 0x7FF)
+
+
+def build_hwmgr_msg(state_cmd: int) -> int:
+    """Verbatim gsa.ko:0x14b0 8-byte LE struct {u32 msg_cmd=1, u32 aoc_cmd} packed as u64."""
+    sc = state_cmd & 0xFFFFFFFF
+    if sc not in (AOC_CMD_START, AOC_CMD_SHUTDOWN):
+        return 0
+    return (sc << 32) | HWMGR_MSG_CMD_STATE
+
+
+def parse_hwmgr_state_rsp(rsp: bytes):
+    """Verbatim gsa.ko:0x14b0 12-byte LE rsp {u32 0x80000001, u32 err, u32 result}."""
+    if len(rsp) != 12:
+        return None
+    rcmd, rerr, res = struct.unpack_from("<III", rsp, 0)
+    if rcmd != (HWMGR_MSG_CMD_STATE | HWMGR_RSP_BIT) or rerr != 0:
+        return None
+    return res
+
+
+def parse_hwmgr_unload_rsp(rsp: bytes) -> bool:
+    """Verbatim gsa.ko:0x0b30 8-byte LE rsp {u32 0x80000002, u32 err}."""
+    if len(rsp) != 8:
+        return False
+    rcmd, rerr = struct.unpack_from("<II", rsp, 0)
+    return rcmd == (HWMGR_MSG_CMD_UNLOAD | HWMGR_RSP_BIT) and rerr == 0
 
 
 def pcm16_tone_sample(phase_idx: int, freq_step: int) -> int:
@@ -351,7 +471,7 @@ def run_self_test() -> int:
     # 1. CRC-16-CCITT canonical vector & protocol magic disjointness
     assert crc16_ccitt(b"123456789") == 0x29B1
     assert SMIC_MAGIC not in OTHER_MAGICS
-    print("  [PASS 1/10] SMIC CRC-16-CCITT ('123456789'==0x29B1) & magic 'MC' disjointness")
+    print("  [PASS 1/13] SMIC CRC-16-CCITT ('123456789'==0x29B1) & magic 'MC' disjointness")
 
     # 2. SMIC framing round-trip & 1-bit CRC rejection
     pkt = smic_encode(MC_CMD_CAPTURE_PCM, 42, struct.pack("<I", 160))
@@ -360,7 +480,7 @@ def run_self_test() -> int:
     bad = bytearray(pkt)
     bad[-1] ^= 1
     assert smic_decode(bytes(bad)) is None
-    print("  [PASS 2/10] SMIC framing encode/decode & 1-bit CRC corruption rejection")
+    print("  [PASS 2/13] SMIC framing encode/decode & 1-bit CRC corruption rejection")
 
     # 3. 3rd-order CIC PDM-to-PCM decimator parity with SiloMic.lean
     pcm_sil, _ = cic_decimate_word(0xAAAAAAAA, 0)
@@ -373,19 +493,19 @@ def run_self_test() -> int:
     for _ in range(3):
         pcm_neg, st = cic_decimate_word(0x00000000, st)
     assert pcm_neg == -32256
-    print("  [PASS 3/10] 3rd-order CIC PDM decimator parity (silence=0, +FS=32256, -FS=-32256)")
+    print("  [PASS 3/13] 3rd-order CIC PDM decimator parity (silence=0, +FS=32256, -FS=-32256)")
 
     # 4. VU meter & ITU-T G.711 u-law parity with SiloMic.lean
     assert pcm_peak_to_vu(0) == 0 and pcm_peak_to_vu(4000) == 7 and pcm_peak_to_vu(32767) == 15
     assert pcm16_to_ulaw(0) == 0xFF and pcm16_to_ulaw(32767) == 0x80 and pcm16_to_ulaw(-32768) == 0x00
-    print("  [PASS 4/10] Audio VU bar (0..15) & ITU-T G.711 u-law bit-exact parity")
+    print("  [PASS 4/13] Audio VU bar (0..15) & ITU-T G.711 u-law bit-exact parity")
 
     # 5. Probe ACK decoder (DMIC1/2/3 PMIC rails + pd_aoc status)
     rails_w = (1 << 63) | (7 << 56) | (0x15 << 48) | (0xEE << 16) | (0xEE << 8) | 0xEE
     aoc_w = (0 << 63) | (0x0001 << 40) | (0x00 << 32)
     info = decode_probe_ack(struct.pack("<QQ", rails_w, aoc_w))
     assert info["rails_ok"] == 1 and info["en_mask"] == 7 and info["pd_aoc_on"] == 0
-    print("  [PASS 5/10] DMIC1/2/3 rail + pd_aoc probe ACK decoding")
+    print("  [PASS 5/13] DMIC1/2/3 rail + pd_aoc probe ACK decoding")
 
     # 6. 16-bit mono PCM WAV writer round-trip
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
@@ -399,7 +519,7 @@ def run_self_test() -> int:
     finally:
         if os.path.exists(wav_path):
             os.remove(wav_path)
-    print("  [PASS 6/10] 16-bit mono 16 kHz PCM WAV export round-trip")
+    print("  [PASS 6/13] 16-bit mono 16 kHz PCM WAV export round-trip")
 
     # 7. aoc_reserve firmware bounds & 4 KiB alignment checks
     assert is_valid_aoc_fw_image(0x94000000, 0x1020)
@@ -413,28 +533,33 @@ def run_self_test() -> int:
     assert not is_valid_aoc_fw_image(0x93FFF000, 0x2000)
     assert not is_valid_aoc_fw_image(0x97000000, 0x2000)
     assert not is_valid_aoc_fw_image(0xFFFFFFFFFFFFF000, 0x2000)
-    print("  [PASS 7/10] aoc_reserve firmware bounds, 4 KiB alignment & wrap rejection")
+    print("  [PASS 7/13] aoc_reserve firmware bounds, 4 KiB alignment & wrap rejection")
 
     # 8. GSA AoC command safety allowlist & structured return encoding
-    for bad_cmd in (60, 61, 70, 3, 0):
+    for bad_cmd in (60, 61, 70, 92, 3, 0):
         assert not is_allowed_aoc_gsa_cmd(bad_cmd)
     assert is_allowed_aoc_gsa_cmd(GSA_CMD_LOAD_AOC_FW_IMG)
-    assert is_allowed_aoc_gsa_cmd(GSA_CMD_UNLOAD_AOC_FW_IMG)
     ok_w = pack_gsa_aoc_ret(True, 0, 0x8000005A, 0)
     assert ok_w == 0x80008000005A0000
     assert unpack_gsa_aoc_ret(ok_w) == {"ok": 1, "err": 0, "rsp_cmd": 0x8000005A, "reason": 0}
     err_w = pack_gsa_aoc_ret(False, 0x07, 0x8000005A, 0x0006)
     assert err_w == 0x00078000005A0006
     assert unpack_gsa_aoc_ret(err_w) == {"ok": 0, "err": 7, "rsp_cmd": 0x8000005A, "reason": 6}
-    print("  [PASS 8/10] GSA AoC command allowlist (blocks 60/61/70) & return word pack/unpack")
+    print("  [PASS 8/13] GSA AoC command allowlist (blocks 60/61/70/92) & return word pack/unpack")
 
-    # 9. Trusty hwmgr command word encoding
-    assert build_hwmgr_msg(AOC_STATE_STOP) == 0x484D010100040000
-    assert build_hwmgr_msg(AOC_STATE_START) == 0x484D010100040001
-    assert build_hwmgr_msg(2) == 0
-    assert build_hwmgr_msg(0xFFFFFFFF) == 0
-    assert build_hwmgr_msg(0) != build_hwmgr_msg(1)
-    print("  [PASS 9/10] Trusty hwmgr GSA_AOC_STOP/START word encoding")
+    # 9. Verbatim gsa.ko Trusty hwmgr command/response encoding
+    assert build_hwmgr_msg(AOC_CMD_START) == 0x0000000100000001
+    assert build_hwmgr_msg(AOC_CMD_SHUTDOWN) == 0x0000000400000001
+    assert struct.pack("<Q", build_hwmgr_msg(AOC_CMD_START)) == struct.pack("<II", 1, 1)
+    assert struct.pack("<Q", build_hwmgr_msg(AOC_CMD_SHUTDOWN)) == struct.pack("<II", 1, 4)
+    assert build_hwmgr_msg(0) == 0 and build_hwmgr_msg(2) == 0 and build_hwmgr_msg(0xFFFFFFFF) == 0
+    assert parse_hwmgr_state_rsp(struct.pack("<III", 0x80000001, 0, 1)) == 1
+    assert parse_hwmgr_state_rsp(struct.pack("<III", 0x80000001, 5, 1)) is None
+    assert parse_hwmgr_state_rsp(struct.pack("<II", 0x80000001, 0)) is None
+    assert parse_hwmgr_unload_rsp(struct.pack("<II", 0x80000002, 0))
+    assert not parse_hwmgr_unload_rsp(struct.pack("<II", 0x80000002, 5))
+    assert not parse_hwmgr_unload_rsp(struct.pack("<II", 0x80000001, 0))
+    print("  [PASS 9/13] Verbatim gsa.ko Trusty hwmgr START/SHUTDOWN/UNLOAD codec")
 
     # 10. PCM16 triangle tone generator clamping & ring write bounds/RMW lane merge
     assert pcm16_tone_sample(0, 4096) == 0
@@ -459,8 +584,46 @@ def run_self_test() -> int:
     assert not is_valid_pcm_ring_slot(0x94000002, 0)
     assert merge_pcm16_lane(0x12345678, 0, 0xABCD) == 0x1234ABCD
     assert merge_pcm16_lane(0x12345678, 1, 0xABCD) == 0xABCD5678
-    print("  [PASS 10/10] PCM16 triangle tone clamping & aoc_reserve ring RMW helpers")
-    print("ALL 10/10 Silo Mic mic_ctl.py self-tests PASSED!")
+    print("  [PASS 10/13] PCM16 triangle tone clamping & aoc_reserve ring RMW helpers")
+
+    # 11. aoc.bin superbin header parser (synthetic + matches komodo 15231849-polygon layout)
+    syn = bytearray(0x1100)
+    struct.pack_into("<IIII", syn, 0x400, AOC_AUTH_MAGIC, 2, 0, 0x01BB9AC0)
+    struct.pack_into("<IIIIIIII", syn, 0x1000, AOC_SUPERBIN_MAGIC, 1, 0, 0x01C00000, 0, 0x98000000, 0x1000, 0x7000)
+    struct.pack_into("<I", syn, 0x1070, 0xC000)
+    sb = parse_aoc_superbin_info(bytes(syn))
+    assert sb["ver"] == 1 and sb["dram_size"] == 0x01C00000 and sb["info_off"] == 0xC000
+    assert sb["packed"] == 0x810001C00000C000
+    print("  [PASS 11/13] aoc.bin auth+superbin header parsing & bounds check")
+
+    # 12. Verified snd-soc-cs35l41.ko clock & safe volume guard parity
+    assert CS35_GLOBAL_FS[48000] == 0x03 and CS35_GLOBAL_FS[16000] == 0x12 and CS35_GLOBAL_FS[8000] == 0x11
+    assert CS35_PLL_BCLK[3072000] == 0x0430 and CS35_PLL_BCLK[6144000] == 0x0510
+    for ok_v in (CS35_VOL_MUTE, CS35_VOL_NEG24DB, CS35_VOL_NEG12DB, CS35_VOL_NEG6DB, CS35_VOL_0DB):
+        assert is_safe_cs35_vol_code(ok_v)
+    for bad_v in (0x8008, 0x0200, 0xA679, 0x1A678, 0x0000):
+        assert not is_safe_cs35_vol_code(bad_v)
+    print("  [PASS 12/13] CS35L41 GLOBAL_FS/PLL/safe-volume guard parity")
+
+    # 13. Verbatim 22-entry aoc_pass_fw_information TLV table & DMA-buf heap VA layout
+    assert aoc_heap_va(0x94000000, 0x03000000, 0) == 0x9AC00000
+    assert aoc_heap_va(0x94000000, 0x03000000, 1) == 0x9ABFC000
+    assert aoc_heap_va(0x94000000, 0x03000000, 2) == 0x9ABEC000
+    assert aoc_heap_va(0x94000000, 0x00413FFF, 0) == 0
+    tlv = build_aoc_param_tlv22()
+    assert len(tlv) == 276
+    magic, cnt, tot = struct.unpack_from("<III", tlv, 0)
+    assert (magic, cnt, tot) == (AOC_PARAM_MAGIC, 22, 276)
+    entries = [struct.unpack_from("<III", tlv, 12 + 12 * i) for i in range(22)]
+    assert tuple(e[0] for e in entries) == AOC_TLV22_KEYS
+    assert all(e[1] == 4 for e in entries)
+    assert entries[5][2] == 0x9AC00000 and entries[6][2] == 0x00400000
+    assert entries[7][2] == 0x9ABFC000 and entries[8][2] == 0x00004000
+    assert entries[9][2] == 0x9ABEC000 and entries[10][2] == 0x00010000
+    assert entries[11][2] == 1 and entries[15][2] == AOC_DEFAULT_RAND_SEED
+    assert 0x1004 not in AOC_TLV22_KEYS
+    print("  [PASS 13/13] Verbatim aoc_core.ko 22-TLV table (276 B) & heap VA layout")
+    print("ALL 13/13 Silo Mic mic_ctl.py self-tests PASSED!")
     return 0
 
 
@@ -473,10 +636,18 @@ def main() -> int:
     ap.add_argument("--capture-wav", metavar="OUT.WAV", help="Capture mono 16-bit PCM WAV from Silo Mic")
     ap.add_argument("--seconds", type=float, default=2.0, help="Capture duration in seconds (default: 2.0)")
     ap.add_argument("--rate", type=int, default=16000, help="PCM sample rate Hz (default: 16000)")
+    ap.add_argument("--superbin-info", metavar="HEAD_AND_MID.BIN", help="Offline parse aoc.bin auth+superbin header")
     args = ap.parse_args()
 
     if args.self_test:
         return run_self_test()
+    if args.superbin_info:
+        with open(args.superbin_info, "rb") as f:
+            info = parse_aoc_superbin_info(f.read(0x2000))
+        print(f"aoc.bin superbin: ver={info['ver']} dram_size=0x{info['dram_size']:x} "
+              f"va_base=0x{info['va_base']:x} bl_off=0x{info['bl_off']:x} bl_size=0x{info['bl_size']:x} "
+              f"info_off=0x{info['info_off']:x} packed=0x{info['packed']:016x}")
+        return 0
     if not (args.probe or args.rails_on or args.rails_off or args.capture_wav):
         ap.print_help()
         return 0

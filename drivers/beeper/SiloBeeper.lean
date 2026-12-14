@@ -1640,8 +1640,9 @@ def v2MaxMsgs      : UInt64 := 6
 
 def v2ViewInbox    : UInt64 := 0
 def v2ViewThread   : UInt64 := 1
+def v3ViewNewChat  : UInt64 := 2
 
--- View 0 (Inbox) button IDs (`0..6`, `0xFF` = miss)
+-- View 0 (Inbox) button IDs (`0..7`, `0xFF` = miss)
 def v2BtnChat0     : UInt64 := 0
 def v2BtnChat1     : UInt64 := 1
 def v2BtnChat2     : UInt64 := 2
@@ -1649,12 +1650,26 @@ def v2BtnChat3     : UInt64 := 3
 def v2BtnChat4     : UInt64 := 4
 def v2BtnChat5     : UInt64 := 5
 def v2BtnSync      : UInt64 := 6
+def v3BtnNewChat   : UInt64 := 7
 
 -- View 1 (Thread) button IDs (`0..3`, `0xFF` = miss)
 def v2BtnBack      : UInt64 := 0
 def v2BtnRefresh   : UInt64 := 1
 def v2BtnCompose   : UInt64 := 2
 def v2BtnSend      : UInt64 := 3
+
+-- View 2 (New Conversation) button IDs (`0..10`, `0xFF` = miss)
+def v3NewBtnBack     : UInt64 := 0  -- "< BACK" (always active, even with keyboard open)
+def v3NewBtnStart    : UInt64 := 1  -- "START" header CTA (always active)
+def v3NewBtnAcct0    : UInt64 := 2  -- Account picker pills 0..5 (above keyboard y = 1732)
+def v3NewBtnAcct1    : UInt64 := 3
+def v3NewBtnAcct2    : UInt64 := 4
+def v3NewBtnAcct3    : UInt64 := 5
+def v3NewBtnAcct4    : UInt64 := 6
+def v3NewBtnAcct5    : UInt64 := 7
+def v3NewBtnRecip    : UInt64 := 8  -- Recipient input field (phone/email/username)
+def v3NewBtnMsg      : UInt64 := 9  -- First-message input field (optional)
+def v3NewBtnStartBig : UInt64 := 10 -- Bottom "START CHAT" CTA (hidden when keyboard open)
 
 -- Shared Header geometry (`y = 286..364`)
 def v2HdrX         : UInt64 := 24
@@ -1691,7 +1706,8 @@ def v2ComposeH     : UInt64 := 188
 
 def v2InboxBtnX (b : UInt64) : UInt64 :=
   if b <= 5 then v2CardX
-  else if b == v2BtnSync then 1064
+  else if b == v2BtnSync then 1108
+  else if b == v3BtnNewChat then 900
   else 0
 
 def v2InboxBtnY (b : UInt64) : UInt64 :=
@@ -1701,17 +1717,50 @@ def v2InboxBtnY (b : UInt64) : UInt64 :=
   else if b == 3 then v2CardY3
   else if b == 4 then v2CardY4
   else if b == 5 then v2CardY5
-  else if b == v2BtnSync then 292
+  else if b == v2BtnSync || b == v3BtnNewChat then 292
   else 0
 
 def v2InboxBtnW (b : UInt64) : UInt64 :=
   if b <= 5 then v2CardW
-  else if b == v2BtnSync then 240
+  else if b == v2BtnSync then 196
+  else if b == v3BtnNewChat then 192
   else 0
 
 def v2InboxBtnH (b : UInt64) : UInt64 :=
   if b <= 5 then v2CardH
-  else if b == v2BtnSync then 66
+  else if b == v2BtnSync || b == v3BtnNewChat then 66
+  else 0
+
+-- View 2 (New Conversation) geometry (`y = 286..2700`, buttons 0..9 strictly above kbd y = 1732)
+def v3NewBtnX (b : UInt64) : UInt64 :=
+  if b == v3NewBtnBack then 32
+  else if b == v3NewBtnStart then 1064
+  else if b == v3NewBtnAcct0 || b == v3NewBtnAcct3 then 24
+  else if b == v3NewBtnAcct1 || b == v3NewBtnAcct4 then 464
+  else if b == v3NewBtnAcct2 || b == v3NewBtnAcct5 then 904
+  else if b == v3NewBtnRecip || b == v3NewBtnMsg || b == v3NewBtnStartBig then 24
+  else 0
+
+def v3NewBtnY (b : UInt64) : UInt64 :=
+  if b == v3NewBtnBack || b == v3NewBtnStart then 292
+  else if b == v3NewBtnAcct0 || b == v3NewBtnAcct1 || b == v3NewBtnAcct2 then 434
+  else if b == v3NewBtnAcct3 || b == v3NewBtnAcct4 || b == v3NewBtnAcct5 then 594
+  else if b == v3NewBtnRecip then 820
+  else if b == v3NewBtnMsg then 1120
+  else if b == v3NewBtnStartBig then 2500
+  else 0
+
+def v3NewBtnW (b : UInt64) : UInt64 :=
+  if b == v3NewBtnBack then 200
+  else if b == v3NewBtnStart then 240
+  else if b >= v3NewBtnAcct0 && b <= v3NewBtnAcct5 then 416
+  else if b == v3NewBtnRecip || b == v3NewBtnMsg || b == v3NewBtnStartBig then 1296
+  else 0
+
+def v3NewBtnH (b : UInt64) : UInt64 :=
+  if b == v3NewBtnBack || b == v3NewBtnStart then 66
+  else if b >= v3NewBtnAcct0 && b <= v3NewBtnAcct5 then 136
+  else if b == v3NewBtnRecip || b == v3NewBtnMsg || b == v3NewBtnStartBig then 200
   else 0
 
 def v2ThreadBtnX (b : UInt64) : UInt64 :=
@@ -1752,10 +1801,13 @@ def v2RectInShell (x y w h : UInt64) : Bool :=
   y >= v2ShellTopY &&
   y + h <= v2ShellBottomY
 
-/-- Unified hit-tester for the two-screen Beeper v2 Messenger UI (`x ∈ [0, 1344)`, `y ∈ [276, 2732)`).
-    - `view == 0` (Inbox): returns `0..5` (chat row), `6` (`SYNC`), or `0xFF`.
+/-- Unified hit-tester for the three-screen Beeper v3 Messenger UI (`x ∈ [0, 1344)`, `y ∈ [276, 2732)`).
+    - `view == 0` (Inbox): returns `0..5` (chat row), `6` (`SYNC`), `7` (`+ NEW`), or `0xFF`.
     - `view == 1` (Thread): returns `0` (`< BACK`), `1` (`REFRESH`), `2` (compose box, only if `kbdOpen == 0`),
-      `3` (`SEND`, only if `kbdOpen == 0`), or `0xFF`. -/
+      `3` (`SEND`, only if `kbdOpen == 0`), or `0xFF`.
+    - `view == 2` (New Conversation): returns `0` (`< BACK`), `1` (`START`), `2..7` (account pills `0..5`),
+      `8` (recipient field), `9` (first-message field), `10` (bottom `START CHAT`, only if `kbdOpen == 0`),
+      or `0xFF`. -/
 @[export silo_beeper_v2_hit_test]
 def hitTestV2 (view kbdOpen x y : UInt32) : UInt32 :=
   let v := view.toUInt64
@@ -1767,6 +1819,7 @@ def hitTestV2 (view kbdOpen x y : UInt32) : UInt32 :=
   else if v == v2ViewInbox then
     if k != 0 && y64 >= v2KbdTopY then btnNone.toUInt32
     else if inRect x64 y64 (v2InboxBtnX 6) (v2InboxBtnY 6) (v2InboxBtnW 6) (v2InboxBtnH 6) then 6
+    else if inRect x64 y64 (v2InboxBtnX 7) (v2InboxBtnY 7) (v2InboxBtnW 7) (v2InboxBtnH 7) then 7
     else if inRect x64 y64 (v2InboxBtnX 0) (v2InboxBtnY 0) (v2InboxBtnW 0) (v2InboxBtnH 0) then 0
     else if inRect x64 y64 (v2InboxBtnX 1) (v2InboxBtnY 1) (v2InboxBtnW 1) (v2InboxBtnH 1) then 1
     else if inRect x64 y64 (v2InboxBtnX 2) (v2InboxBtnY 2) (v2InboxBtnW 2) (v2InboxBtnH 2) then 2
@@ -1781,19 +1834,33 @@ def hitTestV2 (view kbdOpen x y : UInt32) : UInt32 :=
     else if inRect x64 y64 (v2ThreadBtnX 2) (v2ThreadBtnY 2) (v2ThreadBtnW 2) (v2ThreadBtnH 2) then 2
     else if inRect x64 y64 (v2ThreadBtnX 3) (v2ThreadBtnY 3) (v2ThreadBtnW 3) (v2ThreadBtnH 3) then 3
     else btnNone.toUInt32
+  else if v == v3ViewNewChat then
+    if inRect x64 y64 (v3NewBtnX 0) (v3NewBtnY 0) (v3NewBtnW 0) (v3NewBtnH 0) then 0
+    else if inRect x64 y64 (v3NewBtnX 1) (v3NewBtnY 1) (v3NewBtnW 1) (v3NewBtnH 1) then 1
+    else if inRect x64 y64 (v3NewBtnX 2) (v3NewBtnY 2) (v3NewBtnW 2) (v3NewBtnH 2) then 2
+    else if inRect x64 y64 (v3NewBtnX 3) (v3NewBtnY 3) (v3NewBtnW 3) (v3NewBtnH 3) then 3
+    else if inRect x64 y64 (v3NewBtnX 4) (v3NewBtnY 4) (v3NewBtnW 4) (v3NewBtnH 4) then 4
+    else if inRect x64 y64 (v3NewBtnX 5) (v3NewBtnY 5) (v3NewBtnW 5) (v3NewBtnH 5) then 5
+    else if inRect x64 y64 (v3NewBtnX 6) (v3NewBtnY 6) (v3NewBtnW 6) (v3NewBtnH 6) then 6
+    else if inRect x64 y64 (v3NewBtnX 7) (v3NewBtnY 7) (v3NewBtnW 7) (v3NewBtnH 7) then 7
+    else if inRect x64 y64 (v3NewBtnX 8) (v3NewBtnY 8) (v3NewBtnW 8) (v3NewBtnH 8) then 8
+    else if inRect x64 y64 (v3NewBtnX 9) (v3NewBtnY 9) (v3NewBtnW 9) (v3NewBtnH 9) then 9
+    else if k != 0 then btnNone.toUInt32
+    else if inRect x64 y64 (v3NewBtnX 10) (v3NewBtnY 10) (v3NewBtnW 10) (v3NewBtnH 10) then 10
+    else btnNone.toUInt32
   else
     btnNone.toUInt32
 
-/-! ### Kernel-Checked v2 Containment, Non-Overlap, Hit-Testing & Keyboard Clearance Proofs -/
+/-! ### Kernel-Checked v2/v3 Containment, Non-Overlap, Hit-Testing & Keyboard Clearance Proofs -/
 
 theorem v2_inbox_all_btns_in_shell :
-    ∀ b : Fin 7,
+    ∀ b : Fin 8,
       let bu := UInt64.ofNat b.val
       v2RectInShell (v2InboxBtnX bu) (v2InboxBtnY bu) (v2InboxBtnW bu) (v2InboxBtnH bu) = true := by
   decide
 
 theorem v2_inbox_buttons_never_overlap :
-    ∀ i j : Fin 7, i ≠ j →
+    ∀ i j : Fin 8, i ≠ j →
       let iu := UInt64.ofNat i.val
       let ju := UInt64.ofNat j.val
       rectsOverlap (v2InboxBtnX iu) (v2InboxBtnY iu) (v2InboxBtnW iu) (v2InboxBtnH iu)
@@ -1801,7 +1868,7 @@ theorem v2_inbox_buttons_never_overlap :
   decide
 
 theorem v2_inbox_centers_and_corners_exact :
-    ∀ b : Fin 7,
+    ∀ b : Fin 8,
       let bu := UInt64.ofNat b.val
       let x := v2InboxBtnX bu
       let y := v2InboxBtnY bu
@@ -1810,6 +1877,48 @@ theorem v2_inbox_centers_and_corners_exact :
       hitTestV2 0 0 (x + (w >>> 1)).toUInt32 (y + (h >>> 1)).toUInt32 = bu.toUInt32 ∧
       hitTestV2 0 0 x.toUInt32 y.toUInt32 = bu.toUInt32 ∧
       hitTestV2 0 0 (x + w - 1).toUInt32 (y + h - 1).toUInt32 = bu.toUInt32 := by
+  decide
+
+theorem v3_newchat_all_btns_in_shell :
+    ∀ b : Fin 11,
+      let bu := UInt64.ofNat b.val
+      v2RectInShell (v3NewBtnX bu) (v3NewBtnY bu) (v3NewBtnW bu) (v3NewBtnH bu) = true := by
+  decide
+
+theorem v3_newchat_buttons_never_overlap :
+    ∀ i j : Fin 11, i ≠ j →
+      let iu := UInt64.ofNat i.val
+      let ju := UInt64.ofNat j.val
+      rectsOverlap (v3NewBtnX iu) (v3NewBtnY iu) (v3NewBtnW iu) (v3NewBtnH iu)
+                   (v3NewBtnX ju) (v3NewBtnY ju) (v3NewBtnW ju) (v3NewBtnH ju) = false := by
+  decide
+
+theorem v3_newchat_centers_and_corners_exact :
+    ∀ b : Fin 11,
+      let bu := UInt64.ofNat b.val
+      let x := v3NewBtnX bu
+      let y := v3NewBtnY bu
+      let w := v3NewBtnW bu
+      let h := v3NewBtnH bu
+      hitTestV2 2 0 (x + (w >>> 1)).toUInt32 (y + (h >>> 1)).toUInt32 = bu.toUInt32 ∧
+      hitTestV2 2 0 x.toUInt32 y.toUInt32 = bu.toUInt32 ∧
+      hitTestV2 2 0 (x + w - 1).toUInt32 (y + h - 1).toUInt32 = bu.toUInt32 := by
+  decide
+
+theorem v3_newchat_kbd_clearance_exact :
+    (∀ b : Fin 10,
+      let bu := UInt64.ofNat b.val
+      v3NewBtnY bu + v3NewBtnH bu <= v2KbdTopY ∧
+      hitTestV2 2 1 (v3NewBtnX bu + (v3NewBtnW bu >>> 1)).toUInt32
+                    (v3NewBtnY bu + (v3NewBtnH bu >>> 1)).toUInt32 = bu.toUInt32) ∧
+    hitTestV2 2 1 672 2600 = 0xFF ∧
+    hitTestV2 2 0 452 500 = 0xFF ∧
+    hitTestV2 2 0 892 500 = 0xFF ∧
+    hitTestV2 2 0 672 582 = 0xFF ∧
+    hitTestV2 2 0 672 780 = 0xFF ∧
+    hitTestV2 2 0 672 1060 = 0xFF ∧
+    hitTestV2 2 0 672 1400 = 0xFF ∧
+    hitTestV2 2 0 672 2710 = 0xFF := by
   decide
 
 theorem v2_thread_all_btns_in_shell :
@@ -1878,7 +1987,8 @@ theorem v2_kbd_open_and_shell_boundaries_safe :
     hitTestV2 0 0 672 2324 = 0xFF ∧
     hitTestV2 0 0 672 2720 = 0xFF ∧
     hitTestV2 1 0 1050 2600 = 0xFF ∧
-    hitTestV2 2 0 500 500 = 0xFF ∧
+    hitTestV2 0 0 1100 325 = 0xFF ∧ -- gap between +NEW (900..1092) and SYNC (1108..1304)
+    hitTestV2 3 0 500 500 = 0xFF ∧
     -- Discord badge label defined
     netLabelPacked netDiscord = pack4 0x44 0x53 0x43 0x44 := by
   decide
@@ -1955,7 +2065,7 @@ private def drawV2SyncBadge (x y w h uiFlags : UInt64) : BaseIO Unit := do
     else if sstat == syncStatusOk || usbOk then colEmerald
     else colAmber
   drawBorderBox x y w h 2 bg fg
-  let tx := x + 48
+  let tx := x + 34
   let ty := y + 17
   if sstat == syncStatusNeedToken then
     drawPacked tx ty 3 fg bg (pack8 0x34 0x30 0x31 0x45 0x52 0x52 0x20 0x20) 6 -- "401ERR"
@@ -2146,23 +2256,30 @@ def drawInboxV2 (uiFlags selectedSlot pressedBtn totalUnread : UInt32) : BaseIO 
 
   -- Header bar (`y = 286..364`)
   drawBorderBox v2HdrX v2HdrY v2HdrW v2HdrH 2 colPanel colPanelBorder
-  drawPacked 48 310 4 colCyan colPanel (pack8 0x42 0x45 0x45 0x50 0x45 0x52 0x20 0x20) 6 -- "BEEPER"
-  drawV2SyncBadge 264 296 240 58 flags64
+  drawPacked 44 310 4 colCyan colPanel (pack8 0x42 0x45 0x45 0x50 0x45 0x52 0x20 0x20) 6 -- "BEEPER"
+  drawV2SyncBadge 252 296 212 58 flags64
   let nBg := if unread64 > 0 then colAmberDark else colBg
   let nFg := if unread64 > 0 then colAmber else colMuted
-  drawBorderBox 520 296 216 58 2 nBg nFg
-  drawPacked 556 313 3 nFg nBg (pack4 0x4E 0x45 0x57 0x3A) 4
-  drawDec2 652 313 3 nFg nBg (if unread64 > 99 then 99 else unread64)
-  drawBorderBox 752 296 288 58 2 colBg colPanelBorder
-  drawCh 788 313 (0x30 + (if presentCount <= 6 then presentCount else 6)) 3 colWhite colBg
-  drawPacked 812 313 3 colMuted colBg (pack8 0x2F 0x36 0x20 0x43 0x48 0x41 0x54 0x53) 8 -- "/6 CHATS"
+  drawBorderBox 480 296 188 58 2 nBg nFg
+  drawPacked 502 313 3 nFg nBg (pack4 0x4E 0x45 0x57 0x3A) 4
+  drawDec2 598 313 3 nFg nBg (if unread64 > 99 then 99 else unread64)
+  drawBorderBox 684 296 200 58 2 colBg colPanelBorder
+  drawCh 712 313 (0x30 + (if presentCount <= 6 then presentCount else 6)) 3 colWhite colBg
+  drawPacked 736 313 3 colMuted colBg (pack8 0x2F 0x36 0x20 0x43 0x48 0x20 0x20 0x20) 5 -- "/6 CH"
+
+  let newDown := pressed64 == v3BtnNewChat
+  let nwBg := if newDown then colEmerald else colEmeraldDark
+  let nwBd := if newDown then colWhite else colEmerald
+  let nwFg := if newDown then colPressFg else colEmerald
+  drawBorderBox (v2InboxBtnX v3BtnNewChat) (v2InboxBtnY v3BtnNewChat) (v2InboxBtnW v3BtnNewChat) (v2InboxBtnH v3BtnNewChat) 3 nwBg nwBd
+  drawPacked 936 313 3 nwFg nwBg (pack8 0x2B 0x20 0x4E 0x45 0x57 0x20 0x20 0x20) 5 -- "+ NEW"
 
   let syncDown := pressed64 == v2BtnSync
   let sBg := if syncDown then colCyan else colCyanDark
   let sBd := if syncDown then colWhite else colCyan
   let sFg := if syncDown then colPressFg else colCyan
   drawBorderBox (v2InboxBtnX v2BtnSync) (v2InboxBtnY v2BtnSync) (v2InboxBtnW v2BtnSync) (v2InboxBtnH v2BtnSync) 3 sBg sBd
-  drawPacked 1120 309 4 sFg sBg (pack4 0x53 0x59 0x4E 0x43) 4 -- "SYNC"
+  drawPacked 1142 309 4 sFg sBg (pack4 0x53 0x59 0x4E 0x43) 4 -- "SYNC"
 
   if presentCount == 0 then
     drawV2EmptyBanner flags64
@@ -2304,5 +2421,212 @@ def drawThreadV2
     let snFg := if sendDown && hasDraft then colPressFg else if hasDraft then colEmerald else colMuted
     drawBorderBox (v2ThreadBtnX v2BtnSend) (v2ThreadBtnY v2BtnSend) (v2ThreadBtnW v2BtnSend) (v2ThreadBtnH v2BtnSend) 3 snBg snBd
     drawPacked 1126 2598 4 snFg snBg (pack4 0x53 0x45 0x4E 0x44) 4 -- "SEND"
+
+/-! ## 11. Screen 2 (`view == 2`): New Conversation UI (`x ∈ [0, 1344)`, `y ∈ [276, 2732)`)
+
+Uses zero new C externs by extending existing `el2_beeper_slot_meta` / `el2_beeper_slot_char`:
+  - `slotMeta(16 + i)` (`i ∈ 0..5`): `[7:0] = netBadgeId (0..8)`, `[40] = present (1/0)`
+  - `slotChar(i, 4, idx)` (`i ∈ 0..5, idx ∈ 0..23`): account display label
+  - `slotChar(0, 5, idx)` (`idx ∈ 0..47`): recipient input buffer (`phone`/`email`/`username`)
+  - `slotChar(0, 6, idx)` (`idx ∈ 0..47`): first-message input buffer (optional). -/
+
+private partial def classifyNewChatRecipLoop (idx recipLen st : UInt64) : BaseIO UInt64 := do
+  if idx >= recipLen then
+    let hasAt := st &&& 1
+    let hasDigit := (st >>> 1) &&& 1
+    let phoneOk := (st >>> 2) &&& 1
+    return if hasAt == 1 then 1 else if phoneOk == 1 && hasDigit == 1 then 0 else 2
+  let ch32 ← slotChar 0 5 idx.toUInt32
+  let v := ch32.toUInt64 &&& 0xFF
+  let isDig := v >= 0x30 && v <= 0x39
+  let isExtra := v == 0x2D || v == 0x20 || v == 0x28 || v == 0x29
+  let charOk := if idx == 0 then v == 0x2B || isDig || v == 0x28 else isDig || isExtra
+  let hasAt : UInt64 := (st &&& (1 : UInt64)) ||| (if v == 0x40 then (1 : UInt64) else 0)
+  let hasDigit : UInt64 := ((st >>> (1 : UInt64)) &&& (1 : UInt64)) ||| (if isDig then (1 : UInt64) else 0)
+  let phoneOk : UInt64 := if ((st >>> (2 : UInt64)) &&& (1 : UInt64)) == 1 && charOk then (1 : UInt64) else 0
+  classifyNewChatRecipLoop (idx + 1) recipLen (hasAt ||| (hasDigit <<< (1 : UInt64)) ||| (phoneOk <<< (2 : UInt64)))
+
+private def drawV3AccountPill (acctIdx acctSel pressedBtn : UInt64) : BaseIO Unit := do
+  let b := v3NewBtnAcct0 + acctIdx
+  let x := v3NewBtnX b
+  let y := v3NewBtnY b
+  let w := v3NewBtnW b
+  let h := v3NewBtnH b
+  let am ← slotMeta (16 + acctIdx).toUInt32
+  let present := (am >>> 40) &&& 1
+  let net := am &&& 0xFF
+  let isSel := acctIdx == acctSel
+  let isDown := b == pressedBtn
+  let bg :=
+    if isDown then colEmeraldDark
+    else if isSel && present == 1 then colPanelSel
+    else colPanel
+  let bd :=
+    if isDown then colWhite
+    else if isSel && present == 1 then colEmerald
+    else if present == 1 then netFgColor net
+    else colPanelBorder
+  let thick : UInt64 := if isSel || isDown then 4 else 2
+  drawBorderBox x y w h thick bg bd
+  if present == 0 then
+    drawPacked (x + 124) (y + 56) 3 colMuted bg
+      (pack8 0x5B 0x45 0x4D 0x50 0x54 0x59 0x5D 0x20) 7 -- "[EMPTY]"
+  else
+    let nFg := netFgColor net
+    let nBg := netBgColor net
+    drawBorderBox (x + 16) (y + 16) 120 44 2 nBg nFg
+    drawPacked (x + 28) (y + 26) 3 nFg nBg (netLabelPacked net) 4
+    if isSel then
+      drawPacked (x + 312) (y + 26) 3 colEmerald bg (pack4 0x53 0x45 0x4C 0x20) 3 -- "SEL"
+    drawSlotTextLoop acctIdx 4 0 15 (x + 24) (y + 80) 24 3 colWhite bg
+
+private partial def drawV3AllAccountsLoop (idx acctSel pressedBtn : UInt64) : BaseIO Unit := do
+  if idx >= 6 then return ()
+  drawV3AccountPill idx acctSel pressedBtn
+  drawV3AllAccountsLoop (idx + 1) acctSel pressedBtn
+
+private def drawV3NewChatStatus (uiFlags recipLen : UInt64) : BaseIO Unit := do
+  let sstat := extractSyncStatus uiFlags
+  let isErr := sstat == syncStatusNeedToken || sstat == syncStatusHttpErr
+  let isWarn := sstat == syncStatusOffline || sstat == syncStatusTimeout || sstat == syncStatusNoHost
+  let bg := if isErr then colRedDark else if isWarn then colAmberDark else colPanel
+  let bd := if isErr then colRed else if isWarn then colAmber else if sstat == syncStatusSyncing then colCyan else colPanelBorder
+  let fg := if isErr then colRed else if isWarn then colAmber else if sstat == syncStatusSyncing then colCyan else colMuted
+  drawBorderBox 24 1360 1296 112 2 bg bd
+  if sstat == syncStatusNeedToken then
+    drawPacked 64 1404 3 fg bg (pack8 0x4E 0x45 0x45 0x44 0x20 0x54 0x4F 0x4B) 8
+    drawPacked 256 1404 3 fg bg (pack8 0x45 0x4E 0x20 0x28 0x34 0x30 0x31 0x29) 8
+  else if sstat == syncStatusOffline then
+    drawPacked 64 1404 3 fg bg (pack8 0x4F 0x46 0x46 0x4C 0x49 0x4E 0x45 0x20) 8
+    drawPacked 256 1404 3 fg bg (pack8 0x2F 0x20 0x4E 0x4F 0x20 0x57 0x49 0x46) 8
+    drawCh 448 1404 0x49 3 fg bg
+  else if sstat == syncStatusTimeout then
+    drawPacked 64 1404 3 fg bg (pack8 0x48 0x4F 0x53 0x54 0x20 0x54 0x49 0x4D) 8
+    drawPacked 256 1404 3 fg bg (pack4 0x45 0x4F 0x55 0x54) 4
+  else if sstat == syncStatusNoHost then
+    drawPacked 64 1404 3 fg bg (pack8 0x4E 0x4F 0x20 0x48 0x4F 0x53 0x54 0x20) 8
+    drawPacked 256 1404 3 fg bg (pack8 0x28 0x53 0x4C 0x4F 0x54 0x20 0x31 0x2F) 8
+    drawPacked 448 1404 3 fg bg (pack4 0x36 0x29 0x20 0x20) 2
+  else if sstat == syncStatusHttpErr then
+    drawPacked 64 1404 3 fg bg (pack8 0x48 0x54 0x54 0x50 0x20 0x53 0x54 0x41) 8
+    drawPacked 256 1404 3 fg bg (pack8 0x52 0x54 0x20 0x45 0x52 0x52 0x4F 0x52) 8
+  else if sstat == syncStatusSyncing then
+    drawPacked 64 1404 3 colCyan bg (pack8 0x53 0x54 0x41 0x52 0x54 0x49 0x4E 0x47) 8
+    drawPacked 256 1404 3 colCyan bg (pack8 0x20 0x43 0x48 0x41 0x54 0x2E 0x2E 0x2E) 8
+  else if recipLen == 0 then
+    drawPacked 64 1404 3 colMuted bg (pack8 0x53 0x45 0x4C 0x45 0x43 0x54 0x20 0x41) 8
+    drawPacked 256 1404 3 colMuted bg (pack8 0x43 0x43 0x4F 0x55 0x4E 0x54 0x20 0x26) 8
+    drawPacked 448 1404 3 colMuted bg (pack8 0x20 0x52 0x45 0x43 0x49 0x50 0x49 0x45) 8
+    drawPacked 640 1404 3 colMuted bg (pack4 0x4E 0x54 0x20 0x20) 2
+  else
+    drawPacked 64 1404 3 colEmerald bg (pack8 0x52 0x45 0x41 0x44 0x59 0x20 0x2D 0x20) 8
+    drawPacked 256 1404 3 colEmerald bg (pack8 0x54 0x41 0x50 0x20 0x53 0x54 0x41 0x52) 8
+    drawCh 448 1404 0x54 3 colEmerald bg
+
+/-- Pure-Lean v3 New Conversation renderer strictly inside Phone Shell (`x ∈ [0, 1344)`, `y ∈ [276, 2732)`).
+    - `acctSel`    : selected account index `0..5`
+    - `focusField` : `0` = recipient input, `1` = first-message input
+    - `uiFlags`    : packed `syncStatus` flags (`silo_beeper_pack_ui_flags`)
+    - `pressedBtn` : `0..10` or `0xFF`
+    - `kbdOpen`    : `1` when QWERTY occupies `y = 1732..2716` (keeps btns `0..9` interactive!)
+    - `recipLen`   : `0..48`
+    - `draftLen`   : `0..48` -/
+@[export silo_beeper_draw_new_chat_v3]
+def drawNewChatV3
+    (acctSel focusField uiFlags pressedBtn kbdOpen recipLen draftLen : UInt32) : BaseIO Unit := do
+  let sel64 := acctSel.toUInt64
+  let foc64 := focusField.toUInt64
+  let flags64 := uiFlags.toUInt64
+  let pressed64 := pressedBtn.toUInt64
+  let kbd64 := kbdOpen.toUInt64
+  let rlen64 := if recipLen.toUInt64 <= 48 then recipLen.toUInt64 else 48
+  let dlen64 := if draftLen.toUInt64 <= 48 then draftLen.toUInt64 else 48
+
+  let clearH := if kbd64 != 0 then v2KbdTopY - v2ShellTopY else v2ShellBottomY - v2ShellTopY
+  fillRect 0 v2ShellTopY displayWidth clearH colBg
+
+  -- Header bar (`y = 286..364`)
+  drawBorderBox v2HdrX v2HdrY v2HdrW v2HdrH 2 colPanel colPanelBorder
+  let backDown := pressed64 == v3NewBtnBack
+  let bBg := if backDown then colBlue else colBlueDark
+  let bBd := if backDown then colWhite else colBlue
+  let bFg := if backDown then colPressFg else colBlue
+  drawBorderBox (v3NewBtnX v3NewBtnBack) (v3NewBtnY v3NewBtnBack) (v3NewBtnW v3NewBtnBack) (v3NewBtnH v3NewBtnBack) 3 bBg bBd
+  drawPacked 60 313 3 bFg bBg (pack8 0x3C 0x20 0x42 0x41 0x43 0x4B 0x20 0x20) 6 -- "< BACK"
+
+  drawPacked 544 309 4 colCyan colPanel (pack8 0x4E 0x45 0x57 0x20 0x43 0x48 0x41 0x54) 8 -- "NEW CHAT"
+
+  let canStart := rlen64 > 0
+  let stDown := pressed64 == v3NewBtnStart
+  let sBg := if stDown && canStart then colEmerald else if canStart then colEmeraldDark else colBtnBg
+  let sBd := if stDown && canStart then colWhite else if canStart then colEmerald else colBtnBorder
+  let sFg := if stDown && canStart then colPressFg else if canStart then colEmerald else colMuted
+  drawBorderBox (v3NewBtnX v3NewBtnStart) (v3NewBtnY v3NewBtnStart) (v3NewBtnW v3NewBtnStart) (v3NewBtnH v3NewBtnStart) 3 sBg sBd
+  drawPacked 1124 313 3 sFg sBg (pack8 0x53 0x54 0x41 0x52 0x54 0x20 0x20 0x20) 5 -- "START"
+
+  -- Account picker grid (`y = 392..730`)
+  drawPacked 40 392 3 colMuted colBg (pack8 0x41 0x43 0x43 0x4F 0x55 0x4E 0x54 0x20) 7 -- "ACCOUNT"
+  drawV3AllAccountsLoop 0 sel64 pressed64
+
+  -- Recipient input (`y = 776..1020`)
+  drawPacked 40 776 3 colMuted colBg (pack8 0x52 0x45 0x43 0x49 0x50 0x49 0x45 0x4E) 8
+  drawPacked 232 776 3 colMuted colBg (pack8 0x54 0x20 0x28 0x50 0x48 0x4F 0x4E 0x45) 8
+  drawPacked 424 776 3 colMuted colBg (pack8 0x2F 0x45 0x4D 0x41 0x49 0x4C 0x2F 0x55) 8
+  drawPacked 616 776 3 colMuted colBg (pack8 0x53 0x45 0x52 0x29 0x20 0x20 0x20 0x20) 4
+  if rlen64 > 0 then
+    let rkind ← classifyNewChatRecipLoop 0 rlen64 4
+    let kBg := if rkind == 0 then colEmeraldDark else if rkind == 1 then colCyanDark else colIndigoDark
+    let kFg := if rkind == 0 then colEmerald else if rkind == 1 then colCyan else colIndigo
+    drawBorderBox 1144 764 176 46 2 kBg kFg
+    if rkind == 0 then
+      drawPacked 1172 775 3 kFg kBg (pack8 0x50 0x48 0x4F 0x4E 0x45 0x20 0x20 0x20) 5
+    else if rkind == 1 then
+      drawPacked 1172 775 3 kFg kBg (pack8 0x45 0x4D 0x41 0x49 0x4C 0x20 0x20 0x20) 5
+    else
+      drawPacked 1184 775 3 kFg kBg (pack4 0x55 0x53 0x45 0x52) 4
+
+  let rFoc := foc64 == 0
+  let rDown := pressed64 == v3NewBtnRecip
+  let rBg := if rDown then colPanelSel else colPanel
+  let rBd := if rFoc || rDown then colCyan else colPanelBorder
+  drawBorderBox (v3NewBtnX v3NewBtnRecip) (v3NewBtnY v3NewBtnRecip) (v3NewBtnW v3NewBtnRecip) (v3NewBtnH v3NewBtnRecip) (if rFoc then 4 else 2) rBg rBd
+  if rlen64 == 0 then
+    drawPacked 64 908 3 colMuted rBg (pack8 0x54 0x41 0x50 0x20 0x54 0x4F 0x20 0x45) 8
+    drawPacked 256 908 3 colMuted rBg (pack8 0x4E 0x54 0x45 0x52 0x20 0x2B 0x31 0x35) 8
+    drawPacked 448 908 3 colMuted rBg (pack8 0x35 0x35 0x2E 0x2E 0x2E 0x20 0x4F 0x52) 8
+    drawPacked 640 908 3 colMuted rBg (pack8 0x20 0x55 0x53 0x45 0x52 0x20 0x20 0x20) 5
+  else
+    drawWrappedTextLoop 0 5 0 2 38 48 64 868 52 3 colWhite rBg
+
+  -- First message input (`y = 1076..1320`)
+  drawPacked 40 1076 3 colMuted colBg (pack8 0x46 0x49 0x52 0x53 0x54 0x20 0x4D 0x45) 8
+  drawPacked 232 1076 3 colMuted colBg (pack8 0x53 0x53 0x41 0x47 0x45 0x20 0x28 0x4F) 8
+  drawPacked 424 1076 3 colMuted colBg (pack8 0x50 0x54 0x49 0x4F 0x4E 0x41 0x4C 0x29) 8
+  let mFoc := foc64 == 1
+  let mDown := pressed64 == v3NewBtnMsg
+  let mBg := if mDown then colPanelSel else colPanel
+  let mBd := if mFoc || mDown then colCyan else colPanelBorder
+  drawBorderBox (v3NewBtnX v3NewBtnMsg) (v3NewBtnY v3NewBtnMsg) (v3NewBtnW v3NewBtnMsg) (v3NewBtnH v3NewBtnMsg) (if mFoc then 4 else 2) mBg mBd
+  if dlen64 == 0 then
+    drawPacked 64 1208 3 colMuted mBg (pack8 0x54 0x41 0x50 0x20 0x54 0x4F 0x20 0x41) 8
+    drawPacked 256 1208 3 colMuted mBg (pack8 0x44 0x44 0x20 0x46 0x49 0x52 0x53 0x54) 8
+    drawPacked 448 1208 3 colMuted mBg (pack8 0x20 0x4D 0x45 0x53 0x53 0x41 0x47 0x45) 8
+    drawPacked 640 1208 3 colMuted mBg (pack4 0x2E 0x2E 0x2E 0x20) 3
+  else
+    drawWrappedTextLoop 0 6 0 2 38 48 64 1168 52 3 colWhite mBg
+
+  -- Status strip (`y = 1360..1472`)
+  drawV3NewChatStatus flags64 rlen64
+
+  -- Bottom CTA (`y = 2500..2700`, only when keyboard closed)
+  if kbd64 == 0 then
+    let bigDown := pressed64 == v3NewBtnStartBig
+    let cBg := if bigDown && canStart then colEmerald else if canStart then colEmeraldDark else colBtnBg
+    let cBd := if bigDown && canStart then colWhite else if canStart then colEmerald else colBtnBorder
+    let cFg := if bigDown && canStart then colPressFg else if canStart then colEmerald else colMuted
+    drawBorderBox (v3NewBtnX v3NewBtnStartBig) (v3NewBtnY v3NewBtnStartBig)
+                  (v3NewBtnW v3NewBtnStartBig) (v3NewBtnH v3NewBtnStartBig) 4 cBg cBd
+    drawPacked 472 2580 5 cFg cBg (pack8 0x53 0x54 0x41 0x52 0x54 0x20 0x43 0x48) 8
+    drawPacked 792 2580 5 cFg cBg (pack4 0x41 0x54 0x20 0x20) 2
 
 end SiloBeeper

@@ -1,15 +1,15 @@
-/-! # SiloCameraHw — Pure-Lean 4 Pixel 9 Pro XL (`komodo`) Camera Sensor Power-On (`S2MPG15` ACPM + `SLG51002@0x75` + `CIS_CLK` MCLK), `hsi2c_3/4/5` Scanner & Live Chip-ID Reader
+/-! # SiloCameraHw — Pure-Lean 4 Pixel 9 Pro XL (`komodo`) Camera Sensor Power-On (`S2MPG15` ACPM + `SLG51002@0x75` + `CIS_CLK` MCLK), `hsi2c_2/3/4/5` Scanner & Live Chip-ID Reader
 
 Target: Google Pixel 9 Pro XL (`komodo`, Tensor G4 / `zumapro`, zero Linux).
 Verified verbatim against AOSP `android-gs-caimito-6.1-android16`:
-  - `kernel/devices/google/caimito/dts/zuma-komodo-camera.dtsi` (`sensor-boitata` 50 MP Rear Wide GNK @ `hsi2c_5` `0x3D`, `sensor-taotie-front` 42 MP Front @ `hsi2c_3` `0x1A`)
+  - `kernel/devices/google/caimito/dts/zuma-komodo-camera.dtsi` (`sensor-boitata` 50 MP Rear Wide GNK @ `hsi2c_5` `0x3D`, `sensor-taotie-front` 42 MP Front @ `hsi2c_3` `0x1A`, `sensor-taotie-uw` 48 MP Rear Ultra-Wide IMX858 @ `hsi2c_2` `0x1A`)
   - `kernel/devices/google/caimito/dts/zuma-caimito-camera-pmic.dtsi` (`SLG51002@0x75`, `RT6160@0x77` on `hsi2c_4`)
-  - `kernel/devices/google/zumapro/dts/zumapro-usi.dtsi` (`sysreg_peric0@0x10821000` USI3/4/5 offsets `0x08`/`0x0C`/`0x10`)
-  - `kernel/devices/google/zumapro/dts/zumapro-pinctrl.dtsi` (`hsi2c1..5_bus` = **`EXYNOS_PIN_FUNC_3`** + `PULL_NONE`! `mclk2/4_fn` = `FUNC_2`)
-  - `kernel/google-modules/soc/gs/drivers/pinctrl/gs/pinctrl-gs.c` (`gpp5/6/8/9/10` offsets `0xA0/0xC0/0x100/0x120/0x140`)
+  - `kernel/devices/google/zumapro/dts/zumapro-usi.dtsi` (`sysreg_peric0@0x10821000` USI2/3/4/5 offsets `0x04`/`0x08`/`0x0C`/`0x10`)
+  - `kernel/devices/google/zumapro/dts/zumapro-pinctrl.dtsi` (`hsi2c1..5_bus` = **`EXYNOS_PIN_FUNC_3`** + `PULL_NONE`! `mclk1/2/4_fn` = `FUNC_2`)
+  - `kernel/google-modules/soc/gs/drivers/pinctrl/gs/pinctrl-gs.c` (`gpp3/4/5/6/8/9/10` offsets `0x60/0x80/0xA0/0xC0/0x100/0x120/0x140`)
   - `kernel/google-modules/soc/gs/include/linux/mfd/samsung/s2mpg15-register.h`, `s2mpg14-register.h`, `drivers/mfd/s2mpg1415-gpio.c` (`OEN=BIT(6)`, `OUT=BIT(5)`, `L12S_CTRL=0x3A` Group 6 `700mV + 25mV*vsel`)
   - `kernel/google-modules/soc/gs/include/linux/mfd/slg51002.h`, `drivers/mfd/slg51002-core.c`, `drivers/regulator/slg51002-regulator.c` (`16b` reg / `8b` val, `10 ms` CS wake settle, `PATN_ID_B0..B2 = 0x1105..0x1107`, `MATRIX_CONF_A = 0x110D`, `SW_TEST_MODE = 0x111A..0x111D`, `LDO1/4/5_VSEL = 0x2000/0x2500/0x2700`, `GPIO1/2_CTRL = 0x1710/0x1711`)
-  - `kernel/google-modules/soc/gs/drivers/soc/google/cal-if/zuma/cmucal-sfr.c`, `cmucal-node.c` (`CMU_TOP@0x26040000` `CIS_CLK1`/`CIS_CLK3` from `OSCCLK_CMU` 24.576 MHz)
+  - `kernel/google-modules/soc/gs/drivers/soc/google/cal-if/zuma/cmucal-sfr.c`, `cmucal-node.c` (`CMU_TOP@0x26040000` `CIS_CLK0`/`CIS_CLK1`/`CIS_CLK3` from `OSCCLK_CMU` 24.576 MHz)
 
 Freestanding ARM64 EL2 invariants:
   - Zero Linux, zero `Nat` / `Int` / `String` runtime symbols, zero heap allocations,
@@ -94,12 +94,13 @@ def addrSlg51002     : UInt64 := 0x75
 def addrRt6160       : UInt64 := 0x77
 def addrRearGnk      : UInt64 := 0x3D
 def addrFrontTaotie  : UInt64 := 0x1A
+def addrRearUwTaotie : UInt64 := 0x1A -- sensor-taotie-uw (IMX858) on hsi2c_2 @ 0x10890000
 
 -- SLG51002 16-bit Register Map (`include/linux/mfd/slg51002.h`, `slg51002-core.c`, `slg51002-regulator.c`)
 def slgRegPatnIdB0   : UInt64 := 0x1105
 def slgRegPatnIdB1   : UInt64 := 0x1106
 def slgRegPatnIdB2   : UInt64 := 0x1107
-def slgRegMatrixA    : UInt64 := 0x110D -- LDO1..LDO8 enable bitmask (`bit0=LDO1`, `bit3=LDO4`, `bit4=LDO5`)
+def slgRegMatrixA    : UInt64 := 0x110D -- LDO1..LDO8 enable bitmask (`bit0=LDO1`, `bit1=LDO2`, `bit3=LDO4`, `bit4=LDO5`, `bit5=LDO6`)
 def slgRegTestEn     : UInt64 := 0x1119 -- SLG51002_SYSCTL_TEST_EN (`0x00` exits SW test mode)
 def slgRegSwTest1    : UInt64 := 0x111A -- SLG51002_SW_TEST_MODE_1 = 0x45 ('E')
 def slgRegSwTest2    : UInt64 := 0x111B -- SLG51002_SW_TEST_MODE_2 = 0x53 ('S')
@@ -113,34 +114,52 @@ def slgRegLdo5Vsel   : UInt64 := 0x2700 -- LDO5 (min 1.20V, step 10mV -> 2.90V =
 def slgLdo1Vsel2v25  : UInt64 := 0x69   -- (2250000 - 1200000) / 10000 = 105 = 0x69
 def slgLdo4Vsel2v95  : UInt64 := 0xAF   -- (2950000 - 1200000) / 10000 = 175 = 0xAF
 def slgLdo5Vsel2v90  : UInt64 := 0xAA   -- (2900000 - 1200000) / 10000 = 170 = 0xAA
+-- NOTE: LDO2 (2.85V HV) & LDO6 (1.15V LV: 0.5V + 5mV*vsel per datasheet Table 13) VSEL addresses
+-- are NOT written here until verified verbatim against `slg51002-regulator.ko` (`vendor_kernel_boot_a`).
+-- Enabling `MATRIX_CONF_A` bits 1 & 5 turns on their factory OTP voltages safely.
 def slgMatrixRearEn  : UInt64 := 0x19   -- LDO1 (bit0) | LDO4 (bit3) | LDO5 (bit4) per sensor-boitata
+def slgMatrixUwEn    : UInt64 := 0x22   -- LDO2 (bit1, 2.85V OTP) | LDO6 (bit5, 1.15V OTP) per sensor-taotie-uw
+def slgMatrixAllEn   : UInt64 := 0x3B   -- Rear Wide + Rear UW (leaves Tele LDO3/LDO7 bits 2,6 OFF!)
 def slgRevAbId       : UInt64 := 0xB13103 -- REVISION_AB (`slg51002.h:610`, GPIO works without SW_TEST_MODE)
 
--- CMU_PERIC0 (`0x10800000`) & SYSREG_PERIC0 (`0x10821000`) for USI3/USI4/USI5 (`hsi2c_3/4/5`)
--- Verified 100% verbatim against `cmucal-sfr.c` and `zumapro-usi.dtsi`!
+-- CMU_PERIC0 (`0x10800000`) & SYSREG_PERIC0 (`0x10821000`) for USI2/USI3/USI4/USI5 (`hsi2c_2/3/4/5`)
+-- USI3/4/5 verified verbatim against `cmucal-sfr.c` and `zumapro-usi.dtsi`.
+-- USI2 (`hsi2c_2@0x10890000`) follows the exact uniform USI3/4/5 stride (confirm live in Phase C!).
+def cmuPeric0Usi2Mux : UInt64 := 0x10800660 -- USI3(-0x10)
 def cmuPeric0Usi3Mux : UInt64 := 0x10800670
 def cmuPeric0Usi4Mux : UInt64 := 0x10800680
 def cmuPeric0Usi5Mux : UInt64 := 0x10800690
+def cmuPeric0Usi2Div : UInt64 := 0x10801814 -- USI3(-0x04)
 def cmuPeric0Usi3Div : UInt64 := 0x10801818
 def cmuPeric0Usi4Div : UInt64 := 0x1080181C
 def cmuPeric0Usi5Div : UInt64 := 0x10801820
+def cmuPeric0Usi2Ip  : UInt64 := 0x10802078 -- USI3(-0x08)
+def cmuPeric0Usi2P   : UInt64 := 0x1080207C -- USI3(-0x08)
 def cmuPeric0Usi3Ip  : UInt64 := 0x10802080
 def cmuPeric0Usi3P   : UInt64 := 0x10802084
 def cmuPeric0Usi4Ip  : UInt64 := 0x10802088
 def cmuPeric0Usi4P   : UInt64 := 0x1080208C
 def cmuPeric0Usi5Ip  : UInt64 := 0x10802090
 def cmuPeric0Usi5P   : UInt64 := 0x10802094
+def cmuPeric0Usi2Rst : UInt64 := 0x108020D4 -- USI3(-0x04)
 def cmuPeric0Usi3Rst : UInt64 := 0x108020D8
 def cmuPeric0Usi4Rst : UInt64 := 0x108020DC
 def cmuPeric0Usi5Rst : UInt64 := 0x108020E0
+def cmuPeric0Usi2Qch : UInt64 := 0x10803078 -- USI3(-0x04)
 def cmuPeric0Usi3Qch : UInt64 := 0x1080307C
 def cmuPeric0Usi4Qch : UInt64 := 0x10803080
 def cmuPeric0Usi5Qch : UInt64 := 0x10803084
+def sysregPeric0Usi2 : UInt64 := 0x10821004 -- USI3(-0x04), USI_I2C_SW_CONF = 0x4 (confirm live in Phase C!)
 def sysregPeric0Usi3 : UInt64 := 0x10821008 -- USI_I2C_SW_CONF = 0x4
 def sysregPeric0Usi4 : UInt64 := 0x1082100C -- USI_I2C_SW_CONF = 0x4
 def sysregPeric0Usi5 : UInt64 := 0x10821010 -- USI_I2C_SW_CONF = 0x4
 
 -- CMU_TOP (`0x26040000`) Sensor MCLKs (`cmucal-sfr.c`, parent 0 = OSCCLK_CMU 24.576 MHz)
+-- CIS_CLK0 follows the exact uniform -0x04 stride from verified CIS_CLK1/3 (confirm live in Phase C!).
+def cmuTopCis0Mux    : UInt64 := 0x26041010 -- Rear UW Taotie CIS_CLK0 (MCLK1)
+def cmuTopCis0Div    : UInt64 := 0x26041810
+def cmuTopCis0Gat    : UInt64 := 0x26042038
+def cmuTopCis0Qch    : UInt64 := 0x26043004
 def cmuTopCis1Mux    : UInt64 := 0x26041014 -- Front Taotie CIS_CLK1
 def cmuTopCis1Div    : UInt64 := 0x26041814
 def cmuTopCis1Gat    : UInt64 := 0x2604203C
@@ -150,7 +169,11 @@ def cmuTopCis3Div    : UInt64 := 0x2604181C
 def cmuTopCis3Gat    : UInt64 := 0x26042044
 def cmuTopCis3Qch    : UInt64 := 0x26043010
 
--- GPIO_PERIC0 (`0x10840000`) Verified Bank Offsets (`pinctrl-gs.c:516-521` & `zumapro-pinctrl.dtsi`)
+-- GPIO_PERIC0 (`0x10840000`) Verified Bank Offsets (`pinctrl-gs.c:516-521` & `zumapro-pinctrl.dtsi`, bank * 0x20)
+def gpioGpp3Con      : UInt64 := 0x10840060 -- gpp3-0 = CAM_MCLK1 (Rear UW Taotie, FUNC_2)
+def gpioGpp3Dat      : UInt64 := 0x10840064
+def gpioGpp4Con      : UInt64 := 0x10840080 -- gpp4-0/1 = hsi2c_2 (FUNC_3!), gpp4-2 = RCAM_UW_RST_L
+def gpioGpp4Dat      : UInt64 := 0x10840084
 def gpioGpp5Con      : UInt64 := 0x108400A0 -- gpp5-0 = CAM_MCLK2 (Front Taotie, FUNC_2)
 def gpioGpp5Dat      : UInt64 := 0x108400A4
 def gpioGpp6Con      : UInt64 := 0x108400C0 -- gpp6-0/1 = hsi2c_3 (FUNC_3!), gpp6-2 = FCAM_RST_L (preserve gpp6-3!)
@@ -467,7 +490,11 @@ private def i2cInitBus (base : UInt64) : BaseIO Unit := do
   i2cDrainRx base 64
 
 private def ensureCameraBusReady (busBase : UInt64) : BaseIO Unit := do
-  if busBase == hsi2c3Base then
+  if busBase == hsi2c2Base then
+    enablePeric0UsiI2c cmuPeric0Usi2Mux cmuPeric0Usi2Div cmuPeric0Usi2Ip cmuPeric0Usi2P
+                       cmuPeric0Usi2Rst cmuPeric0Usi2Qch sysregPeric0Usi2 hsi2c2Base
+    setupHsi2cPinmux gpioGpp4Con
+  else if busBase == hsi2c3Base then
     enablePeric0UsiI2c cmuPeric0Usi3Mux cmuPeric0Usi3Div cmuPeric0Usi3Ip cmuPeric0Usi3P
                        cmuPeric0Usi3Rst cmuPeric0Usi3Qch sysregPeric0Usi3 hsi2c3Base
     setupHsi2cPinmux gpioGpp6Con
@@ -635,7 +662,8 @@ def slg51002Init : BaseIO UInt64 := do
   let wV1 ← i2cWriteReg16Val8 hsi2c4Base addrSlg51002 slgRegLdo1Vsel slgLdo1Vsel2v25
   let _   ← i2cWriteReg16Val8 hsi2c4Base addrSlg51002 slgRegLdo4Vsel slgLdo4Vsel2v95
   let _   ← i2cWriteReg16Val8 hsi2c4Base addrSlg51002 slgRegLdo5Vsel slgLdo5Vsel2v90
-  let wMa ← i2cWriteReg16Val8 hsi2c4Base addrSlg51002 slgRegMatrixA slgMatrixRearEn
+  -- Enable Rear Wide (LDO1/4/5 = 0x19) + Rear UW (LDO2 2.85V OTP / LDO6 1.15V OTP = 0x22) -> 0x3B
+  let wMa ← i2cWriteReg16Val8 hsi2c4Base addrSlg51002 slgRegMatrixA slgMatrixAllEn
   -- Enable Front Taotie GPIO1/GPIO2 (enter SW_TEST_MODE if rev != REVISION_AB per `slg51002-regulator.c:80`)
   if slgId24 != slgRevAbId then slgEnterSwTestMode
   let wG1 ← i2cWriteReg16Val8 hsi2c4Base addrSlg51002 slgRegGpio1Ctrl 0x01
@@ -643,7 +671,7 @@ def slg51002Init : BaseIO UInt64 := do
   if slgId24 != slgRevAbId then slgExitSwTestMode
   delayMs 5
   let enMask : UInt64 :=
-    (if wV1 != 0 && wMa != 0 then slgMatrixRearEn else 0) |||
+    (if wV1 != 0 && wMa != 0 then slgMatrixAllEn else 0) |||
     (if wG1 != 0 then 0x0100 else 0) |||
     (if wG2 != 0 then 0x0200 else 0)
   return okBit ||| (slgId24 <<< 32) ||| enMask
@@ -685,6 +713,13 @@ private def setFrontReset (high : UInt64) : BaseIO Unit := do
   let dat ← hwRead32 gpioGpp6Dat
   hwWrite32 gpioGpp6Dat (gpp6SetResetDat dat.toUInt64 high).toUInt32
 
+private def setRearUwReset (high : UInt64) : BaseIO Unit := do
+  -- RCAM_UW_RST_L = gpp4-2 (`0x10840080/84`), strict bit-2 RMW preserving gpp4-0/1 (hsi2c_2) & gpp4-3..7
+  let con ← hwRead32 gpioGpp4Con
+  hwWrite32 gpioGpp4Con (gpp6SetResetCon con.toUInt64).toUInt32
+  let dat ← hwRead32 gpioGpp4Dat
+  hwWrite32 gpioGpp4Dat (gpp6SetResetDat dat.toUInt64 high).toUInt32
+
 /-- Bounds-checked live 16-bit camera sensor register reader over any `BLK_PERIC0` `hsi2c_1..5`.
     Returns `(1 << 63) | val16` on ACK success, or `0` on invalid bus / NACK / timeout. -/
 @[export silo_cam_hw_read_sensor16]
@@ -714,29 +749,56 @@ private def readSensorModelId (busBase addr7 preferImx : UInt64) : BaseIO UInt64
     Returns `(anyOk << 63) | (slgId16 << 40) | (frontId16 << 20) | rearId16`. -/
 @[export silo_cam_hw_probe_sensors]
 def probeSensors : BaseIO UInt64 := do
-  -- 1. Enable hsi2c_4/5/3 clocks & FUNC_3 pinmux
+  -- 1. Enable hsi2c_5/3/2 clocks & FUNC_3 pinmux
   ensureCameraBusReady hsi2c5Base
   ensureCameraBusReady hsi2c3Base
+  ensureCameraBusReady hsi2c2Base
   -- 2. Clean XRESET# pulse -> release HIGH -> MCLK ON -> 12 ms sensor boot settle (`>= 9000 us` in komodo DT!)
   setRearReset 0
   setFrontReset 0
+  setRearUwReset 0
   delayMs 2
   setRearReset 1
   setFrontReset 1
+  setRearUwReset 1
   delayMs 2
   enableCisMclk cmuTopCis3Mux cmuTopCis3Div cmuTopCis3Gat cmuTopCis3Qch gpioGpp9Con
   enableCisMclk cmuTopCis1Mux cmuTopCis1Div cmuTopCis1Gat cmuTopCis1Qch gpioGpp5Con
+  enableCisMclk cmuTopCis0Mux cmuTopCis0Div cmuTopCis0Gat cmuTopCis0Qch gpioGpp3Con
   delayMs 12
-  -- 3. Read live 16-bit Chip IDs + SLG51002 PATN_ID[15:0]
+  -- 3. Read live 16-bit Chip IDs + SLG51002 PATN_ID[15:0] (preserve exact legacy return bit layout!)
   let rSlg   ← i2cReadReg16 hsi2c4Base addrSlg51002 slgRegPatnIdB0 2
-  let rRear  ← readSensorModelId hsi2c5Base addrRearGnk 0     -- Samsung S5KGNK (`0x0000`)
-  let rFront ← readSensorModelId hsi2c3Base addrFrontTaotie 1 -- Taotie (`0x0016` IMX / `0x0000` S5K)
+  let rRear  ← readSensorModelId hsi2c5Base addrRearGnk 0      -- Samsung S5KGNK (`0x0000`)
+  let rFront ← readSensorModelId hsi2c3Base addrFrontTaotie 1  -- Taotie Front (`0x0016` IMX / `0x0000` S5K)
   let slgId16   := if (rSlg   &&& okBit) != 0 then rSlg   &&& 0xFFFF else 0
   let rearId16  := if (rRear  &&& okBit) != 0 then rRear  &&& 0xFFFF else 0
   let frontId16 := if (rFront &&& okBit) != 0 then rFront &&& 0xFFFF else 0
   let anyOk : UInt64 :=
     if (rSlg &&& okBit) != 0 || (rRear &&& okBit) != 0 || (rFront &&& okBit) != 0 then okBit else 0
   return anyOk ||| (slgId16 <<< 40) ||| (frontId16 <<< 20) ||| rearId16
+
+/-- Dedicated Rear Ultra-Wide (`sensor-taotie-uw` / Sony IMX858 @ `hsi2c_2 0x1A`) Chip-ID probe.
+    Preserves `probeSensors` return ABI untouched. Ensures `hsi2c_2` (`gpp4-0/1 FUNC_3`), pulses
+    `gpp4-2` reset, enables `CIS_CLK0` (`gpp3-0`), waits 12 ms settle, and reads `0x0016` (fallback `0x0000`).
+    Returns `(ok << 63) | (isSony << 62) | (regAddr << 16) | chipId`. -/
+@[export silo_cam_hw_probe_uw]
+def probeUw : BaseIO UInt64 := do
+  ensureCameraBusReady hsi2c2Base
+  setRearUwReset 0
+  delayMs 2
+  setRearUwReset 1
+  delayMs 2
+  enableCisMclk cmuTopCis0Mux cmuTopCis0Div cmuTopCis0Gat cmuTopCis0Qch gpioGpp3Con
+  delayMs 12
+  let rSony ← i2cReadReg16 hsi2c2Base addrRearUwTaotie 0x0016 2
+  let vSony := rSony &&& 0xFFFF
+  if (rSony &&& okBit) != 0 && vSony != 0 && vSony != 0xFFFF then
+    return okBit ||| ((1 : UInt64) <<< 62) ||| ((0x0016 : UInt64) <<< 16) ||| vSony
+  let rS5k ← i2cReadReg16 hsi2c2Base addrRearUwTaotie 0x0000 2
+  let vS5k := rS5k &&& 0xFFFF
+  if (rS5k &&& okBit) != 0 && vS5k != 0 && vS5k != 0xFFFF then
+    return okBit ||| vS5k
+  return 0
 
 /-! ## 9. Step 4: Clean Camera Power-Off (`silo_cam_hw_power_off`) -/
 
@@ -746,9 +808,11 @@ def probeSensors : BaseIO UInt64 := do
 def powerOff : BaseIO Unit := do
   disableCisMclk cmuTopCis3Gat gpioGpp9Con gpioGpp9Dat
   disableCisMclk cmuTopCis1Gat gpioGpp5Con gpioGpp5Dat
+  disableCisMclk cmuTopCis0Gat gpioGpp3Con gpioGpp3Dat
   delayMs 1
   setRearReset 0
   setFrontReset 0
+  setRearUwReset 0
   delayMs 2
   -- Disable SLG51002 LDOs & Front GPIOs (with SW_TEST_MODE guard)
   let _ ← i2cWriteReg16Val8 hsi2c4Base addrSlg51002 slgRegMatrixA 0x00
@@ -834,6 +898,42 @@ theorem camera_hw_serror_safe_and_gpp6_preserves_audio :
     ((gpp6SetResetDat 0x08 0) &&& 0x08) == 0x08 &&
     ((gpp6SetResetDat 0x08 1) &&& 0x04) == 0x04 &&
     ((gpp6SetResetDat 0x0C 0) &&& 0x04) == 0x00 := by
+  decide
+
+/-- Proof 4: Rear Ultra-Wide (`sensor-taotie-uw` / IMX858 @ `hsi2c_2 0x1A`) rails,
+    SError safety, `gpp4-0/1/2` / `gpp3-0` preservation, and `CMU_PERIC0`/`CMU_TOP` alignment. -/
+theorem rear_uw_hw_constants_and_safety_exact :
+    hsi2c2Base == 0x10890000 &&
+    addrRearUwTaotie == 0x1A &&
+    isAllowedCameraHsi2c hsi2c2Base &&
+    !isIspfeForbiddenAddr hsi2c2Base &&
+    !isIspfeForbiddenAddr cmuPeric0Usi2Mux &&
+    !isIspfeForbiddenAddr sysregPeric0Usi2 &&
+    !isIspfeForbiddenAddr cmuTopCis0Mux &&
+    !isIspfeForbiddenAddr gpioGpp3Con &&
+    !isIspfeForbiddenAddr gpioGpp4Con &&
+    cmuPeric0Usi2Mux == 0x10800660 &&
+    cmuPeric0Usi2Div == 0x10801814 &&
+    cmuPeric0Usi2Ip  == 0x10802078 &&
+    cmuPeric0Usi2P   == 0x1080207C &&
+    cmuPeric0Usi2Rst == 0x108020D4 &&
+    cmuPeric0Usi2Qch == 0x10803078 &&
+    sysregPeric0Usi2 == 0x10821004 &&
+    cmuTopCis0Mux    == 0x26041010 &&
+    cmuTopCis0Div    == 0x26041810 &&
+    cmuTopCis0Gat    == 0x26042038 &&
+    cmuTopCis0Qch    == 0x26043004 &&
+    gpioGpp3Con      == 0x10840060 &&
+    gpioGpp4Con      == 0x10840080 &&
+    slgMatrixUwEn    == 0x22 &&
+    slgMatrixAllEn   == (slgMatrixRearEn ||| slgMatrixUwEn) &&
+    slgMatrixAllEn   == 0x3B &&
+    -- Verify Tele LDO3 (bit2) & LDO7 (bit6) remain OFF in slgMatrixAllEn
+    (slgMatrixAllEn &&& 0x44) == 0 &&
+    -- Verify gpp4-2 reset RMW strictly preserves gpp4-0/1 (FUNC_3) and gpp4-3..7
+    ((gpp6SetResetCon 0x00001033 >>> 8) &&& 0xF) == 1 &&
+    (gpp6SetResetCon 0x00001033 &&& 0xFF) == 0x33 &&
+    ((gpp6SetResetCon 0x00001033 >>> 12) &&& 0xF) == 1 := by
   decide
 
 end SiloCameraHw

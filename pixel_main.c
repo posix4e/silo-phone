@@ -7630,6 +7630,7 @@ static uint64_t modem_ipc_ring_xchg(uint32_t is_raw, uint32_t seq, uint32_t plen
     if (ch_id == 0u) ch_id = is_raw ? 10u : 245u;
     uint32_t ap2cp_irq = (ch_id_flags >> 8) & 0xFFFFu;
     if (ap2cp_irq == 0u) ap2cp_irq = is_raw ? 0x0081u : 0x0082u;
+    uint32_t skip_sig  = (!is_raw && ((ch_id_flags >> 24) & 1u)) ? 1u : 0u;
     uint32_t tx_len    = (plen > 8u) ? (plen - 8u) : 0u;
 
     uint32_t status = 1u, rx_flen = 0u, copy_len = 0u;
@@ -7689,42 +7690,57 @@ static uint64_t modem_ipc_ring_xchg(uint32_t is_raw, uint32_t seq, uint32_t plen
         }
 
         uint32_t usage = 0u;
-        while (1) {
-            el2_dcache_civac_range(MODEM_IPC_BASE, 0x1000ULL);
-            rx_h  = ipc[(ht_off + 8u) / 4u];
-            rx_t  = ipc[(ht_off + 12u) / 4u];
-            usage = silo_modem_udl_circ_usage(rx_sz, rx_h, rx_t);
-            if (usage >= 12u) break;
-            if ((modem_cntpct_now() - t0) >= ticks) { status = 1u; goto xchg_read_state; }
-            (void)el2_delay_ms(1ULL);
-        }
+        for (uint32_t drop = 0u; drop < 256u; drop++) {
+            while (1) {
+                el2_dcache_civac_range(MODEM_IPC_BASE, 0x1000ULL);
+                rx_h  = ipc[(ht_off + 8u) / 4u];
+                rx_t  = ipc[(ht_off + 12u) / 4u];
+                usage = silo_modem_udl_circ_usage(rx_sz, rx_h, rx_t);
+                if (usage >= 12u) break;
+                if ((modem_cntpct_now() - t0) >= ticks) { status = 1u; goto xchg_read_state; }
+                (void)el2_delay_ms(1ULL);
+            }
 
-        uint8_t hdr[12];
-        modem_udl_ring_copy_out(rx_buff, rx_sz, rx_t, hdr, 12u);
-        uint16_t sync = (uint16_t)hdr[0] | ((uint16_t)hdr[1] << 8);
-        uint16_t flen = (uint16_t)hdr[6] | ((uint16_t)hdr[7] << 8);
-        if (sync != 0xABCDu || flen < 12u || (uint32_t)flen > rx_sz) {
-            rx_flen = le32_read(&hdr[0]);
-            status  = 3u; /* BAD_FRAME */
-            goto xchg_read_state;
-        }
-        rx_flen = (uint32_t)flen;
-        uint32_t tot = rx_flen + silo_modem_udl_pad8(rx_flen);
-        while (usage < tot) {
-            if ((modem_cntpct_now() - t0) >= ticks) { status = 1u; goto xchg_read_state; }
-            (void)el2_delay_ms(1ULL);
+            uint8_t hdr[12];
+            modem_udl_ring_copy_out(rx_buff, rx_sz, rx_t, hdr, 12u);
+            uint16_t sync = (uint16_t)hdr[0] | ((uint16_t)hdr[1] << 8);
+            uint16_t flen = (uint16_t)hdr[6] | ((uint16_t)hdr[7] << 8);
+            if (sync != 0xABCDu || flen < 12u || (uint32_t)flen > rx_sz) {
+                rx_flen = le32_read(&hdr[0]);
+                status  = 3u; /* BAD_FRAME */
+                goto xchg_read_state;
+            }
+            rx_flen = (uint32_t)flen;
+            uint32_t tot = rx_flen + silo_modem_udl_pad8(rx_flen);
+            while (usage < tot) {
+                if ((modem_cntpct_now() - t0) >= ticks) { status = 1u; goto xchg_read_state; }
+                (void)el2_delay_ms(1ULL);
+                el2_dcache_civac_range(MODEM_IPC_BASE, 0x40ULL);
+                rx_h  = ipc[(ht_off + 8u) / 4u];
+                rx_t  = ipc[(ht_off + 12u) / 4u];
+                usage = silo_modem_udl_circ_usage(rx_sz, rx_h, rx_t);
+            }
+
+            if (skip_sig && rx_flen >= 20u && (hdr[8] == 245u || hdr[8] == 246u)) {
+                uint8_t rcm_hdr[8];
+                modem_udl_ring_copy_out(rx_buff, rx_sz, (rx_t + 12u) % rx_sz, rcm_hdr, 8u);
+                uint16_t rcm_id = (uint16_t)rcm_hdr[2] | ((uint16_t)rcm_hdr[3] << 8);
+                if (rcm_hdr[0] == 2u && rcm_id == 0x0906u) {
+                    ipc[(ht_off + 12u) / 4u] = silo_modem_udl_circ_advance(rx_sz, rx_t, tot);
+                    el2_dcache_civac_range(MODEM_IPC_BASE, 0x40ULL);
+                    __asm__ __volatile__("dsb sy" ::: "memory");
+                    continue;
+                }
+            }
+
+            copy_len = (rx_flen <= 1280u) ? rx_flen : 1280u;
+            modem_udl_ring_copy_out(rx_buff, rx_sz, rx_t, &g_net_tx_buf[8u + 32u], copy_len);
+            ipc[(ht_off + 12u) / 4u] = silo_modem_udl_circ_advance(rx_sz, rx_t, tot);
             el2_dcache_civac_range(MODEM_IPC_BASE, 0x40ULL);
-            rx_h  = ipc[(ht_off + 8u) / 4u];
-            rx_t  = ipc[(ht_off + 12u) / 4u];
-            usage = silo_modem_udl_circ_usage(rx_sz, rx_h, rx_t);
+            __asm__ __volatile__("dsb sy" ::: "memory");
+            status = 0u;
+            break;
         }
-
-        copy_len = (rx_flen <= 448u) ? rx_flen : 448u;
-        modem_udl_ring_copy_out(rx_buff, rx_sz, rx_t, &g_net_tx_buf[8u + 32u], copy_len);
-        ipc[(ht_off + 12u) / 4u] = silo_modem_udl_circ_advance(rx_sz, rx_t, tot);
-        el2_dcache_civac_range(MODEM_IPC_BASE, 0x40ULL);
-        __asm__ __volatile__("dsb sy" ::: "memory");
-        status = 0u;
 
 xchg_read_state:
         el2_dcache_civac_range(MODEM_IPC_BASE, 0x1000ULL);
@@ -13738,6 +13754,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                 if (ufs_gpt_ok || ((ufs_st >> 32) & 1ULL)) shell_flags |= 0x02u; /* UFS:OK */
                 if (usb_online) shell_flags |= 0x04u;                          /* USB:OK */
                 if (g_net_rx_pkts > 0u || (pcie_pd & 3ULL)) shell_flags |= 0x08u; /* NET:OK */
+                if (g_batt_ma_signed > 10) shell_flags |= 0x10u; /* CHG */
 
                 /* 1. Hardware GPIO buttons: Vol- = instant Fastboot failsafe, Power >=3s = PSCI SYSTEM_OFF, Vol+ = cycle 5 tabs */
                 static uint64_t pwr_hold_start = 0ULL;
@@ -15332,7 +15349,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                         fb_draw_str_scaled(480u, 2698u,
                                            (g_mic_aoc_word >> 63) ? "AOC PD: ON" : "AOC PD: OFF",
                                            2u, ((g_mic_aoc_word >> 63) ? FB_CYAN : FB_AMBER), 0xFF0A141Cu);
-                        fb_draw_str_scaled(740u, 2698u, "45 PURE-LEAN4 DRIVERS", 2u, FB_CYAN, 0xFF0A141Cu);
+                        fb_draw_str_scaled(740u, 2698u, "47 PURE-LEAN4 DRIVERS", 2u, FB_CYAN, 0xFF0A141Cu);
                     } else if (sys_subtab == 1u) {
                         /* Tab 4 (RADIO & NET default sub-tab): SiloRadioUi dashboard + SETTINGS & HW CHIPS pills */
                         (void)silo_shell_draw_app_bg();
@@ -15396,18 +15413,25 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                     last_sec = sec;
                     (void)silo_wdt_tame();
 
-                    uint64_t r_soc = silo_fg_read16(0x07);
-                    if (r_soc >> 32) {
-                        uint32_t pct = (uint32_t)((r_soc & 0xFFFFULL) >> 8);
-                        if (pct > 100u) pct = 100u;
-                        bat_pct = pct;
+                    hw_refresh_max77779_telemetry();
+                    if (g_batt_soc_pct <= 100u) {
+                        bat_pct = g_batt_soc_pct;
+                    } else {
+                        uint64_t r_soc = silo_fg_read16(0x07);
+                        if (r_soc >> 32) {
+                            uint32_t pct = (uint32_t)((r_soc & 0xFFFFULL) >> 8);
+                            if (pct > 100u) pct = 100u;
+                            bat_pct = pct;
+                        }
                     }
+                    shell_flags = (shell_flags & ~0x10u) | ((g_batt_ma_signed > 10) ? 0x10u : 0u);
 
                     /* Tear-free 1 Hz Top Status Bar refresh (ONLY y = 170..268!) */
                     (void)silo_shell_draw_status_bar(bat_pct, shell_flags, g_beeper_total_unread, (uint32_t)sec);
                     fb_flush_rows(170u, 98u);
 
                     if (active_app == 4u && sys_subtab == 0u) {
+                        uint64_t r_soc = silo_fg_read16(0x07);
                         uint64_t r_volt = silo_fg_read16(0x1A);
                         uint64_t r_temp = silo_fg_read16(0x1B);
                         uint64_t r_curr = silo_fg_read16(0x1C);

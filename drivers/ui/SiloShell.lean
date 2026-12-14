@@ -54,6 +54,12 @@ def flagVaultUnlocked : UInt64 := 0x01
 def flagUfsOnline     : UInt64 := 0x02
 def flagUsbOnline     : UInt64 := 0x04
 def flagNetOnline     : UInt64 := 0x08
+def flagBattCharging  : UInt64 := 0x10
+
+theorem status_flags_disjoint :
+    (flagBattCharging &&&
+      (flagVaultUnlocked ||| flagUfsOnline ||| flagUsbOnline ||| flagNetOnline)) = 0 := by
+  decide
 
 -- 5 symmetric dock buttons: 5 × 240 + 4 × 24 = 1296 px, centered in 1344 px (margin = 24 px)
 def dockBtnW      : UInt64 := 240
@@ -334,20 +340,26 @@ def drawStatusBar (batteryPct flags unreadCount uptimeSec : UInt32) : BaseIO Uni
   drawPacked 928 211 2 colMuted colPanel (pack4 0x55 0x50 0x20 0x20) 3 -- "UP "
   drawUptimeMmSs 976 211 2 colWhite colPanel ups
 
-  -- 8. Battery % + mini charge bar (x = 1084, y = 192, w = 236, h = 54)
+  -- 8. Battery % + charging indicator + mini charge bar (x = 1084, y = 192, w = 236, h = 54)
   let batKnown := bat <= 100
+  let batChg := (flg &&& flagBattCharging) != 0
   let bBg :=
     if !batKnown then colPanel
+    else if batChg then (if bat >= 95 then colEmeraldDark else colCyanDark)
     else if bat >= 30 then colEmeraldDark
     else if bat >= 15 then colAmberDark
     else colRedDark
   let bFg :=
     if !batKnown then colMuted
+    else if batChg then (if bat >= 95 then colEmerald else colCyan)
     else if bat >= 30 then colEmerald
     else if bat >= 15 then colAmber
     else colRed
   drawBorderBox 1084 192 236 54 2 bBg bFg
-  drawPacked 1102 200 2 bFg bBg (pack4 0x42 0x41 0x54 0x3A) 4 -- "BAT:"
+  if batKnown && batChg then
+    drawPacked 1102 200 2 bFg bBg (pack4 0x43 0x48 0x47 0x3A) 4 -- "CHG:"
+  else
+    drawPacked 1102 200 2 bFg bBg (pack4 0x42 0x41 0x54 0x3A) 4 -- "BAT:"
   if batKnown then
     drawDec3Spaced 1166 200 2 bFg bBg bat
     drawCh 1214 200 0x25 2 bFg bBg -- '%'

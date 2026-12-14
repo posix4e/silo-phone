@@ -9,7 +9,7 @@
   - `Titan M2` (`gsc,ctdl_ap_irq`) = `gpa6-1` (`0x154D00A0` / `0x154D00A4` bit 1).
   - Read-only allowlist in `silo_gsa_cmd0`: `GET_CHIP_ID (3)`, `DBG_GET_BOOT_CRUMBS (5)`, `SJTAG_GET_STATUS (100)`.
 - **`ST54L` eSE (`st,st54spi`) on `spi_15@0x10CE0000`:**
-  - Framing: GlobalPlatform / ISO 7816-4 T=1' (`NAD_H2S = 0x21`, `NAD_S2H = 0x12`), reflected ISO/IEC 13239 CRC-16 (`preset = 0xFFFF`, `poly = 0x8408`, final `~crc`, wire `[lo, hi]`).
+  - Framing: ST54L ISO 7816-4 T=1' using **1-byte XOR LRC** (live raw poll observed `21 81 00 A0`, confirming `0x21 ^ 0x81 ^ 0x00 = 0xA0`), CS-toggling wakeup poll up to 64 ms, and trying host-to-slave `NAD = 0x12` then `0x21` (e.g. `12 C0 00 D2` -> `21 E0 00 C1`). ISO/IEC 13239 CRC-16 helpers and proofs (`0x5581`/`0x9A0F`/`0xBA2D`, residual `0xF0B8`) remain intact alongside `st54l_lrc_vectors_exact`.
   - Read-only GPIOs checked before SPI access: `gpa0-1` (`ese_chip_enable`) and `gph1-5` (`esereset`). **Never toggled**, preserving active eSIM profiles.
   - Non-destructive exports: `silo_ese_t1_resync`, `silo_ese_t1_get_challenge` (`00 84 00 00 06` -> `(SW << 48) | rand48`), `silo_ese_t1_get_cplc` (`80 CA 9F 7F 00` -> `(SW << 48) | (icFab16 << 32) | (icType16 << 16) | osId16`), `silo_ese_spi_poll_raw8`.
 - **Ultrasonic Fingerprint (`Qualcomm 3D Sonic Gen 2` / `QFS4008`):**

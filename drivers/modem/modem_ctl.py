@@ -273,6 +273,8 @@ SIT_IND_NTW_STATE_CHANGED = 0x070E
 SIT_SET_PS_SERVICE = 0x0710
 SIT_GET_PS_SERVICE = 0x0711
 SIT_SET_PREFERRED_DATA_MODEM = 0x0740
+SIT_SET_ALLOWED_NETWORK_TYPE_BITMAP = 0x074F
+SIT_GET_ALLOWED_NETWORK_TYPE_BITMAP = 0x0750
 
 SIT_SET_RADIO_POWER = 0x0800
 SIT_GET_RADIO_POWER = 0x0801
@@ -285,7 +287,9 @@ SIT_GET_SIGNAL_STRENGTH = 0x0900
 SIT_GET_BASEBAND_VERSION = 0x0901
 SIT_SET_SCREEN_STATE = 0x0902
 SIT_IND_SIGNAL_STRENGTH = 0x0906
+SIT_SET_UNSOL_RESPONSE_FILTER = 0x0928
 SIT_SET_MODEMS_CONFIG = 0x093F
+SIT_SET_AP_SYSTEM_TIME = 0x0949
 SIT_SEND_SMS = 0x0040
 
 SIT_IND_NTN_STATE = 0x1309
@@ -362,6 +366,8 @@ SIT_MSG_NAMES = {
     0x0748: "SIT_SET_NR_MODE",
     0x0749: "SIT_GET_NR_MODE",
     0x074A: "SIT_IND_REG_FAILED",
+    0x074F: "SIT_SET_ALLOWED_NETWORK_TYPE_BITMAP",
+    0x0750: "SIT_GET_ALLOWED_NETWORK_TYPE_BITMAP",
     0x0754: "SIT_SET_SA_MODE",
     0x0755: "SIT_GET_SA_MODE",
     0x0800: "SIT_SET_RADIO_POWER",
@@ -378,7 +384,9 @@ SIT_MSG_NAMES = {
     0x0905: "SIT_IND_NITZ_TIME_RECEIVED",
     0x0906: "SIT_IND_SIGNAL_STRENGTH",
     0x090C: "SIT_GET_ACTIVITY_INFO",
+    0x0928: "SIT_SET_UNSOL_RESPONSE_FILTER",
     0x093F: "SIT_SET_MODEMS_CONFIG",
+    0x0949: "SIT_SET_AP_SYSTEM_TIME",
     0x0977: "SIT_GET_NTN_FEATURE",
     0x1309: "SIT_IND_NTN_STATE",
     0x4100: "SIT_OEM_GET_SAR_STATE",
@@ -1021,6 +1029,55 @@ def build_set_mobile_data_state_payload(mobile_data: bool, roaming_data: bool = 
 def build_set_modems_config_payload(num_modems: int) -> bytes:
     """Verified 1B payload (13B RCM) matching ProtocolRadioConfigBuilder::BuildSetModemsConfig @ 0x7f220."""
     return struct.pack("<B", 0 if num_modems == 1 else 1)
+
+
+def build_set_unsol_filter_payload(mask: int) -> bytes:
+    """Verified 4B payload (16B RCM) matching ProtocolMiscBuilder::BuildSetUnsolicitedResponseFilter @ 0x74d40."""
+    return struct.pack("<I", mask & 0xFFFFFFFF)
+
+
+def build_set_ap_system_time_payload(tm=None) -> bytes:
+    """Verified 6B payload (18B RCM) matching ProtocolMiscBuilder::BuildSetApSystemTime @ 0x76340."""
+    t = time.localtime() if tm is None else tm
+    return struct.pack(
+        "<6B",
+        (t.tm_year - 1900) & 0xFF,
+        (t.tm_mon - 1) & 0xFF,
+        t.tm_mday & 0xFF,
+        t.tm_hour & 0xFF,
+        t.tm_min & 0xFF,
+        t.tm_sec & 0xFF,
+    )
+
+
+def build_set_data_profile_payload(
+    apn: str,
+    profile_id: int = 0,
+    pdp_type: int = 3,
+    roam_pdp_type: int = 3,
+    auth_type: int = 0,
+    mtu: int = 1500,
+    enabled: bool = True,
+    preferred: bool = True,
+    persistent: bool = True,
+) -> bytes:
+    """Verified 234B payload (246B RCM = 0xF6) matching ProtocolPsBuilder::BuildSetDataProfile @ 0x7cae0."""
+    del mtu, preferred, persistent
+    buf = bytearray(234)
+    struct.pack_into("<I", buf, 0, profile_id & 0xFFFFFFFF)
+    ab = apn.encode("ascii")[:99]
+    buf[4 : 4 + len(ab)] = ab
+    buf[105] = pdp_type & 0xFF
+    buf[106] = roam_pdp_type & 0xFF
+    buf[107] = auth_type & 0xFF
+    struct.pack_into("<III", buf, 209, 1, 0, 0)
+    buf[221] = 1 if enabled else 0
+    struct.pack_into("<II", buf, 222, 0x11, 0)
+    return bytes(buf)
+
+
+def build_ipc_ch_flags(ch_id: int = 0, irq_override: int = 0, skip_sig: bool = False) -> int:
+    return (ch_id & 0xFF) | ((irq_override & 0xFFFF) << 8) | ((1 if skip_sig else 0) << 24)
 
 
 def build_initial_attach_apn_payload(
@@ -1844,6 +1901,19 @@ def run_self_test() -> int:
     assert decode_carrier_config_sim_info(bytes(100))["valid"] is False
     tests.append("Privacy-safe 0x4602 carrier config decoder (MCCMNC/SPN/PNN only, no ICCID/IMSI)")
 
+    # RIL init parity payloads + EL2 0x0906 skip_sig flag
+    assert build_set_unsol_filter_payload(0x1E) == b"\x1e\x00\x00\x00"
+    tm_fix = time.struct_time((2026, 12, 14, 9, 30, 45, 0, 348, 0))
+    assert build_set_ap_system_time_payload(tm_fix) == bytes([126, 11, 14, 9, 30, 45])
+    dp_pay = build_set_data_profile_payload("fast.t-mobile.com", profile_id=0, pdp_type=3, roam_pdp_type=3)
+    assert len(dp_pay) == 234
+    assert dp_pay[4 : 4 + 17] == b"fast.t-mobile.com"
+    assert dp_pay[105] == 3 and dp_pay[106] == 3 and dp_pay[221] == 1
+    assert struct.unpack_from("<I", dp_pay, 222)[0] == 0x11
+    assert build_ipc_ch_flags(245, 0, True) == (245 | (1 << 24))
+    assert build_ipc_ch_flags(245, 0, False) == 245
+    tests.append("RIL init parity payloads (0x0928/0x0949/0x0613) & skip_sig bit 24 encoding")
+
     for i, name in enumerate(tests, 1):
         print(f"  [PASS {i}/{len(tests)}] {name}")
     print(f"ALL {len(tests)}/{len(tests)} Silo Modem modem_ctl.py self-tests PASSED!")
@@ -2067,10 +2137,11 @@ def cmd_watch_ipc(link: SiloUsbModemLink, seconds: int) -> int:
 
 
 def _ipc_xchg(link: SiloUsbModemLink, is_raw: bool, tx_pay: bytes = b"",
-              ch_id: int = 0, irq_override: int = 0, timeout_ms: int = 1000, seq: int = 0x60):
+              ch_id: int = 0, irq_override: int = 0, timeout_ms: int = 1000, seq: int = 0x60,
+              skip_sig: bool = False):
     cmd = MD_CMD_RAW_XCHG if is_raw else MD_CMD_FMT_XCHG
     exp_ack = MD_ACK_RAW_XCHG if is_raw else MD_ACK_FMT_XCHG
-    ch_flags = (ch_id & 0xFF) | ((irq_override & 0xFFFF) << 8)
+    ch_flags = build_ipc_ch_flags(ch_id=ch_id, irq_override=irq_override, skip_sig=(skip_sig and not is_raw))
     pay = struct.pack("<II", timeout_ms & 0xFFFFFFFF, ch_flags & 0xFFFFFFFF) + tx_pay
     usb_tmo = max(5.0, (timeout_ms / 1000.0) + 5.0)
     rcmd, _, rpay, rtt_ms = link.exchange_smd1(cmd, seq & 0xFF, pay, timeout_s=usb_tmo)
@@ -2268,7 +2339,8 @@ def sit_exchange(
         tx_now = rcm if step == 0 else b""
         seq = (0x80 + (token & 0xF) + step) & 0xFF
         meta, rx_frame, rtt_ms = _ipc_xchg(
-            link, False, tx_now, ch_id=ch_id, irq_override=irq_override, timeout_ms=rem_ms, seq=seq
+            link, False, tx_now, ch_id=ch_id, irq_override=irq_override, timeout_ms=rem_ms, seq=seq,
+            skip_sig=True,
         )
         if meta[0] != 0:
             if sig_suppressed > 1:
@@ -2482,7 +2554,7 @@ def _sit_exchange_capture_sim_info(
         tx_now = rcm if step == 0 else b""
         seq = (0x80 + (token & 0xF) + step) & 0xFF
         meta, rx_frame, rtt_ms = _ipc_xchg(
-            link, False, tx_now, ch_id=ch_id, timeout_ms=rem_ms, seq=seq
+            link, False, tx_now, ch_id=ch_id, timeout_ms=rem_ms, seq=seq, skip_sig=True
         )
         if meta[0] != 0:
             if sig_suppressed > 1:
@@ -2531,7 +2603,7 @@ def _drain_for_sim_info(
     sig_suppressed = 0
     for idx in range(max_frames):
         rem_ms = max(150, min(400, int((deadline - time.monotonic()) * 1000)))
-        meta, rx_frame, rtt_ms = _ipc_xchg(link, False, b"", timeout_ms=rem_ms, seq=(0x60 + idx) & 0xFF)
+        meta, rx_frame, rtt_ms = _ipc_xchg(link, False, b"", timeout_ms=rem_ms, seq=(0x60 + idx) & 0xFF, skip_sig=True)
         if meta[0] != 0:
             if time.monotonic() >= deadline or ch_id in found_map:
                 break
@@ -2743,6 +2815,63 @@ def cmd_screen_state(
         label=f"SIT_SET_SCREEN_STATE({int(on)}, ch={ch_id})",
     )
     return _sit_rc(meta, dec)
+
+
+def cmd_unsol_filter(
+    link: SiloUsbModemLink, mask: int, ch_id: int = EXYNOS_CH_ID_FMT_0, timeout_ms: int = 5000
+) -> int:
+    meta, _, dec, _ = sit_exchange(
+        link, SIT_SET_UNSOL_RESPONSE_FILTER, build_set_unsol_filter_payload(mask),
+        token=0x0230, timeout_ms=timeout_ms, ch_id=ch_id,
+        label=f"SIT_SET_UNSOL_RESPONSE_FILTER(0x{mask:x}, ch={ch_id})",
+    )
+    return _sit_rc(meta, dec)
+
+
+def cmd_set_ap_time(
+    link: SiloUsbModemLink, ch_id: int = EXYNOS_CH_ID_FMT_0, timeout_ms: int = 5000
+) -> int:
+    meta, _, dec, _ = sit_exchange(
+        link, SIT_SET_AP_SYSTEM_TIME, build_set_ap_system_time_payload(),
+        token=0x0231, timeout_ms=timeout_ms, ch_id=ch_id,
+        label=f"SIT_SET_AP_SYSTEM_TIME(ch={ch_id})",
+    )
+    return _sit_rc(meta, dec)
+
+
+def cmd_set_data_profile(
+    link: SiloUsbModemLink, apn: str, pdp_type_name: str = "IPV4V6",
+    ch_id: int = EXYNOS_CH_ID_FMT_0, timeout_ms: int = 5000,
+) -> int:
+    pdp_t = SIT_PDP_TYPE_MAP.get(pdp_type_name.upper(), 3)
+    meta, _, dec, _ = sit_exchange(
+        link, SIT_SET_DATA_PROFILE,
+        build_set_data_profile_payload(apn, profile_id=0, pdp_type=pdp_t, roam_pdp_type=pdp_t),
+        token=0x0232, timeout_ms=timeout_ms, ch_id=ch_id,
+        label=f"SIT_SET_DATA_PROFILE({apn!r}, {pdp_type_name}, ch={ch_id})",
+    )
+    return _sit_rc(meta, dec)
+
+
+def cmd_allowed_ntw(
+    link: SiloUsbModemLink, ch_id: int = EXYNOS_CH_ID_FMT_0, timeout_ms: int = 5000
+) -> int:
+    meta, _, dec, _ = sit_exchange(
+        link, SIT_GET_ALLOWED_NETWORK_TYPE_BITMAP, b"",
+        token=0x0233, timeout_ms=timeout_ms, ch_id=ch_id,
+        label=f"SIT_GET_ALLOWED_NETWORK_TYPE_BITMAP(ch={ch_id})",
+    )
+    return _sit_rc(meta, dec)
+
+
+def cmd_ril_init(
+    link: SiloUsbModemLink, ch_id: int = EXYNOS_CH_ID_FMT_0, timeout_ms: int = 5000
+) -> int:
+    rc = 0
+    rc |= cmd_unsol_filter(link, 0x1E, ch_id=ch_id, timeout_ms=timeout_ms)
+    rc |= cmd_set_ap_time(link, ch_id=ch_id, timeout_ms=timeout_ms)
+    rc |= cmd_screen_state(link, True, ch_id=ch_id, timeout_ms=max(timeout_ms, 8000))
+    return rc
 
 
 def cmd_udl_stage(
@@ -3150,6 +3279,11 @@ def main() -> int:
     ap.add_argument("--set-ntw-manual", metavar="PLMN", help="Send SIT_SET_NTW_MODE_MANUAL (0x0705)")
     ap.add_argument("--manual-rat", type=lambda s: int(s, 0), default=0, help="Protocol RAT for --set-ntw-manual (default 0)")
     ap.add_argument("--screen-state", type=int, choices=(0, 1), metavar="{0,1}", help="Send SIT_SET_SCREEN_STATE (0x0902)")
+    ap.add_argument("--unsol-filter", type=lambda s: int(s, 0), default=None, metavar="MASK", help="Send SIT_SET_UNSOL_RESPONSE_FILTER (0x0928)")
+    ap.add_argument("--set-ap-time", action="store_true", help="Send SIT_SET_AP_SYSTEM_TIME (0x0949) from host localtime")
+    ap.add_argument("--set-data-profile", metavar="APN", help="Send SIT_SET_DATA_PROFILE (0x0613) with APN")
+    ap.add_argument("--allowed-ntw", action="store_true", help="Query SIT_GET_ALLOWED_NETWORK_TYPE_BITMAP (0x0750)")
+    ap.add_argument("--ril-init", action="store_true", help="Android RIL startup parity: unsol-filter 0x1E + set-ap-time + screen-state 1")
     ap.add_argument("--dial", metavar="NUMBER", help="Build & send SIT_DIAL outgoing cellular voice call")
     ap.add_argument("--hangup", action="store_true", help="Send SIT_HANGUP call release")
     ap.add_argument("--answer", action="store_true", help="Send SIT_ANSWER call accept")
@@ -3186,6 +3320,8 @@ def main() -> int:
         args.stack_status, args.set_stack is not None, args.set_ps is not None,
         args.avail_networks, args.set_ntw_manual is not None,
         args.screen_state is not None,
+        args.unsol_filter is not None, args.set_ap_time,
+        args.set_data_profile is not None, args.allowed_ntw, args.ril_init,
         args.dial is not None, args.hangup, args.answer,
         args.send_sms is not None,
         args.pktproc_info, args.pktproc_tx is not None, args.pktproc_rx, args.rmnet_ping is not None,
@@ -3276,6 +3412,19 @@ def main() -> int:
             rc |= cmd_data_list(link, ch_id=slot_ch, timeout_ms=max(args.ipc_timeout, 2500))
         if args.screen_state is not None:
             rc |= cmd_screen_state(link, args.screen_state == 1, ch_id=slot_ch, timeout_ms=max(args.ipc_timeout, 10000))
+        if args.unsol_filter is not None:
+            rc |= cmd_unsol_filter(link, args.unsol_filter, ch_id=slot_ch, timeout_ms=max(args.ipc_timeout, 5000))
+        if args.set_ap_time:
+            rc |= cmd_set_ap_time(link, ch_id=slot_ch, timeout_ms=max(args.ipc_timeout, 5000))
+        if args.set_data_profile is not None:
+            rc |= cmd_set_data_profile(
+                link, args.set_data_profile, pdp_type_name=(args.pdp_type or "IPV4V6"),
+                ch_id=slot_ch, timeout_ms=max(args.ipc_timeout, 5000),
+            )
+        if args.allowed_ntw:
+            rc |= cmd_allowed_ntw(link, ch_id=slot_ch, timeout_ms=max(args.ipc_timeout, 5000))
+        if args.ril_init:
+            rc |= cmd_ril_init(link, ch_id=slot_ch, timeout_ms=max(args.ipc_timeout, 5000))
         if args.stack_status:
             rc |= cmd_stack_status(link, ch_id=slot_ch, timeout_ms=max(args.ipc_timeout, 5000))
         if args.set_stack is not None:

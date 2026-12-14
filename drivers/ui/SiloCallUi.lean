@@ -96,7 +96,7 @@ def colAmber       : UInt64 := 0xFFFFD166
 def colAmberDark   : UInt64 := 0xFF33280E
 def colRed         : UInt64 := 0xFFFF5C5C
 def colRedDark     : UInt64 := 0xFF381218
-def colCrimson     : UInt64 := 0xFFD92638
+def colCrimson     : UInt64 := 0xFFB91C2C -- 5.44:1 with colWhite (0xFFE6EDF3)
 def colCrimsonHi   : UInt64 := 0xFFFF4D5E
 def colWhite       : UInt64 := 0xFFE6EDF3
 def colMuted       : UInt64 := 0xFF7D93B0
@@ -372,17 +372,17 @@ def callUiDrawBtn (btnId pressed active : UInt32) : BaseIO Unit := do
     -- btnEndCall (3): full-width crimson hangup bar (1248 × 340)
     let bg := if isDown then colCrimsonHi else colCrimson
     let bd := if isDown then colWhite else colRed
-    let fg := colWhite
+    let fg := if isDown then colPressFg else colWhite -- 5.91:1 pressed / 5.44:1 normal
     drawBorderBox x y w h 5 bg bd
     -- "END CALL" (8 × 56 = 448 px at scale 7 -> x + 400, y + 116)
     drawPacked (x + 400) (y + 116) 7 fg bg
       (pack8 0x45 0x4E 0x44 0x20 0x43 0x41 0x4C 0x4C) 8
     -- "SIP BYE / SIT HANGUP" (20 × 24 = 480 px at scale 3 -> x + 384, y + 224)
-    drawPacked (x + 384) (y + 224) 3 colWhite bg
+    drawPacked (x + 384) (y + 224) 3 fg bg
       (pack8 0x53 0x49 0x50 0x20 0x42 0x59 0x45 0x20) 8
-    drawPacked (x + 576) (y + 224) 3 colWhite bg
+    drawPacked (x + 576) (y + 224) 3 fg bg
       (pack8 0x2F 0x20 0x53 0x49 0x54 0x20 0x48 0x41) 8
-    drawPacked (x + 768) (y + 224) 3 colWhite bg
+    drawPacked (x + 768) (y + 224) 3 fg bg
       (pack4 0x4E 0x47 0x55 0x50) 4
 
 /-! ## 6. Live In-Call Cards, VU Meter & Full Renderer (`silo_call_ui_draw`) -/

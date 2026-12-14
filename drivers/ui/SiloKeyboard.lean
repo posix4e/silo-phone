@@ -87,7 +87,7 @@ def colAmberDark   : UInt64 := 0xFF33280E
 def colCyan        : UInt64 := 0xFF5CE1E6
 def colCyanDark    : UInt64 := 0xFF0D2E38
 def colWhite       : UInt64 := 0xFFE6EDF3
-def colMuted       : UInt64 := 0xFF7D93B0
+def colMuted       : UInt64 := 0xFF9AB0CA -- 6.31:1 on colSpecBg (0xFF1D2C44)
 def colBorder      : UInt64 := 0xFF23344E
 
 /-! ## 3. Key Geometry (`0..30`) & Dual-Page Code Maps (Total, Zero-Multiplication) -/

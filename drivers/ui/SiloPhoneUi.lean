@@ -427,20 +427,6 @@ private def drawDec2 (x y scale fg bg val : UInt64) : BaseIO Unit := do
   drawCh x y (0x30 + d1) scale fg bg
   drawCh (x + step) y (0x30 + r1) scale fg bg
 
-/-- Draws a 3-digit right-aligned decimal number (`  0`..`100`) without division/modulo. -/
-private def drawDec3Spaced (x y scale fg bg val : UInt64) : BaseIO Unit := do
-  let step := scale <<< 3
-  let v := if val <= 999 then val else 999
-  let d2 := countUnit v 100 0
-  let r2 := subUnit v 100 d2
-  let d1 := countUnit r2 10 0
-  let r1 := subUnit r2 10 d1
-  let c2 := if d2 == 0 then 0x20 else 0x30 + d2
-  let c1 := if d2 == 0 && d1 == 0 then 0x20 else 0x30 + d1
-  drawCh x y c2 scale fg bg
-  drawCh (x + step) y c1 scale fg bg
-  drawCh (x + (step <<< 1)) y (0x30 + r1) scale fg bg
-
 /-- Draws a 4-digit zero-padded decimal number (`0000..9999`) without division/modulo. -/
 private def drawDec4 (x y scale fg bg val : UInt64) : BaseIO Unit := do
   let step := scale <<< 3
@@ -456,90 +442,7 @@ private def drawDec4 (x y scale fg bg val : UInt64) : BaseIO Unit := do
   drawCh (x + (step <<< 1)) y (0x30 + d1) scale fg bg
   drawCh (x + (step <<< 1) + step) y (0x30 + r1) scale fg bg
 
-/-! ## 6. Status Bar, Dial Display, Keypad & Touch Crosshair Renderers -/
-
-/-- Renders the crisp top status bar strictly at `y = 188..300` (below punch-hole camera):
-    brand label + VAULT lock badge + UFS badge + Touch badge + Battery % gauge. -/
-private def drawStatusBar (batteryPct flags : UInt64) : BaseIO Unit := do
-  -- Emerald top accent line strictly at y = 170..176
-  fillRect 48 170 1248 6 colEmerald
-  -- Status bar container (y = 188..300)
-  drawBorderBox 48 188 1248 112 2 colPanel colPanelBorder
-
-  -- Left title: "SILO EL2" (scale 3 -> 8 × 24 = 192 px, x = 72..264, y = 232)
-  drawPacked 72 232 3 colEmerald colPanel
-    (pack8 0x53 0x49 0x4C 0x4F 0x20 0x45 0x4C 0x32) 8
-
-  -- Badge 1: VAULT lock state (x = 292, y = 210, w = 232, h = 68)
-  let vaultOk := (flags &&& flagVaultUnlocked) != 0
-  let vBg := if vaultOk then colEmeraldDark else colAmberDark
-  let vFg := if vaultOk then colEmerald else colAmber
-  drawBorderBox 292 210 232 68 2 vBg vFg
-  if vaultOk then
-    -- "VAULT:OK"
-    drawPacked 312 232 3 vFg vBg
-      (pack8 0x56 0x41 0x55 0x4C 0x54 0x3A 0x4F 0x4B) 8
-  else
-    -- "VAULT:LK"
-    drawPacked 312 232 3 vFg vBg
-      (pack8 0x56 0x41 0x55 0x4C 0x54 0x3A 0x4C 0x4B) 8
-
-  -- Badge 2: UFS status (x = 540, y = 210, w = 192, h = 68)
-  let ufsOk := (flags &&& flagUfsOnline) != 0
-  let uBg := if ufsOk then colEmeraldDark else colPanel
-  let uFg := if ufsOk then colEmerald else colMuted
-  drawBorderBox 540 210 192 68 2 uBg uFg
-  if ufsOk then
-    -- "UFS:OK"
-    drawPacked 564 232 3 uFg uBg
-      (pack8 0x55 0x46 0x53 0x3A 0x4F 0x4B 0x20 0x20) 6
-  else
-    -- "UFS:--"
-    drawPacked 564 232 3 uFg uBg
-      (pack8 0x55 0x46 0x53 0x3A 0x2D 0x2D 0x20 0x20) 6
-
-  -- Badge 3: Touch status (x = 748, y = 210, w = 192, h = 68)
-  let tchOk := (flags &&& flagTouchOnline) != 0
-  let tBg := if tchOk then colCyanDark else colAmberDark
-  let tFg := if tchOk then colCyan else colAmber
-  drawBorderBox 748 210 192 68 2 tBg tFg
-  if tchOk then
-    -- "TCH:ON"
-    drawPacked 772 232 3 tFg tBg
-      (pack8 0x54 0x43 0x48 0x3A 0x4F 0x4E 0x20 0x20) 6
-  else
-    -- "TCH:--"
-    drawPacked 772 232 3 tFg tBg
-      (pack8 0x54 0x43 0x48 0x3A 0x2D 0x2D 0x20 0x20) 6
-
-  -- Badge 4: Battery % + mini charge bar (x = 956, y = 210, w = 316, h = 68)
-  let batKnown := batteryPct <= 100
-  let bBg :=
-    if !batKnown then colPanel
-    else if batteryPct >= 30 then colEmeraldDark
-    else if batteryPct >= 15 then colAmberDark
-    else colRedDark
-  let bFg :=
-    if !batKnown then colMuted
-    else if batteryPct >= 30 then colEmerald
-    else if batteryPct >= 15 then colAmber
-    else colRed
-  drawBorderBox 956 210 316 68 2 bBg bFg
-  -- "BAT:" (4 chars = 96 px, x = 976..1072, y = 224)
-  drawPacked 976 224 3 bFg bBg (pack4 0x42 0x41 0x54 0x3A) 4
-  if batKnown then
-    drawDec3Spaced 1072 224 3 bFg bBg batteryPct
-    drawCh 1144 224 0x25 3 bFg bBg -- '%'
-    -- Mini battery bar (x = 976, y = 258, w = 276, h = 10): fill = batteryPct * 2 + batteryPct/2 (~250 px at 100%)
-    fillRect 976 258 276 10 colBg
-    let fillW := (batteryPct <<< 1) + (batteryPct >>> 1) + (batteryPct >>> 2) -- 0..275 px
-    if fillW > 0 then
-      let clamped := if fillW <= 276 then fillW else 276
-      fillRect 976 258 clamped 10 bFg
-  else
-    -- " --%"
-    drawPacked 1072 224 3 bFg bBg (pack4 0x20 0x2D 0x2D 0x25) 4
-    fillRect 976 258 276 10 colBg
+/-! ## 6. Dial Display, Keypad & Touch Crosshair Renderers -/
 
 private partial def drawDialDigitsLoop (x y fg bg buf len idx : UInt64) : BaseIO Unit := do
   if idx >= len then return ()
@@ -733,23 +636,10 @@ def drawTouchCrosshair (touchX touchY : UInt32) : BaseIO Unit := do
   fillRect bx0 by0 16 16 colEmerald
   fillRect vx0 hy0 4 4 colWhite
 
-/-- Renders the footer hint strip (`y = 2772..2796`, safely above bottom rounded OLED bezel). -/
-private def drawFooter : BaseIO Unit := do
-  -- "SILO-EL2" + " PURE-LE" + "AN UI | " + "VOL-: FA" + "STBOOT" (38 chars × 24 = 912 px -> x = 216)
-  drawPacked 216 2772 3 colMuted colBg
-    (pack8 0x53 0x49 0x4C 0x4F 0x2D 0x45 0x4C 0x32) 8
-  drawPacked 408 2772 3 colMuted colBg
-    (pack8 0x20 0x50 0x55 0x52 0x45 0x2D 0x4C 0x45) 8
-  drawPacked 600 2772 3 colMuted colBg
-    (pack8 0x41 0x4E 0x20 0x55 0x49 0x20 0x7C 0x20) 8
-  drawPacked 792 2772 3 colMuted colBg
-    (pack8 0x56 0x4F 0x4C 0x2D 0x3A 0x20 0x46 0x41) 8
-  drawPacked 984 2772 3 colMuted colBg
-    (pack8 0x53 0x54 0x42 0x4F 0x4F 0x54 0x20 0x20) 6
-
 /-- Full pure-Lean framebuffer renderer for the Pixel 9 Pro XL (`1344 × 2992`, ARGB8888) phone dialer.
-    Draws strictly at `y >= 170` (below punch-hole camera):
-      - `batteryPct` : `0..100` (or `> 100` / `0xFF` if unknown)
+    Draws content inside the SiloShell app body (`y = 276..2732`); shell chrome owns the status bar
+    (`y = 170..268`) and bottom dock (`y = 2740..2956`).
+      - `batteryPct` : retained in ABI (`0..100` or `0xFF`; rendered by `SiloShell.drawChrome`)
       - `flags`      : bit 0 = VAULT unlocked, bit 1 = UFS online, bit 2 = Touch online,
                        bit 3 = CALL active, bit 4 = Touch pressed (draw crosshair & live X/Y)
       - `dialBuf`    : packed 15 × 4-bit BCD digits in `[59:0]`
@@ -761,12 +651,11 @@ def drawDialer
     (batteryPct flags : UInt32)
     (dialBuf : UInt64)
     (dialLen pressedKey touchX touchY : UInt32) : BaseIO Unit := do
+  let _ := batteryPct
   -- Clear safe OLED region (y = 170..2992) without touching punch-hole band y = 0..169
   fillRect 0 safeTopY displayWidth (displayHeight - safeTopY) colBg
-  drawStatusBar batteryPct.toUInt64 flags.toUInt64
   drawDialDisplay flags.toUInt64 dialBuf dialLen.toUInt64 pressedKey.toUInt64 touchX.toUInt64 touchY.toUInt64
   drawAllKeysLoop 0 pressedKey.toUInt64
-  drawFooter
   if (flags.toUInt64 &&& flagTouchPressed) != 0 then
     drawTouchCrosshair touchX touchY
 

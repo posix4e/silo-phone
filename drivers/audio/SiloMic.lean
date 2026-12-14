@@ -124,6 +124,31 @@ def aocMinSuperbinHdr  : UInt64 := 0x1080     -- full superbin header fields rea
 def aocAuthMagic       : UInt32 := 0x00434F41 -- "AOC\0"
 def aocSuperbinMagic   : UInt32 := 0xAABBCCDD
 def aocParamMagic      : UInt32 := 0x0A0CDA7A -- `AOC_PARAMETER_MAGIC` (`aoc.h:322`)
+-- Verbatim post-boot `aoc_control_block` header (`aoc_core.ko:0x6520`, `0xa188`, `0x8ce8`, verified live `#67`):
+--   +0x00: magic (0xA0C00A0C when fully online; note live `#67` showed 0x00000000 while +0x18..+0x20 were populated!)
+--   +0x18: service_count (94 = 0x5E on live komodo, must be 1..200 per `aoc_did_become_online:0x4630`)
+--   +0x1C: service_size  (92 = 0x5C on live komodo, >= 0x5C for 2 directions)
+--   +0x20: services_off  (0xC0 on live komodo, relative to ctrlPhys = 0x95C00000)
+def aocControlMagic    : UInt32 := 0xA0C00A0C
+def aocCtrlOffSvcCnt   : UInt64 := 0x18
+def aocCtrlOffSvcSize  : UInt64 := 0x1C
+def aocCtrlOffSvcOff   : UInt64 := 0x20
+def aocSvcOffFlags     : UInt64 := 0x20
+def aocSvcDirStride    : UInt64 := 0x1C       -- 28 B per direction (dir0=0x24..0x3F, dir1=0x40..0x5B)
+def aocSvcOffRingBase  : UInt64 := 0x24       -- relative to ctrlPhys (0x95C00000)
+def aocSvcOffRingSize  : UInt64 := 0x28       -- bytes (ring) or slot_size (queue)
+def aocSvcOffNSlots    : UInt64 := 0x2C       -- slots (queue)
+def aocSvcOffBytesWr   : UInt64 := 0x30       -- monotonic bytes_written / msgs_written
+def aocSvcOffBytesRd   : UInt64 := 0x34       -- monotonic bytes_read / msgs_read
+def aocSvcOffWrOff     : UInt64 := 0x38       -- circular write_offset
+def aocSvcOffRdOff     : UInt64 := 0x3C       -- circular read_offset
+def aocSvcTypeMask     : UInt64 := 0x70000
+def aocSvcTypeRing     : UInt64 := 0x10000    -- `aoc_service_is_ring:0x6dd8`
+def aocMaxServices     : UInt64 := 200        -- `aoc_did_become_online:0x4630: cmp w21, #0xc9`
+def aocMinSvcSize      : UInt64 := 0x5C       -- 0x24 + 2 * 0x1C = 92 B
+def aocMaxSvcSize      : UInt64 := 0x200
+def aocMinSvcOff       : UInt64 := 0xC0
+def aocMaxSvcOff       : UInt64 := 0x1000
 -- Verbatim 22-entry TLV parameter table (`aoc_core.ko:aoc_fw_callback:0x27cc..0x28ec`, `aoc_pass_fw_information:0x3398`):
 --   Header (12 B): { magic = 0x0A0CDA7A, count = 22 (0x16), totalBytes = 276 (0x114) }
 --   Note: key 0x1004 is genuinely skipped in `aoc_fw_callback`.
@@ -1217,5 +1242,400 @@ def aocRingIpcProbe (ipcPhys : UInt64) : BaseIO UInt64 := do
   if cnt == faultSentinel || tot == faultSentinel || cnt64 == 0 || cnt64 > 64 || tot.toUInt64 < 12 then return 0
   if !isValidAocDramRange ipcPhys ((tot.toUInt64 + 3) &&& (0xFFFFFFFFFFFFFFFC : UInt64)) then return 0
   return okBit ||| ((cnt.toUInt64 &&& 0xFFFF) <<< 32) ||| tot.toUInt64
+
+/-! ## 5. Verbatim `aoc_control_block` Service Discovery & Circular Ring Helpers (`aoc_core.ko`) -/
+
+def isValidAocCtrlHdr (magic : UInt32) (svcCnt svcSize svcOff : UInt32) (allowZeroMagic : Bool) : Bool :=
+  let mOk := magic == aocControlMagic || (allowZeroMagic && magic == 0)
+  let c := svcCnt.toUInt64
+  let s := svcSize.toUInt64
+  let o := svcOff.toUInt64
+  mOk && c >= 1 && c <= aocMaxServices &&
+  s >= aocMinSvcSize && s <= aocMaxSvcSize &&
+  o >= aocMinSvcOff && o <= aocMaxSvcOff && (o &&& (3 : UInt64)) == 0
+
+def aocRingAvailToRead (ringSz bw br : UInt64) : UInt64 :=
+  if ringSz == 0 then 0
+  else
+    let diff := (bw - br) &&& (0xFFFFFFFF : UInt64)
+    if diff > ringSz then ringSz else diff
+
+def aocRingAvailToWrite (ringSz bw br : UInt64) : UInt64 :=
+  if ringSz == 0 then 0
+  else
+    let used := (bw - br) &&& (0xFFFFFFFF : UInt64)
+    if used >= ringSz then 0 else ringSz - used
+
+def aocRingWrapAdd (off delta ringSz : UInt64) : UInt64 :=
+  if ringSz == 0 then 0
+  else
+    let next := (off + delta) &&& (0xFFFFFFFF : UInt64)
+    if next >= ringSz then next - ringSz else next
+
+def packAocCtrlInfo (svcCnt svcSize svcOff : UInt64) : UInt64 :=
+  okBit ||| ((svcCnt &&& (0xFF : UInt64)) <<< 48) ||| ((svcSize &&& (0xFFFF : UInt64)) <<< 32) ||| (svcOff &&& (0xFFFFFFFF : UInt64))
+
+def packAocSvcDesc (magicReady : Bool) (flags ringSz ringOff : UInt64) : UInt64 :=
+  let mBit : UInt64 := if magicReady then ((1 : UInt64) <<< 62) else 0
+  okBit ||| mBit ||| (((flags >>> 16) &&& (0x3F : UInt64)) <<< 56) ||| ((ringSz &&& (0xFFFFFF : UInt64)) <<< 32) ||| (ringOff &&& (0xFFFFFFFF : UInt64))
+
+-- Shift-add multiply avoiding `lean_uint64_mul` runtime helper
+private partial def mulU64NoHelper (a b acc : UInt64) : UInt64 :=
+  if b == 0 then acc
+  else
+    let nextAcc := if (b &&& (1 : UInt64)) != 0 then acc + a else acc
+    mulU64NoHelper (a <<< 1) (b >>> 1) nextAcc
+
+private def aocSvcAddr (ctrlPhys svcOff svcIdx svcSize : UInt64) : UInt64 :=
+  ctrlPhys + svcOff + mulU64NoHelper svcIdx svcSize 0
+
+private def probeRead8Aligned (addr : UInt64) : BaseIO UInt64 := do
+  let w ← probeRead32 (addr &&& (0xFFFFFFFFFFFFFFFC : UInt64))
+  if w == faultSentinel then return (0x100 : UInt64)
+  let sh := (addr &&& (3 : UInt64)) <<< 3
+  return (w.toUInt64 >>> sh) &&& (0xFF : UInt64)
+
+private def probeWrite8Aligned (addr val : UInt64) : BaseIO Bool := do
+  let wa := addr &&& (0xFFFFFFFFFFFFFFFC : UInt64)
+  let cur ← probeRead32 wa
+  if cur == faultSentinel then return false
+  let sh := (addr &&& (3 : UInt64)) <<< 3
+  let mask : UInt64 := (0xFF : UInt64) <<< sh
+  let next : UInt64 := (cur.toUInt64 &&& ((0xFFFFFFFF : UInt64) ^^^ mask)) ||| ((val &&& (0xFF : UInt64)) <<< sh)
+  let err ← probeWrite32 wa next.toUInt32
+  return err == 0
+
+private partial def waitAocCtrlLoop (ctrlPhys remMs lastMagic : UInt64) : BaseIO UInt64 := do
+  let m ← probeRead32 ctrlPhys
+  if m != faultSentinel && m == aocControlMagic then
+    let cnt ← probeRead32 (ctrlPhys + aocCtrlOffSvcCnt)
+    let sz  ← probeRead32 (ctrlPhys + aocCtrlOffSvcSize)
+    let off ← probeRead32 (ctrlPhys + aocCtrlOffSvcOff)
+    if cnt != faultSentinel && sz != faultSentinel && off != faultSentinel && isValidAocCtrlHdr m cnt sz off false then
+      return packAocCtrlInfo cnt.toUInt64 sz.toUInt64 off.toUInt64
+  let mSave := if m == faultSentinel then lastMagic else m.toUInt64
+  if remMs < 5 then
+    return ((0xE5 : UInt64) <<< 48) ||| (mSave &&& (0xFFFFFFFF : UInt64))
+  delayMs 5
+  waitAocCtrlLoop ctrlPhys (remMs - 5) mSave
+
+/-- Polls `ctrlPhys` (`0x95C00000`) every 5 ms (capped at 5000 ms) for verbatim post-boot
+    `aoc_control_block` magic `0xA0C00A0C` (`aoc_core.ko:0x6520`, `0xa188`, `0x8ce8`).
+    Note: `pixel_main.c` should invalidate D-cache at `0x95C00000` before calling (e.g. loop
+    `el2_dcache_civac_range` + `timeoutMs=0`).
+    Returns `(1 <<< 63) | (svcCount8 <<< 48) | (svcSize16 <<< 32) | servicesOff32` when ready,
+    `0xE1` on bad range, or `(0xE5 <<< 48) | lastMagic32` on timeout. -/
+@[export silo_aoc_wait_control_ready]
+def aocWaitControlReady (ctrlPhys : UInt64) (timeoutMs : UInt32) : BaseIO UInt64 := do
+  if !isValidAocDramRange ctrlPhys 0x40 then return 0xE1
+  let ms := if timeoutMs.toUInt64 > 5000 then 5000 else timeoutMs.toUInt64
+  waitAocCtrlLoop ctrlPhys ms 0
+
+/-- Reads verbatim `aoc_service_descriptor` (`aoc_core.ko:0x8cac`, `0x622c`) for `(svcIdx, dir)`.
+    Accepts `magic == 0xA0C00A0C` (sets `bit62=1`) or structurally valid `magic == 0` (`bit62=0`)
+    for read-only inspection while AoC reports `HDR[0]=0` (`#67`).
+    Returns `(1 <<< 63) | (magicReady <<< 62) | (((flags>>>16)&0x3F) <<< 56) | (ringSz24 <<< 32) | ringOff32`,
+    or `0` if invalid/fault. -/
+@[export silo_aoc_describe_service]
+def aocDescribeService (ctrlPhys : UInt64) (svcIdx dir : UInt32) : BaseIO UInt64 := do
+  if !isValidAocDramRange ctrlPhys 0x40 || dir.toUInt64 > 1 then return 0
+  let magic ← probeRead32 ctrlPhys
+  let cnt   ← probeRead32 (ctrlPhys + aocCtrlOffSvcCnt)
+  let sz    ← probeRead32 (ctrlPhys + aocCtrlOffSvcSize)
+  let off   ← probeRead32 (ctrlPhys + aocCtrlOffSvcOff)
+  if magic == faultSentinel || cnt == faultSentinel || sz == faultSentinel || off == faultSentinel then return 0
+  if !isValidAocCtrlHdr magic cnt sz off true then return 0
+  if svcIdx.toUInt64 >= cnt.toUInt64 then return 0
+  let svcPa := aocSvcAddr ctrlPhys off.toUInt64 svcIdx.toUInt64 sz.toUInt64
+  if !isValidAocDramRange svcPa sz.toUInt64 then return 0
+  let flags ← probeRead32 (svcPa + aocSvcOffFlags)
+  let dirPa := svcPa + (if dir.toUInt64 == 0 then 0 else aocSvcDirStride)
+  let rOff  ← probeRead32 (dirPa + aocSvcOffRingBase)
+  let rSz   ← probeRead32 (dirPa + aocSvcOffRingSize)
+  if flags == faultSentinel || rOff == faultSentinel || rSz == faultSentinel then return 0
+  return packAocSvcDesc (magic == aocControlMagic) flags.toUInt64 rSz.toUInt64 rOff.toUInt64
+
+private partial def copySvcNameLoop (svcPa idx : UInt64) : BaseIO UInt64 := do
+  if idx >= 31 then
+    txWrite8 31 0
+    return 31
+  let b ← probeRead8Aligned (svcPa + idx)
+  if b > 0xFF then
+    txWrite8 idx.toUInt32 0
+    return idx
+  if b == 0 then
+    txWrite8 idx.toUInt32 0
+    return idx
+  txWrite8 idx.toUInt32 b.toUInt32
+  copySvcNameLoop svcPa (idx + 1)
+
+/-- Copies the NUL-terminated service name (`<= 31 B`) of `svcIdx` into `tx_buf[0..31]`.
+    Returns `(1 <<< 63) | (magicReady <<< 62) | nameLen`, or `0` if invalid/fault. -/
+@[export silo_aoc_read_service_name]
+def aocReadServiceName (ctrlPhys : UInt64) (svcIdx : UInt32) : BaseIO UInt64 := do
+  if !isValidAocDramRange ctrlPhys 0x40 then return 0
+  let magic ← probeRead32 ctrlPhys
+  let cnt   ← probeRead32 (ctrlPhys + aocCtrlOffSvcCnt)
+  let sz    ← probeRead32 (ctrlPhys + aocCtrlOffSvcSize)
+  let off   ← probeRead32 (ctrlPhys + aocCtrlOffSvcOff)
+  if magic == faultSentinel || cnt == faultSentinel || sz == faultSentinel || off == faultSentinel then return 0
+  if !isValidAocCtrlHdr magic cnt sz off true then return 0
+  if svcIdx.toUInt64 >= cnt.toUInt64 then return 0
+  let svcPa := aocSvcAddr ctrlPhys off.toUInt64 svcIdx.toUInt64 sz.toUInt64
+  if !isValidAocDramRange svcPa sz.toUInt64 then return 0
+  let n ← copySvcNameLoop svcPa 0
+  let mBit : UInt64 := if magic == aocControlMagic then ((1 : UInt64) <<< 62) else 0
+  return okBit ||| mBit ||| n
+
+-- Pure ASCII byte matchers for verified `aoc_alsa_dev_util.ko` & live `/tmp/aoc_ipc_live.bin` (`#70`) service names
+-- (zero `String`/heap allocations):
+--   0="audio_output_control" 1="audio_input_control" 2="audio_playback0" 3="audio_capture0"
+--   4="audio_voip_rx" 5="audio_voip_tx" 6="audio_incall_pb_0" 7="audio_incall_cap_0"
+--   8="control" 9="ultrasonic_capture" 10="ambient_pcm" 11="audio_playback6"
+--   12="audio_capture2" 13="audio_rtp_tx" 14="audio_rtp_rx"
+private def aocTargetNameLen (tid : UInt64) : UInt64 :=
+  if tid == 0 then 20
+  else if tid == 1 then 19
+  else if tid == 2 then 15
+  else if tid == 3 then 14
+  else if tid == 4 then 13
+  else if tid == 5 then 13
+  else if tid == 6 then 17
+  else if tid == 7 then 18
+  else if tid == 8 then 7
+  else if tid == 9 then 18
+  else if tid == 10 then 11
+  else if tid == 11 then 15
+  else if tid == 12 then 14
+  else if tid == 13 then 12
+  else if tid == 14 then 12
+  else 0
+
+private def aocTargetByte (tid pos : UInt64) : UInt64 :=
+  let a : UInt64 := 0x61; let b : UInt64 := 0x62; let c : UInt64 := 0x63
+  let d : UInt64 := 0x64; let e : UInt64 := 0x65; let i : UInt64 := 0x69
+  let k : UInt64 := 0x6B; let l : UInt64 := 0x6C; let m : UInt64 := 0x6D
+  let n : UInt64 := 0x6E; let o : UInt64 := 0x6F; let p : UInt64 := 0x70
+  let r : UInt64 := 0x72; let s : UInt64 := 0x73; let t : UInt64 := 0x74
+  let u : UInt64 := 0x75; let v : UInt64 := 0x76; let x : UInt64 := 0x78
+  let y : UInt64 := 0x79; let us : UInt64 := 0x5F
+  let d0 : UInt64 := 0x30; let d2 : UInt64 := 0x32; let d6 : UInt64 := 0x36
+  if tid == 0 then -- audio_output_control
+    match pos with
+    | 0 => a | 1 => u | 2 => d | 3 => i | 4 => o | 5 => us
+    | 6 => o | 7 => u | 8 => t | 9 => p | 10 => u | 11 => t | 12 => us
+    | 13 => c | 14 => o | 15 => n | 16 => t | 17 => r | 18 => o | 19 => l | _ => 0
+  else if tid == 1 then -- audio_input_control
+    match pos with
+    | 0 => a | 1 => u | 2 => d | 3 => i | 4 => o | 5 => us
+    | 6 => i | 7 => n | 8 => p | 9 => u | 10 => t | 11 => us
+    | 12 => c | 13 => o | 14 => n | 15 => t | 16 => r | 17 => o | 18 => l | _ => 0
+  else if tid == 2 then -- audio_playback0
+    match pos with
+    | 0 => a | 1 => u | 2 => d | 3 => i | 4 => o | 5 => us
+    | 6 => p | 7 => l | 8 => a | 9 => y | 10 => b | 11 => a | 12 => c | 13 => k | 14 => d0 | _ => 0
+  else if tid == 3 then -- audio_capture0
+    match pos with
+    | 0 => a | 1 => u | 2 => d | 3 => i | 4 => o | 5 => us
+    | 6 => c | 7 => a | 8 => p | 9 => t | 10 => u | 11 => r | 12 => e | 13 => d0 | _ => 0
+  else if tid == 4 then -- audio_voip_rx
+    match pos with
+    | 0 => a | 1 => u | 2 => d | 3 => i | 4 => o | 5 => us
+    | 6 => v | 7 => o | 8 => i | 9 => p | 10 => us | 11 => r | 12 => x | _ => 0
+  else if tid == 5 then -- audio_voip_tx
+    match pos with
+    | 0 => a | 1 => u | 2 => d | 3 => i | 4 => o | 5 => us
+    | 6 => v | 7 => o | 8 => i | 9 => p | 10 => us | 11 => t | 12 => x | _ => 0
+  else if tid == 6 then -- audio_incall_pb_0
+    match pos with
+    | 0 => a | 1 => u | 2 => d | 3 => i | 4 => o | 5 => us
+    | 6 => i | 7 => n | 8 => c | 9 => a | 10 => l | 11 => l | 12 => us
+    | 13 => p | 14 => b | 15 => us | 16 => d0 | _ => 0
+  else if tid == 7 then -- audio_incall_cap_0
+    match pos with
+    | 0 => a | 1 => u | 2 => d | 3 => i | 4 => o | 5 => us
+    | 6 => i | 7 => n | 8 => c | 9 => a | 10 => l | 11 => l | 12 => us
+    | 13 => c | 14 => a | 15 => p | 16 => us | 17 => d0 | _ => 0
+  else if tid == 8 then -- control
+    match pos with
+    | 0 => c | 1 => o | 2 => n | 3 => t | 4 => r | 5 => o | 6 => l | _ => 0
+  else if tid == 9 then -- ultrasonic_capture
+    match pos with
+    | 0 => u | 1 => l | 2 => t | 3 => r | 4 => a | 5 => s | 6 => o | 7 => n | 8 => i | 9 => c | 10 => us
+    | 11 => c | 12 => a | 13 => p | 14 => t | 15 => u | 16 => r | 17 => e | _ => 0
+  else if tid == 10 then -- ambient_pcm
+    match pos with
+    | 0 => a | 1 => m | 2 => b | 3 => i | 4 => e | 5 => n | 6 => t | 7 => us
+    | 8 => p | 9 => c | 10 => m | _ => 0
+  else if tid == 11 then -- audio_playback6
+    match pos with
+    | 0 => a | 1 => u | 2 => d | 3 => i | 4 => o | 5 => us
+    | 6 => p | 7 => l | 8 => a | 9 => y | 10 => b | 11 => a | 12 => c | 13 => k | 14 => d6 | _ => 0
+  else if tid == 12 then -- audio_capture2
+    match pos with
+    | 0 => a | 1 => u | 2 => d | 3 => i | 4 => o | 5 => us
+    | 6 => c | 7 => a | 8 => p | 9 => t | 10 => u | 11 => r | 12 => e | 13 => d2 | _ => 0
+  else if tid == 13 then -- audio_rtp_tx
+    match pos with
+    | 0 => a | 1 => u | 2 => d | 3 => i | 4 => o | 5 => us
+    | 6 => r | 7 => t | 8 => p | 9 => us | 10 => t | 11 => x | _ => 0
+  else if tid == 14 then -- audio_rtp_rx
+    match pos with
+    | 0 => a | 1 => u | 2 => d | 3 => i | 4 => o | 5 => us
+    | 6 => r | 7 => t | 8 => p | 9 => us | 10 => r | 11 => x | _ => 0
+  else 0
+
+private partial def matchSvcNameLoop (svcPa tid len pos : UInt64) : BaseIO Bool := do
+  let b ← probeRead8Aligned (svcPa + pos)
+  if b > 0xFF then return false
+  if pos == len then return b == 0
+  if b != aocTargetByte tid pos then return false
+  matchSvcNameLoop svcPa tid len (pos + 1)
+
+private partial def findAudioSvcLoop (ctrlPhys off sz cnt tid idx magicReady : UInt64) : BaseIO UInt64 := do
+  if idx >= cnt then return 0
+  let svcPa := aocSvcAddr ctrlPhys off idx sz
+  if !isValidAocDramRange svcPa sz then return 0
+  let len := aocTargetNameLen tid
+  let hit ← matchSvcNameLoop svcPa tid len 0
+  if hit then
+    let flags ← probeRead32 (svcPa + aocSvcOffFlags)
+    if flags == faultSentinel then return 0
+    let mBit : UInt64 := if magicReady != 0 then ((1 : UInt64) <<< 62) else 0
+    return okBit ||| mBit ||| ((idx &&& (0xFFFF : UInt64)) <<< 32) ||| ((flags.toUInt64 >>> 16) &&& (0x1FF : UInt64))
+  findAudioSvcLoop ctrlPhys off sz cnt tid (idx + 1) magicReady
+
+/-- Finds an AoC service by verified `targetId` (`0..14`):
+    `0=audio_output_control`, `1=audio_input_control`, `2=audio_playback0`, `3=audio_capture0`,
+    `4=audio_voip_rx`, `5=audio_voip_tx`, `6=audio_incall_pb_0`, `7=audio_incall_cap_0`,
+    `8=control`, `9=ultrasonic_capture`, `10=ambient_pcm`, `11=audio_playback6`,
+    `12=audio_capture2`, `13=audio_rtp_tx`, `14=audio_rtp_rx`.
+    Returns `(1 <<< 63) | (magicReady <<< 62) | (svcIdx16 <<< 32) | ((flags>>>16)&0x1FF)`, or `0`. -/
+@[export silo_aoc_find_audio_service]
+def aocFindAudioService (ctrlPhys : UInt64) (targetId : UInt32) : BaseIO UInt64 := do
+  let tid := targetId.toUInt64
+  if aocTargetNameLen tid == 0 || !isValidAocDramRange ctrlPhys 0x40 then return 0
+  let magic ← probeRead32 ctrlPhys
+  let cnt   ← probeRead32 (ctrlPhys + aocCtrlOffSvcCnt)
+  let sz    ← probeRead32 (ctrlPhys + aocCtrlOffSvcSize)
+  let off   ← probeRead32 (ctrlPhys + aocCtrlOffSvcOff)
+  if magic == faultSentinel || cnt == faultSentinel || sz == faultSentinel || off == faultSentinel then return 0
+  if !isValidAocCtrlHdr magic cnt sz off true then return 0
+  findAudioSvcLoop ctrlPhys off.toUInt64 sz.toUInt64 cnt.toUInt64 tid 0 (if magic == aocControlMagic then 1 else 0)
+
+private partial def ringWriteBytesLoop (ringBase ringSz wrOff idx count : UInt64) : BaseIO Bool := do
+  if idx >= count then return true
+  let b ← rxRead8 idx.toUInt32
+  let ok ← probeWrite8Aligned (ringBase + wrOff) b.toUInt64
+  if !ok then return false
+  ringWriteBytesLoop ringBase ringSz (aocRingWrapAdd wrOff 1 ringSz) (idx + 1) count
+
+/-- Writes `1..256` bytes from `rx_buf[0..numBytes-1]` into a verified AoC circular **ring** service
+    (`(flags & 0x70000) == 0x10000`), verbatim `aoc_core.ko:aoc_service_write_message:0x7998..0x7aa0`.
+    Strictly gated on `magic == 0xA0C00A0C` (fail closed until AoC signals online!).
+    Returns `(1 <<< 63) | numBytes`, or `0` if offline/not-ring/full/out-of-bounds/fault. -/
+@[export silo_aoc_ring_write_bytes]
+def aocRingWriteBytes (ctrlPhys : UInt64) (svcIdx dir numBytes : UInt32) : BaseIO UInt64 := do
+  let n := numBytes.toUInt64
+  if n == 0 || n > 256 || dir.toUInt64 > 1 || !isValidAocDramRange ctrlPhys 0x40 then return 0
+  let magic ← probeRead32 ctrlPhys
+  let cnt   ← probeRead32 (ctrlPhys + aocCtrlOffSvcCnt)
+  let sz    ← probeRead32 (ctrlPhys + aocCtrlOffSvcSize)
+  let off   ← probeRead32 (ctrlPhys + aocCtrlOffSvcOff)
+  if magic == faultSentinel || cnt == faultSentinel || sz == faultSentinel || off == faultSentinel then return 0
+  if !isValidAocCtrlHdr magic cnt sz off false || svcIdx.toUInt64 >= cnt.toUInt64 then return 0
+  let svcPa := aocSvcAddr ctrlPhys off.toUInt64 svcIdx.toUInt64 sz.toUInt64
+  if !isValidAocDramRange svcPa sz.toUInt64 then return 0
+  let flags ← probeRead32 (svcPa + aocSvcOffFlags)
+  if flags == faultSentinel || (flags.toUInt64 &&& aocSvcTypeMask) != aocSvcTypeRing then return 0
+  let dirPa := svcPa + (if dir.toUInt64 == 0 then 0 else aocSvcDirStride)
+  let rOff  ← probeRead32 (dirPa + aocSvcOffRingBase)
+  let rSz   ← probeRead32 (dirPa + aocSvcOffRingSize)
+  let bw    ← probeRead32 (dirPa + aocSvcOffBytesWr)
+  let br    ← probeRead32 (dirPa + aocSvcOffBytesRd)
+  let wo    ← probeRead32 (dirPa + aocSvcOffWrOff)
+  if rOff == faultSentinel || rSz == faultSentinel || bw == faultSentinel || br == faultSentinel || wo == faultSentinel then return 0
+  let ringBase := ctrlPhys + rOff.toUInt64
+  let ringSz := rSz.toUInt64
+  if ringSz == 0 || wo.toUInt64 >= ringSz || !isValidAocDramRange ringBase ringSz then return 0
+  if aocRingAvailToWrite ringSz bw.toUInt64 br.toUInt64 < n then return 0
+  let ok ← ringWriteBytesLoop ringBase ringSz wo.toUInt64 0 n
+  if !ok then return 0
+  let newBw := (bw.toUInt64 + n) &&& (0xFFFFFFFF : UInt64)
+  let newWo := aocRingWrapAdd wo.toUInt64 n ringSz
+  let e0 ← probeWrite32 (dirPa + aocSvcOffBytesWr) newBw.toUInt32
+  let e1 ← probeWrite32 (dirPa + aocSvcOffWrOff) newWo.toUInt32
+  if e0 != 0 || e1 != 0 then return 0
+  return okBit ||| n
+
+private partial def ringReadBytesLoop (ringBase ringSz rdOff idx count : UInt64) : BaseIO Bool := do
+  if idx >= count then return true
+  let b ← probeRead8Aligned (ringBase + rdOff)
+  if b > 0xFF then return false
+  txWrite8 idx.toUInt32 b.toUInt32
+  ringReadBytesLoop ringBase ringSz (aocRingWrapAdd rdOff 1 ringSz) (idx + 1) count
+
+/-- Reads up to `maxBytes` (`1..256`) from a verified AoC circular **ring** service into `tx_buf`,
+    advancing `bytes_read (+0x34)` and `read_offset (+0x3C)` (`aoc_core.ko:0x68c0..0x68e0`).
+    Returns `(1 <<< 63) | bytesRead` (may be `0` if empty), or `0` if offline/not-ring/fault. -/
+@[export silo_aoc_ring_read_bytes]
+def aocRingReadBytes (ctrlPhys : UInt64) (svcIdx dir maxBytes : UInt32) : BaseIO UInt64 := do
+  let cap := maxBytes.toUInt64
+  if cap == 0 || cap > 256 || dir.toUInt64 > 1 || !isValidAocDramRange ctrlPhys 0x40 then return 0
+  let magic ← probeRead32 ctrlPhys
+  let cnt   ← probeRead32 (ctrlPhys + aocCtrlOffSvcCnt)
+  let sz    ← probeRead32 (ctrlPhys + aocCtrlOffSvcSize)
+  let off   ← probeRead32 (ctrlPhys + aocCtrlOffSvcOff)
+  if magic == faultSentinel || cnt == faultSentinel || sz == faultSentinel || off == faultSentinel then return 0
+  if !isValidAocCtrlHdr magic cnt sz off false || svcIdx.toUInt64 >= cnt.toUInt64 then return 0
+  let svcPa := aocSvcAddr ctrlPhys off.toUInt64 svcIdx.toUInt64 sz.toUInt64
+  if !isValidAocDramRange svcPa sz.toUInt64 then return 0
+  let flags ← probeRead32 (svcPa + aocSvcOffFlags)
+  if flags == faultSentinel || (flags.toUInt64 &&& aocSvcTypeMask) != aocSvcTypeRing then return 0
+  let dirPa := svcPa + (if dir.toUInt64 == 0 then 0 else aocSvcDirStride)
+  let rOff  ← probeRead32 (dirPa + aocSvcOffRingBase)
+  let rSz   ← probeRead32 (dirPa + aocSvcOffRingSize)
+  let bw    ← probeRead32 (dirPa + aocSvcOffBytesWr)
+  let br    ← probeRead32 (dirPa + aocSvcOffBytesRd)
+  let ro    ← probeRead32 (dirPa + aocSvcOffRdOff)
+  if rOff == faultSentinel || rSz == faultSentinel || bw == faultSentinel || br == faultSentinel || ro == faultSentinel then return 0
+  let ringBase := ctrlPhys + rOff.toUInt64
+  let ringSz := rSz.toUInt64
+  if ringSz == 0 || ro.toUInt64 >= ringSz || !isValidAocDramRange ringBase ringSz then return 0
+  let avail := aocRingAvailToRead ringSz bw.toUInt64 br.toUInt64
+  let take := if avail > cap then cap else avail
+  if take == 0 then return okBit
+  let ok ← ringReadBytesLoop ringBase ringSz ro.toUInt64 0 take
+  if !ok then return 0
+  let newBr := (br.toUInt64 + take) &&& (0xFFFFFFFF : UInt64)
+  let newRo := aocRingWrapAdd ro.toUInt64 take ringSz
+  let e0 ← probeWrite32 (dirPa + aocSvcOffBytesRd) newBr.toUInt32
+  let e1 ← probeWrite32 (dirPa + aocSvcOffRdOff) newRo.toUInt32
+  if e0 != 0 || e1 != 0 then return 0
+  return okBit ||| take
+
+theorem aoc_control_ring_verified :
+    aocControlMagic = 0xA0C00A0C ∧
+    isValidAocCtrlHdr 0xA0C00A0C 94 92 0xC0 false = true ∧
+    isValidAocCtrlHdr 0 94 92 0xC0 true = true ∧
+    isValidAocCtrlHdr 0 94 92 0xC0 false = false ∧
+    isValidAocCtrlHdr 0xDEADBEEF 94 92 0xC0 true = false ∧
+    isValidAocCtrlHdr 0xA0C00A0C 0 92 0xC0 false = false ∧
+    isValidAocCtrlHdr 0xA0C00A0C 201 92 0xC0 false = false ∧
+    isValidAocCtrlHdr 0xA0C00A0C 94 0x5B 0xC0 false = false ∧
+    isValidAocCtrlHdr 0xA0C00A0C 94 92 0x40 false = false ∧
+    aocRingAvailToRead 1024 10 4 = 6 ∧
+    aocRingAvailToRead 1024 4 0xFFFFFFFE = 6 ∧
+    aocRingAvailToRead 1024 5000 0 = 1024 ∧
+    aocRingAvailToWrite 1024 10 4 = 1018 ∧
+    aocRingAvailToWrite 1024 1024 0 = 0 ∧
+    aocRingWrapAdd 1020 8 1024 = 4 ∧
+    packAocCtrlInfo 94 92 0xC0 = 0x805E005C000000C0 ∧
+    packAocSvcDesc true 0x10000 0x4000 0x1000 = 0xC100400000001000 ∧
+    aocTargetNameLen 0 = 20 ∧ aocTargetByte 0 0 = 0x61 ∧ aocTargetByte 0 19 = 0x6C ∧
+    aocTargetNameLen 8 = 7  ∧ aocTargetByte 8 0 = 0x63 ∧ aocTargetByte 8 6 = 0x6C ∧
+    aocTargetNameLen 9 = 18 ∧ aocTargetByte 9 0 = 0x75 ∧ aocTargetByte 9 17 = 0x65 ∧
+    aocTargetNameLen 13 = 12 ∧ aocTargetByte 13 10 = 0x74 ∧ aocTargetByte 14 10 = 0x72 := by
+  decide
 
 end SiloMic

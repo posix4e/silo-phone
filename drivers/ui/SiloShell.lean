@@ -424,7 +424,7 @@ private def drawDockBtn (a activeApp pressedApp unreadCount : UInt64) : BaseIO U
     -- Unread indicator badge dot on top-right corner of BEEPER button
     if unreadCount > 0 then
       fillRect (x + 194) (y + 18) 26 26 colRed
-      drawCh (x + 199) (y + 23) 0x21 2 colWhite colRed -- '!'
+      drawCh (x + 199) (y + 23) 0x21 2 colPressFg colRed -- '!' (6.33:1 on colRed)
   else if a == appCam then
     -- "CAM" (3 × 24 = 72 px -> x + 84)
     drawPacked (x + 84) (y + 74) 3 fg bg

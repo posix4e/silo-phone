@@ -3,8 +3,8 @@
 **Files owned by `@audio-aoc`:**
 - `drivers/security/SiloTrustyTipc.lean` (`19` exports, `+silo_trusty_tipc_call_hwmgr`)
 - `drivers/audio/SiloAudio.lean` (`12` exports, `+3` opt-in CS35L41 TDM/volume/playback APIs; boot default stays muted)
-- `drivers/audio/SiloMic.lean` (`25` exports, verbatim `gsa.ko`+`aoc_core.ko` `hwmgr.aoc` codec + split load + 22-TLV `aoc_pass_fw_information` patch + superbin/IPC/PCM ring helpers)
-- `drivers/audio/mic_ctl.py` (`13/13` offline self-tests + `--superbin-info` + `build_aoc_param_tlv22`)
+- `drivers/audio/SiloMic.lean` (`31` exports, verbatim `gsa.ko`+`aoc_core.ko` `hwmgr.aoc` codec + split load + 22-TLV + `aoc_control_block` service discovery & circular ring R/W helpers)
+- `drivers/audio/mic_ctl.py` (`14/14` offline self-tests + `--superbin-info` + `--ipc-info` + `build_aoc_param_tlv22`)
 - `drivers/audio/AOC_BRINGUP_NOTES.md` (this file)
 
 ---
@@ -88,6 +88,25 @@ Unpacked from `vendor_kernel_boot_a` (`/tmp/silo_aoc_ext/vkb/lib/modules/{gsa.ko
   - Note: post-boot `aoc_control` magic checked by `aoc_core_suspend`/`resume` (`aoc_core.ko:0xef0`/`0x10c0`) is **`0xA0C00A0C`** (not `0x0A0CDA7A`).
   - Next milestone for live TDM audio: poll `0x95C00000` up to 2–3 s post-`START` for `0xA0C00A0C` (and AoC IPC rings), then validate live TDM `BCLK`/`FSYNC` before calling opt-in `silo_audio_set_tdm_config` + `silo_audio_set_playback_enable(0/1, 1, 0xBD00)`.
 
+### E. Wave 3 Live `aoc_control_block` Dump (`#67`, `#70`, `/tmp/aoc_ipc_live.bin`, `8,960 B`)
+- `HDR[0..8]` at `0x95C00000`: `magic=0x00000000`, `HDR[1]=0`, `HDR[2]=0x00041A53`, `HDR[6]=0x5E` (`94` services), `HDR[7]=0x5C` (`92 B` stride), `HDR[8]=0xC0` (`services_off`), `0x95C00024 = "AOC sha: [69c54f968b286e44cfeaa64b050c718ce51684"`, `0x95C00054 = "AOC rev : 3.5 [ZUMA A0] - build = 1050"`.
+- Verbatim `aoc_service_descriptor` layout (`aoc_core.ko:0x8cac`/`0x622c`/`0x6bc0..0x7c1c`):
+  - `+0x00..0x1F`: NUL-terminated name; `+0x20`: `flags` (`[18:16]`: `0=Q, 1=R, 2=B`; `[23:19]`: `irq_index`; `[24]`: `is_push`).
+  - `dir0` (`+0x24`, AoC->AP), `dir1` (`+0x40`, AP->AoC), stride `0x1C`: `{ring_off, ring_size, n_slots, bytes_written, bytes_read, write_offset, read_offset}` (`ring_off` relative to `0x95C00000`).
+- Key verified live audio/control slots (all rings end `<= 0x96BC5000 < 0x96BEC000`):
+  - `[ 0] control` (`Q`, `0x00000000`): `d0=(0x4000, 0x400, n=2)`, `d1=(0x3000, 0x400, n=1)`
+  - `[ 9] audio_output_control` (`Q`, `iq=16`): `d0=(0x12b000, 0x40, n=64)`, `d1=(0x12a000, 0x40, n=64)`
+  - `[11] audio_input_control` (`Q`, `iq=16`): `d0=(0x12f000, 0x400, n=4)`, `d1=(0x12e000, 0x400, n=4)`
+  - `[26] audio_playback0` (`R`, `iq=20`): `d1=(0x15c000, 0x3c00)` (`0x95D5C000`, 15 KiB)
+  - `[40] audio_voip_rx` (`R`, `iq=22`): `d1=(0xe14000, 0x4000)` (`0x96A14000`, 16 KiB)
+  - `[54] audio_capture0` (`R`, `iq=20`): `d0=(0xea0000, 0x16800)` (`0x96AA0000`, 90 KiB)
+  - `[58] ultrasonic_capture` (`R`, `iq=16`): `d0=(0xedb000, 0x16800)` (`0x96ADB000`, 90 KiB)
+  - `[59] audio_voip_tx` (`R`, `iq=22`): `d0=(0xef2000, 0x4000)` (`0x96AF2000`, 16 KiB)
+  - `[64] ambient_pcm` (`R`, `iq=16`): `d0=(0xf1c000, 0x1f400)` (`0x96B1C000`, 125 KiB)
+  - `[72] audio_rtp_tx` (`R`, `iq=30, push=1`): `d1=(0xf80000, 0x1000)` (`0x96B80000`, 4 KiB)
+  - `[73] audio_rtp_rx` (`R`, `iq=0`): `d0=(0xf81000, 0x1000)` (`0x96B81000`, 4 KiB)
+- Note: `HDR[0]` stayed `0` (not `0xA0C00A0C`) and all `bw/br/wo/ro` stayed `0`, so `silo_aoc_wait_control_ready` and `silo_aoc_ring_write_bytes`/`read_bytes` **fail closed** until `0xA0C00A0C` appears, while `silo_aoc_describe_service`/`read_service_name`/`find_audio_service` safely support read-only inspection (`bit62=0` when `HDR[0]==0`).
+
 ---
 
 ## 3. Exact C Prototypes (New + Preserved Exports)
@@ -117,8 +136,14 @@ extern uint64_t silo_audio_set_tdm_config(uint64_t ampIdx, uint64_t sampleRateHz
 extern uint64_t silo_audio_set_volume(uint64_t ampIdx, uint64_t volRegCode);
 extern uint64_t silo_audio_set_playback_enable(uint64_t ampIdx, uint64_t enable, uint64_t volRegCode);
 
-/* SiloMic.lean (25 exports total — verbatim gsa.ko + aoc_core.ko hwmgr/split-load/22-TLV + superbin/IPC/PCM): */
+/* SiloMic.lean (31 exports total — verbatim gsa.ko + aoc_core.ko hwmgr/split-load/22-TLV/control-block/rings): */
 extern uint64_t silo_aoc_parse_superbin_info(uint64_t imgPhys, uint32_t imgSize);
+extern uint64_t silo_aoc_wait_control_ready(uint64_t ctrlPhys, uint32_t timeoutMs); /* 0xA0C00A0C -> 0x805E005C000000C0, else 0xE5<<48 | lastMagic */
+extern uint64_t silo_aoc_describe_service(uint64_t ctrlPhys, uint32_t svcIdx, uint32_t dir); /* bit63=1|bit62=magicReady|(flg16<<56)|(sz24<<32)|off32 */
+extern uint64_t silo_aoc_read_service_name(uint64_t ctrlPhys, uint32_t svcIdx); /* writes NUL-term name to tx_buf */
+extern uint64_t silo_aoc_find_audio_service(uint64_t ctrlPhys, uint32_t targetId); /* targetId 0..14 */
+extern uint64_t silo_aoc_ring_write_bytes(uint64_t ctrlPhys, uint32_t svcIdx, uint32_t dir, uint32_t numBytes); /* gated on 0xA0C00A0C */
+extern uint64_t silo_aoc_ring_read_bytes(uint64_t ctrlPhys, uint32_t svcIdx, uint32_t dir, uint32_t maxBytes); /* gated on 0xA0C00A0C */
 extern uint64_t silo_aoc_patch_header(uint64_t ipcPhysBase, uint32_t boardId, uint32_t boardRev,
                                       uint32_t carveoutAddr, uint32_t carveoutSize); /* 5-arg ABI preserved; writes 22 TLVs -> 0x8000001600000114 */
 extern uint64_t silo_aoc_patch_header_full(uint64_t ipcPhysBase, uint32_t boardId, uint32_t boardRev,
@@ -165,9 +190,9 @@ extern uint64_t silo_mic_pcm_ring_write_frame(uint64_t ringPhys, uint32_t numSam
 |---|---:|---:|---:|---:|---|
 | `SiloTrustyTipc.lean` | 19 | 189,000 B | 22,600 B (`-s`, `37,176 B` unstripped) | `0` | `NONE` |
 | `SiloAudio.lean` | 12 | 73,912 B | 11,376 B | `0` | `NONE` |
-| `SiloMic.lean` | 25 | 102,704 B | 9,992 B (`-s`, `16,040 B` unstripped) | `0` | `NONE` |
+| `SiloMic.lean` | 31 | 141,272 B | 14,912 B (`-s`, `23,512 B` unstripped) | `0` | `NONE` |
 
-- Lean 4 compiler (`lean4-stack-v4 -c`): **0 errors, 0 warnings**; all kernel-checked `decide` proof bundles PASS (including `aoc_tlv22_heap_layout_verified`, `hwmgr` slice bounds/packing proofs, `cs35_tdm_pll_vol_safety_verified`, and `packAocSuperbinInfo`/`isValidPcmFrameRange` proofs).
-- Host C smoke test (`/tmp/silo_aoc_build/host_smoke`, `-Wall -Wextra -Werror`, trapping `initialize_Init`/`lean_alloc_ctor`/`lean_dec_ref`): **`AOC_TRUSTY_AUDIO_HOST_SMOKE_ALL_PASS`** (including real `aoc_bin_head4k.bin` + `aoc_bin_mid4k.bin` -> `0x810001C00000C000`, all 22 TLV entries + heap VAs + `silo_aoc_patch_header_full` custom overrides + `0x96FFFF00` rejection).
-- `python3 drivers/audio/mic_ctl.py --self-test`: **13/13 PASS**.
+- Lean 4 compiler (`lean4-stack-v4 -c`): **0 errors, 0 warnings**; all kernel-checked `decide` proof bundles PASS (including `aoc_control_ring_verified`, `aoc_tlv22_heap_layout_verified`, `hwmgr` slice bounds/packing proofs, `cs35_tdm_pll_vol_safety_verified`, and `packAocSuperbinInfo`/`isValidPcmFrameRange` proofs).
+- Host C smoke test (`/tmp/silo_aoc_build/host_smoke`, `-Wall -Wextra -Werror`, trapping `initialize_Init`/`lean_alloc_ctor`/`lean_dec_ref`): **`AOC_TRUSTY_AUDIO_HOST_SMOKE_ALL_PASS`** (including real `aoc_bin_head4k.bin` + `aoc_bin_mid4k.bin`, real `/tmp/aoc_ipc_live.bin` 94-service table, fail-closed `HDR[0]==0` gating, simulated `0xA0C00A0C` wraparound ring R/W, and `6a_src0` Trusty `src=0` reply).
+- `python3 drivers/audio/mic_ctl.py --self-test`: **14/14 PASS**.
 - Zero edits to `pixel_main.c`, `build_pixel.sh`, or git state; zero USB-C calls by `@audio-aoc`.

@@ -194,6 +194,9 @@ extern uint64_t silo_aoc_parse_hwmgr_state_rsp(uint32_t rspCmd, uint32_t rspErr,
 extern uint64_t silo_aoc_parse_hwmgr_unload_rsp(uint32_t rspCmd, uint32_t rspErr);
 extern uint64_t silo_aoc_parse_superbin_info(uint64_t imgPhys, uint32_t imgSize);
 extern uint64_t silo_aoc_ring_ipc_probe(uint64_t ipcPhys);
+extern uint64_t silo_aoc_wait_control_ready(uint64_t ctrlPhys, uint32_t timeoutMs);
+extern uint64_t silo_aoc_describe_service(uint64_t ctrlPhys, uint32_t svcIdx, uint32_t dir);
+extern uint64_t silo_aoc_find_audio_service(uint64_t ctrlPhys, uint32_t targetId);
 extern uint64_t silo_mic_pcm_ring_read_sample(uint64_t ringPhys, uint32_t idx);
 extern uint64_t silo_mic_pcm_ring_write_frame(uint64_t ringPhys, uint32_t numSamples);
 extern uint32_t silo_audio_pcm16_tone_sample(uint32_t phaseIdx, uint32_t freqStep);
@@ -13082,8 +13085,8 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
                     uint64_t ch = silo_sip_parse_auth_challenge(rlen);
                     if (ch >> 63) {
                         uint32_t is_px = (rst == 407u) ? 1u : 0u;
-                        uint32_t rmlen = (uint32_t)((ch >> 8) & 0xFFu);
-                        uint32_t nclen = (uint32_t)(ch & 0xFFu);
+                        uint32_t rmlen = (uint32_t)(ch & 0xFFu);
+                        uint32_t nclen = (uint32_t)((ch >> 8) & 0xFFu);
                         uint8_t rbuf[64], nbuf[64];
                         if (rmlen > 64u) rmlen = 64u;
                         if (nclen > 64u) nclen = 64u;
@@ -13130,8 +13133,8 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
                     uint64_t ch = silo_sip_parse_auth_challenge(rlen);
                     if (ch >> 63) {
                         uint32_t is_px = (st == 407u) ? 1u : 0u;
-                        uint32_t rmlen = (uint32_t)((ch >> 8) & 0xFFu);
-                        uint32_t nclen = (uint32_t)(ch & 0xFFu);
+                        uint32_t rmlen = (uint32_t)(ch & 0xFFu);
+                        uint32_t nclen = (uint32_t)((ch >> 8) & 0xFFu);
                         uint8_t rbuf[64], nbuf[64];
                         if (rmlen > 64u) rmlen = 64u;
                         if (nclen > 64u) nclen = 64u;
@@ -18057,6 +18060,16 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                         hw_parsed = silo_aoc_parse_hwmgr_state_rsp(rsp_cmd, rsp_err, rsp_val);
                                     }
                                 }
+                                uint64_t ctrl_res = 0ULL;
+                                if (hw_res >> 63) {
+                                    for (uint32_t wi = 0u; wi < 60u; wi++) {
+                                        el2_dcache_civac_range(0x95C00000ULL, 0x3000ULL);
+                                        ctrl_res = silo_aoc_wait_control_ready(0x95C00000ULL, 0u);
+                                        if (ctrl_res >> 63) break;
+                                        (void)el2_delay_ms(50ULL);
+                                    }
+                                }
+                                el2_dcache_civac_range(0x95C00000ULL, 0x3000ULL);
                                 usb_push_str("AOC BRINGUP: sz="); usb_push_dec((uint64_t)s_aoc_sz);
                                 usb_push_str(" bsz="); usb_push_dec((uint64_t)s_aoc_body_sz);
                                 usb_push_str(" sup="); usb_push_hex64(s_aoc_sup);
@@ -18067,8 +18080,8 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                 usb_push_str(" val="); usb_push_dec((uint64_t)rsp_val);
                                 usb_push_str(" parsed="); usb_push_hex64(hw_parsed);
                                 usb_push_str(" pd="); usb_push_hex64(silo_aoc_power_probe());
-                                el2_dcache_civac_range(0x95C00000ULL, 0x1000ULL);
                                 usb_push_str(" ipc="); usb_push_hex64(silo_aoc_ring_ipc_probe(0x95C00000ULL));
+                                usb_push_str(" ctrl="); usb_push_hex64(ctrl_res);
                                 usb_push_str(" ih="); usb_push_hex64(((uint64_t)le32_read((const uint8_t *)(uintptr_t)0x95C00004ULL) << 32) | le32_read((const uint8_t *)(uintptr_t)0x95C00000ULL));
                                 usb_push_str("/"); usb_push_hex64((uint64_t)le32_read((const uint8_t *)(uintptr_t)0x95C00008ULL));
                                 usb_push_str(" ul="); usb_push_hex64(silo_aoc_build_hwmgr_unload_msg(0u));
@@ -18082,6 +18095,23 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                 usb_push_str("->"); usb_push_dec((uint64_t)le32_read(&g_trusty_shm[0x903Cu]));
                                 usb_push_str(":"); usb_push_hex64((uint64_t)le32_read(&g_trusty_shm[0x9040u]));
                                 usb_push_str("\n");
+                                if (hw_res >> 63) {
+                                    uint64_t s_pb0 = silo_aoc_find_audio_service(0x95C00000ULL, 2u);
+                                    uint64_t s_cp0 = silo_aoc_find_audio_service(0x95C00000ULL, 3u);
+                                    uint64_t s_vrx = silo_aoc_find_audio_service(0x95C00000ULL, 4u);
+                                    uint64_t s_vtx = silo_aoc_find_audio_service(0x95C00000ULL, 5u);
+                                    uint64_t s_ctl = silo_aoc_find_audio_service(0x95C00000ULL, 8u);
+                                    uint64_t s_rtx = silo_aoc_find_audio_service(0x95C00000ULL, 13u);
+                                    uint64_t s_rrx = silo_aoc_find_audio_service(0x95C00000ULL, 14u);
+                                    uint64_t pb0_d = (s_pb0 >> 63) ? silo_aoc_describe_service(0x95C00000ULL, (uint32_t)((s_pb0 >> 32) & 0xFFFFu), 1u) : 0ULL;
+                                    usb_push_str("AOC SVCS: pb0="); usb_push_hex64(s_pb0);
+                                    usb_push_str(" cap0="); usb_push_hex64(s_cp0);
+                                    usb_push_str(" voip="); usb_push_hex64(s_vrx); usb_push_str("/"); usb_push_hex64(s_vtx);
+                                    usb_push_str(" ctl="); usb_push_hex64(s_ctl);
+                                    usb_push_str(" rtp="); usb_push_hex64(s_rtx); usb_push_str("/"); usb_push_hex64(s_rrx);
+                                    usb_push_str(" pb0d="); usb_push_hex64(pb0_d);
+                                    usb_push_str("\n");
+                                }
                             }
                         } else if (b == 'b') {
                             /* BCM4390 BLE passive scan poll */

@@ -54,6 +54,7 @@ AOC_PAGE_ALIGN_MASK = 0x0FFF
 AOC_SUPERBIN_MAGIC = 0xAABBCCDD
 AOC_AUTH_MAGIC = 0x00434F41
 AOC_PARAM_MAGIC = 0x0A0CDA7A
+AOC_CONTROL_MAGIC = 0xA0C00A0C  # post-boot aoc_control_block magic (aoc_core.ko:0x6520)
 AOC_MIN_SUPERBIN_HDR = 0x1080
 AOC_VA_BASE = 0x98000000
 AOC_HEAP0_SIZE = 0x00400000     # sensor_direct_heap (4 MiB)
@@ -200,6 +201,37 @@ def build_aoc_param_tlv22(
         out.extend(struct.pack("<III", k, 4, v & 0xFFFFFFFF))
     assert len(out) == AOC_PARAM_TOTAL_276
     return bytes(out)
+
+
+def parse_aoc_control_block(buf: bytes) -> dict:
+    """Decode verbatim `aoc_control_block` (`aoc_core.ko:0xa188`/`0x8ce8`, verified live `#70`)."""
+    if len(buf) < 0xC0:
+        raise ValueError(f"aoc_control buffer too short: {len(buf)} < 0xC0")
+    hdr = struct.unpack_from("<9I", buf, 0)
+    magic, svc_cnt, svc_size, svc_off = hdr[0], hdr[6], hdr[7], hdr[8]
+    if magic not in (AOC_CONTROL_MAGIC, 0) or not (1 <= svc_cnt <= 200) or svc_size < 0x5C or svc_off < 0xC0:
+        raise ValueError(f"invalid aoc_control header: magic=0x{magic:08x} cnt={svc_cnt} sz=0x{svc_size:x} off=0x{svc_off:x}")
+    svcs = []
+    for i in range(svc_cnt):
+        o = svc_off + i * svc_size
+        if o + 0x5C > len(buf):
+            break
+        name = buf[o : o + 32].split(b"\x00", 1)[0].decode("ascii", "replace")
+        flags = struct.unpack_from("<I", buf, o + 0x20)[0]
+        d0 = struct.unpack_from("<7I", buf, o + 0x24)
+        d1 = struct.unpack_from("<7I", buf, o + 0x40)
+        svcs.append({"idx": i, "name": name, "flags": flags, "d0": d0, "d1": d1})
+    return {
+        "magic": magic,
+        "ready": magic == AOC_CONTROL_MAGIC,
+        "version_word": hdr[2],
+        "service_count": svc_cnt,
+        "service_size": svc_size,
+        "services_off": svc_off,
+        "sha": buf[0x24:0x54].split(b"\x00", 1)[0].decode("ascii", "replace"),
+        "rev": buf[0x54:0x84].split(b"\x00", 1)[0].decode("ascii", "replace"),
+        "services": svcs,
+    }
 
 
 def is_safe_cs35_vol_code(code: int) -> bool:
@@ -471,7 +503,7 @@ def run_self_test() -> int:
     # 1. CRC-16-CCITT canonical vector & protocol magic disjointness
     assert crc16_ccitt(b"123456789") == 0x29B1
     assert SMIC_MAGIC not in OTHER_MAGICS
-    print("  [PASS 1/13] SMIC CRC-16-CCITT ('123456789'==0x29B1) & magic 'MC' disjointness")
+    print("  [PASS 1/14] SMIC CRC-16-CCITT ('123456789'==0x29B1) & magic 'MC' disjointness")
 
     # 2. SMIC framing round-trip & 1-bit CRC rejection
     pkt = smic_encode(MC_CMD_CAPTURE_PCM, 42, struct.pack("<I", 160))
@@ -480,7 +512,7 @@ def run_self_test() -> int:
     bad = bytearray(pkt)
     bad[-1] ^= 1
     assert smic_decode(bytes(bad)) is None
-    print("  [PASS 2/13] SMIC framing encode/decode & 1-bit CRC corruption rejection")
+    print("  [PASS 2/14] SMIC framing encode/decode & 1-bit CRC corruption rejection")
 
     # 3. 3rd-order CIC PDM-to-PCM decimator parity with SiloMic.lean
     pcm_sil, _ = cic_decimate_word(0xAAAAAAAA, 0)
@@ -493,19 +525,19 @@ def run_self_test() -> int:
     for _ in range(3):
         pcm_neg, st = cic_decimate_word(0x00000000, st)
     assert pcm_neg == -32256
-    print("  [PASS 3/13] 3rd-order CIC PDM decimator parity (silence=0, +FS=32256, -FS=-32256)")
+    print("  [PASS 3/14] 3rd-order CIC PDM decimator parity (silence=0, +FS=32256, -FS=-32256)")
 
     # 4. VU meter & ITU-T G.711 u-law parity with SiloMic.lean
     assert pcm_peak_to_vu(0) == 0 and pcm_peak_to_vu(4000) == 7 and pcm_peak_to_vu(32767) == 15
     assert pcm16_to_ulaw(0) == 0xFF and pcm16_to_ulaw(32767) == 0x80 and pcm16_to_ulaw(-32768) == 0x00
-    print("  [PASS 4/13] Audio VU bar (0..15) & ITU-T G.711 u-law bit-exact parity")
+    print("  [PASS 4/14] Audio VU bar (0..15) & ITU-T G.711 u-law bit-exact parity")
 
     # 5. Probe ACK decoder (DMIC1/2/3 PMIC rails + pd_aoc status)
     rails_w = (1 << 63) | (7 << 56) | (0x15 << 48) | (0xEE << 16) | (0xEE << 8) | 0xEE
     aoc_w = (0 << 63) | (0x0001 << 40) | (0x00 << 32)
     info = decode_probe_ack(struct.pack("<QQ", rails_w, aoc_w))
     assert info["rails_ok"] == 1 and info["en_mask"] == 7 and info["pd_aoc_on"] == 0
-    print("  [PASS 5/13] DMIC1/2/3 rail + pd_aoc probe ACK decoding")
+    print("  [PASS 5/14] DMIC1/2/3 rail + pd_aoc probe ACK decoding")
 
     # 6. 16-bit mono PCM WAV writer round-trip
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
@@ -519,7 +551,7 @@ def run_self_test() -> int:
     finally:
         if os.path.exists(wav_path):
             os.remove(wav_path)
-    print("  [PASS 6/13] 16-bit mono 16 kHz PCM WAV export round-trip")
+    print("  [PASS 6/14] 16-bit mono 16 kHz PCM WAV export round-trip")
 
     # 7. aoc_reserve firmware bounds & 4 KiB alignment checks
     assert is_valid_aoc_fw_image(0x94000000, 0x1020)
@@ -533,7 +565,7 @@ def run_self_test() -> int:
     assert not is_valid_aoc_fw_image(0x93FFF000, 0x2000)
     assert not is_valid_aoc_fw_image(0x97000000, 0x2000)
     assert not is_valid_aoc_fw_image(0xFFFFFFFFFFFFF000, 0x2000)
-    print("  [PASS 7/13] aoc_reserve firmware bounds, 4 KiB alignment & wrap rejection")
+    print("  [PASS 7/14] aoc_reserve firmware bounds, 4 KiB alignment & wrap rejection")
 
     # 8. GSA AoC command safety allowlist & structured return encoding
     for bad_cmd in (60, 61, 70, 92, 3, 0):
@@ -545,7 +577,7 @@ def run_self_test() -> int:
     err_w = pack_gsa_aoc_ret(False, 0x07, 0x8000005A, 0x0006)
     assert err_w == 0x00078000005A0006
     assert unpack_gsa_aoc_ret(err_w) == {"ok": 0, "err": 7, "rsp_cmd": 0x8000005A, "reason": 6}
-    print("  [PASS 8/13] GSA AoC command allowlist (blocks 60/61/70/92) & return word pack/unpack")
+    print("  [PASS 8/14] GSA AoC command allowlist (blocks 60/61/70/92) & return word pack/unpack")
 
     # 9. Verbatim gsa.ko Trusty hwmgr command/response encoding
     assert build_hwmgr_msg(AOC_CMD_START) == 0x0000000100000001
@@ -559,7 +591,7 @@ def run_self_test() -> int:
     assert parse_hwmgr_unload_rsp(struct.pack("<II", 0x80000002, 0))
     assert not parse_hwmgr_unload_rsp(struct.pack("<II", 0x80000002, 5))
     assert not parse_hwmgr_unload_rsp(struct.pack("<II", 0x80000001, 0))
-    print("  [PASS 9/13] Verbatim gsa.ko Trusty hwmgr START/SHUTDOWN/UNLOAD codec")
+    print("  [PASS 9/14] Verbatim gsa.ko Trusty hwmgr START/SHUTDOWN/UNLOAD codec")
 
     # 10. PCM16 triangle tone generator clamping & ring write bounds/RMW lane merge
     assert pcm16_tone_sample(0, 4096) == 0
@@ -584,7 +616,7 @@ def run_self_test() -> int:
     assert not is_valid_pcm_ring_slot(0x94000002, 0)
     assert merge_pcm16_lane(0x12345678, 0, 0xABCD) == 0x1234ABCD
     assert merge_pcm16_lane(0x12345678, 1, 0xABCD) == 0xABCD5678
-    print("  [PASS 10/13] PCM16 triangle tone clamping & aoc_reserve ring RMW helpers")
+    print("  [PASS 10/14] PCM16 triangle tone clamping & aoc_reserve ring RMW helpers")
 
     # 11. aoc.bin superbin header parser (synthetic + matches komodo 15231849-polygon layout)
     syn = bytearray(0x1100)
@@ -594,7 +626,7 @@ def run_self_test() -> int:
     sb = parse_aoc_superbin_info(bytes(syn))
     assert sb["ver"] == 1 and sb["dram_size"] == 0x01C00000 and sb["info_off"] == 0xC000
     assert sb["packed"] == 0x810001C00000C000
-    print("  [PASS 11/13] aoc.bin auth+superbin header parsing & bounds check")
+    print("  [PASS 11/14] aoc.bin auth+superbin header parsing & bounds check")
 
     # 12. Verified snd-soc-cs35l41.ko clock & safe volume guard parity
     assert CS35_GLOBAL_FS[48000] == 0x03 and CS35_GLOBAL_FS[16000] == 0x12 and CS35_GLOBAL_FS[8000] == 0x11
@@ -603,7 +635,7 @@ def run_self_test() -> int:
         assert is_safe_cs35_vol_code(ok_v)
     for bad_v in (0x8008, 0x0200, 0xA679, 0x1A678, 0x0000):
         assert not is_safe_cs35_vol_code(bad_v)
-    print("  [PASS 12/13] CS35L41 GLOBAL_FS/PLL/safe-volume guard parity")
+    print("  [PASS 12/14] CS35L41 GLOBAL_FS/PLL/safe-volume guard parity")
 
     # 13. Verbatim 22-entry aoc_pass_fw_information TLV table & DMA-buf heap VA layout
     assert aoc_heap_va(0x94000000, 0x03000000, 0) == 0x9AC00000
@@ -622,8 +654,20 @@ def run_self_test() -> int:
     assert entries[9][2] == 0x9ABEC000 and entries[10][2] == 0x00010000
     assert entries[11][2] == 1 and entries[15][2] == AOC_DEFAULT_RAND_SEED
     assert 0x1004 not in AOC_TLV22_KEYS
-    print("  [PASS 13/13] Verbatim aoc_core.ko 22-TLV table (276 B) & heap VA layout")
-    print("ALL 13/13 Silo Mic mic_ctl.py self-tests PASSED!")
+    print("  [PASS 13/14] Verbatim aoc_core.ko 22-TLV table (276 B) & heap VA layout")
+
+    # 14. Verbatim aoc_control_block parser (synthetic + ready magic 0xA0C00A0C)
+    cb = bytearray(0xC0 + 2 * 0x5C)
+    struct.pack_into("<9I", cb, 0, AOC_CONTROL_MAGIC, 0, 0x00041A53, 0, 0, 0, 2, 0x5C, 0xC0)
+    cb[0xC0 : 0xC0 + 7] = b"control"
+    cb[0xC0 + 0x5C : 0xC0 + 0x5C + 15] = b"audio_playback0"
+    struct.pack_into("<I", cb, 0xC0 + 0x5C + 0x20, 0x00A10000)
+    struct.pack_into("<II", cb, 0xC0 + 0x5C + 0x40, 0x15C000, 0x3C00)
+    parsed = parse_aoc_control_block(bytes(cb))
+    assert parsed["ready"] and parsed["service_count"] == 2 and parsed["services"][1]["name"] == "audio_playback0"
+    assert parsed["services"][1]["d1"][0] == 0x15C000 and parsed["services"][1]["d1"][1] == 0x3C00
+    print("  [PASS 14/14] Verbatim aoc_control_block (0xA0C00A0C) & service descriptor parser")
+    print("ALL 14/14 Silo Mic mic_ctl.py self-tests PASSED!")
     return 0
 
 
@@ -637,10 +681,21 @@ def main() -> int:
     ap.add_argument("--seconds", type=float, default=2.0, help="Capture duration in seconds (default: 2.0)")
     ap.add_argument("--rate", type=int, default=16000, help="PCM sample rate Hz (default: 16000)")
     ap.add_argument("--superbin-info", metavar="HEAD_AND_MID.BIN", help="Offline parse aoc.bin auth+superbin header")
+    ap.add_argument("--ipc-info", metavar="AOC_IPC.BIN", help="Offline parse dumped 0x95C00000 aoc_control_block")
     args = ap.parse_args()
 
     if args.self_test:
         return run_self_test()
+    if args.ipc_info:
+        with open(args.ipc_info, "rb") as f:
+            cb = parse_aoc_control_block(f.read())
+        print(f"aoc_control: magic=0x{cb['magic']:08x} ready={cb['ready']} ver=0x{cb['version_word']:x} "
+              f"cnt={cb['service_count']} stride=0x{cb['service_size']:x} off=0x{cb['services_off']:x} "
+              f"rev='{cb['rev']}'")
+        for s in cb["services"]:
+            if any(k in s["name"] for k in ("control", "audio_output_control", "audio_input_control", "audio_playback0", "audio_capture0", "audio_voip", "audio_rtp", "ambient_pcm", "ultrasonic")):
+                print(f"  [{s['idx']:2d}] {s['name']:24s} flg=0x{s['flags']:08x} d0=0x{s['d0'][0]:x}+0x{s['d0'][1]:x} d1=0x{s['d1'][0]:x}+0x{s['d1'][1]:x}")
+        return 0
     if args.superbin_info:
         with open(args.superbin_info, "rb") as f:
             info = parse_aoc_superbin_info(f.read(0x2000))

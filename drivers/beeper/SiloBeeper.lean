@@ -103,7 +103,7 @@ def itemFlagE2ee      : UInt64 := 0x02 -- End-to-end encrypted room/bridge
 def itemFlagMuted     : UInt64 := 0x04 -- Thread muted (suppress beep)
 def itemFlagPinned    : UInt64 := 0x08 -- Pinned conversation
 
--- Network badge IDs (`0..7`)
+-- Network badge IDs (`0..8`)
 def netImessage : UInt64 := 0
 def netWhatsApp : UInt64 := 1
 def netSignal   : UInt64 := 2
@@ -112,10 +112,11 @@ def netSlack    : UInt64 := 4
 def netTelegram : UInt64 := 5
 def netMatrix   : UInt64 := 6
 def netOther    : UInt64 := 7
+def netDiscord  : UInt64 := 8
 
 -- Bounds
 def maxSlots      : UInt64 := 4
-def maxNetworkId  : UInt64 := 7
+def maxNetworkId  : UInt64 := 8
 def maxUnread     : UInt64 := 99
 def maxQuickReply : UInt64 := 4  -- 0=OK, 1=ON MY WAY, 2=CALL ME, 3=YES, 4=NO
 
@@ -470,6 +471,9 @@ def colRed         : UInt64 := 0xFFFF5C5C
 def colRedDark     : UInt64 := 0xFF381218
 def colWhite       : UInt64 := 0xFFE6EDF3
 def colMuted       : UInt64 := 0xFF7D93B0
+def colDiscord     : UInt64 := 0xFF97A4FF
+def colDiscordDark : UInt64 := 0xFF22285A
+def colOutLine     : UInt64 := 0xFF14523E
 
 -- Geometry constants (every widget sits strictly within x ∈ [48..1296], y ∈ [170..2800])
 def cardX   : UInt64 := 48
@@ -681,10 +685,12 @@ private def packInboxMeta (slot net unread hr mn : UInt64) : UInt64 :=
 theorem inbox_meta_bounds_enforced :
     -- Valid: slot=3, net=4(Slack), unread=99, 23:59
     (validateInboxMeta (packInboxMeta 3 4 99 23 59) &&& okFlagBit) = okFlagBit ∧
+    -- Valid: slot=0, net=8(Discord), unread=1, 12:30
+    (validateInboxMeta (packInboxMeta 0 8 1 12 30) &&& okFlagBit) = okFlagBit ∧
     -- Invalid slot=4
     validateInboxMeta (packInboxMeta 4 0 1 12 30) = errBadMeta ∧
-    -- Invalid network=8
-    validateInboxMeta (packInboxMeta 0 8 1 12 30) = errBadMeta ∧
+    -- Invalid network=9
+    validateInboxMeta (packInboxMeta 0 9 1 12 30) = errBadMeta ∧
     -- Invalid unread=100
     validateInboxMeta (packInboxMeta 0 1 100 12 30) = errBadMeta ∧
     -- Invalid hour=24
@@ -831,6 +837,7 @@ private def netLabelPacked (net : UInt64) : UInt64 :=
   else if net == netSlack then pack4 0x53 0x4C 0x43 0x4B    -- "SLCK"
   else if net == netTelegram then pack4 0x54 0x47 0x52 0x4D -- "TGRM"
   else if net == netMatrix then pack4 0x4D 0x54 0x52 0x58   -- "MTRX"
+  else if net == netDiscord then pack4 0x44 0x53 0x43 0x44  -- "DSCD"
   else pack4 0x4F 0x54 0x48 0x52                            -- "OTHR"
 
 private def netFgColor (net : UInt64) : UInt64 :=
@@ -841,6 +848,7 @@ private def netFgColor (net : UInt64) : UInt64 :=
   else if net == netSlack then colPurple
   else if net == netTelegram then colCyan
   else if net == netMatrix then colAmber
+  else if net == netDiscord then colDiscord
   else colMuted
 
 private def netBgColor (net : UInt64) : UInt64 :=
@@ -851,6 +859,7 @@ private def netBgColor (net : UInt64) : UInt64 :=
   else if net == netSlack then colPurpleDark
   else if net == netTelegram then colCyanDark
   else if net == netMatrix then colAmberDark
+  else if net == netDiscord then colDiscordDark
   else colPanel
 
 /-- Renders the Beeper top header bar (`y = 170..300`, strictly below punch-hole camera). -/
@@ -1603,5 +1612,697 @@ def unwrapUdpSbp1 (ethLen : UInt32) : BaseIO UInt64 := do
   if m0 != magic0 || m1 != magic1 then return 0
   copyRxRangeToTxLoop sbpOff 0 sbpLen
   return okFlagBit ||| ((sbpLen &&& 0xFFFF) <<< 32) ||| (sbpOff &&& 0xFFFFFFFF)
+
+/-! ## 10. Two-Screen Messenger UI v2 (`x ∈ [0, 1344)`, `y ∈ [276, 2732)`, 0 New Externs)
+
+Strictly contained inside `SiloShell`'s app canvas (`y = 276..2732`) without touching the
+persistent top status bar (`y = 170..268`) or bottom 5-app dock (`y = 2740..2956`).
+
+- **View 0 (Inbox)**:
+  - Header (`y = 286..364`): `"BEEPER"`, sync status pill, unread pill, count pill, tappable `SYNC` (`btn = 6`).
+  - 6 chat cards (`btn = 0..5`, `y = 384..2706`, `h = 372`, gap = `18`): network badge (incl. `DSCD`),
+    24-char title at scale 4, `HH:MM`, unread pill, 2-line word-wrapped 80-char preview (`2×40` at scale 3)
+    via `el2_beeper_slot_char(slot, 0/1, idx)`. Empty inbox renders actionable status banner in slot 0.
+- **View 1 (Thread View)**:
+  - Header (`y = 286..364`): tappable `< BACK` (`btn = 0`), network badge, 24-char title, tappable `REFRESH` (`btn = 1`).
+  - 6 message bubbles (`y = 384..2500`, `h = 336`, gap = `20`): incoming left-aligned (`x = 32..932`) vs
+    outgoing (`isSender = 1`) right-aligned accent (`x = 412..1312`), up to 3 word-wrapped lines × 32 chars
+    via `el2_beeper_slot_char(msgIdx, 2/3, idx)` and `el2_beeper_slot_meta(8 + msgIdx)`.
+  - Compose strip (`y = 2520..2708`, hidden when `kbdOpen != 0` so QWERTY owns `y = 1732..2716`):
+    tappable reply box (`btn = 2`) + `SEND` pill (`btn = 3`).
+-/
+
+def v2ShellTopY    : UInt64 := 276
+def v2ShellBottomY : UInt64 := 2732
+def v2KbdTopY      : UInt64 := 1732
+def v2MaxInbox     : UInt64 := 6
+def v2MaxMsgs      : UInt64 := 6
+
+def v2ViewInbox    : UInt64 := 0
+def v2ViewThread   : UInt64 := 1
+
+-- View 0 (Inbox) button IDs (`0..6`, `0xFF` = miss)
+def v2BtnChat0     : UInt64 := 0
+def v2BtnChat1     : UInt64 := 1
+def v2BtnChat2     : UInt64 := 2
+def v2BtnChat3     : UInt64 := 3
+def v2BtnChat4     : UInt64 := 4
+def v2BtnChat5     : UInt64 := 5
+def v2BtnSync      : UInt64 := 6
+
+-- View 1 (Thread) button IDs (`0..3`, `0xFF` = miss)
+def v2BtnBack      : UInt64 := 0
+def v2BtnRefresh   : UInt64 := 1
+def v2BtnCompose   : UInt64 := 2
+def v2BtnSend      : UInt64 := 3
+
+-- Shared Header geometry (`y = 286..364`)
+def v2HdrX         : UInt64 := 24
+def v2HdrY         : UInt64 := 286
+def v2HdrW         : UInt64 := 1296
+def v2HdrH         : UInt64 := 78
+
+-- Inbox 6-card geometry (`y = 384..2706`, strictly inside `[276, 2732)`)
+def v2CardX        : UInt64 := 24
+def v2CardW        : UInt64 := 1296
+def v2CardH        : UInt64 := 372
+def v2CardY0       : UInt64 := 384
+def v2CardY1       : UInt64 := 774
+def v2CardY2       : UInt64 := 1164
+def v2CardY3       : UInt64 := 1554
+def v2CardY4       : UInt64 := 1944
+def v2CardY5       : UInt64 := 2334
+
+-- Thread 6-bubble geometry (`y = 384..2500`, `h = 336`, gap = `20`)
+def v2MsgInX       : UInt64 := 32
+def v2MsgOutX      : UInt64 := 412
+def v2MsgW         : UInt64 := 900
+def v2MsgH         : UInt64 := 336
+def v2MsgY0        : UInt64 := 384
+def v2MsgY1        : UInt64 := 740
+def v2MsgY2        : UInt64 := 1096
+def v2MsgY3        : UInt64 := 1452
+def v2MsgY4        : UInt64 := 1808
+def v2MsgY5        : UInt64 := 2164
+
+-- Thread bottom compose strip (`y = 2520..2708`, cleared when `kbdOpen != 0`)
+def v2ComposeY     : UInt64 := 2520
+def v2ComposeH     : UInt64 := 188
+
+def v2InboxBtnX (b : UInt64) : UInt64 :=
+  if b <= 5 then v2CardX
+  else if b == v2BtnSync then 1064
+  else 0
+
+def v2InboxBtnY (b : UInt64) : UInt64 :=
+  if b == 0 then v2CardY0
+  else if b == 1 then v2CardY1
+  else if b == 2 then v2CardY2
+  else if b == 3 then v2CardY3
+  else if b == 4 then v2CardY4
+  else if b == 5 then v2CardY5
+  else if b == v2BtnSync then 292
+  else 0
+
+def v2InboxBtnW (b : UInt64) : UInt64 :=
+  if b <= 5 then v2CardW
+  else if b == v2BtnSync then 240
+  else 0
+
+def v2InboxBtnH (b : UInt64) : UInt64 :=
+  if b <= 5 then v2CardH
+  else if b == v2BtnSync then 66
+  else 0
+
+def v2ThreadBtnX (b : UInt64) : UInt64 :=
+  if b == v2BtnBack then 32
+  else if b == v2BtnRefresh then 1064
+  else if b == v2BtnCompose then 24
+  else if b == v2BtnSend then 1060
+  else 0
+
+def v2ThreadBtnY (b : UInt64) : UInt64 :=
+  if b == v2BtnBack || b == v2BtnRefresh then 292
+  else if b == v2BtnCompose || b == v2BtnSend then v2ComposeY
+  else 0
+
+def v2ThreadBtnW (b : UInt64) : UInt64 :=
+  if b == v2BtnBack then 200
+  else if b == v2BtnRefresh then 240
+  else if b == v2BtnCompose then 1016
+  else if b == v2BtnSend then 260
+  else 0
+
+def v2ThreadBtnH (b : UInt64) : UInt64 :=
+  if b == v2BtnBack || b == v2BtnRefresh then 66
+  else if b == v2BtnCompose || b == v2BtnSend then v2ComposeH
+  else 0
+
+def v2MsgY (idx : UInt64) : UInt64 :=
+  if idx == 0 then v2MsgY0
+  else if idx == 1 then v2MsgY1
+  else if idx == 2 then v2MsgY2
+  else if idx == 3 then v2MsgY3
+  else if idx == 4 then v2MsgY4
+  else v2MsgY5
+
+def v2RectInShell (x y w h : UInt64) : Bool :=
+  w > 0 && h > 0 &&
+  x + w <= displayWidth &&
+  y >= v2ShellTopY &&
+  y + h <= v2ShellBottomY
+
+/-- Unified hit-tester for the two-screen Beeper v2 Messenger UI (`x ∈ [0, 1344)`, `y ∈ [276, 2732)`).
+    - `view == 0` (Inbox): returns `0..5` (chat row), `6` (`SYNC`), or `0xFF`.
+    - `view == 1` (Thread): returns `0` (`< BACK`), `1` (`REFRESH`), `2` (compose box, only if `kbdOpen == 0`),
+      `3` (`SEND`, only if `kbdOpen == 0`), or `0xFF`. -/
+@[export silo_beeper_v2_hit_test]
+def hitTestV2 (view kbdOpen x y : UInt32) : UInt32 :=
+  let v := view.toUInt64
+  let k := kbdOpen.toUInt64
+  let x64 := x.toUInt64
+  let y64 := y.toUInt64
+  if x64 >= displayWidth || y64 < v2ShellTopY || y64 >= v2ShellBottomY then
+    btnNone.toUInt32
+  else if v == v2ViewInbox then
+    if k != 0 && y64 >= v2KbdTopY then btnNone.toUInt32
+    else if inRect x64 y64 (v2InboxBtnX 6) (v2InboxBtnY 6) (v2InboxBtnW 6) (v2InboxBtnH 6) then 6
+    else if inRect x64 y64 (v2InboxBtnX 0) (v2InboxBtnY 0) (v2InboxBtnW 0) (v2InboxBtnH 0) then 0
+    else if inRect x64 y64 (v2InboxBtnX 1) (v2InboxBtnY 1) (v2InboxBtnW 1) (v2InboxBtnH 1) then 1
+    else if inRect x64 y64 (v2InboxBtnX 2) (v2InboxBtnY 2) (v2InboxBtnW 2) (v2InboxBtnH 2) then 2
+    else if inRect x64 y64 (v2InboxBtnX 3) (v2InboxBtnY 3) (v2InboxBtnW 3) (v2InboxBtnH 3) then 3
+    else if inRect x64 y64 (v2InboxBtnX 4) (v2InboxBtnY 4) (v2InboxBtnW 4) (v2InboxBtnH 4) then 4
+    else if inRect x64 y64 (v2InboxBtnX 5) (v2InboxBtnY 5) (v2InboxBtnW 5) (v2InboxBtnH 5) then 5
+    else btnNone.toUInt32
+  else if v == v2ViewThread then
+    if inRect x64 y64 (v2ThreadBtnX 0) (v2ThreadBtnY 0) (v2ThreadBtnW 0) (v2ThreadBtnH 0) then 0
+    else if inRect x64 y64 (v2ThreadBtnX 1) (v2ThreadBtnY 1) (v2ThreadBtnW 1) (v2ThreadBtnH 1) then 1
+    else if k != 0 then btnNone.toUInt32
+    else if inRect x64 y64 (v2ThreadBtnX 2) (v2ThreadBtnY 2) (v2ThreadBtnW 2) (v2ThreadBtnH 2) then 2
+    else if inRect x64 y64 (v2ThreadBtnX 3) (v2ThreadBtnY 3) (v2ThreadBtnW 3) (v2ThreadBtnH 3) then 3
+    else btnNone.toUInt32
+  else
+    btnNone.toUInt32
+
+/-! ### Kernel-Checked v2 Containment, Non-Overlap, Hit-Testing & Keyboard Clearance Proofs -/
+
+theorem v2_inbox_all_btns_in_shell :
+    ∀ b : Fin 7,
+      let bu := UInt64.ofNat b.val
+      v2RectInShell (v2InboxBtnX bu) (v2InboxBtnY bu) (v2InboxBtnW bu) (v2InboxBtnH bu) = true := by
+  decide
+
+theorem v2_inbox_buttons_never_overlap :
+    ∀ i j : Fin 7, i ≠ j →
+      let iu := UInt64.ofNat i.val
+      let ju := UInt64.ofNat j.val
+      rectsOverlap (v2InboxBtnX iu) (v2InboxBtnY iu) (v2InboxBtnW iu) (v2InboxBtnH iu)
+                   (v2InboxBtnX ju) (v2InboxBtnY ju) (v2InboxBtnW ju) (v2InboxBtnH ju) = false := by
+  decide
+
+theorem v2_inbox_centers_and_corners_exact :
+    ∀ b : Fin 7,
+      let bu := UInt64.ofNat b.val
+      let x := v2InboxBtnX bu
+      let y := v2InboxBtnY bu
+      let w := v2InboxBtnW bu
+      let h := v2InboxBtnH bu
+      hitTestV2 0 0 (x + (w >>> 1)).toUInt32 (y + (h >>> 1)).toUInt32 = bu.toUInt32 ∧
+      hitTestV2 0 0 x.toUInt32 y.toUInt32 = bu.toUInt32 ∧
+      hitTestV2 0 0 (x + w - 1).toUInt32 (y + h - 1).toUInt32 = bu.toUInt32 := by
+  decide
+
+theorem v2_thread_all_btns_in_shell :
+    ∀ b : Fin 4,
+      let bu := UInt64.ofNat b.val
+      v2RectInShell (v2ThreadBtnX bu) (v2ThreadBtnY bu) (v2ThreadBtnW bu) (v2ThreadBtnH bu) = true := by
+  decide
+
+theorem v2_thread_buttons_never_overlap :
+    ∀ i j : Fin 4, i ≠ j →
+      let iu := UInt64.ofNat i.val
+      let ju := UInt64.ofNat j.val
+      rectsOverlap (v2ThreadBtnX iu) (v2ThreadBtnY iu) (v2ThreadBtnW iu) (v2ThreadBtnH iu)
+                   (v2ThreadBtnX ju) (v2ThreadBtnY ju) (v2ThreadBtnW ju) (v2ThreadBtnH ju) = false := by
+  decide
+
+theorem v2_thread_centers_and_corners_exact :
+    ∀ b : Fin 4,
+      let bu := UInt64.ofNat b.val
+      let x := v2ThreadBtnX bu
+      let y := v2ThreadBtnY bu
+      let w := v2ThreadBtnW bu
+      let h := v2ThreadBtnH bu
+      hitTestV2 1 0 (x + (w >>> 1)).toUInt32 (y + (h >>> 1)).toUInt32 = bu.toUInt32 ∧
+      hitTestV2 1 0 x.toUInt32 y.toUInt32 = bu.toUInt32 ∧
+      hitTestV2 1 0 (x + w - 1).toUInt32 (y + h - 1).toUInt32 = bu.toUInt32 := by
+  decide
+
+theorem v2_thread_bubbles_in_shell_and_disjoint :
+    (∀ m : Fin 6,
+      let y := v2MsgY (UInt64.ofNat m.val)
+      v2RectInShell v2MsgInX y v2MsgW v2MsgH = true ∧
+      v2RectInShell v2MsgOutX y v2MsgW v2MsgH = true ∧
+      y + v2MsgH <= 2500) ∧
+    (∀ i j : Fin 6, i ≠ j →
+      rectsOverlap v2MsgInX (v2MsgY (UInt64.ofNat i.val)) v2MsgW v2MsgH
+                   v2MsgInX (v2MsgY (UInt64.ofNat j.val)) v2MsgW v2MsgH = false) ∧
+    (∀ m : Fin 6,
+      let y := v2MsgY (UInt64.ofNat m.val)
+      rectsOverlap v2MsgInX y v2MsgW v2MsgH v2CardX v2ComposeY v2CardW v2ComposeH = false) ∧
+    (v2MsgY 2 + v2MsgH <= v2KbdTopY) ∧
+    v2RectInShell v2HdrX v2HdrY v2HdrW v2HdrH = true := by
+  decide
+
+theorem v2_kbd_open_and_shell_boundaries_safe :
+    -- Thread header buttons remain active when keyboard is open; compose/SEND clear cleanly
+    hitTestV2 1 1 132 325 = 0 ∧
+    hitTestV2 1 1 1184 325 = 1 ∧
+    hitTestV2 1 1 500 1732 = 0xFF ∧
+    hitTestV2 1 1 500 2600 = 0xFF ∧
+    hitTestV2 1 1 1190 2600 = 0xFF ∧
+    -- Outside Phone Shell [276, 2732) and x < 1344 always miss
+    hitTestV2 0 0 672 0 = 0xFF ∧
+    hitTestV2 0 0 672 170 = 0xFF ∧
+    hitTestV2 0 0 672 275 = 0xFF ∧
+    hitTestV2 0 0 672 2732 = 0xFF ∧
+    hitTestV2 0 0 1344 500 = 0xFF ∧
+    hitTestV2 1 0 672 275 = 0xFF ∧
+    hitTestV2 1 0 672 2732 = 0xFF ∧
+    -- Inter-card & header/compose gaps miss
+    hitTestV2 0 0 672 370 = 0xFF ∧
+    hitTestV2 0 0 672 764 = 0xFF ∧
+    hitTestV2 0 0 672 1154 = 0xFF ∧
+    hitTestV2 0 0 672 1544 = 0xFF ∧
+    hitTestV2 0 0 672 1934 = 0xFF ∧
+    hitTestV2 0 0 672 2324 = 0xFF ∧
+    hitTestV2 0 0 672 2720 = 0xFF ∧
+    hitTestV2 1 0 1050 2600 = 0xFF ∧
+    hitTestV2 2 0 500 500 = 0xFF ∧
+    -- Discord badge label defined
+    netLabelPacked netDiscord = pack4 0x44 0x53 0x43 0x44 := by
+  decide
+
+/-! ### v2 Zero-Allocation Word-Wrap & Rendering Helpers -/
+
+private partial def skipSpacesLoop (slot field idx totalMax : UInt64) : BaseIO UInt64 := do
+  if idx >= totalMax then return idx
+  let ch32 ← slotChar slot.toUInt32 field.toUInt32 idx.toUInt32
+  if (ch32.toUInt64 &&& 0xFF) == 0x20 then
+    skipSpacesLoop slot field (idx + 1) totalMax
+  else
+    return idx
+
+/-- Computes wrapped line span starting at `start`: returns `(lineLen <<< 16) | nextStart`. -/
+private partial def scanWrappedLine
+    (slot field start lineMax totalMax cur lastSpace : UInt64) : BaseIO UInt64 := do
+  let rel := cur - start
+  if cur >= totalMax then
+    return (rel <<< 16) ||| cur
+  let ch32 ← slotChar slot.toUInt32 field.toUInt32 cur.toUInt32
+  let ch := ch32.toUInt64 &&& 0xFF
+  if ch == 0 then
+    return (rel <<< 16) ||| cur
+  if rel >= lineMax then
+    if ch == 0x20 then
+      return (rel <<< 16) ||| (cur + 1)
+    else if lastSpace > start then
+      let len := lastSpace - start
+      return (len <<< 16) ||| (lastSpace + 1)
+    else
+      return (rel <<< 16) ||| cur
+  let ls := if ch == 0x20 then cur else lastSpace
+  scanWrappedLine slot field start lineMax totalMax (cur + 1) ls
+
+private partial def drawSlotSliceLoop
+    (slot field idx rem x y step scale fg bg : UInt64) : BaseIO Unit := do
+  if rem == 0 then return ()
+  let ch32 ← slotChar slot.toUInt32 field.toUInt32 idx.toUInt32
+  let ch := ch32.toUInt64 &&& 0xFF
+  if ch == 0 then return ()
+  let safeCh := if ch >= 0x20 && ch <= 0x7E then ch else 0x20
+  drawCh x y safeCh scale fg bg
+  drawSlotSliceLoop slot field (idx + 1) (rem - 1) (x + step) y step scale fg bg
+
+private partial def drawWrappedTextLoop
+    (slot field start linesRem lineMax totalMax x y linePitch scale fg bg : UInt64) : BaseIO Unit := do
+  if linesRem == 0 || start >= totalMax then return ()
+  let s ← skipSpacesLoop slot field start totalMax
+  if s >= totalMax then return ()
+  let ch0 ← slotChar slot.toUInt32 field.toUInt32 s.toUInt32
+  if (ch0.toUInt64 &&& 0xFF) == 0 then return ()
+  let span ← scanWrappedLine slot field s lineMax totalMax s s
+  let lineLen := (span >>> 16) &&& 0xFFFF
+  let nextStart := span &&& 0xFFFF
+  if lineLen > 0 then
+    drawSlotSliceLoop slot field s lineLen x y (scale <<< 3) scale fg bg
+  if nextStart <= s then return ()
+  drawWrappedTextLoop slot field nextStart (linesRem - 1) lineMax totalMax x (y + linePitch) linePitch scale fg bg
+
+private def drawV2SyncBadge (x y w h uiFlags : UInt64) : BaseIO Unit := do
+  let usbOk := (uiFlags &&& uiFlagProxyOnline) != 0
+  let sstat := extractSyncStatus uiFlags
+  let bg :=
+    if sstat == syncStatusNeedToken || sstat == syncStatusHttpErr then colRedDark
+    else if sstat == syncStatusOffline || sstat == syncStatusTimeout || sstat == syncStatusNoHost then colAmberDark
+    else if sstat == syncStatusSyncing then colCyanDark
+    else if sstat == syncStatusOk || usbOk then colEmeraldDark
+    else colAmberDark
+  let fg :=
+    if sstat == syncStatusNeedToken || sstat == syncStatusHttpErr then colRed
+    else if sstat == syncStatusOffline || sstat == syncStatusTimeout || sstat == syncStatusNoHost then colAmber
+    else if sstat == syncStatusSyncing then colCyan
+    else if sstat == syncStatusOk || usbOk then colEmerald
+    else colAmber
+  drawBorderBox x y w h 2 bg fg
+  let tx := x + 48
+  let ty := y + 17
+  if sstat == syncStatusNeedToken then
+    drawPacked tx ty 3 fg bg (pack8 0x34 0x30 0x31 0x45 0x52 0x52 0x20 0x20) 6 -- "401ERR"
+  else if sstat == syncStatusOffline then
+    drawPacked tx ty 3 fg bg (pack8 0x4E 0x4F 0x20 0x4E 0x45 0x54 0x20 0x20) 6 -- "NO NET"
+  else if sstat == syncStatusTimeout then
+    drawPacked tx ty 3 fg bg (pack8 0x54 0x4D 0x4F 0x45 0x52 0x52 0x20 0x20) 6 -- "TMOERR"
+  else if sstat == syncStatusNoHost then
+    drawPacked tx ty 3 fg bg (pack8 0x4E 0x4F 0x48 0x4F 0x53 0x54 0x20 0x20) 6 -- "NOHOST"
+  else if sstat == syncStatusHttpErr then
+    drawPacked tx ty 3 fg bg (pack8 0x41 0x50 0x49 0x45 0x52 0x52 0x20 0x20) 6 -- "APIERR"
+  else if sstat == syncStatusSyncing then
+    drawPacked tx ty 3 fg bg (pack8 0x53 0x59 0x4E 0x43 0x2E 0x2E 0x20 0x20) 6 -- "SYNC.."
+  else if sstat == syncStatusOk then
+    drawPacked tx ty 3 fg bg (pack8 0x41 0x50 0x49 0x3A 0x4F 0x4B 0x20 0x20) 6 -- "API:OK"
+  else if usbOk then
+    drawPacked tx ty 3 fg bg (pack8 0x55 0x53 0x42 0x3A 0x4F 0x4E 0x20 0x20) 6 -- "USB:ON"
+  else
+    drawPacked tx ty 3 fg bg (pack8 0x49 0x44 0x4C 0x45 0x20 0x20 0x20 0x20) 4 -- "IDLE"
+
+private partial def countV2InboxLoop (slot acc : UInt64) : BaseIO UInt64 := do
+  if slot >= v2MaxInbox then return acc
+  let sm ← slotMeta slot.toUInt32
+  let add : UInt64 := if ((sm >>> 40) &&& 1) == 1 then 1 else 0
+  countV2InboxLoop (slot + 1) (acc + add)
+
+private def drawV2EmptyBanner (uiFlags : UInt64) : BaseIO Unit := do
+  let x := v2CardX
+  let y := v2CardY0
+  let w := v2CardW
+  let h := v2CardH
+  let rawStat := extractSyncStatus uiFlags
+  let usbOk := (uiFlags &&& uiFlagProxyOnline) != 0
+  let sstat :=
+    if rawStat != syncStatusUnknown then rawStat
+    else if usbOk then syncStatusOk
+    else syncStatusUnknown
+  let isErr := sstat == syncStatusNeedToken || sstat == syncStatusHttpErr
+  let isWarn := sstat == syncStatusOffline || sstat == syncStatusTimeout ||
+                sstat == syncStatusNoHost || sstat == syncStatusUnknown
+  let bg :=
+    if isErr then colRedDark
+    else if isWarn then colAmberDark
+    else if sstat == syncStatusSyncing then colCyanDark
+    else colEmeraldDark
+  let fg :=
+    if isErr then colRed
+    else if isWarn then colAmber
+    else if sstat == syncStatusSyncing then colCyan
+    else colEmerald
+  drawBorderBox x y w h 4 bg fg
+  fillRect (x + 12) (y + 36) 12 (h - 72) fg
+  if sstat == syncStatusNeedToken then
+    drawPacked (x + 56) (y + 84) 5 fg bg (pack8 0x4E 0x45 0x45 0x44 0x20 0x54 0x4F 0x4B) 8
+    drawPacked (x + 376) (y + 84) 5 fg bg (pack8 0x45 0x4E 0x20 0x28 0x34 0x30 0x31 0x29) 8
+    drawPacked (x + 56) (y + 204) 3 colWhite bg (pack8 0x53 0x45 0x54 0x20 0x56 0x41 0x55 0x4C) 8
+    drawPacked (x + 248) (y + 204) 3 colWhite bg (pack8 0x54 0x20 0x53 0x4C 0x4F 0x54 0x20 0x30) 8
+    drawPacked (x + 440) (y + 204) 3 colWhite bg (pack8 0x2F 0x31 0x34 0x20 0x4F 0x52 0x20 0x54) 8
+    drawPacked (x + 632) (y + 204) 3 colWhite bg (pack8 0x41 0x50 0x20 0x53 0x59 0x4E 0x43 0x20) 7
+  else if sstat == syncStatusOffline then
+    drawPacked (x + 56) (y + 84) 5 fg bg (pack8 0x4F 0x46 0x46 0x4C 0x49 0x4E 0x45 0x20) 8
+    drawPacked (x + 376) (y + 84) 5 fg bg (pack8 0x2F 0x20 0x4E 0x4F 0x20 0x57 0x49 0x46) 8
+    drawCh (x + 696) (y + 84) 0x49 5 fg bg
+    drawPacked (x + 56) (y + 204) 3 colWhite bg (pack8 0x43 0x4F 0x4E 0x4E 0x45 0x43 0x54 0x20) 8
+    drawPacked (x + 248) (y + 204) 3 colWhite bg (pack8 0x57 0x49 0x2D 0x46 0x49 0x20 0x49 0x4E) 8
+    drawPacked (x + 440) (y + 204) 3 colWhite bg (pack8 0x20 0x53 0x45 0x54 0x54 0x49 0x4E 0x47) 8
+    drawCh (x + 632) (y + 204) 0x53 3 colWhite bg
+  else if sstat == syncStatusTimeout then
+    drawPacked (x + 56) (y + 84) 5 fg bg (pack8 0x48 0x4F 0x53 0x54 0x20 0x54 0x49 0x4D) 8
+    drawPacked (x + 376) (y + 84) 5 fg bg (pack4 0x45 0x4F 0x55 0x54) 4
+    drawPacked (x + 56) (y + 204) 3 colWhite bg (pack8 0x43 0x48 0x45 0x43 0x4B 0x20 0x53 0x4C) 8
+    drawPacked (x + 248) (y + 204) 3 colWhite bg (pack8 0x4F 0x54 0x20 0x31 0x20 0x49 0x50 0x20) 8
+    drawPacked (x + 440) (y + 204) 3 colWhite bg (pack8 0x26 0x20 0x3A 0x32 0x33 0x33 0x37 0x33) 8
+  else if sstat == syncStatusNoHost then
+    drawPacked (x + 56) (y + 84) 5 fg bg (pack8 0x4E 0x4F 0x20 0x48 0x4F 0x53 0x54 0x20) 8
+    drawPacked (x + 376) (y + 84) 5 fg bg (pack8 0x28 0x53 0x4C 0x4F 0x54 0x20 0x31 0x29) 8
+    drawPacked (x + 56) (y + 204) 3 colWhite bg (pack8 0x55 0x4E 0x4C 0x4F 0x43 0x4B 0x20 0x56) 8
+    drawPacked (x + 248) (y + 204) 3 colWhite bg (pack8 0x41 0x55 0x4C 0x54 0x20 0x26 0x20 0x53) 8
+    drawPacked (x + 440) (y + 204) 3 colWhite bg (pack8 0x45 0x54 0x20 0x49 0x50 0x3A 0x50 0x4F) 8
+    drawPacked (x + 632) (y + 204) 3 colWhite bg (pack4 0x52 0x54 0x20 0x20) 2
+  else if sstat == syncStatusHttpErr then
+    drawPacked (x + 56) (y + 84) 5 fg bg (pack8 0x48 0x54 0x54 0x50 0x20 0x53 0x59 0x4E) 8
+    drawPacked (x + 376) (y + 84) 5 fg bg (pack8 0x43 0x20 0x45 0x52 0x52 0x4F 0x52 0x20) 7
+    drawPacked (x + 56) (y + 204) 3 colWhite bg (pack8 0x43 0x48 0x45 0x43 0x4B 0x20 0x42 0x45) 8
+    drawPacked (x + 248) (y + 204) 3 colWhite bg (pack8 0x45 0x50 0x45 0x52 0x20 0x44 0x45 0x53) 8
+    drawPacked (x + 440) (y + 204) 3 colWhite bg (pack8 0x4B 0x54 0x4F 0x50 0x20 0x41 0x50 0x49) 8
+  else if sstat == syncStatusSyncing then
+    drawPacked (x + 56) (y + 84) 5 fg bg (pack8 0x53 0x59 0x4E 0x43 0x49 0x4E 0x47 0x20) 8
+    drawPacked (x + 376) (y + 84) 5 fg bg (pack8 0x43 0x48 0x41 0x54 0x53 0x2E 0x2E 0x2E) 8
+    drawPacked (x + 56) (y + 204) 3 colWhite bg (pack8 0x43 0x4F 0x4E 0x54 0x41 0x43 0x54 0x49) 8
+    drawPacked (x + 248) (y + 204) 3 colWhite bg (pack8 0x4E 0x47 0x20 0x42 0x45 0x45 0x50 0x45) 8
+    drawPacked (x + 440) (y + 204) 3 colWhite bg (pack8 0x52 0x20 0x44 0x45 0x53 0x4B 0x54 0x4F) 8
+    drawCh (x + 632) (y + 204) 0x50 3 colWhite bg
+  else if sstat == syncStatusOk then
+    drawPacked (x + 56) (y + 84) 5 fg bg (pack8 0x53 0x59 0x4E 0x43 0x45 0x44 0x20 0x30) 8
+    drawPacked (x + 376) (y + 84) 5 fg bg (pack8 0x20 0x43 0x48 0x41 0x54 0x53 0x20 0x20) 6
+    drawPacked (x + 56) (y + 204) 3 colWhite bg (pack8 0x54 0x41 0x50 0x20 0x53 0x59 0x4E 0x43) 8
+    drawPacked (x + 248) (y + 204) 3 colWhite bg (pack8 0x20 0x54 0x4F 0x20 0x52 0x45 0x46 0x52) 8
+    drawPacked (x + 440) (y + 204) 3 colWhite bg (pack4 0x45 0x53 0x48 0x20) 3
+  else
+    drawPacked (x + 56) (y + 84) 5 fg bg (pack8 0x4E 0x4F 0x54 0x20 0x53 0x59 0x4E 0x43) 8
+    drawPacked (x + 376) (y + 84) 5 fg bg (pack8 0x45 0x44 0x20 0x59 0x45 0x54 0x20 0x20) 6
+    drawPacked (x + 56) (y + 204) 3 colWhite bg (pack8 0x54 0x41 0x50 0x20 0x53 0x59 0x4E 0x43) 8
+    drawPacked (x + 248) (y + 204) 3 colWhite bg (pack8 0x20 0x4F 0x52 0x20 0x53 0x45 0x54 0x20) 8
+    drawPacked (x + 440) (y + 204) 3 colWhite bg (pack8 0x56 0x41 0x55 0x4C 0x54 0x20 0x30 0x2F) 8
+    drawPacked (x + 632) (y + 204) 3 colWhite bg (pack4 0x31 0x34 0x20 0x20) 2
+
+private def drawV2InboxCard (slot selectedSlot pressedBtn : UInt64) : BaseIO Unit := do
+  let x := v2InboxBtnX slot
+  let y := v2InboxBtnY slot
+  let w := v2InboxBtnW slot
+  let h := v2InboxBtnH slot
+  let isSel := slot == selectedSlot
+  let isDown := slot == pressedBtn
+  let sm ← slotMeta slot.toUInt32
+  let present := (sm >>> 40) &&& 1
+  let net     := sm &&& 0xFF
+  let unread  := (sm >>> 8) &&& 0xFF
+  let hour    := (sm >>> 16) &&& 0xFF
+  let minute  := (sm >>> 24) &&& 0xFF
+  let flags   := (sm >>> 32) &&& 0xFF
+  let bg :=
+    if isDown then colEmeraldDark
+    else if isSel then colPanelSel
+    else colPanel
+  let bd :=
+    if isDown then colWhite
+    else if isSel then colEmerald
+    else if unread > 0 && present == 1 then colCyan
+    else colPanelBorder
+  let thick : UInt64 := if isSel || isDown then 4 else 2
+  drawBorderBox x y w h thick bg bd
+  if present == 0 then
+    drawPacked (x + 48) (y + 174) 3 colMuted bg
+      (pack8 0x5B 0x45 0x4D 0x50 0x54 0x59 0x20 0x43) 8
+    drawPacked (x + 240) (y + 174) 3 colMuted bg
+      (pack8 0x48 0x41 0x54 0x20 0x53 0x4C 0x4F 0x54) 8
+    drawCh (x + 432) (y + 174) 0x5D 3 colMuted bg
+  else
+    if isSel then
+      fillRect (x + 6) (y + 24) 10 (h - 48) colEmerald
+    -- Row 1: network badge (`x+28..x+164`), 24-char title @ scale 4 (`x+184..x+952`),
+    -- `HH:MM` @ scale 3 (`x+980..x+1100`), unread pill (`x+1124..x+1268`).
+    let nFg := netFgColor net
+    let nBg := netBgColor net
+    drawBorderBox (x + 28) (y + 26) 136 60 2 nBg nFg
+    drawPacked (x + 48) (y + 44) 3 nFg nBg (netLabelPacked net) 4
+    drawSlotTextLoop slot 0 0 24 (x + 184) (y + 40) 32 4 colWhite bg
+    drawDec2 (x + 980) (y + 44) 3 colMuted bg hour
+    drawCh (x + 1028) (y + 44) 0x3A 3 colMuted bg
+    drawDec2 (x + 1052) (y + 44) 3 colMuted bg minute
+    if unread > 0 then
+      drawBorderBox (x + 1124) (y + 26) 144 60 2 colEmeraldDark colEmerald
+      if unread > 99 then
+        drawPacked (x + 1160) (y + 44) 3 colEmerald colEmeraldDark (pack4 0x39 0x39 0x2B 0x20) 3
+      else
+        drawDec2 (x + 1172) (y + 44) 3 colEmerald colEmeraldDark unread
+    else
+      drawBorderBox (x + 1124) (y + 26) 144 60 2 colBg colPanelBorder
+      drawPacked (x + 1172) (y + 44) 3 colMuted colBg (pack4 0x4F 0x4B 0x20 0x20) 2
+    -- Divider
+    fillRect (x + 28) (y + 114) (w - 56) 2 colPanelBorder
+    -- Row 2: 2-line word-wrapped 80-char preview (2 × 40 chars at scale 3, `x+40..x+1000`)
+    let prevFg := if unread > 0 then colWhite else colMuted
+    drawWrappedTextLoop slot 1 0 2 40 80 (x + 40) (y + 152) 54 3 prevFg bg
+    -- Right-side status chips / open affordance
+    if (flags &&& itemFlagE2ee) != 0 then
+      drawBorderBox (x + 1124) (y + 152) 144 48 2 colEmeraldDark colEmerald
+      drawPacked (x + 1160) (y + 164) 3 colEmerald colEmeraldDark (pack4 0x45 0x32 0x45 0x20) 3
+    if (flags &&& itemFlagMuted) != 0 then
+      drawPacked (x + 1136) (y + 224) 2 colAmber bg (pack8 0x4D 0x55 0x54 0x45 0x44 0x20 0x20 0x20) 5
+    drawPacked (x + 1140) (y + 296) 2 colCyan bg (pack8 0x4F 0x50 0x45 0x4E 0x20 0x3E 0x20 0x20) 6
+
+private partial def drawV2AllInboxLoop (slot selectedSlot pressedBtn : UInt64) : BaseIO Unit := do
+  if slot >= v2MaxInbox then return ()
+  drawV2InboxCard slot selectedSlot pressedBtn
+  drawV2AllInboxLoop (slot + 1) selectedSlot pressedBtn
+
+/-- Pure-Lean v2 Inbox renderer strictly inside Phone Shell (`x ∈ [0, 1344)`, `y ∈ [276, 2732)`). -/
+@[export silo_beeper_draw_inbox_v2]
+def drawInboxV2 (uiFlags selectedSlot pressedBtn totalUnread : UInt32) : BaseIO Unit := do
+  fillRect 0 v2ShellTopY displayWidth (v2ShellBottomY - v2ShellTopY) colBg
+  let flags64 := uiFlags.toUInt64
+  let pressed64 := pressedBtn.toUInt64
+  let sel64 := selectedSlot.toUInt64
+  let unread64 := totalUnread.toUInt64
+  let presentCount ← countV2InboxLoop 0 0
+
+  -- Header bar (`y = 286..364`)
+  drawBorderBox v2HdrX v2HdrY v2HdrW v2HdrH 2 colPanel colPanelBorder
+  drawPacked 48 310 4 colCyan colPanel (pack8 0x42 0x45 0x45 0x50 0x45 0x52 0x20 0x20) 6 -- "BEEPER"
+  drawV2SyncBadge 264 296 240 58 flags64
+  let nBg := if unread64 > 0 then colAmberDark else colBg
+  let nFg := if unread64 > 0 then colAmber else colMuted
+  drawBorderBox 520 296 216 58 2 nBg nFg
+  drawPacked 556 313 3 nFg nBg (pack4 0x4E 0x45 0x57 0x3A) 4
+  drawDec2 652 313 3 nFg nBg (if unread64 > 99 then 99 else unread64)
+  drawBorderBox 752 296 288 58 2 colBg colPanelBorder
+  drawCh 788 313 (0x30 + (if presentCount <= 6 then presentCount else 6)) 3 colWhite colBg
+  drawPacked 812 313 3 colMuted colBg (pack8 0x2F 0x36 0x20 0x43 0x48 0x41 0x54 0x53) 8 -- "/6 CHATS"
+
+  let syncDown := pressed64 == v2BtnSync
+  let sBg := if syncDown then colCyan else colCyanDark
+  let sBd := if syncDown then colWhite else colCyan
+  let sFg := if syncDown then colPressFg else colCyan
+  drawBorderBox (v2InboxBtnX v2BtnSync) (v2InboxBtnY v2BtnSync) (v2InboxBtnW v2BtnSync) (v2InboxBtnH v2BtnSync) 3 sBg sBd
+  drawPacked 1120 309 4 sFg sBg (pack4 0x53 0x59 0x4E 0x43) 4 -- "SYNC"
+
+  if presentCount == 0 then
+    drawV2EmptyBanner flags64
+    drawV2AllInboxLoop 1 sel64 pressed64
+  else
+    drawV2AllInboxLoop 0 sel64 pressed64
+
+private partial def countV2MsgsLoop (msgIdx acc : UInt64) : BaseIO UInt64 := do
+  if msgIdx >= v2MaxMsgs then return acc
+  let mm ← slotMeta (8 + msgIdx).toUInt32
+  let add : UInt64 := if ((mm >>> 40) &&& 1) == 1 then 1 else 0
+  countV2MsgsLoop (msgIdx + 1) (acc + add)
+
+private def drawV2MsgBubble (msgIdx rowIdx : UInt64) : BaseIO Unit := do
+  let mm ← slotMeta (8 + msgIdx).toUInt32
+  let present := (mm >>> 40) &&& 1
+  if present == 0 then return ()
+  let isSender := mm &&& 1
+  let net      := (mm >>> 8) &&& 0xFF
+  let hour     := (mm >>> 16) &&& 0xFF
+  let minute   := (mm >>> 24) &&& 0xFF
+  let y := v2MsgY rowIdx
+  let x := if isSender != 0 then v2MsgOutX else v2MsgInX
+  let w := v2MsgW
+  let h := v2MsgH
+  let bg := if isSender != 0 then colEmeraldDark else colPanel
+  let bd := if isSender != 0 then colEmerald else colPanelBorder
+  let nameFg := if isSender != 0 then colEmerald else netFgColor net
+  let divCol := if isSender != 0 then colOutLine else colPanelBorder
+  drawBorderBox x y w h 2 bg bd
+  if isSender == 0 then
+    fillRect (x + 4) (y + 20) 8 (h - 40) nameFg
+  else
+    fillRect (x + w - 12) (y + 20) 8 (h - 40) colEmerald
+  -- Header line: sender name (`slotChar(msgIdx, 2, 0..23)`) or `"YOU"` fallback + `HH:MM`
+  let firstCh ← slotChar msgIdx.toUInt32 2 0
+  if isSender != 0 && (firstCh.toUInt64 &&& 0xFF) == 0 then
+    drawPacked (x + 40) (y + 28) 3 colEmerald bg (pack4 0x59 0x4F 0x55 0x20) 3 -- "YOU"
+  else
+    drawSlotTextLoop msgIdx 2 0 24 (x + 40) (y + 28) 24 3 nameFg bg
+  let timeFg := if isSender != 0 then colEmerald else colMuted
+  drawDec2 (x + 740) (y + 28) 3 timeFg bg hour
+  drawCh (x + 788) (y + 28) 0x3A 3 timeFg bg
+  drawDec2 (x + 812) (y + 28) 3 timeFg bg minute
+  fillRect (x + 36) (y + 76) (w - 72) 2 divCol
+  -- Body: up to 3 word-wrapped lines × 32 chars via `slotChar(msgIdx, 3, 0..95)`
+  drawWrappedTextLoop msgIdx 3 0 3 32 96 (x + 48) (y + 114) 64 3 colWhite bg
+
+private partial def drawV2MsgRangeLoop (msgIdx endIdx rowIdx : UInt64) : BaseIO Unit := do
+  if msgIdx >= endIdx || rowIdx >= v2MaxMsgs then return ()
+  drawV2MsgBubble msgIdx rowIdx
+  drawV2MsgRangeLoop (msgIdx + 1) endIdx (rowIdx + 1)
+
+/-- Pure-Lean v2 Thread View renderer strictly inside Phone Shell (`x ∈ [0, 1344)`, `y ∈ [276, 2732)`).
+    - Reads chat title/network from `slotMeta(selectedSlot)` / `slotChar(selectedSlot, 0, 0..23)`.
+    - Reads up to 6 message bubbles from `slotMeta(8 + msgIdx)` / `slotChar(msgIdx, 2/3, idx)`
+      (oldest-to-newest). When `kbdOpen != 0`, draws only the last up to 3 messages in `y = 384..1432`
+      and hides the compose strip so QWERTY owns `y = 1732..2716` cleanly. -/
+@[export silo_beeper_draw_thread_v2]
+def drawThreadV2
+    (selectedSlot uiFlags pressedBtn kbdOpen draftLen : UInt32) : BaseIO Unit := do
+  let sel64 := selectedSlot.toUInt64
+  let pressed64 := pressedBtn.toUInt64
+  let kbd64 := kbdOpen.toUInt64
+  let draft64 := draftLen.toUInt64
+  let flags64 := uiFlags.toUInt64
+  let clearH := if kbd64 != 0 then v2KbdTopY - v2ShellTopY else v2ShellBottomY - v2ShellTopY
+  fillRect 0 v2ShellTopY displayWidth clearH colBg
+
+  -- Header bar (`y = 286..364`): < BACK | net badge | 24-char title | REFRESH
+  drawBorderBox v2HdrX v2HdrY v2HdrW v2HdrH 2 colPanel colPanelBorder
+  let backDown := pressed64 == v2BtnBack
+  let bBg := if backDown then colBlue else colBlueDark
+  let bBd := if backDown then colWhite else colBlue
+  let bFg := if backDown then colPressFg else colBlue
+  drawBorderBox (v2ThreadBtnX v2BtnBack) (v2ThreadBtnY v2BtnBack) (v2ThreadBtnW v2BtnBack) (v2ThreadBtnH v2BtnBack) 3 bBg bBd
+  drawPacked 60 313 3 bFg bBg (pack8 0x3C 0x20 0x42 0x41 0x43 0x4B 0x20 0x20) 6 -- "< BACK"
+
+  let cm ← slotMeta sel64.toUInt32
+  let net := cm &&& 0xFF
+  let nFg := netFgColor net
+  let nBg := netBgColor net
+  drawBorderBox 248 296 128 58 2 nBg nFg
+  drawPacked 264 313 3 nFg nBg (netLabelPacked net) 4
+  drawSlotTextLoop sel64 0 0 24 392 313 24 3 colWhite colPanel
+
+  let refDown := pressed64 == v2BtnRefresh
+  let rBg := if refDown then colCyan else colCyanDark
+  let rBd := if refDown then colWhite else colCyan
+  let rFg := if refDown then colPressFg else colCyan
+  drawBorderBox (v2ThreadBtnX v2BtnRefresh) (v2ThreadBtnY v2BtnRefresh) (v2ThreadBtnW v2BtnRefresh) (v2ThreadBtnH v2BtnRefresh) 3 rBg rBd
+  drawPacked 1100 313 3 rFg rBg (pack8 0x52 0x45 0x46 0x52 0x45 0x53 0x48 0x20) 7 -- "REFRESH"
+
+  -- Message bubbles (`0..5` oldest-to-newest; last up to 3 when keyboard is open)
+  let msgCount ← countV2MsgsLoop 0 0
+  if msgCount == 0 then
+    let sstat := extractSyncStatus flags64
+    let eBg := if sstat == syncStatusNeedToken || sstat == syncStatusHttpErr then colRedDark else colPanel
+    let eFg := if sstat == syncStatusNeedToken || sstat == syncStatusHttpErr then colRed else colMuted
+    drawBorderBox 32 v2MsgY0 1280 v2MsgH 2 eBg eFg
+    if sstat == syncStatusSyncing then
+      drawPacked 80 510 4 colCyan eBg (pack8 0x4C 0x4F 0x41 0x44 0x49 0x4E 0x47 0x20) 8
+      drawPacked 336 510 4 colCyan eBg (pack8 0x4D 0x45 0x53 0x53 0x41 0x47 0x45 0x53) 8
+      drawPacked 592 510 4 colCyan eBg (pack4 0x2E 0x2E 0x2E 0x20) 3
+    else if sstat == syncStatusNeedToken then
+      drawPacked 80 510 4 colRed eBg (pack8 0x4E 0x45 0x45 0x44 0x20 0x54 0x4F 0x4B) 8
+      drawPacked 336 510 4 colRed eBg (pack8 0x45 0x4E 0x20 0x28 0x34 0x30 0x31 0x29) 8
+    else
+      drawPacked 80 510 4 colMuted eBg (pack8 0x4E 0x4F 0x20 0x4D 0x45 0x53 0x53 0x41) 8
+      drawPacked 336 510 4 colMuted eBg (pack8 0x47 0x45 0x53 0x20 0x59 0x45 0x54 0x20) 7
+      drawPacked 80 578 3 colMuted eBg (pack8 0x54 0x41 0x50 0x20 0x52 0x45 0x46 0x52) 8
+      drawPacked 272 578 3 colMuted eBg (pack8 0x45 0x53 0x48 0x20 0x54 0x4F 0x20 0x46) 8
+      drawPacked 464 578 3 colMuted eBg (pack8 0x45 0x54 0x43 0x48 0x20 0x20 0x20 0x20) 4
+  else if kbd64 != 0 then
+    let startIdx := if msgCount > 3 then msgCount - 3 else 0
+    drawV2MsgRangeLoop startIdx msgCount 0
+  else
+    drawV2MsgRangeLoop 0 v2MaxMsgs 0
+
+  -- Bottom compose strip (`y = 2520..2708`, only when keyboard closed)
+  if kbd64 == 0 then
+    let compDown := pressed64 == v2BtnCompose
+    let cBg := if compDown then colPanelSel else colPanel
+    let cBd := if compDown || draft64 > 0 then colCyan else colPanelBorder
+    drawBorderBox (v2ThreadBtnX v2BtnCompose) (v2ThreadBtnY v2BtnCompose) (v2ThreadBtnW v2BtnCompose) (v2ThreadBtnH v2BtnCompose) 3 cBg cBd
+    if draft64 == 0 then
+      drawPacked 64 2598 4 colMuted cBg (pack8 0x54 0x41 0x50 0x20 0x54 0x4F 0x20 0x52) 8
+      drawPacked 320 2598 4 colMuted cBg (pack8 0x45 0x50 0x4C 0x59 0x2E 0x2E 0x2E 0x20) 7
+    else
+      drawPacked 64 2598 4 colWhite cBg (pack8 0x44 0x52 0x41 0x46 0x54 0x20 0x28 0x20) 7
+      drawDec2 288 2598 4 colEmerald cBg (if draft64 > 99 then 99 else draft64)
+      drawPacked 352 2598 4 colWhite cBg (pack8 0x20 0x43 0x48 0x41 0x52 0x53 0x29 0x20) 7
+      drawPacked 608 2598 3 colCyan cBg (pack8 0x54 0x41 0x50 0x20 0x45 0x44 0x49 0x54) 8
+
+    let sendDown := pressed64 == v2BtnSend
+    let hasDraft := draft64 > 0
+    let snBg := if sendDown && hasDraft then colEmerald else if hasDraft then colEmeraldDark else colBtnBg
+    let snBd := if sendDown && hasDraft then colWhite else if hasDraft then colEmerald else colBtnBorder
+    let snFg := if sendDown && hasDraft then colPressFg else if hasDraft then colEmerald else colMuted
+    drawBorderBox (v2ThreadBtnX v2BtnSend) (v2ThreadBtnY v2BtnSend) (v2ThreadBtnW v2BtnSend) (v2ThreadBtnH v2BtnSend) 3 snBg snBd
+    drawPacked 1126 2598 4 snFg snBg (pack4 0x53 0x45 0x4E 0x44) 4 -- "SEND"
 
 end SiloBeeper

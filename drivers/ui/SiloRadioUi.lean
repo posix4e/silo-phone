@@ -71,10 +71,10 @@ def actH          : UInt64 := 252
 def actRow0Y      : UInt64 := 2160 -- 2160..2412
 def actRow1Y      : UInt64 := 2448 -- 2448..2700
 
--- Top-right sub-tab button `4` (`BOOT LOG`)
-def subTabX       : UInt64 := 920
+-- Top-right sub-tab button `4` (`BOOT LOG`, non-overlapping beside `RADIO & NET`, `SETTINGS >`, `HW CHIPS >`)
+def subTabX       : UInt64 := 352
 def subTabY       : UInt64 := 294
-def subTabW       : UInt64 := 384
+def subTabW       : UInt64 := 284
 def subTabH       : UInt64 := 84
 
 -- Standalone full-width button `5` (`BOOT 5G MODEM`, `x = 40..1304, y = 2024..2136`)
@@ -208,6 +208,10 @@ theorem radio_all_corners_hit_exact :
 
 theorem radio_chrome_cards_and_gaps_miss :
     radioHitTest 347 2286 = 0 ∧
+    radioHitTest 494 336 = 4 ∧
+    radioHitTest 188 336 = 0xFF ∧
+    radioHitTest 810 336 = 0xFF ∧
+    radioHitTest 1144 336 = 0xFF ∧
     radioHitTest 672 2080 = 5 ∧
     radioHitTest 672 0 = 0xFF ∧
     radioHitTest 672 200 = 0xFF ∧
@@ -413,15 +417,15 @@ def radioDrawBtn (btnId pressed : UInt32) : BaseIO Unit := do
       (pack8 0x4C 0x4F 0x43 0x4B 0x20 0x4D 0x4F 0x44) 8
     drawPacked (x + 403) (y + 110) 4 fg bg (pack4 0x45 0x4D 0x20 0x20) 2
   else if b == btnBootLog then
-    -- btnBootLog (4): compact sub-tab button (384 × 84)
+    -- btnBootLog (4): compact sub-tab button (284 × 84)
     let bg := if isDown then colWhite else colPanelInner
     let bd := if isDown then colCyan else colBorder
     let fg := if isDown then colPressFg else colWhite
     drawBorderBox x y w h 3 bg bd
-    -- "< BOOT LOG" (10 × 24 = 240 px at scale 3 -> x + 72, y + 30)
-    drawPacked (x + 72) (y + 30) 3 fg bg
+    -- "< BOOT LOG" (10 × 24 = 240 px at scale 3 -> x + 22, y + 30)
+    drawPacked (x + 22) (y + 30) 3 fg bg
       (pack8 0x3C 0x20 0x42 0x4F 0x4F 0x54 0x20 0x4C) 8
-    drawPacked (x + 264) (y + 30) 3 fg bg (pack4 0x4F 0x47 0x20 0x20) 2
+    drawPacked (x + 214) (y + 30) 3 fg bg (pack4 0x4F 0x47 0x20 0x20) 2
   else
     -- btnBootModem (5): standalone full-width button (1264 × 112)
     let bg := if isDown then colEmerald else colEmeraldDark
@@ -437,15 +441,13 @@ def radioDrawBtn (btnId pressed : UInt32) : BaseIO Unit := do
 /-! ## 7. Hardware Cards & Full Dashboard Renderer (`silo_radio_draw`) -/
 
 private def drawHeader (pressedBtn : UInt64) : BaseIO Unit := do
-  -- Active left sub-tab pill: "RADIO & NET" (x = 40..892, y = 294..378)
-  drawBorderBox 40 294 852 84 2 colCyanDark colCyan
-  fillRect 42 370 848 6 colCyan
-  drawPacked 72 320 3 colCyan colCyanDark
+  -- Active left sub-tab pill: "RADIO & NET" (x = 40..336, y = 294..378)
+  drawBorderBox 40 294 296 84 2 colCyanDark colCyan
+  fillRect 42 370 292 6 colCyan
+  drawPacked 56 320 3 colCyan colCyanDark
     (pack8 0x52 0x41 0x44 0x49 0x4F 0x20 0x26 0x20) 8 -- "RADIO & "
-  drawPacked 264 320 3 colCyan colCyanDark
-    (pack8 0x4E 0x45 0x54 0x20 0x20 0x5B 0x45 0x4C) 8 -- "NET  [EL"
-  drawPacked 456 320 3 colCyan colCyanDark
-    (pack4 0x32 0x5D 0x20 0x20) 2                    -- "2]"
+  drawPacked 248 320 3 colCyan colCyanDark
+    (pack4 0x4E 0x45 0x54 0x20) 3                    -- "NET"
   radioDrawBtn btnBootLog.toUInt32 (if pressedBtn == btnBootLog then 1 else 0)
 
 /-- Card 1 (`y = 404..944`): PURE-LEAN INTERNET (`SNT1` USB-C NAT). -/

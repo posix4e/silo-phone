@@ -3,11 +3,12 @@
 
 Zero pip dependencies — uses Python stdlib + macOS libusb-1.0 via ctypes (`18d1:5110`).
 Provisions the Pixel 9 Pro XL's `@[secret]` encrypted Vault (`SVL1`, SiloSecretStore.lean) with:
-  - Slot 0 (`beeper_token`): Beeper Desktop Client API Bearer token (via --oauth PKCE or env var, never hardcoded!)
-  - Slot 1 (`beeper_host`):  `<ipv4>:<port>` (e.g. `<lan-ip>:23373`)
+  - Slot 0  (`beeper_token`):  bytes 0..47 of Beeper Desktop Client API Bearer token
+  - Slot 14 (`beeper_token2`): bytes 48..95 (deleted when token <= 48 B so stale tails never persist)
+  - Slot 1  (`beeper_host`):   `<ipv4>:<port>` (e.g. `<lan-ip>:23373`)
 Then triggers direct untethered Wi-Fi 7 HTTP sync (`'y'`) directly from Pixel -> Beeper Desktop
-with ZERO Python proxy (or seamlessly hands off in-memory to `beeper_usb_proxy.py` if an OAuth
-JWT exceeds the 48-byte Vault slot limit).
+with ZERO Python proxy (only handing off in-memory to `beeper_usb_proxy.py` if an OAuth
+JWT exceeds the 96-byte split-slot Vault limit).
 
 Usage:
   python3 beeper_direct_setup.py --self-test
@@ -52,17 +53,23 @@ SVL1_MAX_FRAME = 512
 VL_CMD_STATUS = 1
 VL_CMD_UNLOCK = 2
 VL_CMD_PUT = 4
+VL_CMD_DELETE = 6
 
 VL_ACK_STATUS = 0x81
 VL_ACK_UNLOCK = 0x82
 VL_ACK_PUT = 0x84
+VL_ACK_DELETE = 0x86
 
 SLOT_BEEPER_TOKEN = 0
 SLOT_BEEPER_HOST = 1
+SLOT_BEEPER_TOKEN2 = 14
+SLOT_MAX_COUNT = 16
 SLOT_LABEL_BYTES = 16
 SLOT_MAX_PT_BYTES = 48
+MAX_SPLIT_TOKEN_BYTES = SLOT_MAX_PT_BYTES * 2  # 96 B across slots 0 + 14
 
 LABEL_BEEPER_TOKEN = b"beeper_token"
+LABEL_BEEPER_TOKEN2 = b"beeper_token2"
 LABEL_BEEPER_HOST = b"beeper_host"
 
 
@@ -148,12 +155,27 @@ def build_svl1_unlock_payload(pin_str: str) -> bytes:
 
 
 def build_svl1_put_payload(slot: int, label: bytes, secret: bytes) -> bytes:
-    if not (0 <= slot < 8):
-        raise ValueError(f"Vault slot must be 0..7, got {slot}")
+    if not (0 <= slot < SLOT_MAX_COUNT):
+        raise ValueError(f"Vault slot must be 0..{SLOT_MAX_COUNT - 1}, got {slot}")
     if len(secret) == 0 or len(secret) > SLOT_MAX_PT_BYTES:
         raise ValueError(f"Vault secret must be 1..{SLOT_MAX_PT_BYTES} bytes, got {len(secret)}")
     lbl16 = label[:SLOT_LABEL_BYTES].ljust(SLOT_LABEL_BYTES, b"\x00")
     return bytes([slot, len(secret)]) + lbl16 + secret
+
+
+def build_svl1_delete_payload(slot: int) -> bytes:
+    if not (0 <= slot < SLOT_MAX_COUNT):
+        raise ValueError(f"Vault slot must be 0..{SLOT_MAX_COUNT - 1}, got {slot}")
+    return bytes([slot])
+
+
+def split_token_for_vault(token_bytes: bytes) -> tuple[bytes, bytes]:
+    """Split a Bearer token (1..96 B) into (slot0_bytes[0:48], slot14_bytes[48:96])."""
+    if len(token_bytes) == 0 or len(token_bytes) > MAX_SPLIT_TOKEN_BYTES:
+        raise ValueError(
+            f"Token must be 1..{MAX_SPLIT_TOKEN_BYTES} bytes for split-slot Vault storage, got {len(token_bytes)}"
+        )
+    return token_bytes[:SLOT_MAX_PT_BYTES], token_bytes[SLOT_MAX_PT_BYTES:]
 
 
 def validate_bearer_token(token: str) -> bytes:
@@ -576,12 +598,17 @@ def decide_token_delivery(
     pixel_ip: str = "",
     wifi_port: int = DEFAULT_WIFI_PROXY_PORT,
 ) -> dict:
-    """Choose direct Pixel Vault sealing (<= 48 B) vs in-memory proxy handoff (> 48 B)."""
+    """Choose direct Pixel split-slot Vault sealing (<= 96 B: slots 0 + 14) vs proxy handoff (> 96 B)."""
     token_bytes = access_token.encode("utf-8")
-    if len(token_bytes) <= SLOT_MAX_PT_BYTES:
+    if len(token_bytes) <= MAX_SPLIT_TOKEN_BYTES:
+        part0, part1 = split_token_for_vault(token_bytes)
         return {
             "mode": "vault",
             "token_len": len(token_bytes),
+            "slot_count": 2 if part1 else 1,
+            "slots": [SLOT_BEEPER_TOKEN, SLOT_BEEPER_TOKEN2] if part1 else [SLOT_BEEPER_TOKEN],
+            "part0_len": len(part0),
+            "part1_len": len(part1),
             "host_port": encode_host_port(host, port),
         }
     return {
@@ -602,7 +629,7 @@ def handoff_to_proxy(
     argv = build_proxy_handoff_argv(host, port, pixel_ip=pixel_ip, wifi_port=wifi_port)
     transport_desc = f"Wi-Fi 7 UDP ({pixel_ip}:{wifi_port})" if pixel_ip else "USB-C (18d1:5110)"
     print(
-        f"[OAUTH] Access token is {len(access_token.encode('utf-8'))} B (> {SLOT_MAX_PT_BYTES} B Vault slot limit — redacted).",
+        f"[OAUTH] Access token is {len(access_token.encode('utf-8'))} B (> {MAX_SPLIT_TOKEN_BYTES} B split-slot Vault limit — redacted).",
         flush=True,
     )
     print(
@@ -776,28 +803,58 @@ def run_self_test() -> int:
     assert s_401["ok"] and not s_401["auth_ok"] and s_401["reauth_required"] and s_401["http_status"] == 401
     tests.append("Direct zero-proxy Wi-Fi 7 Beeper sync log parser (HTTP 200 & 401 probe)")
 
-    # 4. Full loopback OAuth 2.0 DCR + PKCE S256 -> short token (<= 48 B) Vault seal + state CSRF rejection
+    # 4. Full loopback OAuth 2.0 DCR + PKCE S256 -> short token (<= 48 B) single-slot Vault seal + delete slot 14 + CSRF rejection
     short_tok = "bpr_short_oauth_token_32bytes_ok"
     got_short, meta_short = _run_mock_oauth_loopback_test(short_tok, tamper_state=False)
     assert got_short == short_tok
     assert meta_short["registered"] is not None and meta_short["token_form"] is not None
     plan_vault = decide_token_delivery(got_short, "192.0.2.10", 23373)
-    assert plan_vault["mode"] == "vault" and plan_vault["token_len"] == len(short_tok)
-    vp0 = build_svl1_put_payload(SLOT_BEEPER_TOKEN, LABEL_BEEPER_TOKEN, got_short.encode("utf-8"))
+    assert plan_vault["mode"] == "vault" and plan_vault["slot_count"] == 1 and plan_vault["token_len"] == len(short_tok)
+    sp0, sp1 = split_token_for_vault(got_short.encode("utf-8"))
+    assert sp0 == got_short.encode("utf-8") and sp1 == b""
+    vp0 = build_svl1_put_payload(SLOT_BEEPER_TOKEN, LABEL_BEEPER_TOKEN, sp0)
     vp1 = build_svl1_put_payload(SLOT_BEEPER_HOST, LABEL_BEEPER_HOST, plan_vault["host_port"])
-    assert vp0[1] == len(short_tok) and vp1[18:] == b"192.0.2.10:23373"
+    vd14 = build_svl1_delete_payload(SLOT_BEEPER_TOKEN2)
+    assert vp0[1] == len(short_tok) and vp1[18:] == b"192.0.2.10:23373" and vd14 == bytes([14])
+    fd14 = pack_svl1(VL_CMD_DELETE, 4, vd14)
+    assert extract_svl1(bytearray(fd14), {VL_CMD_DELETE}) == (VL_CMD_DELETE, 4, bytes([14]))
     # Verify OAuth state mismatch is rejected
     try:
         _run_mock_oauth_loopback_test(short_tok, tamper_state=True)
         raise AssertionError("Tampered OAuth state must be rejected")
     except RuntimeError as exc:
         assert "state mismatch" in str(exc).lower()
-    tests.append("OAuth2 DCR + PKCE S256 loopback (<=48B Vault seal + CSRF state rejection)")
+    tests.append("OAuth2 DCR + PKCE S256 loopback (<=48B Vault seal + slot 14 clear + CSRF state rejection)")
 
-    # 5. Full loopback OAuth 2.0 DCR + PKCE S256 -> long JWT (> 48 B) in-memory proxy handoff (USB-C & Wi-Fi 7)
+    # 5. Full loopback OAuth 2.0 DCR + PKCE S256 -> 49 B split-slot (slots 0 + 14) round-trip + 96 B boundary
+    tok_49 = "bpr_" + ("x" * 45)
+    assert len(tok_49) == 49
+    got_49, _ = _run_mock_oauth_loopback_test(tok_49, tamper_state=False)
+    assert got_49 == tok_49
+    plan_49 = decide_token_delivery(got_49, "192.0.2.10", 23373)
+    assert plan_49["mode"] == "vault" and plan_49["slot_count"] == 2 and plan_49["slots"] == [0, 14]
+    p49_0, p49_1 = split_token_for_vault(got_49.encode("ascii"))
+    assert len(p49_0) == 48 and len(p49_1) == 1
+    svl_put0 = pack_svl1(VL_CMD_PUT, 10, build_svl1_put_payload(SLOT_BEEPER_TOKEN, LABEL_BEEPER_TOKEN, p49_0))
+    svl_put14 = pack_svl1(VL_CMD_PUT, 11, build_svl1_put_payload(SLOT_BEEPER_TOKEN2, LABEL_BEEPER_TOKEN2, p49_1))
+    rx_stream = bytearray(svl_put0 + svl_put14)
+    out0 = extract_svl1(rx_stream, {VL_CMD_PUT})
+    out14 = extract_svl1(rx_stream, {VL_CMD_PUT})
+    assert out0 is not None and out14 is not None
+    assert out0[2][0] == 0 and out0[2][1] == 48 and out0[2][2:18] == LABEL_BEEPER_TOKEN.ljust(16, b"\x00")
+    assert out14[2][0] == 14 and out14[2][1] == 1 and out14[2][2:18] == LABEL_BEEPER_TOKEN2.ljust(16, b"\x00")
+    reassembled_49 = out0[2][18:] + out14[2][18:]
+    assert reassembled_49 == got_49.encode("ascii")
+    tok_96 = "b" * 96
+    plan_96 = decide_token_delivery(tok_96, "192.0.2.10", 23373)
+    assert plan_96["mode"] == "vault" and plan_96["slot_count"] == 2 and plan_96["part0_len"] == 48 and plan_96["part1_len"] == 48
+    tests.append("49 B split-slot Vault round-trip (slot 0 + slot 14) & 96 B exact max boundary")
+
+    # 6. Full loopback OAuth 2.0 DCR + PKCE S256 -> long JWT (> 96 B) in-memory proxy handoff (USB-C & Wi-Fi 7)
     long_jwt = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9." + ("a" * 64) + ".sig_mock_jwt"
+    assert len(long_jwt) > MAX_SPLIT_TOKEN_BYTES
     got_long, _ = _run_mock_oauth_loopback_test(long_jwt, tamper_state=False)
-    assert got_long == long_jwt and len(got_long) > SLOT_MAX_PT_BYTES
+    assert got_long == long_jwt and len(got_long) > MAX_SPLIT_TOKEN_BYTES
     plan_usb = decide_token_delivery(got_long, "192.0.2.10", 23373)
     assert plan_usb["mode"] == "proxy" and plan_usb["token_len"] == len(long_jwt)
     assert "--beeper-local-url" in plan_usb["argv"] and "http://192.0.2.10:23373" in plan_usb["argv"]
@@ -808,7 +865,7 @@ def run_self_test() -> int:
     assert "--pixel-ip" in plan_wifi["argv"] and "192.0.2.94" in plan_wifi["argv"]
     assert "--wifi-port" in plan_wifi["argv"] and "5110" in plan_wifi["argv"]
     assert all(long_jwt not in arg for arg in plan_wifi["argv"]), "Token must never appear in proxy argv!"
-    tests.append("OAuth2 DCR + PKCE S256 loopback (>48B JWT in-memory proxy handoff USB-C & Wi-Fi 7)")
+    tests.append("OAuth2 DCR + PKCE S256 loopback (>96B JWT in-memory proxy handoff USB-C & Wi-Fi 7)")
 
     # 6. Bearer token validation (rejects whitespace/CR/LF/empty/non-ASCII without echoing token)
     assert validate_bearer_token("  bpr_valid_tok-123  ") == b"bpr_valid_tok-123"
@@ -865,7 +922,7 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true", help="Run offline SVL1/OAuth2-PKCE/host:port/sync-parser self-tests")
     ap.add_argument("--oauth", action="store_true", help="Acquire Beeper Desktop token via OAuth 2.0 DCR + PKCE S256 (caches 0600 in ~/.silo/beeper_token)")
     ap.add_argument("--reauth", action="store_true", help="Force fresh browser OAuth flow instead of reusing ~/.silo/beeper_token")
-    ap.add_argument("--no-proxy", action="store_true", help="Do not launch blocking beeper_usb_proxy.py when an OAuth token exceeds the 48 B Vault slot cap")
+    ap.add_argument("--no-proxy", action="store_true", help="Do not launch blocking beeper_usb_proxy.py when an OAuth token exceeds the 96 B split-slot Vault cap")
     ap.add_argument("--skip-verify", action="store_true", help="Skip read-only GET /v1/chats?limit=1 token check before Vault provisioning")
     ap.add_argument("--token-file", default="", help="Read Beeper Bearer token from a file (stripped; never echoed)")
     ap.add_argument("--token-stdin", action="store_true", help="Read Beeper Bearer token from stdin (avoids shell history/argv)")
@@ -873,7 +930,7 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=23373, help="Beeper Desktop Client API port (default: 23373)")
     ap.add_argument("--pin", default="1337", help="Silo Vault PIN to unlock before provisioning (default: 1337)")
     ap.add_argument("--token-env", default="BEEPER_TOKEN", help="Env var holding Beeper Bearer token (default: BEEPER_TOKEN)")
-    ap.add_argument("--pixel-ip", default="", help="Optional Pixel IPv4 for wireless Wi-Fi 7 UDP proxy fallback if OAuth token > 48 B")
+    ap.add_argument("--pixel-ip", default="", help="Optional Pixel IPv4 for wireless Wi-Fi 7 UDP proxy fallback if OAuth token > 96 B")
     ap.add_argument("--wifi-port", type=int, default=DEFAULT_WIFI_PROXY_PORT, help=f"Wi-Fi 7 proxy UDP port (default: {DEFAULT_WIFI_PROXY_PORT})")
     ap.add_argument("--oauth-timeout", type=float, default=120.0, help="Seconds to wait for OAuth browser approval (default: 120)")
     ap.add_argument("--allow-empty-token", action="store_true", help="Provision host only (for unauthenticated 401/health probe)")
@@ -932,10 +989,10 @@ def main() -> int:
                 print(f"[OAUTH] WARN: could not cache token: {exc}", file=sys.stderr)
         token_bytes = validate_bearer_token(access_token)
         tok_len = len(token_bytes)
-        if tok_len > SLOT_MAX_PT_BYTES:
+        if tok_len > MAX_SPLIT_TOKEN_BYTES:
             if args.no_proxy or args.no_sync:
                 print(
-                    f"[OAUTH] Access token is {tok_len} B (> {SLOT_MAX_PT_BYTES} B Vault slot limit — redacted). "
+                    f"[OAUTH] Access token is {tok_len} B (> {MAX_SPLIT_TOKEN_BYTES} B split-slot Vault limit — redacted). "
                     "Skipping blocking proxy handoff."
                 )
                 print(
@@ -955,7 +1012,8 @@ def main() -> int:
                 pixel_ip=args.pixel_ip,
                 wifi_port=args.wifi_port,
             )
-        print(f"[OAUTH] Received access token ({tok_len} B <= {SLOT_MAX_PT_BYTES} B Vault slot limit — redacted).")
+        slot_desc = "slots 0+14" if tok_len > SLOT_MAX_PT_BYTES else "slot 0"
+        print(f"[OAUTH] Received access token ({tok_len} B <= {MAX_SPLIT_TOKEN_BYTES} B split-slot Vault limit -> {slot_desc}, redacted).")
         if not args.host:
             print("ERROR: Pass --host <lan-ip> with --oauth so the Pixel Vault Slot 1 can store your Mac's LAN IP.", file=sys.stderr)
             return 1
@@ -980,9 +1038,9 @@ def main() -> int:
                     )
                     return 4
                 print(f"[BEEPER] Token check against http://{args.host}:{args.port}/v1/chats?limit=1 -> HTTP {st} ({len(token_bytes)} B, redacted)")
-            if len(token_bytes) > SLOT_MAX_PT_BYTES:
+            if len(token_bytes) > MAX_SPLIT_TOKEN_BYTES:
                 print(
-                    f"ERROR: Token is {len(token_bytes)} B (Vault slot max is {SLOT_MAX_PT_BYTES} B). "
+                    f"ERROR: Token is {len(token_bytes)} B (split-slot Vault max is {MAX_SPLIT_TOKEN_BYTES} B across slots 0+14). "
                     "Use beeper_usb_proxy.py or --oauth for proxy handoff.",
                     file=sys.stderr,
                 )
@@ -1008,13 +1066,30 @@ def main() -> int:
                 return 2
 
             if token_bytes:
-                p0 = build_svl1_put_payload(SLOT_BEEPER_TOKEN, LABEL_BEEPER_TOKEN, token_bytes)
+                part0, part1 = split_token_for_vault(token_bytes)
+                p0 = build_svl1_put_payload(SLOT_BEEPER_TOKEN, LABEL_BEEPER_TOKEN, part0)
                 _, _, r0, t0 = link.svl1_transact(VL_CMD_PUT, seq, p0)
                 seq = (seq + 1) & 0xFF
                 ok0, _ = struct.unpack("<II", r0)
-                print(f"[VAULT] PUT slot[0] beeper_token ({len(token_bytes)} B, redacted, {t0:.2f} ms): {'STORED' if ok0 else 'FAILED'}")
+                print(f"[VAULT] PUT slot[0] beeper_token ({len(part0)} B, redacted, {t0:.2f} ms): {'STORED' if ok0 else 'FAILED'}")
                 if not ok0:
                     return 3
+                if part1:
+                    p14 = build_svl1_put_payload(SLOT_BEEPER_TOKEN2, LABEL_BEEPER_TOKEN2, part1)
+                    _, _, r14, t14 = link.svl1_transact(VL_CMD_PUT, seq, p14)
+                    seq = (seq + 1) & 0xFF
+                    ok14, _ = struct.unpack("<II", r14)
+                    print(f"[VAULT] PUT slot[14] beeper_token2 ({len(part1)} B, redacted, {t14:.2f} ms): {'STORED' if ok14 else 'FAILED'}")
+                    if not ok14:
+                        return 3
+                else:
+                    d14 = build_svl1_delete_payload(SLOT_BEEPER_TOKEN2)
+                    _, _, rd14, td14 = link.svl1_transact(VL_CMD_DELETE, seq, d14)
+                    seq = (seq + 1) & 0xFF
+                    okd14, _ = struct.unpack("<II", rd14)
+                    print(f"[VAULT] DEL slot[14] beeper_token2 ({td14:.2f} ms): {'CLEARED' if okd14 else 'FAILED'}")
+                    if not okd14:
+                        return 3
 
             p1 = build_svl1_put_payload(SLOT_BEEPER_HOST, LABEL_BEEPER_HOST, host_bytes)
             _, _, r1, t1 = link.svl1_transact(VL_CMD_PUT, seq, p1)
@@ -1035,7 +1110,7 @@ def main() -> int:
                 if summary["reauth_required"]:
                     print(
                         "[BEEPER] Auth required: create an in-app token in Beeper Desktop (Settings -> Integrations) "
-                        "or run with --oauth --reauth (tokens > 48 B require beeper_usb_proxy.py)."
+                        "or run with --oauth --reauth (tokens > 96 B require beeper_usb_proxy.py)."
                     )
             else:
                 print("[BEEPER] Sync trigger sent (check Pixel OLED Beeper tab / `silo_ctl.py log`).")

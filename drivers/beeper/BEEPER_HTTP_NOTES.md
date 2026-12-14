@@ -1,38 +1,24 @@
-# `SiloBeeperHttp.lean` — Direct Wi-Fi 7 Beeper Client API v5.0.0 Integration Notes
+# `SiloBeeperHttp.lean` & `SiloBeeper.lean` v2 — Direct Wi-Fi 7 Two-Screen Messenger Wiring Spec
 
-Pure-Lean 4 HTTP/1.0 request builder & streaming JSON parser for **Beeper Client API v5.0.0** (`GET /v1/chats?limit=4` and `POST /v1/chats/{chatID}/messages`) over Wi-Fi 7 TCP (`SiloWifiNet` + `SiloWifiFlow`) — **zero Python proxy required** at runtime.
+Zero-proxy Pure-Lean 4 Beeper Client API v5.0.0 client (`GET /v1/chats?limit=6`, `GET /v1/chats/{localChatID}/messages`, `POST /v1/chats/{localChatID}/messages`) + Two-Screen Messenger UI strictly inside Phone Shell (`x ∈ [0, 1344)`, `y ∈ [276, 2732)`).
 
-- **Source**: `drivers/beeper/SiloBeeperHttp.lean` & `drivers/beeper/SiloBeeper.lean`
-- **Exports (`SiloBeeperHttp`)**: 10 C-ABI functions (`silo_beeper_http_*`, incl. depth-aware JSON scanners + `classify_status`), 0 new C externs, 0 `include/lean/lean.h` changes, 0 heap allocations, 0 `Nat`/`Int`/`String`/`Array` symbols.
-- **New `SiloBeeper` exports**: `silo_beeper_pack_ui_flags`, `silo_beeper_sync_status_from_rc` (backward-compatible `uiFlags[6:4]` actionable banner codes `0..7` in `silo_beeper_draw_inbox`).
-- **Reused staging externs** (already in `pixel_main.c`): `el2_net_rx_read8`, `el2_net_tx_read8`, `el2_net_tx_write8` (`1600 B` `g_net_rx_buf` / `g_net_tx_buf`).
-- **Kernel-checked proofs**: 5 `decide` bundles in `SiloBeeperHttp.lean` (incl. `beeper_http_json_depth_state_exact`, exact worst-case GET `250 B`, POST `437 B`) + `beeper_sync_status_mapping_exact` in `SiloBeeper.lean`.
-
----
-
-## 1. `build_pixel.sh` Addition (2 lines)
-
-In step 1 (Lean -> C):
-```bash
-"$LEAN_UNIFIED" -c build/SiloBeeperHttp.c drivers/beeper/SiloBeeperHttp.lean
-```
-
-In step 3 (compile + link into `silo_el2.elf`):
-```bash
-"$CC" -c "${CFLAGS[@]}" -I include -DNDEBUG -Wno-unused-variable -Wno-unused-parameter -o build/SiloBeeperHttp.o build/SiloBeeperHttp.c
-```
-Add `build/SiloBeeperHttp.o` to the final `"$LD"` object list (alongside `build/SiloBeeper.o` and `build/SiloWifiNet.o`).
+- **Files updated**: `drivers/beeper/SiloBeeper.lean`, `drivers/beeper/SiloBeeperHttp.lean`, `drivers/beeper/beeper_direct_setup.py`
+- **New C externs**: **0** (reuses `el2_fb_fill_rect`, `el2_fb_draw_char`, `el2_beeper_slot_meta`, `el2_beeper_slot_char`, `el2_beeper_rx_read8`, `el2_net_rx_read8`, `el2_net_tx_read8`, `el2_net_tx_write8`, `el2_record_secret_wipe`).
+- **Build (`build_pixel.sh`)**: Already compiles `SiloBeeper.lean` and `SiloBeeperHttp.lean` — zero `build_pixel.sh` edits required!
+- **Arena HTTP buffer (MANDATORY — NOT `.bss`!)**:
+  ```c
+  /* Right after g_trusty_shm (0x04E00000) & g_modem_udl_frame (0x04E10000) */
+  #define g_beeper_http_acc  ((uint8_t *)(uintptr_t)(g_arena_base + 0x04E20000ULL))
+  #define BEEPER_HTTP_ACC_CAP (128u * 1024u) /* 0x84E20000..0x84E3FFFF */
+  ```
+  Replaces `static uint8_t http_acc[8192];` in `pixel_main.c:10864` so real `31,248 B` `/v1/chats?limit=6` and `20,210 B` `/v1/chats/{localChatID}/messages` responses fit with ~4× headroom and add **0 B** to `boot.img` / `end_pa`!
 
 ---
 
-## 2. Exact C Prototypes for `pixel_main.c`
+## 1. Updated C Prototypes (`pixel_main.c`)
 
 ```c
-/* Pure-Lean 4 Beeper Client API v5.0.0 HTTP/1.0 + Streaming JSON (drivers/beeper/SiloBeeperHttp.lean) */
-
-/* Builds <= 512 B Ethernet+IPv4+TCP PSH|ACK for `GET /v1/chats?limit=4 HTTP/1.0` in g_net_tx_buf.
- * Reads optional Bearer token from g_net_rx_buf[0..tokenLen-1] (pass tokenLen=0 to omit Authorization).
- * Returns total Ethernet frame length (54 + httpLen), or 0 if tokenLen > 64. */
+/* SiloBeeperHttp.lean (11 exports; maxTokenLen raised to 96 B) */
 extern uint64_t silo_beeper_http_build_get_chats(
     uint32_t srcMacHi16, uint32_t srcMacLo32,
     uint32_t dstMacHi16, uint32_t dstMacLo32,
@@ -41,12 +27,20 @@ extern uint64_t silo_beeper_http_build_get_chats(
     uint32_t seq, uint32_t ack,
     uint32_t tokenLen);
 
-/* Builds <= 512 B Ethernet+IPv4+TCP PSH|ACK for `POST /v1/chats/<chatID>/messages HTTP/1.0` in g_net_tx_buf.
- * Staging layout in g_net_rx_buf:
- *   [0..tokenLen-1]        Bearer token (0..64 B; 0 omits Authorization header)
- *   [64..64+chatIdLen-1]   URL-encoded chatID (1..48 B, e.g. `!room%3Abeeper.com`)
- *   [128..128+msgLen-1]    ASCII reply text (1..48 B; `"` and `\` are auto JSON-escaped)
- * Returns total Ethernet frame length (54 + httpLen), or 0 on invalid bounds. */
+/* NEW: GET /v1/chats/<localChatID>/messages HTTP/1.0 (<= 332 B worst-case <= 512 B)
+ * g_net_rx_buf staging: [0..tokenLen-1]=token (0..96 B), [96..96+chatIdLen-1]=URL-encoded ID (1..48 B) */
+extern uint64_t silo_beeper_http_build_get_messages(
+    uint32_t srcMacHi16, uint32_t srcMacLo32,
+    uint32_t dstMacHi16, uint32_t dstMacLo32,
+    uint32_t srcIp, uint32_t dstIp,
+    uint32_t dstPort, uint32_t srcPort,
+    uint32_t seq, uint32_t ack,
+    uint32_t tokenLen, uint32_t chatIdLen);
+
+/* UPDATED staging offsets in g_net_rx_buf (<= 469 B worst-case <= 512 B):
+ *   [0..tokenLen-1]        Bearer token (0..96 B)
+ *   [96..96+chatIdLen-1]   URL-encoded localChatID/chatID (1..48 B)
+ *   [160..160+msgLen-1]    ASCII reply body (1..48 B; `"` and `\` auto-escaped) */
 extern uint64_t silo_beeper_http_build_post_msg(
     uint32_t srcMacHi16, uint32_t srcMacLo32,
     uint32_t dstMacHi16, uint32_t dstMacLo32,
@@ -55,280 +49,185 @@ extern uint64_t silo_beeper_http_build_post_msg(
     uint32_t seq, uint32_t ack,
     uint32_t tokenLen, uint32_t chatIdLen, uint32_t msgLen);
 
-/* Explicitly zeroizes g_net_tx_buf[startOff..startOff+len-1] after TX to wipe Bearer tokens. */
-extern void silo_beeper_http_zeroize_tx(uint32_t startOff, uint32_t len);
+extern lean_obj_res silo_beeper_http_zeroize_tx(uint32_t startOff, uint32_t len);
+extern uint32_t     silo_beeper_http_parse_status(uint32_t bufLen);
+extern uint32_t     silo_beeper_http_classify_status(uint32_t status);
+extern uint64_t     silo_beeper_http_find_json_str(uint32_t bufLen, uint32_t keyTag, uint32_t startOff);
+extern uint64_t     silo_beeper_http_find_json_uint(uint32_t bufLen, uint32_t keyTag, uint32_t startOff);
+extern uint32_t     silo_beeper_http_scan_depth(uint32_t bufLen, uint32_t startOff, uint32_t endOff, uint32_t initState);
+extern uint64_t     silo_beeper_http_find_json_str_depth(uint32_t bufLen, uint32_t keyTag, uint32_t startOff, uint32_t initState, uint32_t depthSpec);
+extern uint64_t     silo_beeper_http_find_json_uint_depth(uint32_t bufLen, uint32_t keyTag, uint32_t startOff, uint32_t initState, uint32_t depthSpec);
 
-/* Parses `HTTP/1.x NNN` status code from g_net_rx_buf[0..bufLen-1] (returns e.g. 200, 401, 404, or 0). */
-extern uint32_t silo_beeper_http_parse_status(uint32_t bufLen);
-
-/* Classifies HTTP status: 0=NET_ERR, 1=OK(2xx), 2=AUTH_EXPIRED(401/403), 3=RETRY(429/5xx), 4=OTHER_4XX, 5=UNKNOWN. */
-extern uint32_t silo_beeper_http_classify_status(uint32_t status);
-
-/* Scans g_net_rx_buf[startOff..bufLen-1] for `"<key>":"<val>"` (handles whitespace around `:` and `\"`/`\\`).
- * keyTag: 0="id", 1="title", 2="network", 3="accountID", 4="text", 5="body", 6="lastActivity", 7="localChatID".
- * Returns 0 if not found, else:
- *   bit 63       = 1 (found)
- *   bits 62..48  = valLen (15-bit byte length in g_net_rx_buf)
- *   bits 47..32  = valOff (16-bit start offset in g_net_rx_buf)
- *   bits 31..0   = nextOff (byte offset immediately after closing `"`) */
-extern uint64_t silo_beeper_http_find_json_str(
-    uint32_t bufLen, uint32_t keyTag, uint32_t startOff);
-
-/* Depth-aware, string-escape-aware JSON scanners for ChatWithPreview (start at HTTP body after \r\n\r\n!).
- * state = (esc << 17) | (inStr << 16) | depth (0 at body start).
- * depthSpec = (minDepth << 16) | matchDepth:
- *   next chat "id":           minDepth=0 (first chat) or 2 (next chats), matchDepth=3 (skips participants/preview!)
- *   current chat fields:      (3u << 16) | 3u  ("localChatID"=7, "network"=2, "accountID"=3, "title"=1, "unreadCount"=0)
- *   current preview text/body:(3u << 16) | 4u  ("text"=4, "body"=5; stops at chat closing '}') */
-extern uint32_t silo_beeper_http_scan_depth(
-    uint32_t bufLen, uint32_t startOff, uint32_t endOff, uint32_t initState);
-extern uint64_t silo_beeper_http_find_json_str_depth(
-    uint32_t bufLen, uint32_t keyTag, uint32_t startOff, uint32_t initState, uint32_t depthSpec);
-extern uint64_t silo_beeper_http_find_json_uint_depth(
-    uint32_t bufLen, uint32_t keyTag, uint32_t startOff, uint32_t initState, uint32_t depthSpec);
-
-/* SiloBeeper actionable status helpers (backward-compatible uiFlags[6:4] codes 0..7):
- * 0=legacy, 1=SYNCED N CHATS, 2=NEED TOKEN (401), 3=OFFLINE/NO WIFI, 4=HOST TIMEOUT,
- * 5=NO HOST (SLOT 1), 6=HTTP SYNC ERROR, 7=SYNCING CHATS... */
-extern uint32_t silo_beeper_pack_ui_flags(uint32_t baseFlags, uint32_t syncStatus);
-extern uint32_t silo_beeper_sync_status_from_rc(uint32_t rc);
-
-/* Scans g_net_rx_buf[startOff..bufLen-1] for `"<key>":<uint>` (keyTag: 0="unreadCount", 1="unreadMentionsCount").
- * Returns 0 if not found, else:
- *   bit 63       = 1 (found)
- *   bits 62..32  = numVal (31-bit unsigned integer)
- *   bits 31..0   = nextOff (byte offset after last decimal digit) */
-extern uint64_t silo_beeper_http_find_json_uint(
-    uint32_t bufLen, uint32_t keyTag, uint32_t startOff);
+/* SiloBeeper.lean v2 (all legacy exports preserved intact!) */
+extern uint32_t     silo_beeper_v2_hit_test(uint32_t view, uint32_t kbdOpen, uint32_t x, uint32_t y);
+extern lean_obj_res silo_beeper_draw_inbox_v2(uint32_t uiFlags, uint32_t selectedSlot, uint32_t pressedBtn, uint32_t totalUnread);
+extern lean_obj_res silo_beeper_draw_thread_v2(uint32_t selectedSlot, uint32_t uiFlags, uint32_t pressedBtn, uint32_t kbdOpen, uint32_t draftLen);
 ```
+
+### Updated JSON Key Tags
+- **String tags** (`find_json_str` / `find_json_str_depth`):
+  `0="id"`, `1="title"`, `2="network"`, `3="accountID"`, `4="text"`, `5="body"`, `6="lastActivity"`, `7="localChatID"`, **`8="senderName"`**, **`9="timestamp"`**
+- **UInt / Bool tags** (`find_json_uint` / `find_json_uint_depth`; now decodes decimal uint AND JSON `true`→`1` / `false`→`0`):
+  `0="unreadCount"`, `1="unreadMentionsCount"`, **`2="isSender"`**
+
+### Breaking Staging-Offset Sites to Update in `pixel_main.c`
+1. `pixel_main.c:10847` (`beeper_wifi_direct_sync`): use `secret_read_beeper_token(tok)` (96 B) and `silo_zero_volatile(g_net_rx_buf, 96u)`.
+2. `pixel_main.c:11059-11072` (`beeper_wifi_direct_send_reply`): `uint8_t tok[96]`, `secret_read_beeper_token(tok)`, copy `enc_cid` to `g_net_rx_buf[96u + i]`, copy `text` to `g_net_rx_buf[160u + i]`, wipe `silo_zero_volatile(g_net_rx_buf, 224u)`.
+3. `pixel_main.c:15846-15848` (QEMU self-test): copy `qcid` to `g_net_rx_buf[96u + i]` and `qmsg` to `g_net_rx_buf[160u + i]`.
 
 ---
 
-## 3. Token Zeroization Hygiene (Mandatory)
+## 2. 96 B Split-Slot Vault Token Reader (`slot 0` + `slot 14`)
 
-`pixel_main.c` does not expose `el2_net_rx_write8` to Lean, so **both** staging buffers must be wiped immediately after packet construction & TX:
+`beeper_direct_setup.py` now seals bytes `0..47` into Vault slot `0` (`beeper_token`) and bytes `48..95` into Vault slot `14` (`beeper_token2`, deleted if token `<= 48 B`), only falling back to proxy if `> 96 B`.
 
 ```c
-/* 1. Copy Bearer token temporarily from SiloVault Slot 0 into g_net_rx_buf[0..tok_len-1] */
-uint64_t flen = silo_beeper_http_build_get_chats(
-    src_mac_hi, src_mac_lo, dst_mac_hi, dst_mac_lo,
-    src_ip, dst_ip, dst_port, src_port, seq, ack, tok_len);
-
-/* 2. Wipe token copy in g_net_rx_buf IMMEDIATELY after build_* returns */
-volatile uint8_t *rx_wipe = (volatile uint8_t *)g_net_rx_buf;
-for (uint32_t i = 0; i < tok_len; i++) rx_wipe[i] = 0;
-
-/* 3. Transmit Ethernet frame over Wi-Fi 7 FlowRing */
-if (flen >= 54 && flen <= 512) {
-    wifi_flow_tx_eth_frame(g_net_tx_buf, (uint32_t)flen);
-    /* 4. Wipe Bearer token out of g_net_tx_buf IMMEDIATELY after TX */
-    silo_beeper_http_zeroize_tx(54u, (uint32_t)flen - 54u);
+static uint32_t secret_read_beeper_token(uint8_t out[96]) {
+    uint32_t n0 = secret_read_slot_plain(0u, out, 48u);
+    if (n0 == 48u && (g_secret_occ_mask & (uint16_t)(1u << 14))) {
+        uint32_t n1 = secret_read_slot_plain(14u, out + 48u, 48u);
+        return 48u + n1;
+    }
+    return n0;
 }
 ```
+Always call `silo_zero_volatile(tok, sizeof(tok))` after copying into `g_net_rx_buf[0..tok_len-1]`, `silo_zero_volatile(g_net_rx_buf, 224u)` right after `build_*` returns, and `silo_beeper_http_zeroize_tx(54u, (uint32_t)flen - 54u)` right after `net_l2_tx_frame(...)`.
 
 ---
 
-## 4. Drop-In `pixel_main.c` Direct Wi-Fi 7 Sync + Send Flow
-
-Works end-to-end with `@net`'s `SiloWifiNet` TCP helpers (`silo_wifinet_build_tcp_syn`, `silo_wifinet_parse_tcp_synack`, `silo_wifinet_parse_tcp_seg`, `silo_wifinet_build_tcp_ack`) and `beeper_direct_setup.py` (which provisions Vault Slot 0 = `beeper_token` and Slot 1 = `beeper_host`, e.g. `192.0.2.10:23373`).
+## 3. Expanded Inbox (6 Slots) & Thread Message (6 Slots) State + Externs
 
 ```c
-/* URL-encode ':' -> "%3A" and '!' -> "%21" (or copy RFC 3986 unreserved chars) for /v1/chats/<id>/messages */
-static uint32_t beeper_url_encode_chat_id(const uint8_t *in, uint32_t in_len,
-                                          uint8_t *out, uint32_t out_cap) {
-    static const char hex[] = "0123456789ABCDEF";
-    uint32_t o = 0;
-    for (uint32_t i = 0; i < in_len && o < out_cap; i++) {
-        uint8_t c = in[i];
-        int ok = ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                  (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~');
-        if (ok) {
-            out[o++] = c;
-        } else if (o + 3u <= out_cap) {
-            out[o++] = '%';
-            out[o++] = (uint8_t)hex[(c >> 4) & 0xFu];
-            out[o++] = (uint8_t)hex[c & 0xFu];
-        } else {
-            break;
-        }
+typedef struct {
+    uint8_t present, network, unread, hour, minute, flags;
+    char    sender[24];   /* field=0: 24-char title (scale 4) */
+    char    preview[80];  /* field=1: 80-char word-wrapped preview (2x40 @ scale 3) */
+} beeper_slot_t;
+
+typedef struct {
+    uint8_t present, is_sender, network, hour, minute, flags;
+    char    sender[24];   /* field=2: 24-char senderName */
+    char    text[96];     /* field=3: 96-char word-wrapped text (3x32 @ scale 3) */
+} beeper_msg_t;
+
+static beeper_slot_t g_beeper_slots[6];
+static beeper_msg_t  g_beeper_msgs[6];
+static char          g_beeper_chat_ids[6][64];
+static uint8_t       g_beeper_chat_id_len[6];
+static uint32_t      g_beeper_view = 0u; /* 0=Inbox, 1=Thread */
+
+uint64_t el2_beeper_slot_meta(uint32_t slot) {
+    if (slot < 6u) {
+        if (!g_beeper_slots[slot].present) return 0ULL;
+        const beeper_slot_t *s = &g_beeper_slots[slot];
+        return (1ULL << 40) | ((uint64_t)s->flags << 32) | ((uint64_t)s->minute << 24) |
+               ((uint64_t)s->hour << 16) | ((uint64_t)s->unread << 8) | s->network;
     }
-    return o;
+    if (slot >= 8u && slot < 14u) {
+        const beeper_msg_t *m = &g_beeper_msgs[slot - 8u];
+        if (!m->present) return 0ULL;
+        return (1ULL << 40) | ((uint64_t)m->flags << 32) | ((uint64_t)m->minute << 24) |
+               ((uint64_t)m->hour << 16) | ((uint64_t)m->network << 8) | (m->is_sender & 1u);
+    }
+    return 0ULL;
 }
 
-/* Map Beeper v5 network/accountID prefix -> SiloBeeper network badge ID:
- * 1=iMessage, 2=WhatsApp, 3=Signal, 4=SMS/RCS, 5=Slack, 6=Beeper/Matrix */
-static uint8_t beeper_map_network_badge(const uint8_t *s, uint32_t len) {
-    if (len == 0) return 6u;
-    uint8_t c0 = (s[0] >= 'a' && s[0] <= 'z') ? (uint8_t)(s[0] - 32u) : s[0];
-    if (c0 == 'I') return 1u; /* iMessage */
-    if (c0 == 'W') return 2u; /* WhatsApp */
-    if (c0 == 'S') {
-        if (len >= 2 && (s[1] == 'i' || s[1] == 'I')) return 3u; /* Signal */
-        if (len >= 2 && (s[1] == 'l' || s[1] == 'L')) return 5u; /* Slack */
-        return 4u;                                                /* SMS */
-    }
-    if (c0 == 'R') return 4u; /* RCS */
-    return 6u;                /* Beeper / Matrix / Other */
+uint32_t el2_beeper_slot_char(uint32_t slot, uint32_t field, uint32_t idx) {
+    if (slot >= 6u) return 0u;
+    if (field == 0u && idx < 24u) return (uint8_t)g_beeper_slots[slot].sender[idx];
+    if (field == 1u && idx < 80u) return (uint8_t)g_beeper_slots[slot].preview[idx];
+    if (field == 2u && idx < 24u) return (uint8_t)g_beeper_msgs[slot].sender[idx];
+    if (field == 3u && idx < 96u) return (uint8_t)g_beeper_msgs[slot].text[idx];
+    return 0u;
 }
+```
+> **Fix `beeper_map_network_badge` (`pixel_main.c:10507`)** — previously off by 1 vs `SiloBeeper.lean`! Exact IDs:
+> `0=IMSG`, `1=WAPP`, `2=SGNL`, `3=SMS`, `4=SLCK`, `5=TGRM`, `6=MTRX`, `7=OTHR`, **`8=DSCD` (Discord)**.
+> Check `c0 == 'D'` → `8u` (Discord), `'I'` → `0u`, `'W'` → `1u`, `'S'` (`'i'`→`2u`, `'l'`→`4u`, else `3u`), `'T'` → `5u`, `'M'`/`'B'` → `6u`, `'R'` → `3u`, default `7u`.
 
-/* Direct Wi-Fi 7 HTTP/1.0 GET /v1/chats?limit=4 -> parse into inbox (up to 4 threads) */
-static int beeper_wifi_direct_sync(
-    uint32_t dst_ip, uint16_t dst_port,
-    uint32_t dst_mac_hi, uint32_t dst_mac_lo,
-    const uint8_t *token, uint32_t token_len)
-{
-    static uint8_t http_acc[8192];
-    uint32_t acc_len = 0;
-
-    uint32_t src_port = 51200u + (g_beeper_tcp_ephemeral++ & 0x0FFFu);
-    uint32_t client_seq = 0x51100001u ^ (uint32_t)el2_cntpct();
-
-    /* 1. TCP 3-way handshake via SiloWifiNet */
-    uint64_t syn_len = silo_wifinet_build_tcp_syn(
-        g_wifi_mac_hi, g_wifi_mac_lo, dst_mac_hi, dst_mac_lo,
-        g_wifi_ip, dst_ip, src_port, dst_port, client_seq);
-    wifi_flow_tx_eth_frame(g_net_tx_buf, (uint32_t)syn_len);
-
-    uint32_t server_seq = 0;
-    if (!wifi_wait_tcp_synack(dst_ip, dst_port, src_port, client_seq + 1u, &server_seq, 2500u)) {
-        return -1;
-    }
-    client_seq += 1u;
-    server_seq += 1u;
-
-    /* 2. Send ACK + HTTP/1.0 GET /v1/chats?limit=4 (PSH|ACK) */
-    uint64_t ack_len = silo_wifinet_build_tcp_ack(
-        0u, g_wifi_mac_hi, g_wifi_mac_lo, dst_mac_hi, dst_mac_lo,
-        g_wifi_ip, dst_ip, src_port, dst_port, client_seq, server_seq);
-    wifi_flow_tx_eth_frame(g_net_tx_buf, (uint32_t)ack_len);
-
-    if (token_len > 64u) token_len = 64u;
-    for (uint32_t i = 0; i < token_len; i++) g_net_rx_buf[i] = token[i];
-    uint64_t req_len = silo_beeper_http_build_get_chats(
-        g_wifi_mac_hi, g_wifi_mac_lo, dst_mac_hi, dst_mac_lo,
-        g_wifi_ip, dst_ip, dst_port, src_port, client_seq, server_seq, token_len);
-    for (uint32_t i = 0; i < token_len; i++) ((volatile uint8_t *)g_net_rx_buf)[i] = 0;
-    if (req_len < 54u || req_len > 512u) return -2;
-
-    wifi_flow_tx_eth_frame(g_net_tx_buf, (uint32_t)req_len);
-    silo_beeper_http_zeroize_tx(54u, (uint32_t)req_len - 54u);
-    client_seq += (uint32_t)req_len - 54u;
-
-    /* 3. Multi-segment TCP RX reassembly using silo_wifinet_parse_tcp_seg + ACK each segment */
-    uint64_t deadline = el2_cntpct() + el2_ms_to_ticks(3500u);
-    while (el2_cntpct() < deadline && acc_len < sizeof(http_acc)) {
-        uint8_t raw_eth[1536];
-        uint32_t eth_len = wifi_flow_rx_eth_poll(raw_eth, sizeof(raw_eth));
-        if (eth_len < 54u) continue;
-
-        uint32_t stage = (eth_len <= 512u) ? eth_len : 64u;
-        for (uint32_t i = 0; i < stage; i++) g_net_rx_buf[i] = raw_eth[i];
-        uint64_t seg = silo_wifinet_parse_tcp_seg(eth_len, dst_ip, dst_port, src_port);
-        if ((seg >> 63) == 0) continue;
-
-        uint32_t flags   = (uint32_t)((seg >> 52) & 0xFFu);
-        uint32_t pay_len = (uint32_t)((seg >> 40) & 0xFFFu);
-        uint32_t pay_off = (uint32_t)((seg >> 32) & 0xFFu);
-        uint32_t seg_seq = (uint32_t)(seg & 0xFFFFFFFFu);
-
-        if (seg_seq == server_seq && pay_len > 0 && pay_off + pay_len <= eth_len) {
-            uint32_t take = pay_len;
-            if (acc_len + take > sizeof(http_acc)) take = (uint32_t)sizeof(http_acc) - acc_len;
-            for (uint32_t i = 0; i < take; i++) http_acc[acc_len + i] = raw_eth[pay_off + i];
-            acc_len += take;
-            server_seq += pay_len;
-        }
-        int got_fin = (flags & 0x01u) != 0;
-        if (got_fin) server_seq += 1u;
-
-        if (pay_len > 0 || got_fin) {
-            uint64_t a = silo_wifinet_build_tcp_ack(
-                got_fin ? 1u : 0u, g_wifi_mac_hi, g_wifi_mac_lo, dst_mac_hi, dst_mac_lo,
-                g_wifi_ip, dst_ip, src_port, dst_port, client_seq, server_seq);
-            wifi_flow_tx_eth_frame(g_net_tx_buf, (uint32_t)a);
-        }
-        if (got_fin || (flags & 0x04u)) break; /* FIN or RST */
-    }
-
-    /* 4. Parse HTTP status + stream JSON chats in <= 1536 B sliding windows over g_net_rx_buf */
-    uint32_t hdr_len = (acc_len < 1536u) ? acc_len : 1536u;
-    for (uint32_t i = 0; i < hdr_len; i++) g_net_rx_buf[i] = http_acc[i];
-    uint32_t status = silo_beeper_http_parse_status(hdr_len);
-    if (status != 200u) return -(int)(status ? status : 999u);
-
-    /* Stream up to 4 chats using silo_beeper_http_find_json_str / find_json_uint */
-    uint32_t win_base = 0;
-    uint32_t cur = 0;
-    uint32_t parsed = 0;
-    while (parsed < 4u && win_base < acc_len) {
-        uint32_t win_len = acc_len - win_base;
-        if (win_len > 1536u) win_len = 1536u;
-        for (uint32_t i = 0; i < win_len; i++) g_net_rx_buf[i] = http_acc[win_base + i];
-
-        uint64_t r_id = silo_beeper_http_find_json_str(win_len, 0u /*"id"*/, cur);
-        if ((r_id >> 63) == 0) {
-            if (win_base + win_len >= acc_len) break;
-            win_base += 1024u;
-            cur = 0;
-            continue;
-        }
-        uint32_t id_off = (uint32_t)((r_id >> 32) & 0xFFFFu);
-        uint32_t id_len = (uint32_t)((r_id >> 48) & 0x7FFFu);
-        uint32_t pos    = (uint32_t)(r_id & 0xFFFFFFFFu);
-
-        /* Extract accountID(3)/network(2), title(1), unreadCount(0), preview text(4)/body(5) */
-        uint64_t r_net = silo_beeper_http_find_json_str(win_len, 2u /*"network"*/, pos);
-        if ((r_net >> 63) == 0) r_net = silo_beeper_http_find_json_str(win_len, 3u /*"accountID"*/, pos);
-        uint64_t r_tit = silo_beeper_http_find_json_str(win_len, 1u /*"title"*/, pos);
-        uint64_t r_unr = silo_beeper_http_find_json_uint(win_len, 0u /*"unreadCount"*/, pos);
-        uint64_t r_txt = silo_beeper_http_find_json_str(win_len, 4u /*"text"*/, pos);
-        if ((r_txt >> 63) == 0) r_txt = silo_beeper_http_find_json_str(win_len, 5u /*"body"*/, pos);
-
-        /* Store thread[parsed]: chatID (URL-encoded for POST), badge, title, unread, preview */
-        beeper_store_thread(parsed, g_net_rx_buf, id_off, id_len, r_net, r_tit, r_unr, r_txt);
-        parsed++;
-        cur = (r_txt >> 63) ? (uint32_t)(r_txt & 0xFFFFFFFFu) : pos;
-        if (cur > 1024u && win_base + 1024u < acc_len) {
-            win_base += 1024u;
-            cur -= 1024u;
+### Helper: ISO-8601 `HH:MM` Extraction (`lastActivity` / `timestamp`)
+```c
+static void beeper_parse_iso_hhmm(const uint8_t *s, uint32_t len, uint8_t *hr, uint8_t *mn) {
+    *hr = 0u; *mn = 0u;
+    for (uint32_t i = 0u; i + 6u <= len; i++) {
+        if (s[i] == 'T' && s[i+1] >= '0' && s[i+1] <= '9' && s[i+2] >= '0' && s[i+2] <= '9' &&
+            s[i+3] == ':' && s[i+4] >= '0' && s[i+4] <= '9' && s[i+5] >= '0' && s[i+5] <= '9') {
+            uint32_t h = (uint32_t)(s[i+1] - '0') * 10u + (uint32_t)(s[i+2] - '0');
+            uint32_t m = (uint32_t)(s[i+4] - '0') * 10u + (uint32_t)(s[i+5] - '0');
+            if (h <= 23u && m <= 59u) { *hr = (uint8_t)h; *mn = (uint8_t)m; }
+            return;
         }
     }
-    return (int)parsed;
 }
 ```
 
-### Sending a Reply (`POST /v1/chats/<chatID>/messages`)
-1. Run the same 3-way TCP handshake (`silo_wifinet_build_tcp_syn` -> `parse_tcp_synack` -> `build_tcp_ack`).
-2. Stage `token` in `g_net_rx_buf[0..tok_len-1]`, URL-encoded `chatID` (`beeper_url_encode_chat_id`) in `g_net_rx_buf[64..64+cid_len-1]`, and reply ASCII in `g_net_rx_buf[128..128+msg_len-1]`.
-3. Call `silo_beeper_http_build_post_msg(...)`, immediately zero `g_net_rx_buf[0..tok_len-1]`, TX the returned frame (`<= 512 B`), immediately call `silo_beeper_http_zeroize_tx(54, flen - 54)`.
-4. Read the response segment via `silo_wifinet_parse_tcp_seg`, copy the first chunk into `g_net_rx_buf`, check `silo_beeper_http_parse_status(len) == 200` (or `201`), and send `FIN|ACK` (`silo_wifinet_build_tcp_ack(1, ...)`).
+### Also Update `beeper_wifi_direct_sync` (`pixel_main.c:10864..11005`)
+- Replace `static uint8_t http_acc[8192]` with `g_beeper_http_acc` / `BEEPER_HTTP_ACC_CAP` (128 KiB).
+- Raise `while (parsed < 6u && win_base < acc_len)` (matches `GET /v1/chats?limit=6`).
+- Copy `title` up to `23` chars (24 B buffer), `preview` up to `79` chars (80 B buffer), parse `lastActivity` (tag `6`, `(3u<<16)|3u`) via `beeper_parse_iso_hhmm`.
+- Prefer `localChatID` (tag `7`, `1..48 B`) in `g_beeper_chat_ids[parsed]`.
+- At end of `beeper_wifi_direct_sync`, update `pixel_main.c:12065` loop bound `4u` → `6u` and set `g_beeper_slots[parsed..5].present = 0u`.
 
 ---
 
-## 5. Verification Log
+## 4. Direct Wi-Fi Thread Fetch: `beeper_wifi_fetch_messages(uint32_t chat_slot, int log_usb)`
 
-- **Lean -> C**: `lean -c` (`lean4-stack-v4`) succeeded cleanly for both `SiloBeeperHttp.lean` (5 `decide` proof bundles, exact worst-case GET `250 B <= 512 B`, POST `437 B <= 512 B`) and `SiloBeeper.lean` (incl. `beeper_sync_status_mapping_exact`).
-- **Freestanding AArch64**: `clang --target=aarch64-unknown-none-elf -ffreestanding -nostdinc -Os -fpie -mstrict-align -fdata-sections -ffunction-sections -I include -DNDEBUG -Werror=implicit-function-declaration` -> 0 errors, 0 warnings, 0 `lean_uint32_once` / `lean_uint64_once`.
-- **Freestanding ELF Link** (`/tmp/silo_beeper_verify/`): `build/ld.lld -pie -nostdlib --no-dynamic-linker --gc-sections`:
-  - `SiloBeeperHttp.elf`: **16 KiB** PIE ELF, 10/10 exported `silo_beeper_http_*` symbols, 0 undefined symbols, 0 Lean runtime symbols.
-  - `SiloBeeper.elf`: **24 KiB** PIE ELF, all exports clean (incl. `pack_ui_flags`, `sync_status_from_rc`, `draw_inbox`), 0 undefined symbols, 0 Lean runtime symbols.
-- **Host `.dylib` Wire, Depth-JSON & UI Banner Verification**:
-  1. `GET /v1/chats?limit=4 HTTP/1.0` with 48 B mock token (`232 B` frame): exact wire bytes, IPv4 & TCP csum `== 0`, `zeroize_tx` wiped all token bytes.
-  2. Worst-case GET (`255.255.255.255:65535`, 64 B token) == `250 B`; worst-case POST (48 B chatID, 48 B all-`"` msg) == `437 B` (`Content-Length: 109`, IPv4 & TCP csum `== 0`).
-  3. Live `HTTP/1.1 401 Unauthorized` response captured from `http://192.168.2.114:23373` -> `parse_status == 401`, `classify_status == 2` (`AUTH_EXPIRED`).
-  4. Depth-aware `ChatWithPreview` parser (`scan_depth` + `find_json_str_depth` + `find_json_uint_depth` + `localChatID` tag `7`): **3/3 chats exact** on live `/v1/spec` `ChatWithPreview.example` (no `preview`), chat with `{braces}`/`\"id\":\"fake\"`, and chat missing `unreadCount`/`preview` — skipped `participants.items[*].id` & `preview.id`, 0 cross-chat bleed, extracted `localChatID` (`"5639"`). Verified re-centered `1024 B` sliding-window scan across a `2011 B` payload (**3/3 chats exact, 0 duplicates, 0 truncation**).
-  5. `SiloBeeper` UI status banners (`0..7`): all 8 empty-state banners exact (`NOT SYNCED YET`, `SYNCED 0 CHATS`, `NEED TOKEN (401)`, `OFFLINE / NO WIFI`, `HOST TIMEOUT`, `NO HOST (SLOT 1)`, `HTTP SYNC ERROR`, `SYNCING CHATS...`), populated inbox + expired `401` renders `'401ERR'` header + `'NEED TOKEN (401)'` strip while preserving cards, **0 OOB**, **0 overlap** with `pixel_main.c:beeper_draw_compose_pill` (`x >= 860`).
-- **Live Mac Probe (`2026-12-14`, `192.168.2.114:23373`)**:
-  - `Beeper Desktop` (`X-Beeper-Desktop-Version: 4.3.418`, API spec `5.0.0`) listening on `*:23373`, `remote_access: true`, allowed in macOS Application Firewall.
-  - `GET /v1/spec` (`200`, `784848 B`), `GET /v1/info` (`200`), `GET /.well-known/oauth-authorization-server` (`200`, DCR + PKCE `S256`, scopes `read write`, `token_endpoint_auth_method: none`).
-  - `GET /v1/chats?limit=4` unauthenticated (`HTTP/1.0`) -> `HTTP/1.1 401 Unauthorized`, `Connection: close`, `Content-Length: 74`.
-  - No `~/.silo/beeper_token` file exists yet (only `vault.silo`).
-- **`beeper_direct_setup.py --self-test`**: **7/7 PASS** (IPv4 `host:port`, `SVL1` slot 0/1 framing & CRC, direct-sync log parser with `auth_ok`/`reauth_required`, OAuth2 DCR+PKCE loopback `<= 48 B` Vault seal + CSRF rejection, `> 48 B` proxy handoff, Bearer token ASCII/control-byte validation without echo, atomic `0600` cache write + read-only `/v1/chats?limit=1` probe + error redaction).
-- **Minimal `pixel_main.c` Wiring Recipe (for `@integrator-3`)**:
-  1. Add `static uint32_t g_beeper_sync_status = 0u;`, externs for `silo_beeper_http_{scan_depth,find_json_str_depth,find_json_uint_depth}` and `silo_beeper_{pack_ui_flags,sync_status_from_rc}`.
-  2. In `beeper_wifi_direct_sync`: find HTTP body offset `body_off` right after `\r\n\r\n`; replace flat `find_json_str`/`find_json_uint` calls with `find_json_str_depth` (`minDepth=0` for chat 0, `2` for chats 1..3, `matchDepth=3` for `id`/`localChatID`/`network`/`accountID`/`title`, `minDepth=3,matchDepth=4` for `preview.text`/`body`) and `find_json_uint_depth` (`(3u<<16)|3u` for `unreadCount`), carrying `win_state = silo_beeper_http_scan_depth(win_len, 0, 1024, win_state)` across `1024 B` shifts. Save `id` before re-centering `win_base = abs_pos` when `pos > 256 && win_base + win_len < acc_len`, and prefer `localChatID` (tag `7`, if `1..48 B`) in `g_beeper_chat_ids[parsed]` for `POST /v1/chats/{chatID}/messages`.
-  3. Set `g_beeper_sync_status = silo_beeper_sync_status_from_rc((uint32_t)rc);` on sync return (and `1u` on proxy `MSG_INBOX_ITEM` RX); pass `silo_beeper_pack_ui_flags(g_beeper_flags, g_beeper_sync_status)` to `silo_beeper_draw_inbox`.
-- **Provisioning CLI (`beeper_direct_setup.py`)**:
-  - Update Vault slot 1 (`beeper_host`) only: `python3 drivers/beeper/beeper_direct_setup.py --host 192.168.2.114 --port 23373 --allow-empty-token`
-  - Provision in-app token safely without shell history: `python3 drivers/beeper/beeper_direct_setup.py --host 192.168.2.114 --port 23373 --token-stdin` (or `BEEPER_TOKEN=...` / `--token-file <path>`; validates token via `GET /v1/chats?limit=1` first).
-  - Run OAuth 2.0 DCR + PKCE without blocking forever on `> 48 B` tokens: `python3 drivers/beeper/beeper_direct_setup.py --oauth --host 192.168.2.114 --port 23373 --no-proxy` (caches mode `0600` to `~/.silo/beeper_token`).
+1. Check `net_is_wifi_ready()` / `g_beeper_direct_ip` / `g_beeper_direct_port` / `g_beeper_chat_id_len[chat_slot] > 0`.
+2. Resolve ARP + TCP connect via `beeper_tcp_connect_auto(...)`.
+3. Read 96 B token via `secret_read_beeper_token(tok)` → `g_net_rx_buf[0..tok_len-1]`, wipe `tok`.
+4. URL-encode `g_beeper_chat_ids[chat_slot]` → `g_net_rx_buf[96u..96u+cid_len-1]`.
+5. Call `silo_beeper_http_build_get_messages(..., tok_len, cid_len)`, wipe `g_net_rx_buf[0..160u]`, TX frame, call `silo_beeper_http_zeroize_tx(54u, (uint32_t)req_len - 54u)`.
+6. Reassemble TCP segments into `g_beeper_http_acc` (up to `BEEPER_HTTP_ACC_CAP = 131072u`, sending ACK per segment until FIN/RST or idle).
+7. Parse HTTP status (`silo_beeper_http_parse_status` == `200`).
+8. Starting at `body_off` (right after `\r\n\r\n`), loop depth-aware sliding windows (`win_len <= 1536`, step `1024` or `pos`):
+   - Find item `"id"` (tag `0`, `min_d = (count==0)?0:2`, `match_d = 3`).
+   - Save `pos`, advance `win_state = scan_depth(...)`, re-center window if `pos > 256 && win_base + win_len < acc_len`.
+   - Extract `"senderName"` (tag `8`, `(3u<<16)|3u`), `"timestamp"` (tag `9`, `(3u<<16)|3u`), `"text"` (tag `4`, `(3u<<16)|3u`), `"isSender"` (`find_json_uint_depth`, tag `2`, `(3u<<16)|3u` — handles JSON `true`/`false` AND `1`/`0`).
+   - **Ordering**: Beeper Client API returns messages newest-first (or oldest-first depending on endpoint version). Collect up to 20 lightweight entries (or the first 6 if newest-first and reverse into `g_beeper_msgs[0..count-1]` so `g_beeper_msgs[count-1]` is the newest bubble right above the compose bar!).
+   - Log summary ONLY (NEVER log message text or token!): `BEEPER MSGS: chat=<id_len>B STATUS=200 MSGS=<count>`.
+   - Return `(int)count` (or `-status` on HTTP error, `-1..-5` on net/build errors).
+
+---
+
+## 5. Two-Screen `active_app == 1u` UI & Touch State Machine
+
+- **Redraw** (inside Phone Shell `y = 276..2732`, do NOT call `beeper_draw_compose_pill`!):
+  ```c
+  uint32_t uif = silo_beeper_pack_ui_flags(g_beeper_flags, g_beeper_sync_status);
+  if (g_beeper_view == 0u) {
+      (void)silo_beeper_draw_inbox_v2(uif, g_beeper_sel_slot, g_beeper_pressed, g_beeper_total_unread);
+  } else {
+      (void)silo_beeper_draw_thread_v2(g_beeper_sel_slot, uif, g_beeper_pressed, kbd_open, compose_len);
+      if (kbd_open) {
+          beeper_draw_compose_bar(g_beeper_sel_slot, compose_buf, compose_len); /* y=1732..1844 */
+          (void)silo_kbd_draw(kbd_mode, prev_key);                              /* y=1860..2716 */
+      }
+  }
+  ```
+- **Touch (`active_app == 1u`)**:
+  - When `kbd_open != 0` and `ty >= 1732u`: keep existing `[X]` close (`ty <= 1844u && tx >= 1160u`) and `silo_kbd_hit_test` handler; on `0x0Du` (`SEND`), call `beeper_send_composed_reply(...)`, clear `compose_len = 0`, close `kbd_open = 0`, and call `beeper_wifi_fetch_messages(g_beeper_sel_slot, 0)`!
+  - Otherwise call `uint32_t btn = silo_beeper_v2_hit_test(g_beeper_view, kbd_open, tx, ty);`:
+    - **View 0 (`Inbox`)**: `0..5` (if `g_beeper_slots[btn].present`): select `g_beeper_sel_slot = btn`, clear unread, `g_beeper_view = 1u`, call `beeper_wifi_fetch_messages(btn, 0)`. `6` (`SYNC`): call `beeper_wifi_direct_sync(&ui_need_redraw, 0)`.
+    - **View 1 (`Thread`)**: `0` (`< BACK`): `kbd_open = 0u; g_beeper_view = 0u;`. `1` (`REFRESH`): `beeper_wifi_fetch_messages(g_beeper_sel_slot, 0)`. `2` (Compose box): `kbd_open = 1u; prev_key = 0xFFu;`. `3` (`SEND`): if `compose_len > 0u`, send + clear + refresh thread.
+- **Note**: Legacy `silo_beeper_hit_test`, `silo_beeper_btn_to_reply`, `silo_beeper_draw_inbox` remain exported so `pixel_main.c:15951` QEMU test continues compiling and passing unchanged.
+
+---
+
+## 6. Offline Verification Log (`/tmp/silo_beeper_v2/`)
+
+- **Lean → C (`lean4-stack-v4`)**: 0 errors; all kernel `decide` theorems passed (incl. `v2_inbox_all_btns_in_shell`, `v2_inbox_buttons_never_overlap`, `v2_inbox_centers_and_corners_exact`, `v2_thread_all_btns_in_shell`, `v2_thread_buttons_never_overlap`, `v2_thread_centers_and_corners_exact`, `v2_thread_bubbles_in_shell_and_disjoint`, `v2_kbd_open_and_shell_boundaries_safe`, Discord `net=8` accepted & `net=9` rejected, worst-case `GET /v1/chats?limit=6` `282 B <= 512 B`, `GET /v1/chats/<48B>/messages` `332 B <= 512 B`, `POST` `469 B <= 512 B`, staging offsets `[0..95] / [96..143] / [160..207]`).
+- **AArch64 Freestanding Link (`clang -Os` + `build/ld.lld -pie -nostdlib --no-dynamic-linker --gc-sections`)**:
+  - `SiloBeeperHttp.elf`: **17,360 B**, **11/11** exports, **0 undefined syms**, **0 `lean_`/runtime/div/mul syms**.
+  - `SiloBeeper.elf`: **48,296 B**, **23/23** exports, **0 undefined syms**, **0 `lean_`/runtime/div/mul syms**.
+- **Host `.dylib` Tests (`libbeeper_http.dylib` & `libbeeper_ui.dylib`, `-Wl,-dead_strip`)**:
+  - `[PASS 1]` `GET /v1/chats?limit=6` (0/49/96 B token, worst `282 B`, 97 B rejected, IPv4+TCP csum `0`, `zeroize_tx` clean).
+  - `[PASS 2]` `GET /v1/chats/{id}/messages` (worst `332 B`, invalid bounds rejected, IPv4+TCP csum `0`).
+  - `[PASS 3]` `POST` worst-case (96 B token + 48 B chatID + 48 B all-`"` msg = `469 B <= 512 B`, `Content-Length: 109`, IPv4+TCP csum `0`).
+  - `[PASS 4/4b]` Depth-aware sliding-window `ChatWithPreview` (`limit=6`, Discord/Signal/WhatsApp/iMessage/Slack/Matrix, 579-char escaped preview, and **34,684 B** padded payload): **6/6 exact**.
+  - `[PASS 5/5b]` Depth-aware `ListMessagesResponse` (`senderName`, `timestamp`, `text`, `isSender` JSON `true`/`false` AND `1`/`0`, nested reactions/attachments, escaped quotes/braces, and **17,726 B** 20-message payload): **6/6 exact**.
+  - `[PASS 6..9]` `drawInboxV2` (empty 0..7 + 6 populated chats w/ `DSCD`, 24-ch title, 80-ch word-wrap, `99+`, `E2E`, `MUTED`) & `drawThreadV2` (`kbd=0/1`, `draft=0/24`, last-3 above `y=1732`): **0 OOB rects, 0 OOB glyphs, 0 keyboard overlaps, 0 glyph overlaps** (up to 752 glyphs/screen), stride-4 full `1344×2992` hit-test scan **100% exact**.
+- **`python3 drivers/beeper/beeper_direct_setup.py --self-test`**: **8/8 PASS** (incl. **49 B split-slot `slot 0 + slot 14` round-trip**, `<= 48 B` slot 14 delete, `96 B` max boundary, `> 96 B` proxy handoff).
+- **Provisioning command (for `@integrator-4`)**:
+  ```bash
+  python3 drivers/beeper/beeper_direct_setup.py --oauth --host <MAC_LAN_IP> --port 23373 --pin 1337 --no-proxy
+  ```

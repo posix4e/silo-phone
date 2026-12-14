@@ -269,7 +269,9 @@ SIT_GET_NTW_MODE = 0x0703
 SIT_SET_NTW_MODE_AUTO = 0x0704
 SIT_SET_NTW_MODE_MANUAL = 0x0705
 SIT_GET_AVAILABLE_NETWORKS = 0x0706
+SIT_GET_CELL_INFO_LIST = 0x070C
 SIT_IND_NTW_STATE_CHANGED = 0x070E
+SIT_IND_CELL_INFO_LIST = 0x070F
 SIT_SET_PS_SERVICE = 0x0710
 SIT_GET_PS_SERVICE = 0x0711
 SIT_SET_PREFERRED_DATA_MODEM = 0x0740
@@ -290,6 +292,7 @@ SIT_IND_SIGNAL_STRENGTH = 0x0906
 SIT_SET_UNSOL_RESPONSE_FILTER = 0x0928
 SIT_SET_MODEMS_CONFIG = 0x093F
 SIT_SET_AP_SYSTEM_TIME = 0x0949
+SIT_GET_NITZ_TIME = 0x0955
 SIT_SEND_SMS = 0x0040
 
 SIT_IND_NTN_STATE = 0x1309
@@ -316,6 +319,8 @@ SIT_MSG_NAMES = {
     0x024F: "SIT_IND_SIM_DATA_INFO",
     0x0250: "SIT_SET_LOGICAL_TO_PHYSICAL_SLOT_MAPPING",
     0x0306: "SIT_IND_STK_SESSION_END",
+    0x0401: "SIT_GET_IMEI",
+    0x0402: "SIT_GET_IMEISV",
     0x0600: "SIT_SETUP_DATA_CALL",
     0x0601: "SIT_DEACT_DATA_CALL",
     0x0602: "SIT_GET_DATA_CALL_LIST",
@@ -366,6 +371,7 @@ SIT_MSG_NAMES = {
     0x0748: "SIT_SET_NR_MODE",
     0x0749: "SIT_GET_NR_MODE",
     0x074A: "SIT_IND_REG_FAILED",
+    0x074B: "SIT_IND_BARRING_INFO_CHANGED",
     0x074F: "SIT_SET_ALLOWED_NETWORK_TYPE_BITMAP",
     0x0750: "SIT_GET_ALLOWED_NETWORK_TYPE_BITMAP",
     0x0754: "SIT_SET_SA_MODE",
@@ -383,10 +389,14 @@ SIT_MSG_NAMES = {
     0x0902: "SIT_SET_SCREEN_STATE",
     0x0905: "SIT_IND_NITZ_TIME_RECEIVED",
     0x0906: "SIT_IND_SIGNAL_STRENGTH",
+    0x0908: "SIT_SET_ENG_MODE",
+    0x0909: "SIT_SET_SCREEN_LINE",
+    0x090A: "SIT_IND_DISPLAY_ENG",
     0x090C: "SIT_GET_ACTIVITY_INFO",
     0x0928: "SIT_SET_UNSOL_RESPONSE_FILTER",
     0x093F: "SIT_SET_MODEMS_CONFIG",
     0x0949: "SIT_SET_AP_SYSTEM_TIME",
+    0x0955: "SIT_GET_NITZ_TIME",
     0x0977: "SIT_GET_NTN_FEATURE",
     0x1309: "SIT_IND_NTN_STATE",
     0x4100: "SIT_OEM_GET_SAR_STATE",
@@ -395,7 +405,7 @@ SIT_MSG_NAMES = {
     0x4602: "SIT_OEM_IND_CARRIER_CONFIG_SIM_INFO",
 }
 
-SIT_PRIVACY_REDACTED_IDS = set(range(0x0200, 0x0251)) | {0x4602}
+SIT_PRIVACY_REDACTED_IDS = set(range(0x0200, 0x0251)) | {0x0401, 0x0402, 0x0413, 0x0414, 0x090A, 0x4602}
 
 # Verified from vendor.radio.protocol.sit.base.so @ 0x80dc (raw err 0..32 -> RIL error)
 SIT_ERR_TO_RIL_TABLE = (
@@ -715,6 +725,40 @@ def build_sit_resp(
 
 def _cstr(buf: bytes) -> str:
     return buf.split(b"\x00", 1)[0].decode("ascii", errors="replace").strip()
+
+
+def decode_nitz_time(payload: bytes) -> dict:
+    """Verified ProtocolNitzData decoder (vendor.radio.protocol.sit.stream.so @ 0x46ec0..0x47124)."""
+    if len(payload) < 17:
+        return {"valid": False}
+    dst_valid = payload[0] != 0
+    year2, mon, day, hour, minute, sec = payload[1:7]
+    tz_qtr = struct.unpack_from("<b", payload, 7)[0]
+    dst_adj, dow, mm_info = payload[8], payload[9], payload[10]
+    max_day = 29 if mon == 2 else (30 if mon in (4, 6, 9, 11) else 31)
+    if not (
+        year2 <= 99 and 1 <= mon <= 12 and 1 <= day <= max_day
+        and hour <= 23 and minute <= 59 and sec <= 59
+        and -56 <= tz_qtr <= 56 and dst_adj <= 2
+    ):
+        return {"valid": False}
+    age = struct.unpack_from("<Q", payload, 17)[0] if len(payload) >= 25 else None
+    return {
+        "valid": True,
+        "dst_valid": dst_valid,
+        "year": 2000 + year2,
+        "year2": year2,
+        "month": mon,
+        "day": day,
+        "hour": hour,
+        "minute": minute,
+        "second": sec,
+        "tz_qtr": tz_qtr,
+        "dst_adjust": dst_adj,
+        "dow": dow,
+        "mm_info": mm_info,
+        "age": age,
+    }
 
 
 def decode_baseband_version(payload: bytes) -> dict:
@@ -1103,6 +1147,71 @@ def build_initial_attach_apn_payload(
     return bytes(buf)
 
 
+def decode_cell_info_list(payload: bytes) -> dict:
+    """Decode SIT_GET_CELL_INFO_LIST (0x070C) count + safe public structural summary.
+
+    Only reads `<I count` and bounded per-entry framing/header words (public radio cell
+    list metadata). Never parses or exposes subscriber IDs (IMSI/ICCID/IMEI/MSISDN/AID).
+    """
+    if len(payload) < 4:
+        return {
+            "valid": False,
+            "count": 0,
+            "payload_len": len(payload),
+            "body_len": 0,
+            "stride": 0,
+            "truncated": True,
+            "entries": [],
+        }
+    count = struct.unpack_from("<I", payload, 0)[0]
+    body = payload[4:]
+    if count == 0:
+        return {
+            "valid": True,
+            "count": 0,
+            "payload_len": len(payload),
+            "body_len": len(body),
+            "stride": 0,
+            "truncated": False,
+            "entries": [],
+        }
+    max_entries = 64
+    if count > max_entries or len(body) < count:
+        return {
+            "valid": True,
+            "count": count,
+            "payload_len": len(payload),
+            "body_len": len(body),
+            "stride": 0,
+            "truncated": True,
+            "entries": [],
+        }
+    stride = len(body) // count
+    truncated = (len(body) % count) != 0
+    entries = []
+    for i in range(count):
+        off = i * stride
+        entry = body[off : off + stride]
+        head_u32 = struct.unpack_from("<I", entry, 0)[0] if len(entry) >= 4 else 0
+        word1_u32 = struct.unpack_from("<I", entry, 4)[0] if len(entry) >= 8 else 0
+        entries.append({
+            "index": i,
+            "offset": 4 + off,
+            "length": len(entry),
+            "head_u32": head_u32,
+            "word1_u32": word1_u32,
+        })
+    return {
+        "valid": True,
+        "count": count,
+        "payload_len": len(payload),
+        "body_len": len(body),
+        "stride": stride,
+        "truncated": truncated,
+        "entries": entries,
+    }
+
+
 def decode_available_networks(payload: bytes) -> dict:
     """Verified ProtocolNetAvailableNetworkAdapter @ 0x4c310, 0x4c380."""
     if len(payload) < 4:
@@ -1480,6 +1589,127 @@ def build_raw_ipv4_icmp_ping(src_ip: str, dst_ip: str, seq: int = 1) -> bytes:
     return bytes(ip_hdr + icmp)
 
 
+def build_raw_ipv4_udp_dns(
+    src_ip: str, dst_ip: str, txid: int = 0x5200, qname: str = "example.com", qtype: int = 1, sport: int = 53511
+) -> bytes:
+    src_b = ipaddress.IPv4Address(src_ip).packed
+    dst_b = ipaddress.IPv4Address(dst_ip).packed
+    q = bytearray(struct.pack("!HHHHHH", txid & 0xFFFF, 0x0100, 1, 0, 0, 0))
+    for lbl in qname.strip(".").split("."):
+        b = lbl.encode("ascii")
+        q.append(len(b))
+        q.extend(b)
+    q.append(0)
+    q.extend(struct.pack("!HH", qtype & 0xFFFF, 1))
+    udp = bytearray(struct.pack("!HHHH", sport & 0xFFFF, 53, 8 + len(q), 0) + bytes(q))
+    pseudo = src_b + dst_b + struct.pack("!BBH", 0, 17, len(udp))
+    csum = rfc1071_checksum(pseudo + bytes(udp))
+    struct.pack_into("!H", udp, 6, 0xFFFF if csum == 0 else csum)
+    ip_hdr = bytearray(struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), txid & 0xFFFF, 0x4000, 64, 17, 0, src_b, dst_b))
+    struct.pack_into("!H", ip_hdr, 10, rfc1071_checksum(bytes(ip_hdr)))
+    return bytes(ip_hdr) + bytes(udp)
+
+
+def ipv6_l4_checksum(src_b: bytes, dst_b: bytes, next_hdr: int, l4: bytes) -> int:
+    pseudo = src_b + dst_b + struct.pack("!I3xB", len(l4), next_hdr & 0xFF)
+    c = rfc1071_checksum(pseudo + l4)
+    return 0xFFFF if (next_hdr == 17 and c == 0) else c
+
+
+def build_raw_ipv6_icmp_ping(
+    src_ip: str, dst_ip: str, seq: int = 1, ident: int = 0x5110, data: bytes = b"SILOEL2!"
+) -> bytes:
+    src_b = ipaddress.IPv6Address(src_ip).packed
+    dst_b = ipaddress.IPv6Address(dst_ip).packed
+    icmp = bytearray(struct.pack("!BBHHH", 128, 0, 0, ident & 0xFFFF, seq & 0xFFFF) + data)
+    struct.pack_into("!H", icmp, 2, ipv6_l4_checksum(src_b, dst_b, 58, bytes(icmp)))
+    hdr = struct.pack("!IHBB16s16s", 0x60000000, len(icmp), 58, 64, src_b, dst_b)
+    return hdr + bytes(icmp)
+
+
+def build_raw_ipv6_udp_dns(
+    src_ip: str, dst_ip: str, txid: int = 0x5200, qname: str = "example.com", qtype: int = 1, sport: int = 53511
+) -> bytes:
+    src_b = ipaddress.IPv6Address(src_ip).packed
+    dst_b = ipaddress.IPv6Address(dst_ip).packed
+    q = bytearray(struct.pack("!HHHHHH", txid & 0xFFFF, 0x0100, 1, 0, 0, 0))
+    for lbl in qname.strip(".").split("."):
+        b = lbl.encode("ascii")
+        q.append(len(b))
+        q.extend(b)
+    q.append(0)
+    q.extend(struct.pack("!HH", qtype & 0xFFFF, 1))
+    udp = bytearray(struct.pack("!HHHH", sport & 0xFFFF, 53, 8 + len(q), 0) + bytes(q))
+    struct.pack_into("!H", udp, 6, ipv6_l4_checksum(src_b, dst_b, 17, bytes(udp)))
+    hdr = struct.pack("!IHBB16s16s", 0x60000000, len(udp), 17, 64, src_b, dst_b)
+    return hdr + bytes(udp)
+
+
+def _skip_dns_name(buf: bytes, off: int) -> int:
+    for _ in range(64):
+        if off >= len(buf):
+            return len(buf)
+        ln = buf[off]
+        if ln == 0:
+            return off + 1
+        if (ln & 0xC0) == 0xC0:
+            return min(len(buf), off + 2)
+        off += 1 + ln
+    return len(buf)
+
+
+def parse_dns_response(dns: bytes) -> dict:
+    if len(dns) < 12:
+        return {"valid": False}
+    txid, flags, qd, an, _, _ = struct.unpack_from("!HHHHHH", dns, 0)
+    off = 12
+    for _ in range(qd):
+        off = _skip_dns_name(dns, off) + 4
+    answers = []
+    for _ in range(an):
+        if off >= len(dns):
+            break
+        off = _skip_dns_name(dns, off)
+        if off + 10 > len(dns):
+            break
+        rtype, _, ttl, rdlen = struct.unpack_from("!HHIH", dns, off)
+        off += 10
+        if off + rdlen > len(dns):
+            break
+        rdata = dns[off : off + rdlen]
+        off += rdlen
+        if rtype == 1 and len(rdata) == 4:
+            answers.append(("A", ttl, str(ipaddress.IPv4Address(rdata))))
+        elif rtype == 28 and len(rdata) == 16:
+            answers.append(("AAAA", ttl, str(ipaddress.IPv6Address(rdata))))
+    return {"valid": True, "txid": txid, "flags": flags, "rcode": flags & 0xF, "ancount": an, "answers": answers}
+
+
+def parse_raw_ipv6_summary(pkt: bytes) -> str:
+    if len(pkt) < 40 or (pkt[0] >> 4) != 6:
+        return f"RAW(len={len(pkt)}, head={pkt[:16].hex()})"
+    plen, nh, hlim = struct.unpack_from("!HBB", pkt, 4)
+    src = str(ipaddress.IPv6Address(pkt[8:24]))
+    dst = str(ipaddress.IPv6Address(pkt[24:40]))
+    l4 = pkt[40 : 40 + plen] if (40 + plen <= len(pkt)) else pkt[40:]
+    extra = ""
+    if nh == 58 and len(l4) >= 4:
+        itype, icode = l4[0], l4[1]
+        if itype in (128, 129) and len(l4) >= 8:
+            iid, iseq = struct.unpack_from("!HH", l4, 4)
+            extra = f" ICMPv6(t={itype},c={icode},id=0x{iid:04x},seq={iseq})"
+        else:
+            extra = f" ICMPv6(t={itype},c={icode})"
+    elif nh == 17 and len(l4) >= 8:
+        sport, dport, ulen, _ = struct.unpack_from("!HHHH", l4, 0)
+        extra = f" UDP({sport}->{dport},len={ulen})"
+        if sport == 53 and len(l4) >= 20:
+            dns = parse_dns_response(l4[8:])
+            if dns.get("valid"):
+                extra += f" DNS(txid=0x{dns['txid']:04x},rcode={dns['rcode']},an={dns['ancount']},ans={dns['answers']})"
+    return f"IPv6 {src} -> {dst} nh={nh} hlim={hlim} plen={plen}{extra}"
+
+
 def parse_raw_ipv4_summary(pkt: bytes) -> str:
     if not pkt:
         return "(empty)"
@@ -1488,7 +1718,7 @@ def parse_raw_ipv4_summary(pkt: bytes) -> str:
         ihl = (pkt[0] & 0xF) * 4
         if ihl < 20 or len(pkt) < ihl:
             return f"IPv4(bad_ihl={ihl}, len={len(pkt)})"
-        tot_len, _, _, ttl, proto, csum = struct.unpack_from("!HH4sBBH", pkt, 2)
+        tot_len, _, _, ttl, proto, csum = struct.unpack_from("!HHHBBH", pkt, 2)
         src = str(ipaddress.IPv4Address(pkt[12:16]))
         dst = str(ipaddress.IPv4Address(pkt[16:20]))
         ip_ok = int(rfc1071_checksum(pkt[:ihl]) == 0)
@@ -1500,12 +1730,13 @@ def parse_raw_ipv4_summary(pkt: bytes) -> str:
             sport, dport = struct.unpack_from("!HH", pkt, ihl)
             pnm = "TCP" if proto == 6 else "UDP"
             extra = f" {pnm}({sport}->{dport})"
+            if proto == 17 and sport == 53 and len(pkt) >= ihl + 20:
+                dns = parse_dns_response(pkt[ihl + 8 :])
+                if dns.get("valid"):
+                    extra += f" DNS(txid=0x{dns['txid']:04x},rcode={dns['rcode']},an={dns['ancount']},ans={dns['answers']})"
         return f"IPv4 {src} -> {dst} proto={proto} ttl={ttl} len={tot_len} ipCsumOk={ip_ok}{extra}"
     if ver == 6 and len(pkt) >= 40:
-        plen, nh, hlim = struct.unpack_from("!HBB", pkt, 4)
-        src = str(ipaddress.IPv6Address(pkt[8:24]))
-        dst = str(ipaddress.IPv6Address(pkt[24:40]))
-        return f"IPv6 {src} -> {dst} nh={nh} hlim={hlim} plen={plen}"
+        return parse_raw_ipv6_summary(pkt)
     return f"RAW(len={len(pkt)}, head={pkt[:16].hex()})"
 
 
@@ -1914,6 +2145,77 @@ def run_self_test() -> int:
     assert build_ipc_ch_flags(245, 0, False) == 245
     tests.append("RIL init parity payloads (0x0928/0x0949/0x0613) & skip_sig bit 24 encoding")
 
+    # SIT_GET_CELL_INFO_LIST (0x070C) safe public summary decoder
+    ci_short = decode_cell_info_list(b"\x01\x00")
+    assert ci_short["valid"] is False and ci_short["count"] == 0 and ci_short["truncated"] is True
+    ci_empty = decode_cell_info_list(struct.pack("<I", 0))
+    assert ci_empty["valid"] is True and ci_empty["count"] == 0 and ci_empty["entries"] == [] and ci_empty["truncated"] is False
+    cell0 = struct.pack("<IIII", 5, 1, 0x00112233, 0x00445566)
+    cell1 = struct.pack("<IIII", 3, 0, 0x00778899, 0x00AABBCC)
+    ci_two = decode_cell_info_list(struct.pack("<I", 2) + cell0 + cell1)
+    assert ci_two["valid"] is True and ci_two["count"] == 2 and ci_two["stride"] == 16 and ci_two["truncated"] is False
+    assert ci_two["body_len"] == 32 and len(ci_two["entries"]) == 2
+    assert ci_two["entries"][0] == {"index": 0, "offset": 4, "length": 16, "head_u32": 5, "word1_u32": 1}
+    assert ci_two["entries"][1] == {"index": 1, "offset": 20, "length": 16, "head_u32": 3, "word1_u32": 0}
+    ci_trunc_hdr = decode_cell_info_list(struct.pack("<I", 3) + b"\x01\x02")
+    assert ci_trunc_hdr["valid"] is True and ci_trunc_hdr["count"] == 3 and ci_trunc_hdr["truncated"] is True and ci_trunc_hdr["entries"] == []
+    ci_uneven = decode_cell_info_list(struct.pack("<I", 2) + bytes(13))
+    assert ci_uneven["valid"] is True and ci_uneven["count"] == 2 and ci_uneven["truncated"] is True and ci_uneven["stride"] == 6
+    ci_huge = decode_cell_info_list(struct.pack("<I", 999))
+    assert ci_huge["valid"] is True and ci_huge["count"] == 999 and ci_huge["truncated"] is True and ci_huge["entries"] == []
+    for bad_key in ("imsi", "iccid", "imei", "msisdn"):
+        assert bad_key not in str(ci_two).lower()
+    tests.append("SIT_GET_CELL_INFO_LIST (0x070C) safe public summary decoder (no subscriber IDs)")
+
+    # Privacy redaction set, apn_type byte, and IPv6 ICMPv6/UDP DNS codecs
+    assert 0x0401 in SIT_PRIVACY_REDACTED_IDS and 0x090A in SIT_PRIVACY_REDACTED_IDS
+    sd_h2g2 = build_setup_data_call_payload("h2g2", cid=17, pdp_type=2, rat=14, apn_type=1)
+    assert sd_h2g2[0] == 17 and sd_h2g2[1] == 14 and sd_h2g2[3] == 1 and sd_h2g2[206] == 2
+    p6 = build_raw_ipv6_icmp_ping("2607:fb91::1", "2606:4700:4700::1111", seq=7)
+    assert len(p6) == 56 and ipv6_l4_checksum(p6[8:24], p6[24:40], 58, p6[40:]) == 0
+    s6 = parse_raw_ipv6_summary(p6)
+    assert "ICMPv6" in s6 and "2606:4700:4700::1111" in s6 and "seq=7" in s6
+    d6 = build_raw_ipv6_udp_dns("2607:fb91::1", "2606:4700:4700::1111", txid=0x5201, qname="example.com")
+    assert len(d6) == 77 and d6[40:44] == struct.pack("!HH", 53511, 53)
+    assert rfc1071_checksum(d6[8:24] + d6[24:40] + struct.pack("!I3xB", len(d6[40:]), 17) + d6[40:]) == 0
+    synth_dns = (
+        struct.pack("!HHHHHH", 0x5201, 0x8180, 1, 1, 0, 0)
+        + b"\x07example\x03com\x00" + struct.pack("!HH", 1, 1)
+        + b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 300, 4)
+        + ipaddress.IPv4Address("93.184.216.34").packed
+    )
+    parsed_dns = parse_dns_response(synth_dns)
+    assert parsed_dns["valid"] is True and parsed_dns["txid"] == 0x5201 and parsed_dns["rcode"] == 0
+    assert parsed_dns["ancount"] == 1 and parsed_dns["answers"] == [("A", 300, "93.184.216.34")]
+    d4 = build_raw_ipv4_udp_dns("25.39.4.20", "1.1.1.1", txid=0x5202, qname="example.com")
+    assert rfc1071_checksum(d4[:20]) == 0
+    assert rfc1071_checksum(d4[12:20] + struct.pack("!BBH", 0, 17, len(d4[20:])) + d4[20:]) == 0
+    assert "UDP(53512->53)" not in parse_raw_ipv4_summary(d4)
+    assert "UDP(53511->53)" in parse_raw_ipv4_summary(d4)
+    d4_53512 = build_raw_ipv4_udp_dns("25.39.4.20", "1.1.1.1", txid=0x5202, qname="example.com", sport=53512)
+    assert rfc1071_checksum(d4_53512[:20]) == 0
+    assert rfc1071_checksum(d4_53512[12:20] + struct.pack("!BBH", 0, 17, len(d4_53512[20:])) + d4_53512[20:]) == 0
+    assert "UDP(53512->53)" in parse_raw_ipv4_summary(d4_53512)
+    tests.append("Privacy redaction IDs (0x0401/0x090A), apn_type, IPv4/IPv6 ICMP & UDP DNS codecs")
+
+    # Verified ProtocolNitzData (0x0905 IND / 0x0955 RESP), NR+LTE bitmap, and dual-stack IPv6 setup_data
+    nitz_pay = struct.pack("<7Bb3B6sQ", 1, 26, 12, 14, 17, 15, 30, -16, 0, 1, 0x5A, b"310260", 1234)
+    nitz_ind = struct.pack("<HHHHBBH", EXYNOS_START_MASK, 0, EXYNOS_SINGLE_CFG, 20 + len(nitz_pay),
+                           EXYNOS_CH_ID_FMT_1, 0, 0) + build_sit_rcm_ind(0x0905, nitz_pay)
+    nitz_meta = decode_exynos_sit_frame(nitz_ind)
+    assert nitz_meta["valid"] and nitz_meta["msg_id"] == 0x0905 and nitz_meta["rcm_type"] == RCM_TYPE_IND
+    nd = decode_nitz_time(nitz_meta["payload"])
+    assert nd["valid"] and nd["year"] == 2026 and nd["month"] == 12 and nd["day"] == 14
+    assert nd["hour"] == 17 and nd["minute"] == 15 and nd["second"] == 30
+    assert nd["tz_qtr"] == -16 and nd["dst_adjust"] == 0 and nd["age"] == 1234
+    assert decode_nitz_time(nitz_pay[:16])["valid"] is False
+    assert decode_nitz_time(struct.pack("<7Bb3B6s", 1, 26, 2, 30, 12, 0, 0, 0, 0, 0, 0, b"310260"))["valid"] is False
+    assert decode_nitz_time(struct.pack("<7Bb3B6s", 1, 26, 12, 14, 12, 0, 0, 60, 0, 0, 0, b"310260"))["valid"] is False
+    get_nitz = build_sit_req_24b(SIT_GET_NITZ_TIME, 9)
+    assert len(get_nitz) == 24 and decode_exynos_sit_frame(get_nitz)["msg_id"] == 0x0955
+    assert struct.pack("<I", 0x000403FE) == b"\xfe\x03\x04\x00"
+    tests.append("SIT_IND_NITZ_TIME_RECEIVED (0x0905/0x0955) ProtocolNitzData & NR+LTE bitmap")
+
     for i, name in enumerate(tests, 1):
         print(f"  [PASS {i}/{len(tests)}] {name}")
     print(f"ALL {len(tests)}/{len(tests)} Silo Modem modem_ctl.py self-tests PASSED!")
@@ -2235,6 +2537,17 @@ def _print_sit_decoded(d: dict) -> None:
         print(f"  avail_networks count={an['count']} parsed={len(an['networks'])}")
         for n in an["networks"]:
             print(f"    plmn={n['plmn']} rat={n['rat_name']}({n['sit_rat']}) status={n['status_name']}({n['status']})")
+    elif (rtype == RCM_TYPE_RESP and mid == SIT_GET_CELL_INFO_LIST) or (rtype == RCM_TYPE_IND and mid == SIT_IND_CELL_INFO_LIST):
+        ci_list = decode_cell_info_list(p)
+        print(
+            f"  cell_info count={ci_list['count']} body_len={ci_list['body_len']} "
+            f"stride={ci_list['stride']} truncated={int(ci_list['truncated'])}"
+        )
+        for ent in ci_list["entries"]:
+            print(
+                f"    [{ent['index']}] off={ent['offset']} len={ent['length']} "
+                f"head=0x{ent['head_u32']:08x} word1=0x{ent['word1_u32']:08x}"
+            )
     elif rtype == RCM_TYPE_RESP and mid == SIT_GET_STACK_STATUS:
         print(f"  stack_enabled={int(p[0] != 0)} (raw=0x{p[0]:02x})")
     elif rtype == RCM_TYPE_IND and mid == SIT_OEM_IND_CARRIER_CONFIG_SIM_INFO:
@@ -2435,7 +2748,7 @@ def cmd_radio_state(
 
 
 def cmd_radio_power(
-    link: SiloUsbModemLink, on: bool, ch_id: int = EXYNOS_CH_ID_FMT_0, timeout_ms: int = 15000
+    link: SiloUsbModemLink, on: bool, ch_id: int = EXYNOS_CH_ID_FMT_0, timeout_ms: int = 25000
 ) -> int:
     meta, _, dec, _ = sit_exchange(
         link, SIT_SET_RADIO_POWER, build_radio_power_payload(on),
@@ -2493,13 +2806,13 @@ def cmd_set_pref_data(
 
 def cmd_setup_data(
     link: SiloUsbModemLink, apn: str, cid: int = 1, pdp_type_name: str = "IP",
-    rat: int = 21, ch_id: int = EXYNOS_CH_ID_FMT_0, timeout_ms: int = 15000,
+    rat: int = 21, apn_type: int = 0, ch_id: int = EXYNOS_CH_ID_FMT_0, timeout_ms: int = 15000,
 ) -> int:
     pdp_t = SIT_PDP_TYPE_MAP.get(pdp_type_name.upper(), 1)
-    pay = build_setup_data_call_payload(apn, cid=cid, pdp_type=pdp_t, rat=rat, apn_type=0)
+    pay = build_setup_data_call_payload(apn, cid=cid, pdp_type=pdp_t, rat=rat, apn_type=apn_type)
     meta, _, dec, _ = sit_exchange(
         link, SIT_SETUP_DATA_CALL, pay, token=0x020A, timeout_ms=timeout_ms, ch_id=ch_id,
-        label=f"SIT_SETUP_DATA_CALL({apn}, cid={cid}, {pdp_type_name}, ch={ch_id})",
+        label=f"SIT_SETUP_DATA_CALL({apn}, cid={cid}, {pdp_type_name}, rat={rat}, apn_type={apn_type}, ch={ch_id})",
     )
     return _sit_rc(meta, dec)
 
@@ -2864,6 +3177,28 @@ def cmd_allowed_ntw(
     return _sit_rc(meta, dec)
 
 
+def cmd_set_allowed_ntw(
+    link: SiloUsbModemLink, bitmap: int, ch_id: int = EXYNOS_CH_ID_FMT_0, timeout_ms: int = 6000
+) -> int:
+    meta, _, dec, _ = sit_exchange(
+        link, SIT_SET_ALLOWED_NETWORK_TYPE_BITMAP, struct.pack("<I", bitmap & 0xFFFFFFFF),
+        token=0x0235, timeout_ms=timeout_ms, ch_id=ch_id, max_ind_drain=2048,
+        label=f"SIT_SET_ALLOWED_NETWORK_TYPE_BITMAP(0x{bitmap & 0xFFFFFFFF:08x}, ch={ch_id})",
+    )
+    return _sit_rc(meta, dec)
+
+
+def cmd_cell_info(
+    link: SiloUsbModemLink, ch_id: int = EXYNOS_CH_ID_FMT_0, timeout_ms: int = 5000
+) -> int:
+    meta, _, dec, _ = sit_exchange(
+        link, SIT_GET_CELL_INFO_LIST, b"",
+        token=0x0234, timeout_ms=timeout_ms, ch_id=ch_id,
+        label=f"SIT_GET_CELL_INFO_LIST(ch={ch_id})",
+    )
+    return _sit_rc(meta, dec)
+
+
 def cmd_ril_init(
     link: SiloUsbModemLink, ch_id: int = EXYNOS_CH_ID_FMT_0, timeout_ms: int = 5000
 ) -> int:
@@ -3175,6 +3510,59 @@ def cmd_pktproc_rx(link: SiloUsbModemLink, q_mask: int = 0xF, timeout_ms: int = 
     return 0 if (st in (0, 1) and s2flt == 0) else 1
 
 
+def _rmnet_tx_and_rx_ip(
+    link: SiloUsbModemLink,
+    raw_pkt: bytes,
+    cid: int,
+    q_idx: int,
+    no_pad: bool,
+    timeout_ms: int,
+    match_fn,
+):
+    ch_id = cid_to_rmnet_ch(cid, ch_ext=True)
+    if ch_id == 0:
+        raise ValueError(f"Invalid PDP CID {cid} (expected 1..31)")
+    w0 = (ch_id & 0xFF) | ((q_idx & 0xFF) << 8) | ((1 if no_pad else 0) << 16)
+    pay = struct.pack("<II", w0, timeout_ms & 0xFFFFFFFF) + raw_pkt
+    t0 = time.monotonic()
+    rcmd, _, rpay, _ = link.exchange_smd1(MD_CMD_PKTPROC_TX, 0x71, pay, timeout_s=5.0)
+    if rcmd != MD_ACK_PKTPROC_TX or len(rpay) < 32:
+        raise RuntimeError(f"Expected MD_ACK_PKTPROC_TX (0x93, 32B), got 0x{rcmd:02x} ({len(rpay)}B)")
+    st, _, _, _, _, _, _, s2flt = struct.unpack_from("<8I", rpay, 0)
+    if st != 0 or s2flt != 0:
+        return False, b"", (time.monotonic() - t0) * 1000.0, f"TX_ERR_{st}", s2flt
+
+    deadline = time.monotonic() + max(timeout_ms, 500) / 1000.0
+    step = 0
+    while time.monotonic() < deadline:
+        rem_ms = max(100, min(500, int((deadline - time.monotonic()) * 1000)))
+        rmeta, rframe, _ = _ipc_xchg(link, True, b"", timeout_ms=rem_ms, seq=(0x90 + step) & 0xFF)
+        step += 1
+        if rmeta[0] == 0 and rmeta[2] > 0:
+            d = decode_exynos_sit_frame(rframe)
+            if d.get("valid") and d.get("ch_id") == ch_id:
+                p = d.get("payload", b"")
+                if match_fn(p):
+                    return True, p, (time.monotonic() - t0) * 1000.0, "RAW_RXQ", s2flt
+        elif rmeta[0] != 0:
+            # Fallback single poll of PKTPROC_RX in case CP delivered over PKTPROC DL
+            pp_tmo = max(100, min(250, int((deadline - time.monotonic()) * 1000)))
+            pp_pay = struct.pack("<II", 0xF, pp_tmo)
+            pcmd, _, prpay, _ = link.exchange_smd1(MD_CMD_PKTPROC_RX, 0x72, pp_pay, timeout_s=5.0)
+            if pcmd == MD_ACK_PKTPROC_RX and len(prpay) >= 32:
+                pst, _, pch, _, pcopy, _, _, ps2flt = struct.unpack_from("<8I", prpay, 0)
+                if ps2flt != 0:
+                    return False, b"", (time.monotonic() - t0) * 1000.0, "PKTPROC_RX", ps2flt
+                if pst == 0 and pch == ch_id and pcopy > 0:
+                    p = prpay[32 : 32 + pcopy]
+                    if match_fn(p):
+                        return True, p, (time.monotonic() - t0) * 1000.0, "PKTPROC_RX", ps2flt
+    return False, b"", (time.monotonic() - t0) * 1000.0, "TIMEOUT", s2flt
+
+
+_rmnet_tx_and_rx_ipv6 = _rmnet_tx_and_rx_ip
+
+
 def cmd_rmnet_ping(
     link: SiloUsbModemLink,
     src_ip: str,
@@ -3185,32 +3573,179 @@ def cmd_rmnet_ping(
     no_pad: bool = False,
     timeout_ms: int = 2500,
 ) -> int:
-    sip_u32 = int(ipaddress.IPv4Address(src_ip))
-    dip_u32 = int(ipaddress.IPv4Address(dst_ip))
+    ident = 0x5110
     ch_id = cid_to_rmnet_ch(cid, ch_ext=True)
     if ch_id == 0:
         print(f"ERROR: Invalid PDP CID {cid} (expected 1..31)", file=sys.stderr)
         return 1
     rc_all = 0
     for seq in range(1, count + 1):
-        scf = (seq & 0xFFFF) | ((ch_id & 0xFF) << 16) | ((q_idx & 1) << 24) | ((1 if no_pad else 0) << 25)
-        pay = struct.pack("<IIII", sip_u32, dip_u32, scf, timeout_ms & 0xFFFFFFFF)
-        usb_tmo = max(5.0, (timeout_ms / 1000.0) + 5.0)
-        rcmd, _, rpay, rtt_ms = link.exchange_smd1(MD_CMD_RMNET_PING, (0x73 + seq) & 0xFF, pay, timeout_s=usb_tmo)
-        if rcmd != MD_ACK_RMNET_PING or len(rpay) < 32:
-            print(f"ERROR: Expected MD_ACK_RMNET_PING (0x95, 32B), got 0x{rcmd:02x} ({len(rpay)}B)", file=sys.stderr)
-            return 1
-        st, rtt_us, ttl, rep_src, rx_ch, rx_plen, rx_cnt, s2flt = struct.unpack_from("<8I", rpay, 0)
-        st_name = RMNET_PING_STATUS.get(st, f"ERR_{st}")
-        rep_str = str(ipaddress.IPv4Address(rep_src)) if rep_src else "-"
-        print(
-            f"RMNET{cid - 1}_PING seq={seq} ({src_ip}->{dst_ip}, ch={ch_id}): status={st} [{st_name}] "
-            f"rtt={rtt_us / 1000.0:.2f}ms ttl={ttl} src={rep_str} rx_ch={rx_ch} rx_len={rx_plen} "
-            f"rx_cnt={rx_cnt} s2mpuHsi1Flt=0x{s2flt:08x} (usb={rtt_ms:.2f}ms)"
+        pkt = build_raw_ipv4_icmp_ping(src_ip, dst_ip, seq=seq)
+
+        def _match(p: bytes, exp_seq: int = seq) -> bool:
+            if len(p) < 28 or (p[0] >> 4) != 4 or p[9] != 1:
+                return False
+            ihl = (p[0] & 0xF) * 4
+            if ihl < 20 or len(p) < ihl + 8:
+                return False
+            itype, icode, _, iid, iseq = struct.unpack_from("!BBHHH", p, ihl)
+            return itype == 0 and icode == 0 and iid == ident and iseq == (exp_seq & 0xFFFF)
+
+        ok, rep, rtt_ms, rx_path, s2flt = _rmnet_tx_and_rx_ip(
+            link, pkt, cid=cid, q_idx=q_idx, no_pad=no_pad, timeout_ms=timeout_ms, match_fn=_match
         )
-        if st != 0 or s2flt != 0:
+        if ok and s2flt == 0:
+            ttl = rep[8]
+            rep_src = str(ipaddress.IPv4Address(rep[12:16]))
+            print(
+                f"RMNET{cid - 1}_PING seq={seq} ({src_ip}->{dst_ip}, ch={ch_id}): OK "
+                f"rtt={rtt_ms:.2f}ms ttl={ttl} src={rep_src} path={rx_path} len={len(rep)} s2mpuHsi1Flt=0x{s2flt:08x}"
+            )
+        else:
+            print(
+                f"RMNET{cid - 1}_PING seq={seq} ({src_ip}->{dst_ip}, ch={ch_id}): FAIL "
+                f"path={rx_path} rtt={rtt_ms:.2f}ms s2mpuHsi1Flt=0x{s2flt:08x}"
+            )
             rc_all = 1
     return rc_all
+
+
+def cmd_rmnet_dns(
+    link: SiloUsbModemLink,
+    src_ip: str,
+    dst_ip: str,
+    qname: str = "example.com",
+    cid: int = 17,
+    q_idx: int = 0,
+    no_pad: bool = False,
+    timeout_ms: int = 2500,
+) -> int:
+    ns = time.time_ns()
+    txid = ((ns ^ 0x5202) & 0xFFFF) or 0x5202
+    sport = 50000 + ((ns >> 8) % 10000)
+    ch_id = cid_to_rmnet_ch(cid, ch_ext=True)
+    if ch_id == 0:
+        print(f"ERROR: Invalid PDP CID {cid} (expected 1..31)", file=sys.stderr)
+        return 1
+    pkt = build_raw_ipv4_udp_dns(src_ip, dst_ip, txid=txid, qname=qname, qtype=1, sport=sport)
+
+    def _match(p: bytes) -> bool:
+        if len(p) < 40 or (p[0] >> 4) != 4 or p[9] != 17:
+            return False
+        ihl = (p[0] & 0xF) * 4
+        if ihl < 20 or len(p) < ihl + 20:
+            return False
+        sp, dp = struct.unpack_from("!HH", p, ihl)
+        if sp != 53 or dp != sport:
+            return False
+        dns = parse_dns_response(p[ihl + 8 :])
+        return dns.get("valid") is True and dns.get("txid") == txid
+
+    ok, rep, rtt_ms, rx_path, s2flt = _rmnet_tx_and_rx_ip(
+        link, pkt, cid=cid, q_idx=q_idx, no_pad=no_pad, timeout_ms=timeout_ms, match_fn=_match
+    )
+    if ok and s2flt == 0:
+        ihl = (rep[0] & 0xF) * 4
+        dns = parse_dns_response(rep[ihl + 8 :])
+        print(
+            f"RMNET{cid - 1}_DNS {qname} @{dst_ip} (ch={ch_id}): OK rtt={rtt_ms:.2f}ms path={rx_path} "
+            f"rcode={dns['rcode']} an={dns['ancount']} answers={dns['answers']} s2mpuHsi1Flt=0x{s2flt:08x}"
+        )
+        return 0 if (dns["rcode"] == 0 and dns["ancount"] >= 1) else 1
+    print(
+        f"RMNET{cid - 1}_DNS {qname} @{dst_ip} (ch={ch_id}): FAIL "
+        f"path={rx_path} rtt={rtt_ms:.2f}ms s2mpuHsi1Flt=0x{s2flt:08x}"
+    )
+    return 1
+
+
+def cmd_rmnet_ping6(
+    link: SiloUsbModemLink,
+    src_ip: str,
+    dst_ip: str,
+    cid: int = 17,
+    count: int = 4,
+    q_idx: int = 0,
+    no_pad: bool = False,
+    timeout_ms: int = 2500,
+) -> int:
+    ident = 0x5110
+    ch_id = cid_to_rmnet_ch(cid, ch_ext=True)
+    if ch_id == 0:
+        print(f"ERROR: Invalid PDP CID {cid} (expected 1..31)", file=sys.stderr)
+        return 1
+    rc_all = 0
+    for seq in range(1, count + 1):
+        pkt = build_raw_ipv6_icmp_ping(src_ip, dst_ip, seq=seq, ident=ident)
+
+        def _match(p: bytes, exp_seq: int = seq) -> bool:
+            if len(p) < 48 or (p[0] >> 4) != 6 or p[6] != 58:
+                return False
+            itype, icode, _, iid, iseq = struct.unpack_from("!BBHHH", p, 40)
+            return itype == 129 and icode == 0 and iid == ident and iseq == (exp_seq & 0xFFFF)
+
+        ok, rep, rtt_ms, rx_path, s2flt = _rmnet_tx_and_rx_ip(
+            link, pkt, cid=cid, q_idx=q_idx, no_pad=no_pad, timeout_ms=timeout_ms, match_fn=_match
+        )
+        if ok and s2flt == 0:
+            hl = rep[7]
+            rep_src = str(ipaddress.IPv6Address(rep[8:24]))
+            print(
+                f"RMNET{cid - 1}_PING6 seq={seq} ({src_ip}->{dst_ip}, ch={ch_id}): OK "
+                f"rtt={rtt_ms:.2f}ms hl={hl} src={rep_src} path={rx_path} len={len(rep)} s2mpuHsi1Flt=0x{s2flt:08x}"
+            )
+        else:
+            print(
+                f"RMNET{cid - 1}_PING6 seq={seq} ({src_ip}->{dst_ip}, ch={ch_id}): FAIL "
+                f"path={rx_path} rtt={rtt_ms:.2f}ms s2mpuHsi1Flt=0x{s2flt:08x}"
+            )
+            rc_all = 1
+    return rc_all
+
+
+def cmd_rmnet_dns6(
+    link: SiloUsbModemLink,
+    src_ip: str,
+    dst_ip: str,
+    qname: str = "example.com",
+    cid: int = 17,
+    q_idx: int = 0,
+    no_pad: bool = False,
+    timeout_ms: int = 2500,
+) -> int:
+    ns = time.time_ns()
+    txid = ((ns ^ 0x5201) & 0xFFFF) or 0x5201
+    sport = 50000 + ((ns >> 8) % 10000)
+    ch_id = cid_to_rmnet_ch(cid, ch_ext=True)
+    if ch_id == 0:
+        print(f"ERROR: Invalid PDP CID {cid} (expected 1..31)", file=sys.stderr)
+        return 1
+    pkt = build_raw_ipv6_udp_dns(src_ip, dst_ip, txid=txid, qname=qname, qtype=1, sport=sport)
+
+    def _match(p: bytes) -> bool:
+        if len(p) < 60 or (p[0] >> 4) != 6 or p[6] != 17:
+            return False
+        sp, dp = struct.unpack_from("!HH", p, 40)
+        if sp != 53 or dp != sport:
+            return False
+        dns = parse_dns_response(p[48:])
+        return dns.get("valid") is True and dns.get("txid") == txid
+
+    ok, rep, rtt_ms, rx_path, s2flt = _rmnet_tx_and_rx_ip(
+        link, pkt, cid=cid, q_idx=q_idx, no_pad=no_pad, timeout_ms=timeout_ms, match_fn=_match
+    )
+    if ok and s2flt == 0:
+        dns = parse_dns_response(rep[48:])
+        print(
+            f"RMNET{cid - 1}_DNS6 {qname} @{dst_ip} (ch={ch_id}): OK rtt={rtt_ms:.2f}ms path={rx_path} "
+            f"rcode={dns['rcode']} an={dns['ancount']} answers={dns['answers']} s2mpuHsi1Flt=0x{s2flt:08x}"
+        )
+        return 0 if (dns["rcode"] == 0 and dns["ancount"] >= 1) else 1
+    print(
+        f"RMNET{cid - 1}_DNS6 {qname} @{dst_ip} (ch={ch_id}): FAIL "
+        f"path={rx_path} rtt={rtt_ms:.2f}ms s2mpuHsi1Flt=0x{s2flt:08x}"
+    )
+    return 1
 
 
 def main() -> int:
@@ -3264,6 +3799,7 @@ def main() -> int:
     ap.add_argument("--cid", type=int, default=1, help="Context ID for --setup-data / --set-ia-apn (default 1)")
     ap.add_argument("--pdp-type", default=None, choices=("IP", "IPV6", "IPV4V6", "NON-IP"), help="PDP type for --setup-data (default IP) / --set-ia-apn (default IPV4V6)")
     ap.add_argument("--data-rat", type=lambda s: int(s, 0), default=21, help="Protocol RAT byte for --setup-data (default 21=NR, 14=LTE)")
+    ap.add_argument("--apn-type", type=lambda s: int(s, 0), default=0, help="APN type byte for --setup-data (0=none, 1=DEFAULT, default 0)")
     ap.add_argument("--deact-data", type=int, metavar="CID", help="Deactivate PS data call CID via SIT_DEACT_DATA_CALL (0x0601)")
     ap.add_argument("--set-pref-data", type=int, metavar="MODEM_ID", help="Send SIT_SET_PREFERRED_DATA_MODEM (0x0740)")
     ap.add_argument("--set-uicc", type=int, choices=(0, 1), metavar="{0,1}", help="Send SIT_SET_UICC_SUBSCRIPTION (0x0249)")
@@ -3283,6 +3819,8 @@ def main() -> int:
     ap.add_argument("--set-ap-time", action="store_true", help="Send SIT_SET_AP_SYSTEM_TIME (0x0949) from host localtime")
     ap.add_argument("--set-data-profile", metavar="APN", help="Send SIT_SET_DATA_PROFILE (0x0613) with APN")
     ap.add_argument("--allowed-ntw", action="store_true", help="Query SIT_GET_ALLOWED_NETWORK_TYPE_BITMAP (0x0750)")
+    ap.add_argument("--set-allowed-ntw", type=lambda s: int(s, 0), default=None, metavar="HEX", help="Send SIT_SET_ALLOWED_NETWORK_TYPE_BITMAP (0x074F), e.g. 0x80=LTE-only, 0x403FE=all")
+    ap.add_argument("--cell-info", action="store_true", help="Query SIT_GET_CELL_INFO_LIST (0x070C) safe public summary")
     ap.add_argument("--ril-init", action="store_true", help="Android RIL startup parity: unsol-filter 0x1E + set-ap-time + screen-state 1")
     ap.add_argument("--dial", metavar="NUMBER", help="Build & send SIT_DIAL outgoing cellular voice call")
     ap.add_argument("--hangup", action="store_true", help="Send SIT_HANGUP call release")
@@ -3291,7 +3829,10 @@ def main() -> int:
     ap.add_argument("--pktproc-info", action="store_true", help="Inspect live PKTPROC UL/DL ring descriptors & S2MPU fault status")
     ap.add_argument("--pktproc-tx", metavar="HEX", help="Transmit raw Layer-3 IP packet (hex) over PKTPROC UL")
     ap.add_argument("--pktproc-rx", action="store_true", help="Poll & decode one packet from PKTPROC DL rings (0..3)")
-    ap.add_argument("--rmnet-ping", nargs=2, metavar=("SRC_IP", "DST_IP"), help="Send RMNET0 ICMP Echo ping over PKTPROC UL/DL")
+    ap.add_argument("--rmnet-ping", nargs=2, metavar=("SRC_IP", "DST_IP"), help="Send RMNET ICMP Echo ping over PKTPROC UL + RAW_RXQ/PKTPROC DL")
+    ap.add_argument("--rmnet-dns", nargs=3, metavar=("SRC_IP", "DST_IP", "QNAME"), help="Send RMNET IPv4 UDP/53 DNS A query over PKTPROC UL + RAW_RXQ/PKTPROC DL")
+    ap.add_argument("--rmnet-ping6", nargs=2, metavar=("SRC_IP6", "DST_IP6"), help="Send RMNET ICMPv6 Echo ping over PKTPROC UL + RAW_RXQ/PKTPROC DL")
+    ap.add_argument("--rmnet-dns6", nargs=3, metavar=("SRC_IP6", "DST_IP6", "QNAME"), help="Send RMNET IPv6 UDP/53 DNS A query over PKTPROC UL + RAW_RXQ/PKTPROC DL")
     ap.add_argument("--rmnet-cid", type=int, default=1, help="PDP CID for PKTPROC TX/ping (1->rmnet0 ch=181, default 1)")
     ap.add_argument("--ul-queue", type=int, choices=(0, 1), default=1, help="PKTPROC UL queue: 0=HIPRIO, 1=NORM (default 1)")
     ap.add_argument("--no-ul-pad", action="store_true", help="Disable 76B CP_PADDING on PKTPROC UL descriptor")
@@ -3321,10 +3862,12 @@ def main() -> int:
         args.avail_networks, args.set_ntw_manual is not None,
         args.screen_state is not None,
         args.unsol_filter is not None, args.set_ap_time,
-        args.set_data_profile is not None, args.allowed_ntw, args.ril_init,
+        args.set_data_profile is not None, args.allowed_ntw, args.set_allowed_ntw is not None, args.cell_info, args.ril_init,
         args.dial is not None, args.hangup, args.answer,
         args.send_sms is not None,
         args.pktproc_info, args.pktproc_tx is not None, args.pktproc_rx, args.rmnet_ping is not None,
+        args.rmnet_dns is not None,
+        args.rmnet_ping6 is not None, args.rmnet_dns6 is not None,
         args.power_off,
     ])
     if not any_op:
@@ -3399,7 +3942,7 @@ def main() -> int:
         if args.radio_state:
             rc |= cmd_radio_state(link, ch_id=slot_ch, timeout_ms=max(args.ipc_timeout, 2500))
         if args.radio_power is not None:
-            rc |= cmd_radio_power(link, args.radio_power == 1, ch_id=slot_ch, timeout_ms=max(args.ipc_timeout, 15000))
+            rc |= cmd_radio_power(link, args.radio_power == 1, ch_id=slot_ch, timeout_ms=max(args.ipc_timeout, 25000))
         if args.data_reg:
             rc |= cmd_data_reg(link, cs=False, ch_id=slot_ch, timeout_ms=max(args.ipc_timeout, 2500))
         if args.cs_reg:
@@ -3423,6 +3966,10 @@ def main() -> int:
             )
         if args.allowed_ntw:
             rc |= cmd_allowed_ntw(link, ch_id=slot_ch, timeout_ms=max(args.ipc_timeout, 5000))
+        if args.set_allowed_ntw is not None:
+            rc |= cmd_set_allowed_ntw(link, args.set_allowed_ntw, ch_id=slot_ch, timeout_ms=max(args.ipc_timeout, 6000))
+        if args.cell_info:
+            rc |= cmd_cell_info(link, ch_id=slot_ch, timeout_ms=max(args.ipc_timeout, 5000))
         if args.ril_init:
             rc |= cmd_ril_init(link, ch_id=slot_ch, timeout_ms=max(args.ipc_timeout, 5000))
         if args.stack_status:
@@ -3459,7 +4006,7 @@ def main() -> int:
         if args.setup_data is not None:
             rc |= cmd_setup_data(
                 link, args.setup_data, cid=args.cid, pdp_type_name=(args.pdp_type or "IP"),
-                rat=args.data_rat, ch_id=slot_ch, timeout_ms=max(args.ipc_timeout, 15000),
+                rat=args.data_rat, apn_type=args.apn_type, ch_id=slot_ch, timeout_ms=max(args.ipc_timeout, 15000),
             )
         if args.deact_data is not None:
             rc |= cmd_deact_data(link, args.deact_data, ch_id=slot_ch, timeout_ms=max(args.ipc_timeout, 10000))
@@ -3484,6 +4031,24 @@ def main() -> int:
             rc |= cmd_rmnet_ping(
                 link, args.rmnet_ping[0], args.rmnet_ping[1], cid=args.rmnet_cid,
                 count=args.ping_count, q_idx=args.ul_queue, no_pad=args.no_ul_pad,
+                timeout_ms=max(args.ipc_timeout, 2500),
+            )
+        if args.rmnet_dns is not None:
+            rc |= cmd_rmnet_dns(
+                link, args.rmnet_dns[0], args.rmnet_dns[1], qname=args.rmnet_dns[2],
+                cid=args.rmnet_cid, q_idx=args.ul_queue, no_pad=args.no_ul_pad,
+                timeout_ms=max(args.ipc_timeout, 2500),
+            )
+        if args.rmnet_ping6 is not None:
+            rc |= cmd_rmnet_ping6(
+                link, args.rmnet_ping6[0], args.rmnet_ping6[1], cid=args.rmnet_cid,
+                count=args.ping_count, q_idx=args.ul_queue, no_pad=args.no_ul_pad,
+                timeout_ms=max(args.ipc_timeout, 2500),
+            )
+        if args.rmnet_dns6 is not None:
+            rc |= cmd_rmnet_dns6(
+                link, args.rmnet_dns6[0], args.rmnet_dns6[1], qname=args.rmnet_dns6[2],
+                cid=args.rmnet_cid, q_idx=args.ul_queue, no_pad=args.no_ul_pad,
                 timeout_ms=max(args.ipc_timeout, 2500),
             )
         if args.power_off:

@@ -64,13 +64,38 @@ VALID_ACKS = {
 }
 
 # Sealed slot record layout (92 B = 4 B header + 88 B nonce|label|ct|tag body)
+# SILOVLT1 v3 supports 16 AEAD slots (0..15) inside the existing 4096 B A/B UFS container:
+#   [0..31]      header (magic="SILOVLT1", ver, seq, occMask u32, rsv, nonceCtr)
+#   [32..767]    slots 0..7  (8 * 92 = 736 B, backward-compatible with v1/v2)
+#   [768..799]   v2 PIN metadata + v2 auto_net (32 B, preserved verbatim)
+#   [800..863]   SILOCFG3 config block (64 B)
+#   [864..1599]  slots 8..15 (8 * 92 = 736 B)
+#   [1600..4087] reserved (zeroed)
+#   [4088..4095] BLAKE3-256 tag[0..7] (8 B)
 SLOT_MAGIC = 0x534C
 SLOT_FLAG_OCCUPIED = 0x80
-SLOT_MAX_COUNT = 8
+SLOT_LEGACY_COUNT = 8
+SLOT_MAX_COUNT = 16
 SLOT_LABEL_BYTES = 16
 SLOT_MAX_PT_BYTES = 48
 SLOT_RECORD_BYTES = 92
 SILO_FILE_MAGIC = b"SILOENC1"
+
+VLT_MAGIC = b"SILOVLT1"
+VLT_BLOCK_BYTES = 4096
+VLT_HEADER_BYTES = 32
+VLT_SLOTS_LO_OFF = 32
+VLT_V2_META_OFF = 768
+VLT_CFG3_OFF = 800
+VLT_CFG3_BYTES = 64
+VLT_SLOTS_HI_OFF = 864
+VLT_TAG_OFF = 4088
+CFG3_MAGIC = b"SILOCFG3"
+CFG3_VERSION = 3
+CFG3_RAT_LTE = 0x00000080
+CFG3_RAT_NR_LTE = 0x000403FE
+CFG3_DEFAULT_APN = b"h2g2"
+WIFI_SLOT_PAIRS = ((2, 3), (8, 9), (10, 11), (12, 13))
 
 # BLAKE3 & KDF constants (bit-identical to SiloSecretStore.lean)
 B3_IV = (
@@ -281,6 +306,75 @@ def extract_svl1(buf: bytearray, valid_cmds=VALID_ACKS):
 # .silo Encrypted-at-Rest Backup Container (Zero Plaintext on Disk)
 # ============================================================================
 
+def slot_offset_in_vlt(slot: int) -> int:
+    if 0 <= slot < SLOT_LEGACY_COUNT:
+        return VLT_SLOTS_LO_OFF + slot * SLOT_RECORD_BYTES
+    if SLOT_LEGACY_COUNT <= slot < SLOT_MAX_COUNT:
+        return VLT_SLOTS_HI_OFF + (slot - SLOT_LEGACY_COUNT) * SLOT_RECORD_BYTES
+    raise ValueError(f"Invalid slot {slot} (expected 0..{SLOT_MAX_COUNT - 1})")
+
+
+def vlt_header_valid(ver: int, occ_mask: int) -> bool:
+    if ver in (1, 2):
+        return 0 <= occ_mask <= 0xFF
+    if ver == 3:
+        return 0 <= occ_mask <= 0xFFFF
+    return False
+
+
+def _valid_apn_bytes(apn: bytes) -> bool:
+    return 1 <= len(apn) <= 32 and all(0x21 <= b <= 0x7E for b in apn)
+
+
+def pack_cfg3(auto_net: int = 1, wifi_en: int = 1, cell_en: int = 1,
+              cell_slot: int = 1, cell_pdp: int = 1, cell_rat: int = CFG3_RAT_LTE,
+              cell_apn: bytes = CFG3_DEFAULT_APN, haptic_lvl: int = 1, home_tab: int = 0) -> bytes:
+    flags = (1 if auto_net else 0) | (2 if wifi_en else 0) | (4 if cell_en else 0)
+    slot = cell_slot if cell_slot in (1, 2) else 1
+    pdp = cell_pdp if cell_pdp in (1, 2) else 1
+    rat = (cell_rat & 0xFFFFFFFF) or CFG3_RAT_LTE
+    hapt = haptic_lvl if 0 <= haptic_lvl <= 2 else 1
+    home = home_tab if 0 <= home_tab <= 4 else 0
+    apn = cell_apn if _valid_apn_bytes(cell_apn) else CFG3_DEFAULT_APN
+    out = struct.pack("<8sBBBBIBBBB32s12s",
+                      CFG3_MAGIC, CFG3_VERSION, flags, slot, pdp, rat,
+                      hapt, home, len(apn), 0,
+                      apn.ljust(32, b"\x00"), b"\x00" * 12)
+    assert len(out) == VLT_CFG3_BYTES
+    return out
+
+
+def unpack_cfg3(buf: bytes, v2_auto_net: int = 1) -> dict:
+    if len(buf) == VLT_CFG3_BYTES and buf[:8] == CFG3_MAGIC and buf[8] == CFG3_VERSION:
+        _, _, flags, slot, pdp, rat, hapt, home, alen, _, apn_raw, _ = struct.unpack(
+            "<8sBBBBIBBBB32s12s", buf)
+        apn = apn_raw[:alen] if (1 <= alen <= 32 and _valid_apn_bytes(apn_raw[:alen])) else CFG3_DEFAULT_APN
+        return {
+            "valid": True,
+            "auto_net": 1 if (flags & 1) else 0,
+            "wifi_en": 1 if (flags & 2) else 0,
+            "cell_en": 1 if (flags & 4) else 0,
+            "cell_slot": slot if slot in (1, 2) else 1,
+            "cell_pdp": pdp if pdp in (1, 2) else 1,
+            "cell_rat": (rat & 0xFFFFFFFF) or CFG3_RAT_LTE,
+            "cell_apn": apn,
+            "haptic_lvl": hapt if 0 <= hapt <= 2 else 1,
+            "home_tab": home if 0 <= home <= 4 else 0,
+        }
+    return {
+        "valid": False,
+        "auto_net": 1 if v2_auto_net else 0,
+        "wifi_en": 1,
+        "cell_en": 1,
+        "cell_slot": 1,
+        "cell_pdp": 1,
+        "cell_rat": CFG3_RAT_LTE,
+        "cell_apn": CFG3_DEFAULT_APN,
+        "haptic_lvl": 1,
+        "home_tab": 0,
+    }
+
+
 def write_silo_file(path: str, records: list) -> None:
     for r in records:
         if len(r) != SLOT_RECORD_BYTES:
@@ -413,9 +507,9 @@ def run_self_test() -> int:
     assert crc16_ccitt(b"123456789") == 0x29B1, "CRC-16-CCITT mismatch"
     for other in (b"\xbe\x50", b"SN", b"WF", b"MD", b"CM"):
         assert SVL1_MAGIC != other, f"SVL1 magic collides with {other!r}"
-    print("[PASS] 1/5 CRC-16-CCITT ('123456789' == 0x29B1) & SVL1 ('VL') magic disjointness")
+    print("[PASS] 1/6 CRC-16-CCITT ('123456789' == 0x29B1) & SVL1 ('VL') magic disjointness")
 
-    # 2. BLAKE3-XOF + BLAKE3-MAC AEAD Seal/Open round-trip
+    # 2. BLAKE3-XOF + BLAKE3-MAC AEAD Seal/Open round-trip across slots 0..15 (incl. Wi-Fi pairs)
     pin_packed, pin_len = pack_pin_bcd("1337")
     assert pin_packed == 0x1337 and pin_len == 4
     fp = kdf_fingerprint(pin_packed, pin_len)
@@ -427,7 +521,15 @@ def run_self_test() -> int:
     assert secret not in rec, "Plaintext leaked into sealed record!"
     opened = aead_open_slot(pin_packed, pin_len, 3, rec)
     assert opened == (label, secret), f"AEAD round-trip failed: {opened!r}"
-    print(f"[PASS] 2/5 BLAKE3 AEAD Seal/Open round-trip (92 B record, FP=0x{fp & 0xFFFFFFFF:08x})")
+    for p_idx, (ss, ps) in enumerate(WIFI_SLOT_PAIRS):
+        r_s = aead_seal_slot(pin_packed, pin_len, ss, 2000 + ss, f"wifi_ssid_{p_idx}".encode(), f"LabNet-{p_idx}".encode())
+        r_p = aead_seal_slot(pin_packed, pin_len, ps, 3000 + ps, f"wifi_psk_{p_idx}".encode(), f"DummyKey-{p_idx}-012345".encode())
+        assert f"DummyKey-{p_idx}".encode() not in r_p
+        assert aead_open_slot(pin_packed, pin_len, ss, r_s)[1] == f"LabNet-{p_idx}".encode()
+        assert aead_open_slot(pin_packed, pin_len, ps, r_p)[1] == f"DummyKey-{p_idx}-012345".encode()
+    r15 = aead_seal_slot(pin_packed, pin_len, 15, 4015, b"ext_slot15", b"ext_payload_15")
+    assert aead_open_slot(pin_packed, pin_len, 15, r15) == (b"ext_slot15", b"ext_payload_15")
+    print(f"[PASS] 2/6 BLAKE3 AEAD Seal/Open round-trip (slots 0..15 + 4 Wi-Fi pairs, FP=0x{fp & 0xFFFFFFFF:08x})")
 
     # 3. Exhaustive 1-bit tamper rejection across magic, slot, flags, nonce, label, ct, tag, and wrong PIN
     tamper_offsets = [0, 2, 3, 4, 11, 12, 27, 28, 50, 75, 76, 91]
@@ -438,11 +540,11 @@ def run_self_test() -> int:
     bad_pin, bad_len = pack_pin_bcd("1338")
     assert aead_open_slot(bad_pin, bad_len, 3, rec) is None, "Wrong PIN not rejected!"
     assert aead_open_slot(pin_packed, pin_len, 4, rec) is None, "Wrong slot not rejected!"
-    print(f"[PASS] 3/5 1-bit tamper rejection across all {len(tamper_offsets)} record byte regions + wrong PIN/slot")
+    print(f"[PASS] 3/6 1-bit tamper rejection across all {len(tamper_offsets)} record byte regions + wrong PIN/slot")
 
-    # 4. SVL1 framing round-trip & noise/corruption resilience
+    # 4. SVL1 framing round-trip, 16-slot STATUS/LIST compatibility & noise/corruption resilience
     stream = bytearray(b"junk-uart-line\n")
-    f_put = pack_svl1(VL_CMD_PUT, 7, bytes([0, len(secret)]) + label.ljust(16, b"\x00") + secret)
+    f_put = pack_svl1(VL_CMD_PUT, 7, bytes([13, len(secret)]) + label.ljust(16, b"\x00") + secret)
     f_imp = pack_svl1(VL_CMD_IMPORT, 8, rec)
     f_bad = bytearray(pack_svl1(VL_CMD_STATUS, 9, b""))
     f_bad[6] ^= 0xFF  # corrupt CRC
@@ -453,22 +555,69 @@ def run_self_test() -> int:
     p2 = extract_svl1(stream, {VL_CMD_PUT, VL_CMD_IMPORT, VL_CMD_STATUS})
     assert p1 is not None and p1[0] == VL_CMD_PUT and p1[1] == 7
     assert p2 is not None and p2[0] == VL_CMD_IMPORT and p2[1] == 8 and p2[2] == rec
-    print("[PASS] 4/5 SVL1 framing, CRC-16 corruption drop & stream resync")
+    list_v2 = bytearray(pack_svl1(VL_ACK_LIST, 1, bytes([1, 0x03, 8, 0]) + b"\x00" * (8 * 20)))
+    list_v3 = bytearray(pack_svl1(VL_ACK_LIST, 2, bytes([1, 0x0F, 16, 0x3F]) + b"\x00" * (16 * 20)))
+    assert extract_svl1(list_v2, {VL_ACK_LIST})[2][2] == 8
+    assert len(extract_svl1(list_v3, {VL_ACK_LIST})[2]) == 324
+    print("[PASS] 4/6 SVL1 framing, CRC-16 corruption drop, stream resync & v2/v3 LIST sizes")
 
-    # 5. Encrypted-at-rest .silo export/import round-trip (zero plaintext on disk)
+    # 5. Encrypted-at-rest .silo export/import round-trip (up to 16 slots, zero plaintext on disk)
     rec0 = aead_seal_slot(pin_packed, pin_len, 0, 1001, b"beeper_tok", b"bpr_live_token_abc123")
     rec1 = aead_seal_slot(pin_packed, pin_len, 1, 1002, b"sip_pass", b"voip_trunk_pw_xyz789")
+    rec12 = aead_seal_slot(pin_packed, pin_len, 12, 1012, b"wifi_ssid_3", b"FourthAP")
+    rec13 = aead_seal_slot(pin_packed, pin_len, 13, 1013, b"wifi_psk_3", b"FourthPassphrase99")
     with tempfile.TemporaryDirectory() as td:
         p = os.path.join(td, "vault.silo")
-        write_silo_file(p, [rec0, rec1])
+        write_silo_file(p, [rec0, rec1, rec12, rec13])
         raw_disk = open(p, "rb").read()
         assert b"bpr_live_token" not in raw_disk and b"voip_trunk_pw" not in raw_disk
+        assert b"FourthAP" not in raw_disk and b"FourthPassphrase99" not in raw_disk
         loaded = read_silo_file(p)
-        assert len(loaded) == 2
+        assert len(loaded) == 4
         assert aead_open_slot(pin_packed, pin_len, 0, loaded[0]) == (b"beeper_tok", b"bpr_live_token_abc123")
         assert aead_open_slot(pin_packed, pin_len, 1, loaded[1]) == (b"sip_pass", b"voip_trunk_pw_xyz789")
-    print("[PASS] 5/5 Encrypted-at-rest .silo export/import container (0 plaintext bytes on disk)")
-    print("ALL 5/5 VAULT SELF-TESTS PASSED.")
+        assert aead_open_slot(pin_packed, pin_len, 12, loaded[2]) == (b"wifi_ssid_3", b"FourthAP")
+        assert aead_open_slot(pin_packed, pin_len, 13, loaded[3]) == (b"wifi_psk_3", b"FourthPassphrase99")
+    print("[PASS] 5/6 Encrypted-at-rest .silo export/import container (16-slot, 0 plaintext bytes on disk)")
+
+    # 6. SILOVLT1 v1/v2/v3 layout non-overlap, backward compatibility & SILOCFG3 pack/unpack
+    assert vlt_header_valid(1, 0xFF) and not vlt_header_valid(1, 0x100)
+    assert vlt_header_valid(2, 0xFF) and not vlt_header_valid(2, 0x100)
+    assert vlt_header_valid(3, 0xFFFF) and not vlt_header_valid(3, 0x10000)
+    assert not vlt_header_valid(4, 0)
+    used_ranges = [(0, VLT_HEADER_BYTES), (VLT_V2_META_OFF, 32), (VLT_CFG3_OFF, VLT_CFG3_BYTES), (VLT_TAG_OFF, 8)]
+    for s in range(SLOT_MAX_COUNT):
+        off = slot_offset_in_vlt(s)
+        if s < 8:
+            assert off == 32 + s * 92
+        else:
+            assert off == 864 + (s - 8) * 92
+        used_ranges.append((off, SLOT_RECORD_BYTES))
+    used_ranges.sort()
+    for (s1, n1), (s2, _) in zip(used_ranges, used_ranges[1:]):
+        assert s1 + n1 <= s2, f"Overlap at {s1}+{n1} > {s2}"
+    cfg_def = unpack_cfg3(pack_cfg3())
+    assert cfg_def == {
+        "valid": True, "auto_net": 1, "wifi_en": 1, "cell_en": 1,
+        "cell_slot": 1, "cell_pdp": 1, "cell_rat": CFG3_RAT_LTE,
+        "cell_apn": b"h2g2", "haptic_lvl": 1, "home_tab": 0,
+    }
+    cfg_nr = unpack_cfg3(pack_cfg3(auto_net=0, wifi_en=1, cell_en=1, cell_slot=2, cell_pdp=2,
+                                   cell_rat=CFG3_RAT_NR_LTE, cell_apn=b"internet.example",
+                                   haptic_lvl=2, home_tab=4))
+    assert cfg_nr["auto_net"] == 0 and cfg_nr["cell_slot"] == 2 and cfg_nr["cell_pdp"] == 2
+    assert cfg_nr["cell_rat"] == CFG3_RAT_NR_LTE and cfg_nr["cell_apn"] == b"internet.example"
+    assert cfg_nr["haptic_lvl"] == 2 and cfg_nr["home_tab"] == 4
+    cfg_clamped = unpack_cfg3(pack_cfg3(cell_slot=9, cell_pdp=9, cell_rat=0,
+                                        cell_apn=b"bad apn", haptic_lvl=9, home_tab=9))
+    assert cfg_clamped["cell_slot"] == 1 and cfg_clamped["cell_pdp"] == 1
+    assert cfg_clamped["cell_rat"] == CFG3_RAT_LTE and cfg_clamped["cell_apn"] == b"h2g2"
+    assert cfg_clamped["haptic_lvl"] == 1 and cfg_clamped["home_tab"] == 0
+    cfg_v2_fb = unpack_cfg3(b"\x00" * VLT_CFG3_BYTES, v2_auto_net=0)
+    assert not cfg_v2_fb["valid"] and cfg_v2_fb["auto_net"] == 0 and cfg_v2_fb["cell_apn"] == b"h2g2"
+    assert slot_offset_in_vlt(15) + SLOT_RECORD_BYTES == 1600
+    print("[PASS] 6/6 SILOVLT1 v1/v2/v3 non-overlapping 16-slot layout & SILOCFG3 round-trips")
+    print("ALL 6/6 VAULT SELF-TESTS PASSED.")
     return 0
 
 
@@ -478,10 +627,10 @@ def main() -> int:
     ap.add_argument("--status", action="store_true", help="Query live vault lock/slot/wipe status")
     ap.add_argument("--unlock", metavar="PIN", help="Unlock vault with 4-8 digit PIN (default: 1337)")
     ap.add_argument("--lock", action="store_true", help="Lock vault and zeroize RAM secrets immediately")
-    ap.add_argument("--put", nargs=3, metavar=("SLOT", "LABEL", "SECRET"), help="Store secret in slot 0..7")
-    ap.add_argument("--get", type=int, metavar="SLOT", help="Retrieve decrypted secret from slot 0..7")
-    ap.add_argument("--list", action="store_true", help="List all 8 vault slots (0..7)")
-    ap.add_argument("--delete", type=int, metavar="SLOT", help="Delete and wipe slot 0..7")
+    ap.add_argument("--put", nargs=3, metavar=("SLOT", "LABEL", "SECRET"), help="Store secret in slot 0..15")
+    ap.add_argument("--get", type=int, metavar="SLOT", help="Retrieve decrypted secret from slot 0..15")
+    ap.add_argument("--list", action="store_true", help="List all 16 vault slots (0..15)")
+    ap.add_argument("--delete", type=int, metavar="SLOT", help="Delete and wipe slot 0..15")
     ap.add_argument("--export", nargs="?", const=os.path.expanduser("~/.silo/vault.silo"), metavar="FILE",
                     help="Export encrypted-at-rest sealed records to .silo file (default: ~/.silo/vault.silo)")
     ap.add_argument("--import", dest="import_file", nargs="?", const=os.path.expanduser("~/.silo/vault.silo"),
@@ -537,9 +686,10 @@ def main() -> int:
         if args.status:
             _, _, pay, rtt = link.transact(VL_CMD_STATUS, seq)
             seq = (seq + 1) & 0xFF
-            unl, occ, maxs, _, wipes, fp32, mag = struct.unpack("<BBBBIII", pay)
+            unl, occ_lo, maxs, occ_hi, wipes, fp32, mag = struct.unpack("<BBBBIII", pay)
+            occ = occ_lo | (occ_hi << 8)
             print(f"STATUS ({rtt:.2f} ms): {'UNLOCKED' if unl else 'LOCKED'}  "
-                  f"occupied=0x{occ:02x} ({bin(occ).count('1')}/{maxs})  "
+                  f"occupied=0x{occ:04x} ({bin(occ).count('1')}/{maxs})  "
                   f"wipes={wipes}  FP=0x{fp32:08x}  magic=0x{mag:08x}")
 
         if args.put:
@@ -547,7 +697,7 @@ def main() -> int:
             lbl = args.put[1].encode("ascii")[:SLOT_LABEL_BYTES].ljust(SLOT_LABEL_BYTES, b"\x00")
             sec = args.put[2].encode("utf-8")
             if not (0 <= slot < SLOT_MAX_COUNT) or len(sec) > SLOT_MAX_PT_BYTES:
-                raise ValueError("slot must be 0..7 and secret <= 48 bytes")
+                raise ValueError(f"slot must be 0..{SLOT_MAX_COUNT - 1} and secret <= 48 bytes")
             pay_req = bytes([slot, len(sec)]) + lbl + sec
             _, _, pay, rtt = link.transact(VL_CMD_PUT, seq, pay_req)
             seq = (seq + 1) & 0xFF
@@ -569,8 +719,9 @@ def main() -> int:
         if args.list:
             _, _, pay, rtt = link.transact(VL_CMD_LIST, seq)
             seq = (seq + 1) & 0xFF
-            unl, occ, maxs, _ = struct.unpack("<BBBB", pay[:4])
-            print(f"VAULT SLOTS ({rtt:.2f} ms, {'UNLOCKED' if unl else 'LOCKED'}, mask=0x{occ:02x}):")
+            unl, occ_lo, maxs, occ_hi = struct.unpack("<BBBB", pay[:4])
+            occ = occ_lo | (occ_hi << 8)
+            print(f"VAULT SLOTS ({rtt:.2f} ms, {'UNLOCKED' if unl else 'LOCKED'}, mask=0x{occ:04x}):")
             for i in range(min(maxs, SLOT_MAX_COUNT)):
                 off = 4 + i * 20
                 s_id, s_fl, _, _ = struct.unpack("<BBBB", pay[off:off + 4])

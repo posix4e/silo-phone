@@ -9,6 +9,7 @@
 .global el2_dcache_clean_range
 .global el2_dcache_civac_range
 .global el2_smc4_raw
+.global el2_smc8_raw
 .global el2_probe_read32
 .global el2_probe_write32
 .global el2_guard_enter
@@ -111,10 +112,11 @@ el2_enable_dit:
 
 /* void el2_enable_mmu_caches(uint64_t l1_phys, uint64_t tcr_el2)
  * Enables EL2 Stage-1 identity MMU + L1/L2 Data & Instruction Caches.
- * Attr0 = Device-nGnRnE (0x00), Attr1 = Normal WB-WA (0xFF). */
+ * Attr0 = Device-nGnRnE (0x00), Attr1 = Normal WB-WA (0xFF), Attr2 = Normal NC (0x44). */
 el2_enable_mmu_caches:
     dsb sy
-    mov x2, #0xFF00
+    movz x2, #0xFF00
+    movk x2, #0x0044, lsl #16       /* Attr0=0x00 Device-nGnRnE, Attr1=0xFF WB-WA, Attr2=0x44 Normal NC */
     msr mair_el2, x2
     msr tcr_el2, x1
     msr ttbr0_el2, x0
@@ -211,6 +213,22 @@ el2_smc4_raw:
     mov x6, xzr
     mov x7, xzr
     smc #0
+    ret
+
+/* void el2_smc8_raw(uint64_t *regs8) — SMCCC 8-register SMC (x0..x7 in/out) */
+el2_smc8_raw:
+    stp x19, x30, [sp, #-16]!
+    mov x19, x0
+    ldp x0, x1, [x19, #0]
+    ldp x2, x3, [x19, #16]
+    ldp x4, x5, [x19, #32]
+    ldp x6, x7, [x19, #48]
+    smc #0
+    stp x0, x1, [x19, #0]
+    stp x2, x3, [x19, #16]
+    stp x4, x5, [x19, #32]
+    stp x6, x7, [x19, #48]
+    ldp x19, x30, [sp], #16
     ret
 
 /* Fault-tolerant MMIO read/write for live hardware exploration (returns 0xDEADFA17 on Sync/SError abort!)

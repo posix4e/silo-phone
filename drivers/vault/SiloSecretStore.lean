@@ -77,14 +77,72 @@ abbrev kdfDomEnc : UInt64 := 0x434E455F4F4C4953 -- "SILO_ENC"
 abbrev kdfDomMac : UInt64 := 0x43414D5F4F4C4953 -- "SILO_MAC"
 
 -- Sealed slot record constants (92 bytes = 4 B header + 88 B nonce|label|ct|tag body)
-abbrev slotMagic16     : UInt64 := 0x534C -- 'L' (0x4C), 'S' (0x53) in LE
+-- v3 supports 16 AEAD slots (0..15) inside the existing 4096 B `SILOVLT1` A/B UFS block:
+--   [0..31]     header (32 B: magic="SILOVLT1", ver, seq, occMask u32, rsv, nonceCtr)
+--   [32..767]   slots 0..7  (8 × 92 = 736 B, backward-compatible with v1/v2)
+--   [768..799]  v2 PIN metadata + v2 auto_net (32 B, preserved verbatim)
+--   [800..863]  SILOCFG3 config block (64 B)
+--   [864..1599] slots 8..15 (8 × 92 = 736 B)
+--   [1600..4087] reserved (zeroed)
+--   [4088..4095] BLAKE3-256 tag[0..7] (8 B)
+abbrev slotMagic16      : UInt64 := 0x534C -- 'L' (0x4C), 'S' (0x53) in LE
 abbrev slotFlagOccupied : UInt64 := 0x80
-abbrev slotMaxCount    : UInt64 := 8      -- slots 0..7
-abbrev slotLabelBytes  : UInt64 := 16
-abbrev slotMaxPtBytes  : UInt64 := 48
-abbrev slotRecordBytes : UInt64 := 92     -- 4 + 8 + 16 + 48 + 16
-abbrev slotMacInputLen : UInt64 := 76     -- 4 + 8 + 16 + 48
-abbrev okBit63         : UInt64 := (1 : UInt64) <<< 63
+abbrev slotMaxCount     : UInt64 := 16     -- slots 0..15 (v3)
+abbrev slotLegacyCount  : UInt64 := 8      -- slots 0..7  (v1/v2 backward-compatible)
+abbrev slotLabelBytes   : UInt64 := 16
+abbrev slotMaxPtBytes   : UInt64 := 48
+abbrev slotRecordBytes  : UInt64 := 92     -- 4 + 8 + 16 + 48 + 16
+abbrev slotMacInputLen  : UInt64 := 76     -- 4 + 8 + 16 + 48
+abbrev okBit63          : UInt64 := (1 : UInt64) <<< 63
+
+-- SILOVLT1 v1/v2/v3 container layout constants
+abbrev vltMagic         : UInt64 := 0x31544C564F4C4953 -- "SILOVLT1" LE
+abbrev vltBlockBytes    : UInt64 := 4096
+abbrev vltHeaderOff     : UInt64 := 0
+abbrev vltHeaderBytes   : UInt64 := 32
+abbrev vltSlotsLoOff    : UInt64 := 32     -- slots 0..7: [32..767]
+abbrev vltSlotsLoBytes  : UInt64 := 736    -- 8 × 92
+abbrev vltV2MetaOff     : UInt64 := 768    -- v2 PIN metadata + auto_net: [768..799]
+abbrev vltV2MetaBytes   : UInt64 := 32
+abbrev vltCfg3Off       : UInt64 := 800    -- SILOCFG3 block: [800..863]
+abbrev vltCfg3Bytes     : UInt64 := 64
+abbrev vltSlotsHiOff    : UInt64 := 864    -- slots 8..15: [864..1599]
+abbrev vltSlotsHiBytes  : UInt64 := 736    -- 8 × 92
+abbrev vltTagOff        : UInt64 := 4088   -- BLAKE3 tag: [4088..4095]
+abbrev vltTagBytes      : UInt64 := 8
+abbrev vltVer1          : UInt64 := 1
+abbrev vltVer2          : UInt64 := 2
+abbrev vltVer3          : UInt64 := 3
+
+-- SILOCFG3 (64-byte config record at SILOVLT1[800..863])
+abbrev cfg3Magic        : UInt64 := 0x334746434F4C4953 -- "SILOCFG3" LE
+abbrev cfg3MagicLo      : UInt64 := 0x4F4C4953         -- "SILO" LE
+abbrev cfg3MagicHi      : UInt64 := 0x33474643         -- "CFG3" LE
+abbrev cfg3Version      : UInt64 := 3
+abbrev cfg3FlagAutoNet  : UInt64 := 1      -- bit 0
+abbrev cfg3FlagWifiEn   : UInt64 := 2      -- bit 1
+abbrev cfg3FlagCellEn   : UInt64 := 4      -- bit 2
+abbrev cfg3FlagAirplane : UInt64 := 8      -- bit 3: full electrical radio/BT/camera power-off
+abbrev cfg3FlagLockdown : UInt64 := 16     -- bit 4: continuous Shield (S2MPU + canaries + .text + auto-isolate)
+abbrev cfg3FlagDevTrap  : UInt64 := 32     -- bit 5: developer USB-C forensic trap-and-dump + tripwire gate
+abbrev cfg3FlagSecMask  : UInt64 := 56     -- bits [5:3] (8 | 16 | 32 = 0x38)
+abbrev cfg3FlagAllMask  : UInt64 := 63     -- bits [5:0] (0x3F)
+abbrev cfg3DefaultFlags : UInt64 := 7      -- auto_net=1, wifi_en=1, cell_en=1 (sec flags=0)
+abbrev cfg3DefaultSlot  : UInt64 := 1      -- cell_slot=1
+abbrev cfg3DefaultPdp   : UInt64 := 1      -- 1=IP default, 2=IPV6
+abbrev cfg3RatLte       : UInt64 := 0x00000080 -- LTE default
+abbrev cfg3RatNrLte     : UInt64 := 0x000403FE -- NR+LTE
+abbrev cfg3DefaultHaptic : UInt64 := 1     -- 0=OFF, 1=SOFT (default), 2=MED
+abbrev cfg3DefaultHome  : UInt64 := 0      -- 0=PHONE..4=SYS
+abbrev cfg3MaxApnBytes  : UInt64 := 32
+abbrev cfg3DefApnLen    : UInt64 := 4      -- "h2g2"
+abbrev cfg3DefApnByte0  : UInt64 := 0x68   -- 'h'
+abbrev cfg3DefApnByte1  : UInt64 := 0x32   -- '2'
+abbrev cfg3DefApnByte2  : UInt64 := 0x67   -- 'g'
+abbrev cfg3DefApnByte3  : UInt64 := 0x32   -- '2'
+
+-- Up to 4 saved Wi-Fi networks use AEAD slot pairs: (2/3, 8/9, 10/11, 12/13)
+abbrev wifiMaxProfiles  : UInt64 := 4
 
 -- SVL1 ("VL", 0x56 0x4C) USB-C Vault Binary Protocol constants
 abbrev svl1Magic0      : UInt64 := 0x56 -- 'V'
@@ -421,7 +479,7 @@ def validSvl1CmdAndLen (cmdType payloadLen : UInt64) : Bool :=
   else if cmdType == vlAckUnlock || cmdType == vlAckLock || cmdType == vlAckPut ||
           cmdType == vlAckDelete || cmdType == vlAckImport then payloadLen == 8
   else if cmdType == vlAckGet then payloadLen == 2 || (payloadLen >= 18 && payloadLen <= 66)
-  else if cmdType == vlAckList then payloadLen == 164
+  else if cmdType == vlAckList then payloadLen == 164 || payloadLen == 324
   else if cmdType == vlAckExport then payloadLen == 4 || payloadLen == slotRecordBytes
   else false
 
@@ -506,7 +564,125 @@ private partial def crc16TxLoop (off rem crc : UInt64) : BaseIO UInt64 := do
   let b ← rdTx8 off
   crc16TxLoop (off + 1) (rem - 1) (crc16Byte crc b)
 
-/-! ## 6. Public Exported C API (10 Exports — 0 New C Externs, 0 `lean.h` Changes) -/
+/-- Exact `n * 92` using shifts and adds only (zero `lean_uint64_mul` in freestanding C). -/
+@[inline]
+private def mul92 (n : UInt64) : UInt64 :=
+  (n <<< 6) + (n <<< 4) + (n <<< 3) + (n <<< 2)
+
+/-- Maps slot index `0..15` to its exact byte offset inside the 4096 B `SILOVLT1` container:
+    - slots `0..7`  -> `[32..767]`   (backward-compatible with v1/v2!)
+    - slots `8..15` -> `[864..1599]` (v3 extension after `SILOCFG3` `[800..863]`)
+    Returns `0` for `slotId >= 16`. -/
+def vltSlotOffset (slotId : UInt64) : UInt64 :=
+  if slotId < slotLegacyCount then vltSlotsLoOff + mul92 slotId
+  else if slotId < slotMaxCount then vltSlotsHiOff + mul92 (slotId - slotLegacyCount)
+  else 0
+
+/-- Validates a `SILOVLT1` header `(version, occMask)` for v1/v2 backward compatibility and v3:
+    - v1/v2 (`ver == 1 || ver == 2`): `occMask <= 0xFF` (slots `0..7` only)
+    - v3    (`ver == 3`): `occMask <= 0xFFFF` (slots `0..15`). -/
+def vltHeaderValid (ver occMask : UInt64) : Bool :=
+  if ver == vltVer1 || ver == vltVer2 then occMask <= 0xFF
+  else if ver == vltVer3 then occMask <= 0xFFFF
+  else false
+
+/-- Maps saved Wi-Fi profile index `0..3` to its AEAD `(pskSlot << 8) | ssidSlot` pair:
+    `0 -> (2, 3)`, `1 -> (8, 9)`, `2 -> (10, 11)`, `3 -> (12, 13)`.
+    Returns `0xFFFF` if `profileIdx >= 4`. -/
+def wifiSlotPair (profileIdx : UInt64) : UInt64 :=
+  if profileIdx == 0 then ((3 : UInt64) <<< 8) ||| (2 : UInt64)
+  else if profileIdx == 1 then ((9 : UInt64) <<< 8) ||| (8 : UInt64)
+  else if profileIdx == 2 then ((11 : UInt64) <<< 8) ||| (10 : UInt64)
+  else if profileIdx == 3 then ((13 : UInt64) <<< 8) ||| (12 : UInt64)
+  else 0xFFFF
+
+/-- Sanitizes & packs `SILOCFG3` scalar configuration into a single `UInt64`:
+    - `[0]`     = `auto_net`   (default `1`)
+    - `[1]`     = `wifi_en`    (default `1`)
+    - `[2]`     = `cell_en`    (default `1`)
+    - `[15:8]`  = `cell_slot`  (`1` or `2`, default `1`)
+    - `[23:16]` = `cell_pdp`   (`1`=IP default, `2`=IPV6)
+    - `[55:24]` = `cell_rat`   (default `0x00000080` LTE; `0x000403FE` NR+LTE)
+    - `[59:56]` = `haptic_lvl` (`0..2`, default `1` SOFT)
+    - `[63:60]` = `home_tab`   (`0..4`, default `0` PHONE). -/
+def packCfg3Meta (autoNet wifiEn cellEn cellSlot cellPdp cellRat hapticLvl homeTab : UInt64) : UInt64 :=
+  let an := if autoNet != 0 then (1 : UInt64) else 0
+  let wf := if wifiEn != 0 then (2 : UInt64) else 0
+  let cl := if cellEn != 0 then (4 : UInt64) else 0
+  let sl := if cellSlot == 1 || cellSlot == 2 then cellSlot else cfg3DefaultSlot
+  let pd := if cellPdp == 1 || cellPdp == 2 then cellPdp else cfg3DefaultPdp
+  let r32 := cellRat &&& b3Mask32
+  let rt := if r32 == 0 then cfg3RatLte else r32
+  let hp := if hapticLvl <= 2 then hapticLvl else cfg3DefaultHaptic
+  let ht := if homeTab <= 4 then homeTab else cfg3DefaultHome
+  an ||| wf ||| cl ||| (sl <<< 8) ||| (pd <<< 16) ||| (rt <<< 24) ||| (hp <<< 56) ||| (ht <<< 60)
+
+def defaultCfg3Meta : UInt64 :=
+  packCfg3Meta 1 1 1 cfg3DefaultSlot cfg3DefaultPdp cfg3RatLte cfg3DefaultHaptic cfg3DefaultHome
+
+@[inline]
+private def validApnByte (b : UInt64) : Bool :=
+  b >= 0x21 && b <= 0x7E
+
+@[inline]
+private def unpackCfg3Flags (meta64 : UInt64) : UInt64 := meta64 &&& cfg3FlagAllMask
+
+/-- Returns `true` iff the given `SILOCFG3` flag bit is set in `meta64`. -/
+@[inline]
+def cfg3HasFlag (meta64 flagBit : UInt64) : Bool :=
+  (meta64 &&& flagBit) != 0
+
+/-- Sets or clears a single security flag bit within `cfg3FlagSecMask` (`bits [5:3]`),
+    preserving all legacy radio/UI fields (`bits [2:0]` and `[63:6]`). -/
+@[inline]
+def cfg3SetFlag (meta64 flagBit : UInt64) (on : Bool) : UInt64 :=
+  let bit := flagBit &&& cfg3FlagSecMask
+  if on then meta64 ||| bit else meta64 &&& (bit ^^^ 0xFFFFFFFFFFFFFFFF)
+
+/-- Updates all 3 security flag bits (`airplane`, `lockdown`, `devTrap` at bits `3..5`) in `meta64`,
+    preserving `auto_net`/`wifi_en`/`cell_en` (`bits [2:0]`) and all fields in `bits [63:6]`. -/
+def cfg3SetSecFlags (meta64 airplane lockdown devTrap : UInt64) : UInt64 :=
+  let base := meta64 &&& (cfg3FlagSecMask ^^^ 0xFFFFFFFFFFFFFFFF)
+  let ap := if airplane != 0 then cfg3FlagAirplane else 0
+  let ld := if lockdown != 0 then cfg3FlagLockdown else 0
+  let dt := if devTrap  != 0 then cfg3FlagDevTrap  else 0
+  base ||| ap ||| ld ||| dt
+
+/-- Extracts the 3-bit security flags field (`[0]=airplane, [1]=lockdown, [2]=devTrap`). -/
+@[inline]
+def cfg3GetSecFlags (meta64 : UInt64) : UInt64 :=
+  (meta64 &&& cfg3FlagSecMask) >>> 3
+@[inline]
+private def unpackCfg3Slot (meta64 : UInt64) : UInt64 := (meta64 >>> 8) &&& 0xFF
+@[inline]
+private def unpackCfg3Pdp (meta64 : UInt64) : UInt64 := (meta64 >>> 16) &&& 0xFF
+@[inline]
+private def unpackCfg3Rat (meta64 : UInt64) : UInt64 := (meta64 >>> 24) &&& b3Mask32
+@[inline]
+private def unpackCfg3Haptic (meta64 : UInt64) : UInt64 := (meta64 >>> 56) &&& 0x0F
+@[inline]
+private def unpackCfg3Home (meta64 : UInt64) : UInt64 := (meta64 >>> 60) &&& 0x0F
+
+private def wrTxDefaultApn (dstOff : UInt64) : BaseIO Unit := do
+  wrTx8 (dstOff + 0) cfg3DefApnByte0
+  wrTx8 (dstOff + 1) cfg3DefApnByte1
+  wrTx8 (dstOff + 2) cfg3DefApnByte2
+  wrTx8 (dstOff + 3) cfg3DefApnByte3
+  zeroTxLoop (dstOff + 4) (cfg3MaxApnBytes - cfg3DefApnLen)
+
+private partial def checkRxApnLoop (srcOff rem : UInt64) : BaseIO Bool := do
+  if rem == 0 then return true
+  let b ← rdRx8 srcOff
+  if !validApnByte b then return false
+  checkRxApnLoop (srcOff + 1) (rem - 1)
+
+private partial def copyRxToTxLoop (srcOff dstOff rem : UInt64) : BaseIO Unit := do
+  if rem == 0 then return ()
+  let b ← rdRx8 srcOff
+  wrTx8 dstOff b
+  copyRxToTxLoop (srcOff + 1) (dstOff + 1) (rem - 1)
+
+/-! ## 6. Public Exported C API (16 Exports — 0 New C Externs, 0 `lean.h` Changes) -/
 
 /-- Returns `(1 << 32) | masterKeyFingerprint32` for `4 <= pinLen <= 8`, wiping the derived
     `@* SecretKey` via `lean_wipe_free_ctor(..., 0, 32)` before returning; `0` on invalid length. -/
@@ -677,17 +853,162 @@ def svl1BuildAck8Export (ackType seq w0 w1 : UInt32) : BaseIO UInt32 := do
   wrTxU32LE 12 w1.toUInt64
   svl1FinishTxExport ackType seq 8
 
-/-- Convenience builder for 24-byte `VL_ACK_STATUS` (`0x81`, 16 B payload) in `tx_buf`. -/
+/-- Convenience builder for 24-byte `VL_ACK_STATUS` (`0x81`, 16 B payload) in `tx_buf`.
+    Byte 9 carries `occMask[7:0]`, byte 10 carries `slotMaxCount (16)`, byte 11 carries `occMask[15:8]`
+    (backward-compatible with 8-slot callers when slots `8..15` are empty). -/
 @[export silo_secret_svl1_build_status_ack]
 def svl1BuildStatusAckExport (seq unlocked occupiedMask wipeCount keyFp32 : UInt32) : BaseIO UInt32 := do
+  let occ := occupiedMask.toUInt64
   wrTx8 8  (if unlocked != 0 then 1 else 0)
-  wrTx8 9  (occupiedMask.toUInt64 &&& 0xFF)
+  wrTx8 9  (occ &&& 0xFF)
   wrTx8 10 slotMaxCount
-  wrTx8 11 0
+  wrTx8 11 ((occ >>> 8) &&& 0xFF)
   wrTxU32LE 12 wipeCount.toUInt64
   wrTxU32LE 16 keyFp32.toUInt64
   wrTxU32LE 20 vlStatusMagic
   svl1FinishTxExport vlAckStatus.toUInt32 seq 16
+
+/-- Returns the exact byte offset of AEAD slot `0..15` inside the 4096 B `SILOVLT1` UFS block
+    (`32..676` for `0..7`, `864..1508` for `8..15`, or `0` on invalid slot ID). -/
+@[export silo_secret_slot_offset]
+def slotOffsetExport (slotId : UInt32) : UInt32 :=
+  (vltSlotOffset slotId.toUInt64).toUInt32
+
+/-- Returns `1` iff `(ver, occMask)` is a valid `SILOVLT1` v1/v2 (`occMask <= 0xFF`) or
+    v3 (`occMask <= 0xFFFF`) header; `0` otherwise. -/
+@[export silo_secret_vlt_check_header]
+def vltCheckHeaderExport (ver occMask : UInt32) : UInt32 :=
+  if vltHeaderValid ver.toUInt64 occMask.toUInt64 then 1 else 0
+
+/-- Returns `(pskSlot << 8) | ssidSlot` for saved Wi-Fi profile `0..3`
+    (`0x0302`, `0x0908`, `0x0B0A`, `0x0D0C`), or `0xFFFF` if out of range. -/
+@[export silo_secret_wifi_slot_pair]
+def wifiSlotPairExport (profileIdx : UInt32) : UInt32 :=
+  (wifiSlotPair profileIdx.toUInt64).toUInt32
+
+/-- Packs & sanitizes `SILOCFG3` scalar fields into a single `UInt64` (zero heap allocation). -/
+@[export silo_secret_cfg3_pack_meta]
+def cfg3PackMetaExport
+    (autoNet wifiEn cellEn cellSlot cellPdp cellRat hapticLvl homeTab : UInt32) : UInt64 :=
+  packCfg3Meta autoNet.toUInt64 wifiEn.toUInt64 cellEn.toUInt64
+    cellSlot.toUInt64 cellPdp.toUInt64 cellRat.toUInt64
+    hapticLvl.toUInt64 homeTab.toUInt64
+
+/-- Returns the default packed `SILOCFG3` metadata (`auto_net=1, wifi_en=1, cell_en=1,
+    cell_slot=1, cell_pdp=1 (IP), cell_rat=0x00000080 (LTE), haptic_lvl=1, home_tab=0`). -/
+@[export silo_secret_cfg3_default_meta]
+def cfg3DefaultMetaExport : BaseIO UInt64 :=
+  return defaultCfg3Meta
+
+/-- Serializes a 64-byte `SILOCFG3` record into `tx_buf[0..63]` (for `SILOVLT1[800..863]`).
+    Reads `cell_apn[0..apnLen-1]` from `rx_buf[0..apnLen-1]` (sanitized printable non-space ASCII;
+    falls back to `"h2g2"` if `apnLen == 0`, `apnLen > 32`, or any byte is invalid). Returns `64`. -/
+@[export silo_secret_cfg3_write_tx]
+def cfg3WriteTxExport (meta64 : UInt64) (apnLen : UInt32) : BaseIO UInt32 := do
+  let m0 := packCfg3Meta
+    (meta64 &&& cfg3FlagAutoNet)
+    (meta64 &&& cfg3FlagWifiEn)
+    (meta64 &&& cfg3FlagCellEn)
+    (unpackCfg3Slot meta64)
+    (unpackCfg3Pdp meta64)
+    (unpackCfg3Rat meta64)
+    (unpackCfg3Haptic meta64)
+    (unpackCfg3Home meta64)
+  let m := m0 ||| (meta64 &&& cfg3FlagSecMask)
+  wrTxU32LE 0 cfg3MagicLo
+  wrTxU32LE 4 cfg3MagicHi
+  wrTx8 8  cfg3Version
+  wrTx8 9  (unpackCfg3Flags m)
+  wrTx8 10 (unpackCfg3Slot m)
+  wrTx8 11 (unpackCfg3Pdp m)
+  wrTxU32LE 12 (unpackCfg3Rat m)
+  wrTx8 16 (unpackCfg3Haptic m)
+  wrTx8 17 (unpackCfg3Home m)
+  wrTx8 19 0
+  let alen := apnLen.toUInt64
+  let apnOk ←
+    if alen >= 1 && alen <= cfg3MaxApnBytes then checkRxApnLoop 0 alen
+    else pure false
+  if apnOk then
+    wrTx8 18 alen
+    copyRxToTxLoop 0 20 alen
+    zeroTxLoop (20 + alen) (cfg3MaxApnBytes - alen)
+  else
+    wrTx8 18 cfg3DefApnLen
+    wrTxDefaultApn 20
+  zeroTxLoop 52 12
+  return vltCfg3Bytes.toUInt32
+
+/-- Decodes a 64-byte `SILOCFG3` record from `rx_buf[0..63]` (copied from `SILOVLT1[800..863]`).
+    - Writes sanitized NUL-padded `cell_apn[0..31]` to `tx_buf[0..31]`, `apnLen` to `tx_buf[32]`,
+      and `magicValid` (`1` = `SILOCFG3` decoded, `0` = legacy v1/v2 fallback) to `tx_buf[33]`.
+    - When `SILOCFG3` magic is absent (v1/v2 block), returns defaults with `auto_net = (v2AutoNet != 0)`
+      and APN `"h2g2"`.
+    - Zero heap allocation; zero plaintext PSKs ever touch `SILOCFG3`. -/
+@[export silo_secret_cfg3_read_rx]
+def cfg3ReadRxExport (v2AutoNet : UInt32) : BaseIO UInt64 := do
+  let mLo ← rdRxU32LE 0
+  let mHi ← rdRxU32LE 4
+  let ver ← rdRx8 8
+  if mLo == cfg3MagicLo && mHi == cfg3MagicHi && ver == cfg3Version then
+    let fl   ← rdRx8 9
+    let slot ← rdRx8 10
+    let pdp  ← rdRx8 11
+    let rat  ← rdRxU32LE 12
+    let hapt ← rdRx8 16
+    let home ← rdRx8 17
+    let alen ← rdRx8 18
+    let apnOk ←
+      if alen >= 1 && alen <= cfg3MaxApnBytes then checkRxApnLoop 20 alen
+      else pure false
+    if apnOk then
+      copyRxToTxLoop 20 0 alen
+      zeroTxLoop alen (cfg3MaxApnBytes - alen)
+      wrTx8 32 alen
+    else
+      wrTxDefaultApn 0
+      wrTx8 32 cfg3DefApnLen
+    wrTx8 33 1
+    let base := packCfg3Meta (fl &&& cfg3FlagAutoNet) (fl &&& cfg3FlagWifiEn) (fl &&& cfg3FlagCellEn)
+      slot pdp rat hapt home
+    return base ||| (fl &&& cfg3FlagSecMask)
+  else
+    wrTxDefaultApn 0
+    wrTx8 32 cfg3DefApnLen
+    wrTx8 33 0
+    return packCfg3Meta (if v2AutoNet != 0 then 1 else 0) 1 1
+      cfg3DefaultSlot cfg3DefaultPdp cfg3RatLte cfg3DefaultHaptic cfg3DefaultHome
+
+/-- Returns `1` iff `cfg3FlagAirplane` (bit 3 = `8`) is set in `meta64`, else `0`. -/
+@[export silo_secret_cfg3_get_airplane]
+def cfg3GetAirplaneExport (meta64 : UInt64) : UInt32 :=
+  if cfg3HasFlag meta64 cfg3FlagAirplane then 1 else 0
+
+/-- Returns `1` iff `cfg3FlagLockdown` (bit 4 = `16`) is set in `meta64`, else `0`. -/
+@[export silo_secret_cfg3_get_lockdown]
+def cfg3GetLockdownExport (meta64 : UInt64) : UInt32 :=
+  if cfg3HasFlag meta64 cfg3FlagLockdown then 1 else 0
+
+/-- Returns `1` iff `cfg3FlagDevTrap` (bit 5 = `32`) is set in `meta64`, else `0`. -/
+@[export silo_secret_cfg3_get_devtrap]
+def cfg3GetDevTrapExport (meta64 : UInt64) : UInt32 :=
+  if cfg3HasFlag meta64 cfg3FlagDevTrap then 1 else 0
+
+/-- Returns packed 3-bit security flags (`[0]=airplane, [1]=lockdown, [2]=devTrap`). -/
+@[export silo_secret_cfg3_get_sec_flags]
+def cfg3GetSecFlagsExport (meta64 : UInt64) : UInt32 :=
+  (cfg3GetSecFlags meta64).toUInt32
+
+/-- Updates the 3 backward-compatible security flags (`bits [5:3]`) without touching
+    `auto_net`/`wifi_en`/`cell_en` (`bits [2:0]`) or any higher `SILOCFG3` field (`bits [63:6]`). -/
+@[export silo_secret_cfg3_set_sec_flags]
+def cfg3SetSecFlagsExport (meta64 : UInt64) (airplane lockdown devTrap : UInt32) : UInt64 :=
+  cfg3SetSecFlags meta64 airplane.toUInt64 lockdown.toUInt64 devTrap.toUInt64
+
+/-- Sets or clears a single security flag bit (masked strictly to `cfg3FlagSecMask = 0x38`). -/
+@[export silo_secret_cfg3_set_flag]
+def cfg3SetFlagExport (meta64 : UInt64) (flagBit on : UInt32) : UInt64 :=
+  cfg3SetFlag meta64 flagBit.toUInt64 (on != 0)
 
 /-! ## 7. Kernel-Checked `decide` Proof Bundles -/
 
@@ -782,6 +1103,169 @@ theorem svl1_crc16_disjoint_and_framing_proofs :
     -- Rejects bad magic, bad cmd, bad payloadLen
     parseSvl1Hdr 0x000000000001444D = vlErrBadMagic ∧
     parseSvl1Hdr (buildSvl1Hdr 0x7F 0 0 0) = vlErrBadCmd ∧
-    parseSvl1Hdr (buildSvl1Hdr vlCmdImport 0 88 0) = vlErrBadLen := by decide
+    parseSvl1Hdr (buildSvl1Hdr vlCmdImport 0 88 0) = vlErrBadLen ∧
+    -- Accepts both legacy 8-slot (164 B) and v3 16-slot (324 B) VL_ACK_LIST payloads
+    validSvl1CmdAndLen vlAckList 164 = true ∧
+    validSvl1CmdAndLen vlAckList 324 = true ∧
+    validSvl1CmdAndLen vlAckList 160 = false := by decide
+
+/-- Pure non-overlapping interval check `[s1, s1+n1)` vs `[s2, s2+n2)`. -/
+private def rangesDisjoint (s1 n1 s2 n2 : UInt64) : Bool :=
+  (s1 + n1 <= s2) || (s2 + n2 <= s1)
+
+set_option maxRecDepth 8192 in
+/-- Kernel-checked `SILOVLT1` v3 16-slot layout proofs:
+    - All 16 slot ranges `[off, off+92)` are pairwise disjoint and never overlap
+      the header `[0..31]`, v2 PIN/auto_net metadata `[768..799]`, `SILOCFG3` `[800..863]`,
+      or BLAKE3 tag `[4088..4095]`.
+    - Slots `0..7` remain at their exact v1/v2 offsets `[32..767]`.
+    - Slots `8..15` occupy `[864..1599]` strictly inside the 4096 B UFS block.
+    - All 4 saved Wi-Fi slot pairs `(2/3, 8/9, 10/11, 12/13)` are unique, valid, and disjoint. -/
+theorem vlt_v3_layout_and_backward_compat_proofs :
+    -- Exact contiguous region boundaries
+    (vltHeaderOff + vltHeaderBytes == vltSlotsLoOff) ∧
+    (vltSlotsLoOff + vltSlotsLoBytes == vltV2MetaOff) ∧
+    (vltV2MetaOff + vltV2MetaBytes == vltCfg3Off) ∧
+    (vltCfg3Off + vltCfg3Bytes == vltSlotsHiOff) ∧
+    (vltSlotsHiOff + vltSlotsHiBytes <= vltTagOff) ∧
+    (vltTagOff + vltTagBytes == vltBlockBytes) ∧
+    -- Magic split consistency ("SILOCFG3" LE)
+    ((cfg3Magic &&& b3Mask32) == cfg3MagicLo) ∧
+    (((cfg3Magic >>> 32) &&& b3Mask32) == cfg3MagicHi) ∧
+    -- Backward-compatible v1/v2/v3 header validation
+    (vltHeaderValid 1 0x00 = true) ∧
+    (vltHeaderValid 1 0xFF = true) ∧
+    (vltHeaderValid 1 0x100 = false) ∧
+    (vltHeaderValid 2 0xFF = true) ∧
+    (vltHeaderValid 2 0x100 = false) ∧
+    (vltHeaderValid 3 0xFFFF = true) ∧
+    (vltHeaderValid 3 0x10000 = false) ∧
+    (vltHeaderValid 4 0 = false) ∧
+    -- Exact slot 0, 7, 8, 15, and OOB offsets
+    (vltSlotOffset 0 = 32) ∧
+    (vltSlotOffset 7 = 676) ∧
+    (vltSlotOffset 8 = 864) ∧
+    (vltSlotOffset 15 = 1508) ∧
+    (vltSlotOffset 16 = 0) ∧
+    -- All 16 slots avoid header, v2 metadata, cfg3, and tag
+    (∀ i : Fin 16,
+      let o := vltSlotOffset (UInt64.ofNat i.val)
+      rangesDisjoint o slotRecordBytes vltHeaderOff vltHeaderBytes = true ∧
+      rangesDisjoint o slotRecordBytes vltV2MetaOff vltV2MetaBytes = true ∧
+      rangesDisjoint o slotRecordBytes vltCfg3Off   vltCfg3Bytes   = true ∧
+      rangesDisjoint o slotRecordBytes vltTagOff    vltTagBytes    = true ∧
+      o + slotRecordBytes <= vltTagOff) ∧
+    -- All pairs of distinct slots among 0..15 are strictly disjoint
+    (∀ i j : Fin 16, i ≠ j →
+      rangesDisjoint (vltSlotOffset (UInt64.ofNat i.val)) slotRecordBytes
+                     (vltSlotOffset (UInt64.ofNat j.val)) slotRecordBytes = true) ∧
+    -- 4 saved Wi-Fi slot pairs (2/3, 8/9, 10/11, 12/13) are valid and mutually disjoint
+    (wifiSlotPair 0 = 0x0302) ∧
+    (wifiSlotPair 1 = 0x0908) ∧
+    (wifiSlotPair 2 = 0x0B0A) ∧
+    (wifiSlotPair 3 = 0x0D0C) ∧
+    (wifiSlotPair 4 = 0xFFFF) ∧
+    (∀ p q : Fin 4, p ≠ q →
+      let pp := wifiSlotPair (UInt64.ofNat p.val)
+      let pq := wifiSlotPair (UInt64.ofNat q.val)
+      (pp &&& (0xFF : UInt64)) != (pq &&& (0xFF : UInt64)) &&
+      (pp &&& (0xFF : UInt64)) != ((pq >>> 8) &&& (0xFF : UInt64)) &&
+      ((pp >>> 8) &&& (0xFF : UInt64)) != (pq &&& (0xFF : UInt64)) &&
+      ((pp >>> 8) &&& (0xFF : UInt64)) != ((pq >>> 8) &&& (0xFF : UInt64))) := by decide
+
+/-- Kernel-checked `SILOCFG3` pack/unpack round-trip, default values, and field clamping proofs. -/
+theorem cfg3_pack_unpack_roundtrip_proofs :
+    let d := defaultCfg3Meta
+    let n := packCfg3Meta 0 1 1 2 2 cfg3RatNrLte 2 4
+    let clamped := packCfg3Meta 9 0 5 9 9 0 9 9
+    -- Defaults: auto_net=1, wifi_en=1, cell_en=1, slot=1, pdp=1(IP), rat=LTE(0x80), haptic=1, home=0
+    (unpackCfg3Flags d = 0x07) ∧
+    (unpackCfg3Slot d = 1) ∧
+    (unpackCfg3Pdp d = 1) ∧
+    (unpackCfg3Rat d = 0x00000080) ∧
+    (unpackCfg3Haptic d = 1) ∧
+    (unpackCfg3Home d = 0) ∧
+    -- NR+LTE + IPV6 + slot 2 + haptic=2 + home=4 exact round-trip
+    (unpackCfg3Flags n = 0x06) ∧
+    (unpackCfg3Slot n = 2) ∧
+    (unpackCfg3Pdp n = 2) ∧
+    (unpackCfg3Rat n = 0x000403FE) ∧
+    (unpackCfg3Haptic n = 2) ∧
+    (unpackCfg3Home n = 4) ∧
+    -- Out-of-range inputs sanitize safely to defaults
+    (unpackCfg3Flags clamped = 0x05) ∧
+    (unpackCfg3Slot clamped = 1) ∧
+    (unpackCfg3Pdp clamped = 1) ∧
+    (unpackCfg3Rat clamped = 0x00000080) ∧
+    (unpackCfg3Haptic clamped = 1) ∧
+    (unpackCfg3Home clamped = 0) ∧
+    -- Valid APN bytes accepted, control/space rejected
+    (validApnByte cfg3DefApnByte0 = true) ∧
+    (validApnByte cfg3DefApnByte1 = true) ∧
+    (validApnByte cfg3DefApnByte2 = true) ∧
+    (validApnByte cfg3DefApnByte3 = true) ∧
+    (validApnByte 0x00 = false) ∧
+    (validApnByte 0x20 = false) ∧
+    (validApnByte 0x7F = false) := by decide
+
+/-- Kernel-checked `SILOCFG3` backward-compatible security flag bit proofs (`bits [5:3]`):
+    - Exact bit values (`8`, `16`, `32`), disjoint from each other and from legacy bits `[2:0]`.
+    - Default metadata remains `0x07` (`airplane=0, lockdown=0, devTrap=0`).
+    - Setting/clearing any combination of the 3 bits preserves legacy `[2:0]` and `[63:6]`.
+    - `cfg3SetFlag` ignores bits outside `cfg3FlagSecMask (0x38)`. -/
+theorem cfg3_sec_flags_roundtrip_and_compat_proofs :
+    let d := defaultCfg3Meta
+    let base := packCfg3Meta 1 0 1 2 2 cfg3RatNrLte 2 4
+    let sAll := cfg3SetSecFlags base 1 1 1
+    let sLd  := cfg3SetSecFlags base 0 1 0
+    let sClr := cfg3SetSecFlags sAll 0 0 0
+    let sAp  := cfg3SetFlag base cfg3FlagAirplane true
+    let sBad := cfg3SetFlag base 0x07 true
+    (cfg3FlagAirplane = 8) ∧
+    (cfg3FlagLockdown = 16) ∧
+    (cfg3FlagDevTrap  = 32) ∧
+    ((cfg3FlagAirplane &&& cfg3FlagLockdown) = 0) ∧
+    ((cfg3FlagAirplane &&& cfg3FlagDevTrap) = 0) ∧
+    ((cfg3FlagLockdown &&& cfg3FlagDevTrap) = 0) ∧
+    ((cfg3FlagSecMask  &&& cfg3DefaultFlags) = 0) ∧
+    (cfg3FlagSecMask ||| cfg3DefaultFlags = cfg3FlagAllMask) ∧
+    -- Default metadata keeps legacy 0x07 with all 3 security flags cleared
+    (unpackCfg3Flags d = 0x07) ∧
+    (cfg3GetSecFlags d = 0) ∧
+    (cfg3HasFlag d cfg3FlagAirplane = false) ∧
+    (cfg3HasFlag d cfg3FlagLockdown = false) ∧
+    (cfg3HasFlag d cfg3FlagDevTrap  = false) ∧
+    -- All 3 flags set preserves base[2:0] and base[63:6]
+    (cfg3GetSecFlags sAll = 0x07) ∧
+    (unpackCfg3Flags sAll = 0x3D) ∧
+    (unpackCfg3Slot sAll = 2) ∧
+    (unpackCfg3Pdp sAll = 2) ∧
+    (unpackCfg3Rat sAll = cfg3RatNrLte) ∧
+    (unpackCfg3Haptic sAll = 2) ∧
+    (unpackCfg3Home sAll = 4) ∧
+    -- Single flag toggle & clear round-trip
+    (cfg3HasFlag sLd cfg3FlagAirplane = false) ∧
+    (cfg3HasFlag sLd cfg3FlagLockdown = true) ∧
+    (cfg3HasFlag sLd cfg3FlagDevTrap  = false) ∧
+    (sClr = base) ∧
+    (cfg3SetFlag sAp cfg3FlagAirplane false = base) ∧
+    -- Non-security bit mask rejected by cfg3SetFlag
+    (sBad = base) ∧
+    -- Exhaustive check over all 8 combinations of (airplane, lockdown, devTrap)
+    (∀ i : Fin 8,
+      let ap := (UInt64.ofNat i.val) &&& 1
+      let ld := ((UInt64.ofNat i.val) >>> 1) &&& 1
+      let dt := ((UInt64.ofNat i.val) >>> 2) &&& 1
+      let m  := cfg3SetSecFlags base ap ld dt
+      cfg3GetSecFlags m = UInt64.ofNat i.val ∧
+      (m &&& (cfg3FlagSecMask ^^^ 0xFFFFFFFFFFFFFFFF)) = (base &&& (cfg3FlagSecMask ^^^ 0xFFFFFFFFFFFFFFFF))) := by decide
+
+set_option maxRecDepth 262144 in
+/-- Kernel-checked AEAD round-trip proof on an extended v3 slot (`slot 13`, Wi-Fi profile 3 PSK). -/
+theorem secret_store_aead_slot13_roundtrip_proof :
+    aeadSelfTest 0x1337 0x1337 13 13 32 0x0A0B0C0D0E0F1011
+      0x335F6B73705F6677 0
+      0x0123456789ABCDEF 0xFEDCBA9876543210 0x13579BDF2468ACE0 0x0ECA8642FDB97531
+      0 0 0 0 0 0 0 0 = 1 := by decide
 
 end SiloSecretStore

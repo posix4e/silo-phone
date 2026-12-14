@@ -10,7 +10,9 @@ Layout inside `y = 276..2732`:
   - Top sub-tab header (`y = 290..382`): `RADIO & NET` active header + Button `4` (`BOOT LOG`)
   - Card 1 (`y = 404..944`):  PURE-LEAN INTERNET (`SNT1` USB-C NAT: `10.51.10.2`, DNS IP `a.b.c.d`, HTTP status, pkts)
   - Card 2 (`y = 972..1512`): WI-FI 7 (`BCM4390` PCIe1 / HSI2: PHY state, `LTSSM`, `VID:DID`, stage)
-  - Card 3 (`y = 1540..2080`): 5G MODEM (`EXYNOS 5400` PCIe0 / HSI1: `S2MPU v9` badge, `CP_ACTIVE`, `LTSSM`, `VID:DID`)
+  - Card 3 (`y = 1540..2000`): 5G MODEM (`EXYNOS 5400` PCIe0 / HSI1: `S2MPU v9` badge, `CP_ACTIVE`, `LTSSM`, `VID:DID`)
+  - Standalone Action (`y = 2024..2136`):
+      * `5`: `BOOT 5G MODEM` (full-width standalone button triggering Exynos 5400 boot-online flow)
   - 2×2 Action Buttons (`y = 2160..2700`):
       * `0`: `FETCH WEB`   (triggers live Pure-Lean DNS + TCP + HTTP GET over `SNT1`)
       * `1`: `PROBE WIFI`  (triggers `silo_wifi_pcie1_powerup`)
@@ -21,7 +23,7 @@ Layout inside `y = 276..2732`:
 Freestanding ARM64 EL2 invariants:
   - Zero Linux, zero `Nat` / `Int` / `String` / heap allocations (`UInt32` / `UInt64` / `Bool` only).
   - Reuses existing `el2_fb_fill_rect` / `el2_fb_draw_char` externs (0 new C externs, 0 `lean.h` changes).
-  - Kernel-checked `decide` proofs over `Fin 5` for safe Shell bounds, pairwise non-overlap,
+  - Kernel-checked `decide` proofs over `Fin 6` for safe Shell bounds, pairwise non-overlap,
     and exact center + interior corner hit-testing.
 -/
 
@@ -42,12 +44,13 @@ def shellTopY     : UInt64 := 276
 def shellBottomY  : UInt64 := 2732
 def shellHeight   : UInt64 := 2456 -- 2732 - 276
 
--- Button IDs (`0..4` valid, `0xFF` = miss)
+-- Button IDs (`0..5` valid, `0xFF` = miss)
 def btnFetchWeb   : UInt64 := 0
 def btnProbeWifi  : UInt64 := 1
 def btnWakeModem  : UInt64 := 2
 def btnLockModem  : UInt64 := 3
 def btnBootLog    : UInt64 := 4
+def btnBootModem  : UInt64 := 5
 def btnNone       : UInt64 := 0xFF
 
 -- S2MPU v9 mode codes (`s2mpuMode : UInt32`)
@@ -74,6 +77,12 @@ def subTabY       : UInt64 := 294
 def subTabW       : UInt64 := 384
 def subTabH       : UInt64 := 84
 
+-- Standalone full-width button `5` (`BOOT 5G MODEM`, `x = 40..1304, y = 2024..2136`)
+def bootModemBtnX : UInt64 := 40
+def bootModemBtnY : UInt64 := 2024
+def bootModemBtnW : UInt64 := 1264
+def bootModemBtnH : UInt64 := 112
+
 -- 32-bit ARGB8888 OLED palette (matches `SiloShell.lean`)
 def colBg          : UInt64 := 0xFF0A101D
 def colPanel       : UInt64 := 0xFF10192B
@@ -97,22 +106,26 @@ def btnX (b : UInt64) : UInt64 :=
   if b == 0 || b == 2 then actCol0X
   else if b == 1 || b == 3 then actCol1X
   else if b == 4 then subTabX
+  else if b == 5 then bootModemBtnX
   else 0
 
 def btnY (b : UInt64) : UInt64 :=
   if b == 0 || b == 1 then actRow0Y
   else if b == 2 || b == 3 then actRow1Y
   else if b == 4 then subTabY
+  else if b == 5 then bootModemBtnY
   else 0
 
 def btnW (b : UInt64) : UInt64 :=
   if b <= 3 then actW
   else if b == 4 then subTabW
+  else if b == 5 then bootModemBtnW
   else 0
 
 def btnH (b : UInt64) : UInt64 :=
   if b <= 3 then actH
   else if b == 4 then subTabH
+  else if b == 5 then bootModemBtnH
   else 0
 
 def btnCenterX (b : UInt64) : UInt64 :=
@@ -142,7 +155,7 @@ def buttonInShellBounds (b : UInt64) : Bool :=
 
 /-- Deterministic pure-Lean hit-testing for the Radio & Net dashboard buttons.
     Returns `0` (FETCH WEB), `1` (PROBE WIFI), `2` (WAKE MODEM), `3` (LOCK MODEM),
-    `4` (BOOT LOG sub-tab), or `0xFF` on miss. -/
+    `4` (BOOT LOG sub-tab), `5` (BOOT 5G MODEM), or `0xFF` on miss. -/
 @[export silo_radio_hit_test]
 def radioHitTest (x y : UInt32) : UInt32 :=
   let x64 := x.toUInt64
@@ -154,38 +167,39 @@ def radioHitTest (x y : UInt32) : UInt32 :=
   else if inBtn x64 y64 2 then 2
   else if inBtn x64 y64 3 then 3
   else if inBtn x64 y64 4 then 4
+  else if inBtn x64 y64 5 then 5
   else btnNone.toUInt32
 
 /-- Returns packed `(x <<< 48) ||| (y <<< 32) ||| (w <<< 16) ||| h` for dirty-rect cache cleans. -/
 @[export silo_radio_btn_bounds]
 def radioBtnBounds (btnId : UInt32) : UInt64 :=
   let b := btnId.toUInt64
-  if b > 4 then 0
+  if b > 5 then 0
   else
     ((btnX b &&& 0xFFFF) <<< 48) |||
     ((btnY b &&& 0xFFFF) <<< 32) |||
     ((btnW b &&& 0xFFFF) <<< 16) |||
     (btnH b &&& 0xFFFF)
 
-/-! ### Kernel-Verified Layout & Hit-Test Proofs Over `Fin 5` (`decide`) -/
+/-! ### Kernel-Verified Layout & Hit-Test Proofs Over `Fin 6` (`decide`) -/
 
 theorem radio_all_buttons_in_shell_bounds :
-    ∀ b : Fin 5, buttonInShellBounds (UInt64.ofNat b.val) = true := by
+    ∀ b : Fin 6, buttonInShellBounds (UInt64.ofNat b.val) = true := by
   decide
 
 theorem radio_buttons_never_overlap :
-    ∀ i j : Fin 5, i ≠ j →
+    ∀ i j : Fin 6, i ≠ j →
       buttonsOverlap (UInt64.ofNat i.val) (UInt64.ofNat j.val) = false := by
   decide
 
 theorem radio_all_centers_hit_exact :
-    ∀ b : Fin 5,
+    ∀ b : Fin 6,
       let bu := UInt64.ofNat b.val
       radioHitTest (btnCenterX bu).toUInt32 (btnCenterY bu).toUInt32 = bu.toUInt32 := by
   decide
 
 theorem radio_all_corners_hit_exact :
-    ∀ b : Fin 5,
+    ∀ b : Fin 6,
       let bu := UInt64.ofNat b.val
       radioHitTest (btnX bu).toUInt32 (btnY bu).toUInt32 = bu.toUInt32 ∧
       radioHitTest (btnX bu + btnW bu - 1).toUInt32
@@ -193,11 +207,17 @@ theorem radio_all_corners_hit_exact :
   decide
 
 theorem radio_chrome_cards_and_gaps_miss :
+    radioHitTest 347 2286 = 0 ∧
+    radioHitTest 672 2080 = 5 ∧
     radioHitTest 672 0 = 0xFF ∧
     radioHitTest 672 200 = 0xFF ∧
     radioHitTest 672 600 = 0xFF ∧
     radioHitTest 672 1200 = 0xFF ∧
     radioHitTest 672 1800 = 0xFF ∧
+    radioHitTest 672 2012 = 0xFF ∧
+    radioHitTest 672 2148 = 0xFF ∧
+    radioHitTest 20 2080 = 0xFF ∧
+    radioHitTest 1320 2080 = 0xFF ∧
     radioHitTest 672 2280 = 0xFF ∧
     radioHitTest 347 2430 = 0xFF ∧
     radioHitTest 672 2800 = 0xFF := by
@@ -343,12 +363,13 @@ private def drawIpv4Be (x y scale fg bg ipBe : UInt64) : BaseIO Unit := do
 
 /-! ## 6. Dirty-Rect Single-Button Renderer (`silo_radio_draw_btn`) -/
 
-/-- Redraws ONLY button `btnId ∈ 0..4` (`0=FETCH WEB`, `1=PROBE WIFI`, `2=WAKE MODEM`,
-    `3=LOCK MODEM`, `4=BOOT LOG`) in normal (`pressed == 0`) or highlighted (`pressed != 0`) state. -/
+/-- Redraws ONLY button `btnId ∈ 0..5` (`0=FETCH WEB`, `1=PROBE WIFI`, `2=WAKE MODEM`,
+    `3=LOCK MODEM`, `4=BOOT LOG`, `5=BOOT 5G MODEM`) in normal (`pressed == 0`) or highlighted
+    (`pressed != 0`) state. -/
 @[export silo_radio_draw_btn]
 def radioDrawBtn (btnId pressed : UInt32) : BaseIO Unit := do
   let b := btnId.toUInt64
-  if b > 4 then return ()
+  if b > 5 then return ()
   let x := btnX b
   let y := btnY b
   let w := btnW b
@@ -391,7 +412,7 @@ def radioDrawBtn (btnId pressed : UInt32) : BaseIO Unit := do
     drawPacked (x + 147) (y + 110) 4 fg bg
       (pack8 0x4C 0x4F 0x43 0x4B 0x20 0x4D 0x4F 0x44) 8
     drawPacked (x + 403) (y + 110) 4 fg bg (pack4 0x45 0x4D 0x20 0x20) 2
-  else
+  else if b == btnBootLog then
     -- btnBootLog (4): compact sub-tab button (384 × 84)
     let bg := if isDown then colWhite else colPanelInner
     let bd := if isDown then colCyan else colBorder
@@ -401,6 +422,17 @@ def radioDrawBtn (btnId pressed : UInt32) : BaseIO Unit := do
     drawPacked (x + 72) (y + 30) 3 fg bg
       (pack8 0x3C 0x20 0x42 0x4F 0x4F 0x54 0x20 0x4C) 8
     drawPacked (x + 264) (y + 30) 3 fg bg (pack4 0x4F 0x47 0x20 0x20) 2
+  else
+    -- btnBootModem (5): standalone full-width button (1264 × 112)
+    let bg := if isDown then colEmerald else colEmeraldDark
+    let bd := if isDown then colWhite else colEmerald
+    let fg := if isDown then colPressFg else colEmerald
+    drawBorderBox x y w h 4 bg bd
+    -- "BOOT 5G MODEM" (13 × 32 = 416 px at scale 4 -> x + 424, y + 40)
+    drawPacked (x + 424) (y + 40) 4 fg bg
+      (pack8 0x42 0x4F 0x4F 0x54 0x20 0x35 0x47 0x20) 8
+    drawPacked (x + 680) (y + 40) 4 fg bg
+      (pack8 0x4D 0x4F 0x44 0x45 0x4D 0x20 0x20 0x20) 5
 
 /-! ## 7. Hardware Cards & Full Dashboard Renderer (`silo_radio_draw`) -/
 
@@ -591,7 +623,7 @@ private def drawWifiCard (wifiWord : UInt64) : BaseIO Unit := do
   drawPacked 328 1434 2 colMuted colPanel (pack8 0x20 0x42 0x52 0x4F 0x41 0x44 0x43 0x4F) 8
   drawPacked 456 1434 2 colMuted colPanel (pack8 0x4D 0x20 0x30 0x78 0x31 0x34 0x45 0x34) 8
 
-/-- Card 3 (`y = 1540..2080`): 5G MODEM (`EXYNOS 5400` PCIe0 / HSI1 + `S2MPU v9`). -/
+/-- Card 3 (`y = 1540..2000`): 5G MODEM (`EXYNOS 5400` PCIe0 / HSI1 + `S2MPU v9`). -/
 private def drawModemCard (modemWord s2mpuMode : UInt64) : BaseIO Unit := do
   let stage := wordStage modemWord
   let ltssm := wordLtssm modemWord
@@ -605,7 +637,7 @@ private def drawModemCard (modemWord s2mpuMode : UInt64) : BaseIO Unit := do
     if s2mpuMode == s2mpuLocked then colRed
     else if s2mpuMode == s2mpuCaged2Mb then colCyan
     else colAmber
-  drawBorderBox 40 1540 1264 540 3 colPanel cardBd
+  drawBorderBox 40 1540 1264 460 3 colPanel cardBd
 
   -- Title: "5G MODEM  EXYNOS 5400"
   drawPacked 72 1574 3 colAmber colPanel (pack8 0x35 0x47 0x20 0x4D 0x4F 0x44 0x45 0x4D) 8
@@ -679,12 +711,12 @@ private def drawModemCard (modemWord s2mpuMode : UInt64) : BaseIO Unit := do
   drawCh 456 1894 0x3A 3 idCol colPanel
   drawHex4 480 1894 3 idCol colPanel did
 
-  -- Footer hint (scale 2, y = 2002)
-  drawPacked 72 2002 2 colMuted colPanel (pack8 0x53 0x32 0x4D 0x50 0x55 0x20 0x30 0x78) 8
-  drawPacked 200 2002 2 colMuted colPanel (pack8 0x31 0x32 0x30 0x39 0x30 0x30 0x30 0x30) 8
-  drawPacked 328 2002 2 colMuted colPanel (pack8 0x20 0x7C 0x20 0x53 0x41 0x4D 0x53 0x55) 8
-  drawPacked 456 2002 2 colMuted colPanel (pack8 0x4E 0x47 0x20 0x30 0x78 0x31 0x34 0x34) 8
-  drawCh 584 2002 0x44 2 colMuted colPanel -- 'D'
+  -- Footer hint (scale 2, y = 1952, inside card bottom y = 2000)
+  drawPacked 72 1952 2 colMuted colPanel (pack8 0x53 0x32 0x4D 0x50 0x55 0x20 0x30 0x78) 8
+  drawPacked 200 1952 2 colMuted colPanel (pack8 0x31 0x32 0x30 0x39 0x30 0x30 0x30 0x30) 8
+  drawPacked 328 1952 2 colMuted colPanel (pack8 0x20 0x7C 0x20 0x53 0x41 0x4D 0x53 0x55) 8
+  drawPacked 456 1952 2 colMuted colPanel (pack8 0x4E 0x47 0x20 0x30 0x78 0x31 0x34 0x34) 8
+  drawCh 584 1952 0x44 2 colMuted colPanel -- 'D'
 
 private partial def drawActionBtnsLoop (b pressedBtn : UInt64) : BaseIO Unit := do
   if b >= 4 then return ()
@@ -705,6 +737,7 @@ def radioDraw
   drawInternetCard netIp.toUInt64 httpStatus.toUInt64 netPkts.toUInt64
   drawWifiCard wifiWord
   drawModemCard modemWord s2mpuMode.toUInt64
+  radioDrawBtn btnBootModem.toUInt32 (if pBtn == btnBootModem then 1 else 0)
   drawActionBtnsLoop 0 pBtn
 
 end SiloRadioUi

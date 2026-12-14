@@ -46,7 +46,7 @@ def rxOffToken       : UInt64 := 0    -- [0..63]   Bearer token (0..64 B)
 def rxOffChatId      : UInt64 := 64   -- [64..111] URL-encoded chatID (1..48 B)
 def rxOffMsg         : UInt64 := 128  -- [128..175] ASCII message body (1..48 B)
 
--- JSON String Key Tags (`0..6`)
+-- JSON String Key Tags (`0..7`)
 def keyStrId           : UInt64 := 0 -- "id"
 def keyStrTitle        : UInt64 := 1 -- "title"
 def keyStrNetwork      : UInt64 := 2 -- "network"
@@ -54,6 +54,7 @@ def keyStrAccountId    : UInt64 := 3 -- "accountID"
 def keyStrText         : UInt64 := 4 -- "text"
 def keyStrBody         : UInt64 := 5 -- "body"
 def keyStrLastActivity : UInt64 := 6 -- "lastActivity"
+def keyStrLocalChatId  : UInt64 := 7 -- "localChatID"
 
 -- JSON UInt Key Tags (`0..1`)
 def keyUintUnread      : UInt64 := 0 -- "unreadCount"
@@ -153,7 +154,7 @@ def decodeHttpStatus3 (c0 c1 c2 : UInt64) : UInt64 :=
     ((d1 <<< (3 : UInt64)) + (d1 <<< (1 : UInt64))) + d2
 
 /-- Pure JSON string key length table (`0="id"`, `1="title"`, `2="network"`, `3="accountID"`,
-    `4="text"`, `5="body"`, `6="lastActivity"`). -/
+    `4="text"`, `5="body"`, `6="lastActivity"`, `7="localChatID"`). -/
 def jsonStrKeyLen (tag : UInt64) : UInt64 :=
   if tag == keyStrId then 2
   else if tag == keyStrTitle then 5
@@ -162,6 +163,7 @@ def jsonStrKeyLen (tag : UInt64) : UInt64 :=
   else if tag == keyStrText then 4
   else if tag == keyStrBody then 4
   else if tag == keyStrLastActivity then 12
+  else if tag == keyStrLocalChatId then 11
   else 0
 
 /-- Pure JSON string key ASCII byte lookup (zero `String` runtime symbols!). -/
@@ -190,6 +192,12 @@ def jsonStrKeyByte (tag idx : UInt64) : UInt64 :=
     else if idx == 3 then 0x74 else if idx == 4 then 0x41 else if idx == 5 then 0x63
     else if idx == 6 then 0x74 else if idx == 7 then 0x69 else if idx == 8 then 0x76
     else if idx == 9 then 0x69 else if idx == 10 then 0x74 else 0x79 -- "lastActivity"
+  else if tag == keyStrLocalChatId then
+    -- "localChatID"
+    if idx == 0 then 0x6C else if idx == 1 then 0x6F else if idx == 2 then 0x63
+    else if idx == 3 then 0x61 else if idx == 4 then 0x6C else if idx == 5 then 0x43
+    else if idx == 6 then 0x68 else if idx == 7 then 0x61 else if idx == 8 then 0x74
+    else if idx == 9 then 0x49 else 0x44
   else 0
 
 /-- Pure JSON uint key length table (`0="unreadCount"`, `1="unreadMentionsCount"`). -/
@@ -261,14 +269,19 @@ theorem beeper_http_json_keys_and_bounds_exact :
     jsonStrKeyLen keyStrText = 4 ∧
     jsonStrKeyLen keyStrBody = 4 ∧
     jsonStrKeyLen keyStrLastActivity = 12 ∧
+    jsonStrKeyLen keyStrLocalChatId = 11 ∧
+    jsonStrKeyByte keyStrLocalChatId 0 = 0x6C ∧
+    jsonStrKeyByte keyStrLocalChatId 5 = 0x43 ∧
+    jsonStrKeyByte keyStrLocalChatId 9 = 0x49 ∧
+    jsonStrKeyByte keyStrLocalChatId 10 = 0x44 ∧
     jsonUintKeyLen keyUintUnread = 11 ∧
     jsonUintKeyByte keyUintUnread 6 = 0x43 ∧
     -- Worst-case GET /v1/chats?limit=4 Ethernet frame <= 512 B:
-    -- 54 hdr + 32 reqline + 29 Host + 88 Auth(64B) + 45 Accept/Conn = 248 B <= 512 B
-    ethTcpHdrLen + 32 + 29 + 88 + 45 <= maxTxFrameLen ∧
+    -- 54 hdr + 32 reqline + 29 Host + 88 Auth(64B) + 47 Accept/Conn = 250 B <= 512 B
+    ethTcpHdrLen + 32 + 29 + 88 + 47 <= maxTxFrameLen ∧
     -- Worst-case POST /v1/chats/<48B>/messages Ethernet frame (with max 48B msg all escaped -> 96B) <= 512 B:
-    -- 54 hdr + 82 reqline + 29 Host + 88 Auth + 72 CT/CL/Conn + 108 body = 433 B <= 512 B
-    ethTcpHdrLen + 82 + 29 + 88 + 72 + 108 <= maxTxFrameLen := by
+    -- 54 hdr + 83 reqline + 29 Host + 88 Auth + 74 CT/CL/Conn + 109 body = 437 B <= 512 B
+    ethTcpHdrLen + 83 + 29 + 88 + 74 + 109 <= maxTxFrameLen := by
   decide
 
 /-- Pure functional check proving Beeper v5 JSON key+value offset math & escaped quote handling. -/
@@ -531,7 +544,7 @@ def buildPostMsg
   if tlen > maxTokenLen || clen == 0 || clen > maxChatIdLen || mlen == 0 || mlen > maxMsgLen then
     return 0
   let escLen ← countEscapedJsonLoop rxOffMsg mlen 0
-  let bodyLen := 11 + escLen + 2 -- `{"text":"` (9 B) + esc + `"}` (2 B) + `\r\n` (2 B)
+  let bodyLen := 13 + escLen -- `{"text":"` (9 B) + esc + `"}` (2 B) + `\r\n` (2 B)
   let mut p := ethTcpHdrLen
 
   -- "POST /v1/chats/" (15 B)
@@ -720,6 +733,43 @@ private partial def findJsonUintLoop (pos blen keyTag kLen : UInt64) : BaseIO UI
             return okBit ||| (numVal <<< (32 : UInt64)) ||| nextOff
   findJsonUintLoop (pos + 1) blen keyTag kLen
 
+/-- Pure HTTP status classifier for Beeper Client API retry/auth policy.
+    Returns:
+    - `0` = `NET_ERR` (`status == 0` or `status >= 0x80000000`)
+    - `1` = `OK` (`200..299`)
+    - `2` = `AUTH_EXPIRED` (`401` or `403`)
+    - `3` = `RETRY` (`429` or `500..599`)
+    - `4` = `OTHER_4XX` (other `400..499`)
+    - `5` = `UNKNOWN` -/
+@[export silo_beeper_http_classify_status]
+def classifyHttpStatus (status : UInt32) : UInt32 :=
+  let s := status.toUInt64
+  if s == 0 || s >= 0x80000000 then 0
+  else if s >= 200 && s <= 299 then 1
+  else if s == 401 || s == 403 then 2
+  else if s == 429 || (s >= 500 && s <= 599) then 3
+  else if s >= 400 && s <= 499 then 4
+  else 5
+
+theorem beeper_http_classify_status_exact :
+    classifyHttpStatus 0 = 0 ∧
+    classifyHttpStatus 0x80000000 = 0 ∧
+    classifyHttpStatus 200 = 1 ∧
+    classifyHttpStatus 204 = 1 ∧
+    classifyHttpStatus 299 = 1 ∧
+    classifyHttpStatus 301 = 5 ∧
+    classifyHttpStatus 400 = 4 ∧
+    classifyHttpStatus 401 = 2 ∧
+    classifyHttpStatus 403 = 2 ∧
+    classifyHttpStatus 404 = 4 ∧
+    classifyHttpStatus 429 = 3 ∧
+    classifyHttpStatus 499 = 4 ∧
+    classifyHttpStatus 500 = 3 ∧
+    classifyHttpStatus 503 = 3 ∧
+    classifyHttpStatus 599 = 3 ∧
+    classifyHttpStatus 600 = 5 := by
+  decide
+
 /-- Scans `rx_buf[startOff .. bufLen - 1]` for an exact JSON unsigned integer field:
       `0="unreadCount"`, `1="unreadMentionsCount"`.
     Returns `(1 <<< 63) | (numVal <<< 32) | nextOff`, or `0` if not found. -/
@@ -729,5 +779,187 @@ def findJsonUint (bufLen keyTag startOff : UInt32) : BaseIO UInt64 := do
   let kLen := jsonUintKeyLen keyTag.toUInt64
   if kLen == 0 || startOff.toUInt64 >= blen then return 0
   findJsonUintLoop startOff.toUInt64 blen keyTag.toUInt64 kLen
+
+/-! ## 7. Depth-Aware, String-Escape-Aware JSON Scanners for Beeper `ChatWithPreview`
+
+Packed JSON lexer state (`UInt64` / `UInt32`):
+  - `bits 15..0` : nesting depth (`{` and `[` increment, `}` and `]` decrement)
+  - `bit 16`     : `inStr` (`1` iff currently inside a JSON double-quoted string)
+  - `bit 17`     : `esc`   (`1` iff previous byte inside a string was `\`)
+
+In Beeper Client API `ListChatsOutput` (`{"items":[ChatWithPreview, ...], "hasMore": ...}`):
+  - Depth `1`: top-level response object
+  - Depth `2`: `"items"` array
+  - Depth `3`: each `ChatWithPreview` object (`"id"`, `"localChatID"`, `"accountID"`, `"network"`, `"title"`, `"unreadCount"`)
+  - Depth `4`: `participants` / `preview` objects (`preview.text` / `preview.body`, skips `preview.id`!)
+  - Depth `6`: `participants.items[*]` objects (skips `participants.items[*].id`!)
+-/
+
+@[inline]
+private def jsonPackState (depth inStr esc : UInt64) : UInt64 :=
+  (depth &&& (0xFFFF : UInt64)) |||
+  ((inStr &&& (1 : UInt64)) <<< (16 : UInt64)) |||
+  ((esc &&& (1 : UInt64)) <<< (17 : UInt64))
+
+@[inline]
+private def jsonStepState (st b : UInt64) : UInt64 :=
+  let depth := st &&& (0xFFFF : UInt64)
+  let inStr := (st >>> (16 : UInt64)) &&& (1 : UInt64)
+  let esc   := (st >>> (17 : UInt64)) &&& (1 : UInt64)
+  if inStr == 1 then
+    if esc == 1 then jsonPackState depth 1 0
+    else if b == 0x5C then jsonPackState depth 1 1 -- '\'
+    else if b == 0x22 then jsonPackState depth 0 0 -- closing '"'
+    else st
+  else
+    if b == 0x22 then jsonPackState depth 1 0
+    else if b == 0x7B || b == 0x5B then jsonPackState (depth + 1) 0 0 -- '{' or '['
+    else if b == 0x7D || b == 0x5D then
+      jsonPackState (if depth > 0 then depth - 1 else 0) 0 0 -- '}' or ']'
+    else st
+
+private partial def scanJsonDepthLoop (pos endOff st : UInt64) : BaseIO UInt64 := do
+  if pos >= endOff then return st
+  let b ← rxGet8 pos
+  scanJsonDepthLoop (pos + 1) endOff (jsonStepState st b)
+
+/-- Advances packed JSON lexer state `(esc<<17)|(inStr<<16)|depth` over `rx_buf[startOff .. endOff - 1]`
+    (clamped to `bufLen <= 1600`). Preserves state across 1024 B sliding windows in `pixel_main.c`. -/
+@[export silo_beeper_http_scan_depth]
+def scanJsonDepth (bufLen startOff endOff initState : UInt32) : BaseIO UInt32 := do
+  let blen := if bufLen.toUInt64 <= maxRxScanLen then bufLen.toUInt64 else maxRxScanLen
+  let stop := if endOff.toUInt64 <= blen then endOff.toUInt64 else blen
+  if startOff.toUInt64 >= stop then return initState
+  let st ← scanJsonDepthLoop startOff.toUInt64 stop initState.toUInt64
+  return st.toUInt32
+
+private partial def findJsonStrDepthLoop
+    (pos blen keyTag kLen st minDepth matchDepth : UInt64) : BaseIO UInt64 := do
+  if pos >= blen then return 0
+  let depth := st &&& (0xFFFF : UInt64)
+  let inStr := (st >>> (16 : UInt64)) &&& (1 : UInt64)
+  let esc   := (st >>> (17 : UInt64)) &&& (1 : UInt64)
+  let b ← rxGet8 pos
+  if inStr == 1 then
+    let st' := jsonStepState st b
+    findJsonStrDepthLoop (pos + 1) blen keyTag kLen st' minDepth matchDepth
+  else
+    if b == 0x22 then
+      if depth == matchDepth && esc == 0 && pos + kLen + 4 < blen then
+        let okKey ← matchStrKeyLoop (pos + 1) keyTag 0 kLen
+        if okKey && (← rxGet8 (pos + 1 + kLen)) == 0x22 then
+          let pColon ← skipJsonWsLoop (pos + 2 + kLen) blen
+          if pColon < blen && (← rxGet8 pColon) == 0x3A then
+            let pValQ ← skipJsonWsLoop (pColon + 1) blen
+            if pValQ < blen && (← rxGet8 pValQ) == 0x22 then
+              let valOff := pValQ + 1
+              let valEnd ← scanJsonStrEndLoop valOff blen
+              if valEnd < blen then
+                let valLen := valEnd - valOff
+                let nextOff := valEnd + 1
+                return okBit |||
+                       ((valLen &&& (0x7FFF : UInt64)) <<< (48 : UInt64)) |||
+                       ((valOff &&& (0xFFFF : UInt64)) <<< (32 : UInt64)) |||
+                       (nextOff &&& (0xFFFFFFFF : UInt64))
+              else
+                return 0 -- string truncated at window boundary
+      -- Not matching target key: enter string so braces/quotes inside values are ignored
+      let strEnd ← scanJsonStrEndLoop (pos + 1) blen
+      if strEnd < blen then
+        findJsonStrDepthLoop (strEnd + 1) blen keyTag kLen st minDepth matchDepth
+      else
+        return 0
+    else
+      let st' := jsonStepState st b
+      let d' := st' &&& (0xFFFF : UInt64)
+      if d' < minDepth then return 0
+      findJsonStrDepthLoop (pos + 1) blen keyTag kLen st' minDepth matchDepth
+
+/-- Depth-aware, string-escape-aware JSON string search for `ChatWithPreview`.
+    - `keyTag`: `0="id"`, `1="title"`, `2="network"`, `3="accountID"`, `4="text"`, `5="body"`,
+      `6="lastActivity"`, `7="localChatID"`.
+    - `initState`: `(esc<<17)|(inStr<<16)|depth` (from `scanJsonDepth`; `0` at JSON body start).
+    - `depthSpec`: `(minDepth << 16) | matchDepth`:
+      - Next chat `"id"`: `(2 << 16) | 3` (skips `participants.items[*].id` @ 6 and `preview.id` @ 4!)
+      - Current chat field (`localChatID`, `network`, `accountID`, `title`, `lastActivity`): `(3 << 16) | 3`
+      - Current chat `preview.text`/`preview.body`: `(3 << 16) | 4` (stops at chat's `}`!)
+    Returns `(1 <<< 63) | (valLen <<< 48) | (valOff <<< 32) | nextOff`, or `0` if not found. -/
+@[export silo_beeper_http_find_json_str_depth]
+def findJsonStrDepth
+    (bufLen keyTag startOff initState depthSpec : UInt32) : BaseIO UInt64 := do
+  let blen := if bufLen.toUInt64 <= maxRxScanLen then bufLen.toUInt64 else maxRxScanLen
+  let kLen := jsonStrKeyLen keyTag.toUInt64
+  if kLen == 0 || startOff.toUInt64 >= blen then return 0
+  let spec := depthSpec.toUInt64
+  let matchDepth := spec &&& (0xFFFF : UInt64)
+  let minDepth := (spec >>> (16 : UInt64)) &&& (0xFFFF : UInt64)
+  findJsonStrDepthLoop startOff.toUInt64 blen keyTag.toUInt64 kLen initState.toUInt64 minDepth matchDepth
+
+private partial def findJsonUintDepthLoop
+    (pos blen keyTag kLen st minDepth matchDepth : UInt64) : BaseIO UInt64 := do
+  if pos >= blen then return 0
+  let depth := st &&& (0xFFFF : UInt64)
+  let inStr := (st >>> (16 : UInt64)) &&& (1 : UInt64)
+  let b ← rxGet8 pos
+  if inStr == 1 then
+    findJsonUintDepthLoop (pos + 1) blen keyTag kLen (jsonStepState st b) minDepth matchDepth
+  else
+    if b == 0x22 then
+      if depth == matchDepth && pos + kLen + 3 < blen then
+        let okKey ← matchUintKeyLoop (pos + 1) keyTag 0 kLen
+        if okKey && (← rxGet8 (pos + 1 + kLen)) == 0x22 then
+          let pColon ← skipJsonWsLoop (pos + 2 + kLen) blen
+          if pColon < blen && (← rxGet8 pColon) == 0x3A then
+            let pNum ← skipJsonWsLoop (pColon + 1) blen
+            if pNum < blen then
+              let d0 ← rxGet8 pNum
+              if d0 >= 0x30 && d0 <= 0x39 then
+                let parsed ← parseDecUintLoop pNum blen 0 0
+                let numVal := (parsed >>> (32 : UInt64)) &&& (0x7FFFFFFF : UInt64)
+                let nextOff := parsed &&& (0xFFFFFFFF : UInt64)
+                return okBit ||| (numVal <<< (32 : UInt64)) ||| nextOff
+      let strEnd ← scanJsonStrEndLoop (pos + 1) blen
+      if strEnd < blen then
+        findJsonUintDepthLoop (strEnd + 1) blen keyTag kLen st minDepth matchDepth
+      else
+        return 0
+    else
+      let st' := jsonStepState st b
+      let d' := st' &&& (0xFFFF : UInt64)
+      if d' < minDepth then return 0
+      findJsonUintDepthLoop (pos + 1) blen keyTag kLen st' minDepth matchDepth
+
+/-- Depth-aware, string-escape-aware JSON unsigned integer search (`0="unreadCount"`, `1="unreadMentionsCount"`).
+    Stops immediately when nesting depth drops below `minDepth` so missing fields never bleed into the next chat. -/
+@[export silo_beeper_http_find_json_uint_depth]
+def findJsonUintDepth
+    (bufLen keyTag startOff initState depthSpec : UInt32) : BaseIO UInt64 := do
+  let blen := if bufLen.toUInt64 <= maxRxScanLen then bufLen.toUInt64 else maxRxScanLen
+  let kLen := jsonUintKeyLen keyTag.toUInt64
+  if kLen == 0 || startOff.toUInt64 >= blen then return 0
+  let spec := depthSpec.toUInt64
+  let matchDepth := spec &&& (0xFFFF : UInt64)
+  let minDepth := (spec >>> (16 : UInt64)) &&& (0xFFFF : UInt64)
+  findJsonUintDepthLoop startOff.toUInt64 blen keyTag.toUInt64 kLen initState.toUInt64 minDepth matchDepth
+
+theorem beeper_http_json_depth_state_exact :
+    let s0 := jsonPackState 0 0 0
+    let s1 := jsonStepState s0 0x7B -- '{' -> depth 1
+    let s2 := jsonStepState s1 0x5B -- '[' -> depth 2
+    let s3 := jsonStepState s2 0x7B -- '{' -> depth 3 (ChatWithPreview)
+    let sQ := jsonStepState s3 0x22 -- '"' -> inStr=1, depth stays 3
+    let sB := jsonStepState sQ 0x7B -- '{' inside string -> ignored!
+    let sE := jsonStepState sB 0x5C -- '\' -> esc=1
+    let sEQ := jsonStepState sE 0x22 -- '\"' -> still inStr=1, esc=0
+    let sEnd := jsonStepState sEQ 0x22 -- '"' -> inStr=0, depth=3
+    let sPop := jsonStepState sEnd 0x7D -- '}' -> depth=2
+    s1 = 1 ∧ s2 = 2 ∧ s3 = 3 ∧
+    sQ = ((1 : UInt64) <<< (16 : UInt64) ||| 3) ∧
+    sB = sQ ∧
+    sE = ((1 : UInt64) <<< (17 : UInt64) ||| (1 : UInt64) <<< (16 : UInt64) ||| 3) ∧
+    sEQ = sQ ∧
+    sEnd = 3 ∧
+    sPop = 2 := by
+  decide
 
 end SiloBeeperHttp

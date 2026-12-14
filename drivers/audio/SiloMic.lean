@@ -114,6 +114,41 @@ def kAocForceVnom      : UInt32 := 0x00001009
 def komodoBoardId      : UInt32 := 0x00040802 -- `zuma-komodo-audio.dtsi` ("KM4")
 def komodoBoardRev     : UInt32 := 0x00010000
 
+-- Verified `GSA` NS mailbox (`0x16490000`, live-verified in `SiloSecElem.lean`)
+abbrev gsaMboxBase          : UInt64 := 0x16490000
+abbrev gsaRegIntcr0         : UInt64 := 0x0024
+abbrev gsaRegIntmr0         : UInt64 := 0x0028
+abbrev gsaRegIntsr0         : UInt64 := 0x002C
+abbrev gsaRegIntgr1         : UInt64 := 0x0040
+abbrev gsaRegSrBase         : UInt64 := 0x0080
+abbrev gsaRspBit            : UInt64 := 0x80000000
+
+-- `GSA` AoC mailbox command IDs (`gsa_mbox.h`; strictly disjoint from forbidden 60, 61, 70)
+abbrev gsaCmdLoadAocFwImg   : UInt64 := 90   -- 0x5A: `GSA_MB_CMD_LOAD_AOC_FW_IMG`
+abbrev gsaCmdAocCmd         : UInt64 := 91   -- 0x5B: `GSA_MB_CMD_AOC_CMD`
+abbrev gsaCmdUnloadAocFwImg : UInt64 := 92   -- 0x5C: `GSA_MB_CMD_UNLOAD_AOC_FW_IMG` (provisional; verify against target gsa_mbox.h)
+
+abbrev aocMinFwSize         : UInt64 := 0x1020 -- 4 KiB auth header + 32 B superbin header
+abbrev aocPageAlignMask     : UInt64 := 0x0FFF -- 4 KiB page alignment mask
+
+-- Silo encoding for Trusty `com.android.trusty.gsa.hwmgr.aoc` `GSA_AOC_START`/`GSA_AOC_STOP` words
+abbrev hwmgrMagic           : UInt64 := 0x484D -- "HM" tag in [63:48]
+abbrev hwmgrSubsysAoc       : UInt64 := 0x01   -- AoC target subsystem in [47:40]
+abbrev hwmgrReqSetState     : UInt64 := 0x01   -- SET_STATE request code in [39:32]
+abbrev hwmgrPayloadLen4     : UInt64 := 0x0004 -- 4-byte u32 state payload in [31:16]
+abbrev aocStateStop         : UInt64 := 0      -- `GSA_AOC_STOP`
+abbrev aocStateStart        : UInt64 := 1      -- `GSA_AOC_START`
+
+-- Structured GSA AoC return reason codes (`[15:0]`)
+abbrev gsaReasonOk          : UInt64 := 0x0000
+abbrev gsaReasonBadRange    : UInt64 := 0x0001
+abbrev gsaReasonBadAuth     : UInt64 := 0x0002
+abbrev gsaReasonBadSuperbin : UInt64 := 0x0003
+abbrev gsaReasonBadCmd      : UInt64 := 0x0004
+abbrev gsaReasonTimeout     : UInt64 := 0x0005
+abbrev gsaReasonRspErr      : UInt64 := 0x0006
+abbrev gsaReasonFault       : UInt64 := 0x0007
+
 -- USB-C `SMIC` (`0x4D 0x43`, `"MC"`) protocol constants (disjoint from `SBP1`/`SNT1`/`SWF1`/`SMD1`/`SCM1`/`SVL1`)
 def smicMagic0         : UInt32 := 0x4D       -- 'M'
 def smicMagic1         : UInt32 := 0x43       -- 'C'
@@ -265,7 +300,118 @@ def isValidSmicCmd (cmd plen : UInt64) : Bool :=
   else if cmd == smicCmdTestDsp then plen == 4
   else false
 
-/-! ## 4. Kernel-Checked `decide` Proof Bundles (4 Suites) -/
+/-- Explicit safety allowlist for GSA AoC mailbox commands: NEVER permits 60, 61, or 70. -/
+def isAllowedAocGsaCmd (cmd : UInt64) : Bool :=
+  cmd != 60 && cmd != 61 && cmd != 70 &&
+  (cmd == gsaCmdLoadAocFwImg || cmd == gsaCmdUnloadAocFwImg)
+
+/-- Strictly validates a staged `aoc.bin` image inside `aoc_reserve` (`0x94000000..0x97000000`):
+    4 KiB aligned, `imgSize >= 0x1020`, non-wrapping, and bounded to 48 MiB carveout. -/
+def isValidAocFwImage (imgPhys : UInt64) (imgSize : UInt32) : Bool :=
+  let sz := imgSize.toUInt64
+  (imgPhys &&& aocPageAlignMask) == 0 &&
+  imgPhys >= aocReserveBase &&
+  sz >= aocMinFwSize &&
+  sz <= aocReserveSize &&
+  imgPhys < imgPhys + sz &&
+  (imgPhys + sz) <= aocReserveEnd
+
+/-- Packs structured GSA AoC mailbox result:
+    `(ok <<< 63) | ((err & 0x7FFF) <<< 48) | ((rspCmd & 0xFFFFFFFF) <<< 16) | (reason & 0xFFFF)`. -/
+def packGsaAocRet (ok : Bool) (err rspCmd reason : UInt64) : UInt64 :=
+  (if ok then okBit else 0) |||
+  ((err &&& 0x7FFF) <<< 48) |||
+  ((rspCmd &&& 0xFFFFFFFF) <<< 16) |||
+  (reason &&& 0xFFFF)
+
+/-- Pure encoding of Trusty `hwmgr` start/stop command words for `GSA_AOC_STOP` (0) and
+    `GSA_AOC_START` (1). Returns `0` for any unsupported `stateCmd`. Zero MMIO. -/
+def aocBuildHwmgrMsgPure (stateCmd : UInt32) : UInt64 :=
+  let sc := stateCmd.toUInt64
+  if sc == aocStateStop || sc == aocStateStart then
+    (hwmgrMagic <<< 48) |||
+    (hwmgrSubsysAoc <<< 40) |||
+    (hwmgrReqSetState <<< 32) |||
+    (hwmgrPayloadLen4 <<< 16) |||
+    sc
+  else
+    0
+
+@[inline]
+private def mulBit16 (acc a b bit : UInt64) : UInt64 :=
+  if (b &&& ((1 : UInt64) <<< bit)) != 0 then (acc + (a <<< bit)) &&& 0xFFFF else acc
+
+/-- Unrolled 16-bit modular multiply `(a * b) mod 65536` (zero `lean_uint64_mul`, zero `Nat`). -/
+def mulMod65536 (a b : UInt64) : UInt64 :=
+  let a0 := a &&& 0xFFFF
+  let b0 := b &&& 0xFFFF
+  let r0  := mulBit16 0   a0 b0 0
+  let r1  := mulBit16 r0  a0 b0 1
+  let r2  := mulBit16 r1  a0 b0 2
+  let r3  := mulBit16 r2  a0 b0 3
+  let r4  := mulBit16 r3  a0 b0 4
+  let r5  := mulBit16 r4  a0 b0 5
+  let r6  := mulBit16 r5  a0 b0 6
+  let r7  := mulBit16 r6  a0 b0 7
+  let r8  := mulBit16 r7  a0 b0 8
+  let r9  := mulBit16 r8  a0 b0 9
+  let r10 := mulBit16 r9  a0 b0 10
+  let r11 := mulBit16 r10 a0 b0 11
+  let r12 := mulBit16 r11 a0 b0 12
+  let r13 := mulBit16 r12 a0 b0 13
+  let r14 := mulBit16 r13 a0 b0 14
+  mulBit16 r14 a0 b0 15
+
+/-- Deterministic full-scale symmetric triangle-wave signed 16-bit PCM generator (`[-32766, +32766]`),
+    zero division, zero `Nat`, zero multiply helper symbols. Low 16 bits hold two's-complement sample. -/
+def pcm16ToneSamplePure (phaseIdx freqStep : UInt32) : UInt32 :=
+  let p := mulMod65536 phaseIdx.toUInt64 freqStep.toUInt64
+  let q := p >>> 14
+  let t := p &&& 0x3FFF
+  let s : UInt64 :=
+    if q == 0 then
+      t <<< 1
+    else if q == 1 then
+      (0x3FFF - t) <<< 1
+    else if q == 2 then
+      let mag := t <<< 1
+      if mag == 0 then 0 else (0 : UInt64) - mag
+    else
+      let mag := (0x3FFF - t) <<< 1
+      if mag == 0 then 0 else (0 : UInt64) - mag
+  (clampS16 s).toUInt32
+
+/-- True iff `s` fits in zero-extended two's-complement 16-bit signed PCM (`[-32768, +32767]`). -/
+def isS16InRange (s : UInt32) : Bool :=
+  let v := s.toUInt64
+  if v > 0xFFFF then false
+  else if (v &&& 0x8000) != 0 then
+    let mag := (0x10000 - v) &&& 0xFFFF
+    mag <= 32768
+  else
+    v <= 32767
+
+/-- Validates that `ringPhys` and the 32-bit word holding 16-bit PCM slot `idx` lie strictly inside
+    `aoc_reserve` (`0x94000000..0x96FFFFFC`) without 64-bit address wrap. -/
+def isValidPcmRingSlot (ringPhys : UInt64) (idx : UInt32) : Bool :=
+  let wordOff  := (idx.toUInt64 >>> 1) <<< 2
+  let wordAddr := ringPhys + wordOff
+  isValidAocDramRange ringPhys 4 &&
+  wordAddr >= ringPhys &&
+  isValidAocDramRange wordAddr 4
+
+/-- Inserts 16-bit PCM `sample` into the low (`idx` even) or high (`idx` odd) halfword of `cur`. -/
+def mergePcm16Lane (cur idx sample : UInt32) : UInt32 :=
+  let s16 := sample.toUInt64 &&& 0xFFFF
+  let c64 := cur.toUInt64
+  let merged : UInt64 :=
+    if (idx.toUInt64 &&& (1 : UInt64)) == 0 then
+      (c64 &&& (0xFFFF0000 : UInt64)) ||| s16
+    else
+      (c64 &&& (0x0000FFFF : UInt64)) ||| (s16 <<< (16 : UInt64))
+  merged.toUInt32
+
+/-! ## 4. Kernel-Checked `decide` Proof Bundles (7 Suites) -/
 
 theorem mic_cic_pdm_decimation_verified :
     -- Alternating 101010... PDM bitstream = exact DC silence (0)!
@@ -331,6 +477,67 @@ theorem mic_smic_protocol_and_crc_verified :
     let c7 := crc16UpdateByte c6 0x37
     let c8 := crc16UpdateByte c7 0x38
     crc16UpdateByte c8 0x39 = 0x29B1 := by
+  decide
+
+theorem aoc_gsa_fw_bounds_and_cmd_safety_verified :
+    isValidAocFwImage 0x94000000 0x1020 = true ∧
+    isValidAocFwImage 0x94000000 0x03000000 = true ∧
+    isValidAocFwImage 0x96FFE000 0x2000 = true ∧
+    isValidAocFwImage 0x94000000 0x101F = false ∧         -- too small
+    isValidAocFwImage 0x94000000 0x03000001 = false ∧     -- exceeds 48 MiB
+    isValidAocFwImage 0x96FFF000 0x1020 = false ∧         -- overflows aoc_reserve end
+    isValidAocFwImage 0x94000004 0x2000 = false ∧         -- not 4 KiB aligned
+    isValidAocFwImage 0x93FFF000 0x2000 = false ∧         -- below aoc_reserve base
+    isValidAocFwImage 0x97000000 0x2000 = false ∧         -- at aoc_reserve end
+    isValidAocFwImage 0x80080000 0x2000 = false ∧         -- refuses EL2 RAM
+    isValidAocFwImage 0xFFFFFFFFFFFFF000 0x2000 = false ∧ -- refuses 64-bit wrap
+    isAllowedAocGsaCmd 60 = false ∧
+    isAllowedAocGsaCmd 61 = false ∧
+    isAllowedAocGsaCmd 70 = false ∧
+    isAllowedAocGsaCmd 3 = false ∧
+    isAllowedAocGsaCmd gsaCmdLoadAocFwImg = true ∧
+    isAllowedAocGsaCmd gsaCmdUnloadAocFwImg = true ∧
+    packGsaAocRet true 0 0x8000005A 0 = 0x80008000005A0000 ∧
+    packGsaAocRet false 0xE1 0 0x0001 = 0x00E1000000000001 ∧
+    packGsaAocRet false 0x07 0x8000005A 0x0006 = 0x00078000005A0006 := by
+  decide
+
+theorem aoc_hwmgr_msg_verified :
+    aocBuildHwmgrMsgPure 0 = 0x484D010100040000 ∧
+    aocBuildHwmgrMsgPure 1 = 0x484D010100040001 ∧
+    aocBuildHwmgrMsgPure 2 = 0 ∧
+    aocBuildHwmgrMsgPure 0xFFFFFFFF = 0 ∧
+    aocBuildHwmgrMsgPure 0 ≠ aocBuildHwmgrMsgPure 1 ∧
+    aocBuildHwmgrMsgPure 1 ≠ 0 := by
+  decide
+
+theorem audio_tone_and_ring_write_verified :
+    pcm16ToneSamplePure 0 4096 = 0 ∧
+    pcm16ToneSamplePure 123 0 = 0 ∧
+    pcm16ToneSamplePure 1 16383 = 0x7FFE ∧
+    pcm16ToneSamplePure 1 16384 = 0x7FFE ∧
+    pcm16ToneSamplePure 1 32767 = 0 ∧
+    pcm16ToneSamplePure 1 32768 = 0 ∧
+    pcm16ToneSamplePure 1 49151 = 0x8002 ∧
+    pcm16ToneSamplePure 1 49152 = 0x8002 ∧
+    pcm16ToneSamplePure 1 65535 = 0 ∧
+    isS16InRange (pcm16ToneSamplePure 1 4096) = true ∧
+    isS16InRange (pcm16ToneSamplePure 4 4096) = true ∧
+    isS16InRange (pcm16ToneSamplePure 8 4096) = true ∧
+    isS16InRange (pcm16ToneSamplePure 12 4096) = true ∧
+    isS16InRange (pcm16ToneSamplePure 1 16383) = true ∧
+    isS16InRange (pcm16ToneSamplePure 1 49151) = true ∧
+    isS16InRange (pcm16ToneSamplePure 0xFFFFFFFF 0xFFFFFFFF) = true ∧
+    isValidPcmRingSlot 0x94000000 0 = true ∧
+    isValidPcmRingSlot 0x96FFFFFC 0 = true ∧
+    isValidPcmRingSlot 0x96FFFFFC 1 = true ∧
+    isValidPcmRingSlot 0x96FFFFFC 2 = false ∧
+    isValidPcmRingSlot 0x94000000 0x017FFFFF = true ∧
+    isValidPcmRingSlot 0x94000000 0x01800000 = false ∧
+    isValidPcmRingSlot 0x80080000 0 = false ∧
+    isValidPcmRingSlot 0x94000002 0 = false ∧
+    mergePcm16Lane 0x12345678 0 0xABCD = 0x1234ABCD ∧
+    mergePcm16Lane 0x12345678 1 0xABCD = 0xABCD5678 := by
   decide
 
 /-! ## 5. ACPM MFD Transport (matches live-proven `SiloCameraHw.lean` bit-for-bit) -/
@@ -439,7 +646,7 @@ private def acpmMfdXfer (pmicCh slaveType reg cmd1 : UInt64) : BaseIO UInt64 := 
   if unpackMfdRet r != 0 then return 0
   return okBit ||| r
 
-/-! ## 6. Exported Pure-Lean Microphone, DMIC Rails, AoC & Audio DSP API (11 Exports) -/
+/-! ## 6. Exported Pure-Lean Microphone, DMIC Rails, AoC & Audio DSP API (16 Exports) -/
 
 /-- Reads all 3 Pixel 9 Pro XL (`komodo`) MEMS DMIC PMIC LDOs over live ACPM SPEEDY IPC:
     `S2MPG14_LDO20` (`0x3E` `L20M_DMIC1`), `S2MPG15_LDO19` (`0x41` `L19S_DMIC3`),
@@ -619,5 +826,105 @@ def micValidateSmic (rxLen : UInt32) : BaseIO UInt64 := do
   let c2 ← crc16RxLoop 8 (8 + plen) c1
   if c2 != rxCrc then return 0
   return okBit ||| (cmd <<< 32) ||| (seq <<< 16) ||| plen
+
+/-! ## 7. GSA AoC Firmware Mailbox, Trusty `hwmgr` Encoder & PCM Ring/Tone Helpers -/
+
+private partial def gsaAocPollRsp (fuel : UInt32) : BaseIO UInt64 := do
+  if fuel == 0 then return 0
+  let sr ← probeRead32 (gsaMboxBase + gsaRegIntsr0)
+  if sr == faultSentinel then return 2
+  if (sr.toUInt64 &&& 1) != 0 then return 1
+  gsaAocPollRsp (fuel - 1)
+
+private def gsaAocMboxSend (cmd argc a0 a1 a2 a3 : UInt64) : BaseIO UInt64 := do
+  if !isAllowedAocGsaCmd cmd then
+    return packGsaAocRet false 0xE4 0 gsaReasonBadCmd
+  let mr0 ← probeRead32 (gsaMboxBase + gsaRegIntmr0)
+  if mr0 == faultSentinel then
+    return packGsaAocRet false 0xE7 0 gsaReasonFault
+  let fMr ← probeWrite32 (gsaMboxBase + gsaRegIntmr0) (mr0.toUInt64 ||| 1).toUInt32
+  let fCr ← probeWrite32 (gsaMboxBase + gsaRegIntcr0) 1
+  let fS0 ← probeWrite32 (gsaMboxBase + gsaRegSrBase + 0) cmd.toUInt32
+  let fS1 ← probeWrite32 (gsaMboxBase + gsaRegSrBase + 4) argc.toUInt32
+  if fMr != 0 || fCr != 0 || fS0 != 0 || fS1 != 0 then
+    return packGsaAocRet false 0xE7 0 gsaReasonFault
+  if argc == 4 then
+    let fA0 ← probeWrite32 (gsaMboxBase + gsaRegSrBase + 8)  a0.toUInt32
+    let fA1 ← probeWrite32 (gsaMboxBase + gsaRegSrBase + 12) a1.toUInt32
+    let fA2 ← probeWrite32 (gsaMboxBase + gsaRegSrBase + 16) a2.toUInt32
+    let fA3 ← probeWrite32 (gsaMboxBase + gsaRegSrBase + 20) a3.toUInt32
+    if fA0 != 0 || fA1 != 0 || fA2 != 0 || fA3 != 0 then
+      return packGsaAocRet false 0xE7 0 gsaReasonFault
+  let fGr ← probeWrite32 (gsaMboxBase + gsaRegIntgr1) 1
+  if fGr != 0 then
+    return packGsaAocRet false 0xE7 0 gsaReasonFault
+  let got ← gsaAocPollRsp 200000
+  if got == 0 then
+    return packGsaAocRet false 0xE5 0 gsaReasonTimeout
+  if got == 2 then
+    return packGsaAocRet false 0xE7 0 gsaReasonFault
+  let rspCmd ← probeRead32 (gsaMboxBase + gsaRegSrBase + 0)
+  let rspErr ← probeRead32 (gsaMboxBase + gsaRegSrBase + 4)
+  let _ ← probeWrite32 (gsaMboxBase + gsaRegIntcr0) 1
+  if rspCmd == faultSentinel || rspErr == faultSentinel then
+    return packGsaAocRet false 0xE7 0 gsaReasonFault
+  let rc64 := rspCmd.toUInt64
+  let re64 := rspErr.toUInt64
+  if rc64 == (cmd ||| gsaRspBit) && re64 == 0 then
+    return packGsaAocRet true 0 rc64 gsaReasonOk
+  else
+    return packGsaAocRet false re64 rc64 gsaReasonRspErr
+
+/-- Validates staged `aoc.bin` in `aoc_reserve` (`0x94000000..0x96FFFFFF`, 4 KiB aligned,
+    `imgSize >= 0x1020`, `0x00434F41` at `+0x400`, `0xAABBCCDD` at `+0x1000`) and submits
+    `GSA_MB_CMD_LOAD_AOC_FW_IMG (90)` (`argc=4`: `hdrPaLo, hdrPaHi, bodyPaLo, bodyPaHi`).
+    Never sends destructive GSA commands `60`, `61`, or `70`.
+    Returns `(ok <<< 63) | ((err & 0x7FFF) <<< 48) | ((rspCmd & 0xFFFFFFFF) <<< 16) | reason`. -/
+@[export silo_aoc_gsa_load_fw]
+def aocGsaLoadFw (imgPhys : UInt64) (imgSize : UInt32) : BaseIO UInt64 := do
+  if !isValidAocFwImage imgPhys imgSize then
+    return packGsaAocRet false 0xE1 0 gsaReasonBadRange
+  let mAuth ← probeRead32 (imgPhys + aocAuthHdrOffMagic)
+  if mAuth == faultSentinel || mAuth != aocAuthMagic then
+    return packGsaAocRet false 0xE2 0 gsaReasonBadAuth
+  let mSup ← probeRead32 (imgPhys + aocSuperbinOff)
+  if mSup == faultSentinel || mSup != aocSuperbinMagic then
+    return packGsaAocRet false 0xE3 0 gsaReasonBadSuperbin
+  let bodyPa := imgPhys + aocSuperbinOff
+  gsaAocMboxSend gsaCmdLoadAocFwImg 4
+    (imgPhys &&& 0xFFFFFFFF) (imgPhys >>> 32)
+    (bodyPa &&& 0xFFFFFFFF)  (bodyPa >>> 32)
+
+/-- Cleanly requests AoC firmware unload via GSA mailbox (`GSA_MB_CMD_UNLOAD_AOC_FW_IMG`, provisional
+    cmd ID `92`; never `60`, `61`, or `70`).
+    Returns `(ok <<< 63) | ((err & 0x7FFF) <<< 48) | ((rspCmd & 0xFFFFFFFF) <<< 16) | reason`. -/
+@[export silo_aoc_gsa_unload_fw]
+def aocGsaUnloadFw : BaseIO UInt64 :=
+  gsaAocMboxSend gsaCmdUnloadAocFwImg 0 0 0 0 0
+
+/-- Pure-Lean Trusty `hwmgr` message encoder for `GSA_AOC_STOP` (0) / `GSA_AOC_START` (1).
+    Zero MMIO; returns `0x484D010100040000` (STOP), `0x484D010100040001` (START), or `0` (invalid). -/
+@[export silo_aoc_build_hwmgr_msg]
+def aocBuildHwmgrMsg (stateCmd : UInt32) : UInt64 :=
+  aocBuildHwmgrMsgPure stateCmd
+
+/-- Pure-Lean deterministic triangle-wave signed 16-bit PCM sample generator (`[-32766, +32766]`).
+    Zero division, zero `Nat`, zero multiply helper symbols. -/
+@[export silo_audio_pcm16_tone_sample]
+def audioPcm16ToneSample (phaseIdx freqStep : UInt32) : UInt32 :=
+  pcm16ToneSamplePure phaseIdx freqStep
+
+/-- Writes one 16-bit PCM `sample` at sample index `idx` inside `aoc_reserve` (`0x94000000..0x96FFFFFC`)
+    via 4-byte RMW using fault-recovering `el2_probe_read32`/`el2_probe_write32`.
+    Returns `1` on success, `0` if out of range, unaligned, or MMIO fault. -/
+@[export silo_mic_pcm_ring_write]
+def micPcmRingWrite (ringPhys : UInt64) (idx sample : UInt32) : BaseIO UInt32 := do
+  if !isValidPcmRingSlot ringPhys idx then return 0
+  let wordAddr := ringPhys + ((idx.toUInt64 >>> 1) <<< 2)
+  let cur ← probeRead32 wordAddr
+  if cur == faultSentinel then return 0
+  let next := mergePcm16Lane cur idx sample
+  let err ← probeWrite32 wordAddr next
+  if err != 0 then return 0 else return 1
 
 end SiloMic

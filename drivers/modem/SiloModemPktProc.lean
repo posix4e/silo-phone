@@ -111,6 +111,16 @@ def dnsClassIn          : UInt64 := 1
 def rmnetDnsExampleLen  : UInt64 := 57         -- 20 IPv4 + 8 UDP + 12 DNS + 13 QNAME + 4
 def rmnetDnsOneOneLen   : UInt64 := 61         -- 20 IPv4 + 8 UDP + 12 DNS + 17 QNAME + 4
 
+-- Synthetic L2 Ethernet II <-> raw L3 `rmnet` framing (matches `SiloWifiNet` / `SiloBeeperHttp` / `SiloSipPhone`)
+def ethHdrLen           : UInt64 := 14
+def ethTypeIpv4         : UInt64 := 0x0800
+def ethMaxFrameLen      : UInt64 := 1518
+def rmnetMaxIpv4Len     : UInt64 := 1504       -- 14 + 1504 = 1518 (strictly inside 1600 B staging buffers)
+def rmnetDstMacHi16     : UInt64 := 0x0200     -- 02:00:00:51:10:01 (locally administered unicast AP)
+def rmnetDstMacLo32     : UInt64 := 0x00511001
+def rmnetSrcMacHi16     : UInt64 := 0x0200     -- 02:00:00:54:00:01 (locally administered unicast CP)
+def rmnetSrcMacLo32     : UInt64 := 0x00540001
+
 /-! ## 3. Pure Channel, Address Geometry, Descriptor Word & Checksum Helpers -/
 
 /-- Maps PDP Context ID `cid (1..31)` to Exynos CPIF channel ID (`181..211` when `chExt = true`, `1..31` legacy). -/
@@ -216,6 +226,35 @@ def icmp5gPingCsumPure (icmpType seq : UInt64) : UInt64 :=
   let s2 := s1 + 0x5349 + 0x4C4F + 0x2D35 + 0x472D + 0x4E52
   rfc1071Fold s2
 
+/-- Validates a 14 B Ethernet II + IPv4 frame header for L2->L3 stripping.
+    Returns trimmed IPv4 `totalLen` (`20..1504`) if valid, or `0` on bad EtherType/version/IHL/length. -/
+def rmnetEthToL3Check (ethLen ethType verIhl ipTotLen : UInt64) : UInt64 :=
+  if ethLen < ethHdrLen + ipv4MinHdrLen || ethLen > ethMaxFrameLen then 0
+  else if ethType != ethTypeIpv4 then 0
+  else if (verIhl >>> 4) != 4 then 0
+  else
+    let ihl := verIhl &&& 0x0F
+    if ihl < 5 then 0
+    else
+      let ipHdrLen := ihl <<< 2
+      if ipTotLen < ipHdrLen || ipTotLen > rmnetMaxIpv4Len then 0
+      else if ethHdrLen + ipTotLen > ethLen then 0
+      else ipTotLen
+
+/-- Validates a raw Layer-3 IPv4 packet header for L3->L2 Ethernet II wrapping.
+    Returns total Ethernet frame length `14 + ipTotLen` (`34..1518`) if valid, or `0` on error. -/
+def rmnetL3ToEthCheck (l3Len verIhl ipTotLen : UInt64) : UInt64 :=
+  if l3Len < ipv4MinHdrLen || l3Len > dlMaxPktSize then 0
+  else if (verIhl >>> 4) != 4 then 0
+  else
+    let ihl := verIhl &&& 0x0F
+    if ihl < 5 then 0
+    else
+      let ipHdrLen := ihl <<< 2
+      if ipTotLen < ipHdrLen || ipTotLen > l3Len then 0
+      else if ipTotLen > rmnetMaxIpv4Len then 0
+      else ethHdrLen + ipTotLen
+
 /-! ## 4. Staging Buffer Byte Helpers (`g_net_rx_buf` / `g_net_tx_buf`) -/
 
 @[inline]
@@ -264,6 +303,31 @@ private def txWriteU32BE (off val : UInt64) : BaseIO Unit := do
   txByte (off + 1) (val >>> 16)
   txByte (off + 2) (val >>> 8)
   txByte (off + 3) val
+
+private def txReadU16BE (off : UInt64) : BaseIO UInt64 := do
+  let b0 ← txReadByte off
+  let b1 ← txReadByte (off + 1)
+  return (b0 <<< 8) ||| b1
+
+private def txWriteMac (off hi16 lo32 : UInt64) : BaseIO Unit := do
+  txByte off (hi16 >>> 8)
+  txByte (off + 1) hi16
+  txByte (off + 2) (lo32 >>> 24)
+  txByte (off + 3) (lo32 >>> 16)
+  txByte (off + 4) (lo32 >>> 8)
+  txByte (off + 5) lo32
+
+private partial def txShiftLeft14Loop (idx ipLen : UInt64) : BaseIO Unit := do
+  if idx >= ipLen then return ()
+  let b ← txReadByte (ethHdrLen + idx)
+  txByte idx b
+  txShiftLeft14Loop (idx + 1) ipLen
+
+private partial def copyRxToTxAt14Loop (idx ipLen : UInt64) : BaseIO Unit := do
+  if idx >= ipLen then return ()
+  let b ← rxByte idx
+  txByte (ethHdrLen + idx) b
+  copyRxToTxAt14Loop (idx + 1) ipLen
 
 private partial def csumTxRangeLoop (pos stop acc : UInt64) : BaseIO UInt64 := do
   if pos >= stop then return acc
@@ -554,6 +618,43 @@ def parseRmnetDnsReply (pktLen32 expectedTxid32 : UInt32) : BaseIO UInt64 := do
   let maxScan := if anCount > 16 then (16 : UInt64) else anCount
   findDnsARecordLoop anStart dnsEnd maxScan
 
+/-- Strip the 14-byte 802.3 Ethernet II (`0x0800`) header in-place inside `tx_buf[0..ethLen-1]`
+    so any `SiloWifiNet` / `SiloBeeperHttp` / `SiloSipPhone` TX frame (`frame[14..]`) can be sent
+    directly over raw Layer-3 Cellular `rmnet` (`PKTPROC UL`). Trims any trailing Ethernet padding
+    using the IPv4 `totalLen` field. Requires 1600 B `g_net_tx_buf`.
+    Returns `(1 <<< 63) | ipTotLen`, or `0` on invalid EtherType/version/IHL/length. -/
+@[export silo_modem_rmnet_eth_to_l3]
+def rmnetEthToL3 (ethLen32 : UInt32) : BaseIO UInt64 := do
+  let elen := ethLen32.toUInt64
+  if elen < ethHdrLen + ipv4MinHdrLen || elen > ethMaxFrameLen then return 0
+  let etype ← txReadU16BE 12
+  let verIhl ← txReadByte 14
+  let ipTot ← txReadU16BE 16
+  let l3Len := rmnetEthToL3Check elen etype verIhl ipTot
+  if l3Len == 0 then return 0
+  txShiftLeft14Loop 0 l3Len
+  return okBit ||| l3Len
+
+/-- Wrap a raw Layer-3 IPv4 packet from `rx_buf[0..l3Len-1]` (e.g. `RAW_RXQ` / `PKTPROC DL`)
+    with a synthetic 14-byte Ethernet II (`0x0800`) header (`dst=02:00:00:51:10:01`,
+    `src=02:00:00:54:00:01`) into `tx_buf[0..14+ipTotLen-1]` for zero-change reuse of
+    `SiloWifiNet` / `SiloBeeperHttp` / `SiloSipPhone` L2 parsers. Requires 1600 B staging buffers.
+    Returns `(1 <<< 63) | (14 + ipTotLen)`, or `0` on invalid IPv4 version/IHL/length. -/
+@[export silo_modem_rmnet_l3_to_eth]
+def rmnetL3ToEth (l3Len32 : UInt32) : BaseIO UInt64 := do
+  let rlen := l3Len32.toUInt64
+  if rlen < ipv4MinHdrLen || rlen > dlMaxPktSize then return 0
+  let verIhl ← rxByte 0
+  let ipTot ← rxReadU16BE 2
+  let ethLen := rmnetL3ToEthCheck rlen verIhl ipTot
+  if ethLen == 0 then return 0
+  let l3Trim := ethLen - ethHdrLen
+  txWriteMac 0 rmnetDstMacHi16 rmnetDstMacLo32
+  txWriteMac 6 rmnetSrcMacHi16 rmnetSrcMacLo32
+  txWriteU16BE 12 ethTypeIpv4
+  copyRxToTxAt14Loop 0 l3Trim
+  return okBit ||| ethLen
+
 /-! ## 7. Kernel-Checked `decide` Proof Bundles (4 Suites) -/
 
 set_option maxRecDepth 32768
@@ -627,6 +728,31 @@ theorem rmnet_rfc1071_ipv4_icmp_checksum_verified :
     rmnetDnsExampleLen == 57 &&
     rmnetDnsOneOneLen == 61 &&
     ipVerify == 0 && reqVerify == 0 && repVerify == 0 && reqCsum != repCsum := by
+  decide
+
+/-- Proof 5: `rmnet16` (`cid=17 -> ch=197`) mapping and L2 <-> L3 IPv4 framing bounds & rejection checks. -/
+theorem rmnet_l2_l3_framing_verified :
+    cidToRmnetCh 17 true == 197 &&
+    ethHdrLen == 14 &&
+    ethHdrLen + rmnetMaxIpv4Len == ethMaxFrameLen &&
+    rmnetEthToL3Check 54 0x0800 0x45 40 == 40 &&
+    rmnetEthToL3Check 60 0x0800 0x45 40 == 40 &&   -- trims trailing 6 B L2 pad
+    rmnetEthToL3Check 1514 0x0800 0x45 1500 == 1500 &&
+    rmnetEthToL3Check 33 0x0800 0x45 20 == 0 &&
+    rmnetEthToL3Check 54 0x0806 0x45 40 == 0 &&    -- rejects ARP
+    rmnetEthToL3Check 54 0x0800 0x60 40 == 0 &&    -- rejects IPv6
+    rmnetEthToL3Check 54 0x0800 0x44 40 == 0 &&    -- rejects IHL < 5
+    rmnetEthToL3Check 54 0x0800 0x45 41 == 0 &&    -- rejects truncated IPv4
+    rmnetEthToL3Check 1518 0x0800 0x45 1505 == 0 &&
+    rmnetL3ToEthCheck 20 0x45 20 == 34 &&
+    rmnetL3ToEthCheck 38 0x45 38 == 52 &&
+    rmnetL3ToEthCheck 1500 0x45 1500 == 1514 &&
+    rmnetL3ToEthCheck 1584 0x45 1500 == 1514 &&    -- trims trailing L3 pad
+    rmnetL3ToEthCheck 19 0x45 19 == 0 &&
+    rmnetL3ToEthCheck 40 0x60 40 == 0 &&           -- rejects IPv6
+    rmnetL3ToEthCheck 40 0x44 40 == 0 &&           -- rejects IHL < 5
+    rmnetL3ToEthCheck 40 0x45 41 == 0 &&           -- rejects truncated IPv4
+    rmnetL3ToEthCheck 1505 0x45 1505 == 0 := by    -- exceeds 1518 B Eth max
   decide
 
 end SiloModemPktProc

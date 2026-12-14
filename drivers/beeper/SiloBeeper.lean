@@ -386,10 +386,65 @@ def btnDialer     : UInt64 := 9    -- Switch back to Dialer UI
 def btnMarkRead   : UInt64 := 10   -- Send explicit read receipt / refresh
 def btnNone       : UInt64 := 0xFF
 
--- UI flags passed to `drawInbox`
+-- UI flags passed to `drawInbox` (bits 0..2 backward-compatible; bits 6..4 carry optional syncStatus 0..7)
 def uiFlagProxyOnline  : UInt64 := 0x01
 def uiFlagE2eeActive   : UInt64 := 0x02
 def uiFlagTouchPressed : UInt64 := 0x04
+def syncStatusShift    : UInt64 := 4
+def syncStatusMask     : UInt64 := 0x70
+
+-- Actionable sync status codes packed into `uiFlags[6:4]`
+def syncStatusUnknown   : UInt64 := 0 -- legacy callers (uiFlags 0x00..0x07)
+def syncStatusOk        : UInt64 := 1 -- "SYNCED N CHATS"
+def syncStatusNeedToken : UInt64 := 2 -- "NEED TOKEN (401)"
+def syncStatusOffline   : UInt64 := 3 -- "OFFLINE / NO WIFI"
+def syncStatusTimeout   : UInt64 := 4 -- "HOST TIMEOUT"
+def syncStatusNoHost    : UInt64 := 5 -- "NO HOST (SLOT 1)"
+def syncStatusHttpErr   : UInt64 := 6 -- "HTTP SYNC ERROR"
+def syncStatusSyncing   : UInt64 := 7 -- "SYNCING CHATS..."
+
+@[inline]
+def extractSyncStatus (uiFlags : UInt64) : UInt64 :=
+  (uiFlags >>> syncStatusShift) &&& 0x7
+
+/-- Packs `baseFlags` (bits 0..2) with `syncStatus` (0..7 in bits 6..4) for `silo_beeper_draw_inbox`. -/
+@[export silo_beeper_pack_ui_flags]
+def packUiFlags (baseFlags syncStatus : UInt32) : UInt32 :=
+  let b := baseFlags.toUInt64 &&& 0x0F
+  let s := syncStatus.toUInt64 &&& 0x07
+  (b ||| (s <<< syncStatusShift)).toUInt32
+
+/-- Maps `beeper_wifi_direct_sync` return value (`int32_t` cast to `uint32_t`) to `syncStatus` (`1..6`).
+    - `rc >= 0` -> `1` (`SYNC_OK`)
+    - `rc == -1` or `-6` -> `3` (`SYNC_OFFLINE`)
+    - `rc == -2` -> `5` (`SYNC_NO_HOST`)
+    - `rc == -3` or `-4` -> `4` (`SYNC_TIMEOUT`)
+    - `rc == -401` or `-403` -> `2` (`SYNC_NEED_TOKEN`)
+    - otherwise -> `6` (`SYNC_HTTP_ERR`) -/
+@[export silo_beeper_sync_status_from_rc]
+def syncStatusFromRc (rc : UInt32) : UInt32 :=
+  let v := rc.toUInt64
+  if v < 0x80000000 then syncStatusOk.toUInt32
+  else if v == 0xFFFFFFFF || v == 0xFFFFFFFA then syncStatusOffline.toUInt32 -- -1, -6
+  else if v == 0xFFFFFFFE then syncStatusNoHost.toUInt32                     -- -2
+  else if v == 0xFFFFFFFD || v == 0xFFFFFFFC then syncStatusTimeout.toUInt32 -- -3, -4
+  else if v == 0xFFFFFE6F || v == 0xFFFFFE6D then syncStatusNeedToken.toUInt32 -- -401, -403
+  else syncStatusHttpErr.toUInt32
+
+theorem beeper_sync_status_mapping_exact :
+    extractSyncStatus (packUiFlags 0x03 2).toUInt64 = 2 ∧
+    (packUiFlags 0x03 2 &&& 0x0F) = 0x03 ∧
+    syncStatusFromRc 0 = 1 ∧
+    syncStatusFromRc 4 = 1 ∧
+    syncStatusFromRc 0xFFFFFFFF = 3 ∧
+    syncStatusFromRc 0xFFFFFFFA = 3 ∧
+    syncStatusFromRc 0xFFFFFFFE = 5 ∧
+    syncStatusFromRc 0xFFFFFFFD = 4 ∧
+    syncStatusFromRc 0xFFFFFFFC = 4 ∧
+    syncStatusFromRc 0xFFFFFE6F = 2 ∧
+    syncStatusFromRc 0xFFFFFE6D = 2 ∧
+    syncStatusFromRc 0xFFFFFE0C = 6 := by -- -500
+  decide
 
 -- 32-bit ARGB8888 OLED dark palette (matches `SiloPhoneUi.lean` & `pixel_main.c`)
 def colBg          : UInt64 := 0xFF0A101D
@@ -809,12 +864,44 @@ private def drawHeaderBar (batteryPct uiFlags totalUnread : UInt64) : BaseIO Uni
   drawPacked 72 228 4 colCyan colPanel
     (pack8 0x42 0x45 0x45 0x50 0x45 0x52 0x20 0x20) 6
 
-  -- Badge 1: USB-C Proxy Link (`x = 296, y = 210, w = 212, h = 68`)
+  -- Badge 1: Link / Sync Status (`x = 296, y = 210, w = 212, h = 68`)
   let usbOk := (uiFlags &&& uiFlagProxyOnline) != 0
-  let uBg := if usbOk then colEmeraldDark else colAmberDark
-  let uFg := if usbOk then colEmerald else colAmber
+  let sstat := extractSyncStatus uiFlags
+  let uBg :=
+    if sstat == syncStatusNeedToken || sstat == syncStatusHttpErr then colRedDark
+    else if sstat == syncStatusOffline || sstat == syncStatusTimeout || sstat == syncStatusNoHost then colAmberDark
+    else if sstat == syncStatusSyncing then colCyanDark
+    else if sstat == syncStatusOk || usbOk then colEmeraldDark
+    else colAmberDark
+  let uFg :=
+    if sstat == syncStatusNeedToken || sstat == syncStatusHttpErr then colRed
+    else if sstat == syncStatusOffline || sstat == syncStatusTimeout || sstat == syncStatusNoHost then colAmber
+    else if sstat == syncStatusSyncing then colCyan
+    else if sstat == syncStatusOk || usbOk then colEmerald
+    else colAmber
   drawBorderBox 296 210 212 68 2 uBg uFg
-  if usbOk then
+  if sstat == syncStatusNeedToken then
+    -- "401ERR"
+    drawPacked 330 232 3 uFg uBg (pack8 0x34 0x30 0x31 0x45 0x52 0x52 0x20 0x20) 6
+  else if sstat == syncStatusOffline then
+    -- "NO NET"
+    drawPacked 330 232 3 uFg uBg (pack8 0x4E 0x4F 0x20 0x4E 0x45 0x54 0x20 0x20) 6
+  else if sstat == syncStatusTimeout then
+    -- "TMOERR"
+    drawPacked 330 232 3 uFg uBg (pack8 0x54 0x4D 0x4F 0x45 0x52 0x52 0x20 0x20) 6
+  else if sstat == syncStatusNoHost then
+    -- "NOHOST"
+    drawPacked 330 232 3 uFg uBg (pack8 0x4E 0x4F 0x48 0x4F 0x53 0x54 0x20 0x20) 6
+  else if sstat == syncStatusHttpErr then
+    -- "APIERR"
+    drawPacked 330 232 3 uFg uBg (pack8 0x41 0x50 0x49 0x45 0x52 0x52 0x20 0x20) 6
+  else if sstat == syncStatusSyncing then
+    -- "SYNC.."
+    drawPacked 330 232 3 uFg uBg (pack8 0x53 0x59 0x4E 0x43 0x2E 0x2E 0x20 0x20) 6
+  else if sstat == syncStatusOk then
+    -- "API:OK"
+    drawPacked 330 232 3 uFg uBg (pack8 0x41 0x50 0x49 0x3A 0x4F 0x4B 0x20 0x20) 6
+  else if usbOk then
     -- "USB:ON"
     drawPacked 330 232 3 uFg uBg
       (pack8 0x55 0x53 0x42 0x3A 0x4F 0x4E 0x20 0x20) 6
@@ -942,21 +1029,128 @@ private def drawThreadCard (slot selectedSlot pressedBtn : UInt64) : BaseIO Unit
     let prevFg := if unread > 0 then colWhite else colMuted
     drawSlotTextLoop slot 1 0 32 (x + 40) (y + 156) 32 4 prevFg bg
 
+private partial def countPresentSlotsLoop (slot acc : UInt64) : BaseIO UInt64 := do
+  if slot >= maxSlots then return acc
+  let sm ← slotMeta slot.toUInt32
+  let add : UInt64 := if ((sm >>> 40) &&& 1) == 1 then 1 else 0
+  countPresentSlotsLoop (slot + 1) (acc + add)
+
+/-- Renders an actionable empty-state / error status banner in the top card slot (`y = 328..632`). -/
+private def drawEmptyStatusBanner (uiFlags presentCount : UInt64) : BaseIO Unit := do
+  let x := cardX
+  let y := cardY0
+  let w := cardW
+  let h := cardH
+  let rawStat := extractSyncStatus uiFlags
+  let usbOk := (uiFlags &&& uiFlagProxyOnline) != 0
+  let sstat :=
+    if rawStat != syncStatusUnknown then rawStat
+    else if usbOk then syncStatusOk
+    else syncStatusUnknown
+  let isErr := sstat == syncStatusNeedToken || sstat == syncStatusHttpErr
+  let isWarn := sstat == syncStatusOffline || sstat == syncStatusTimeout ||
+                sstat == syncStatusNoHost || sstat == syncStatusUnknown
+  let bg :=
+    if isErr then colRedDark
+    else if isWarn then colAmberDark
+    else if sstat == syncStatusSyncing then colCyanDark
+    else colEmeraldDark
+  let fg :=
+    if isErr then colRed
+    else if isWarn then colAmber
+    else if sstat == syncStatusSyncing then colCyan
+    else colEmerald
+  drawBorderBox x y w h 4 bg fg
+  fillRect 56 352 12 256 fg
+  if sstat == syncStatusNeedToken then
+    -- "NEED TOKEN (401)" (scale 5 -> x+56, y+68)
+    drawPacked (x + 56) (y + 68) 5 fg bg (pack8 0x4E 0x45 0x45 0x44 0x20 0x54 0x4F 0x4B) 8
+    drawPacked (x + 376) (y + 68) 5 fg bg (pack8 0x45 0x4E 0x20 0x28 0x34 0x30 0x31 0x29) 8
+    -- "SET VAULT SLOT 0 OR RE-AUTH" (scale 3 -> x+56, y+176)
+    drawPacked (x + 56) (y + 176) 3 colWhite bg (pack8 0x53 0x45 0x54 0x20 0x56 0x41 0x55 0x4C) 8
+    drawPacked (x + 248) (y + 176) 3 colWhite bg (pack8 0x54 0x20 0x53 0x4C 0x4F 0x54 0x20 0x30) 8
+    drawPacked (x + 440) (y + 176) 3 colWhite bg (pack8 0x20 0x4F 0x52 0x20 0x52 0x45 0x2D 0x41) 8
+    drawPacked (x + 632) (y + 176) 3 colWhite bg (pack4 0x55 0x54 0x48 0x20) 3
+  else if sstat == syncStatusOffline then
+    -- "OFFLINE / NO WIFI"
+    drawPacked (x + 56) (y + 68) 5 fg bg (pack8 0x4F 0x46 0x46 0x4C 0x49 0x4E 0x45 0x20) 8
+    drawPacked (x + 376) (y + 68) 5 fg bg (pack8 0x2F 0x20 0x4E 0x4F 0x20 0x57 0x49 0x46) 8
+    drawCh (x + 696) (y + 68) 0x49 5 fg bg
+    -- "CONNECT WI-FI IN SETTINGS"
+    drawPacked (x + 56) (y + 176) 3 colWhite bg (pack8 0x43 0x4F 0x4E 0x4E 0x45 0x43 0x54 0x20) 8
+    drawPacked (x + 248) (y + 176) 3 colWhite bg (pack8 0x57 0x49 0x2D 0x46 0x49 0x20 0x49 0x4E) 8
+    drawPacked (x + 440) (y + 176) 3 colWhite bg (pack8 0x20 0x53 0x45 0x54 0x54 0x49 0x4E 0x47) 8
+    drawCh (x + 632) (y + 176) 0x53 3 colWhite bg
+  else if sstat == syncStatusTimeout then
+    -- "HOST TIMEOUT"
+    drawPacked (x + 56) (y + 68) 5 fg bg (pack8 0x48 0x4F 0x53 0x54 0x20 0x54 0x49 0x4D) 8
+    drawPacked (x + 376) (y + 68) 5 fg bg (pack4 0x45 0x4F 0x55 0x54) 4
+    -- "CHECK SLOT 1 IP & :23373"
+    drawPacked (x + 56) (y + 176) 3 colWhite bg (pack8 0x43 0x48 0x45 0x43 0x4B 0x20 0x53 0x4C) 8
+    drawPacked (x + 248) (y + 176) 3 colWhite bg (pack8 0x4F 0x54 0x20 0x31 0x20 0x49 0x50 0x20) 8
+    drawPacked (x + 440) (y + 176) 3 colWhite bg (pack8 0x26 0x20 0x3A 0x32 0x33 0x33 0x37 0x33) 8
+  else if sstat == syncStatusNoHost then
+    -- "NO HOST (SLOT 1)"
+    drawPacked (x + 56) (y + 68) 5 fg bg (pack8 0x4E 0x4F 0x20 0x48 0x4F 0x53 0x54 0x20) 8
+    drawPacked (x + 376) (y + 68) 5 fg bg (pack8 0x28 0x53 0x4C 0x4F 0x54 0x20 0x31 0x29) 8
+    -- "UNLOCK VAULT & SET IP:PORT"
+    drawPacked (x + 56) (y + 176) 3 colWhite bg (pack8 0x55 0x4E 0x4C 0x4F 0x43 0x4B 0x20 0x56) 8
+    drawPacked (x + 248) (y + 176) 3 colWhite bg (pack8 0x41 0x55 0x4C 0x54 0x20 0x26 0x20 0x53) 8
+    drawPacked (x + 440) (y + 176) 3 colWhite bg (pack8 0x45 0x54 0x20 0x49 0x50 0x3A 0x50 0x4F) 8
+    drawPacked (x + 632) (y + 176) 3 colWhite bg (pack4 0x52 0x54 0x20 0x20) 2
+  else if sstat == syncStatusHttpErr then
+    -- "HTTP SYNC ERROR"
+    drawPacked (x + 56) (y + 68) 5 fg bg (pack8 0x48 0x54 0x54 0x50 0x20 0x53 0x59 0x4E) 8
+    drawPacked (x + 376) (y + 68) 5 fg bg (pack8 0x43 0x20 0x45 0x52 0x52 0x4F 0x52 0x20) 7
+    -- "CHECK BEEPER DESKTOP API"
+    drawPacked (x + 56) (y + 176) 3 colWhite bg (pack8 0x43 0x48 0x45 0x43 0x4B 0x20 0x42 0x45) 8
+    drawPacked (x + 248) (y + 176) 3 colWhite bg (pack8 0x45 0x50 0x45 0x52 0x20 0x44 0x45 0x53) 8
+    drawPacked (x + 440) (y + 176) 3 colWhite bg (pack8 0x4B 0x54 0x4F 0x50 0x20 0x41 0x50 0x49) 8
+  else if sstat == syncStatusSyncing then
+    -- "SYNCING CHATS..."
+    drawPacked (x + 56) (y + 68) 5 fg bg (pack8 0x53 0x59 0x4E 0x43 0x49 0x4E 0x47 0x20) 8
+    drawPacked (x + 376) (y + 68) 5 fg bg (pack8 0x43 0x48 0x41 0x54 0x53 0x2E 0x2E 0x2E) 8
+    -- "CONTACTING BEEPER DESKTOP"
+    drawPacked (x + 56) (y + 176) 3 colWhite bg (pack8 0x43 0x4F 0x4E 0x54 0x41 0x43 0x54 0x49) 8
+    drawPacked (x + 248) (y + 176) 3 colWhite bg (pack8 0x4E 0x47 0x20 0x42 0x45 0x45 0x50 0x45) 8
+    drawPacked (x + 440) (y + 176) 3 colWhite bg (pack8 0x52 0x20 0x44 0x45 0x53 0x4B 0x54 0x4F) 8
+    drawCh (x + 632) (y + 176) 0x50 3 colWhite bg
+  else if sstat == syncStatusOk then
+    -- "SYNCED N CHATS"
+    drawPacked (x + 56) (y + 68) 5 fg bg (pack8 0x53 0x59 0x4E 0x43 0x45 0x44 0x20 0x20) 7
+    drawCh (x + 336) (y + 68) (0x30 + (if presentCount <= 9 then presentCount else 9)) 5 fg bg
+    drawPacked (x + 376) (y + 68) 5 fg bg (pack8 0x20 0x43 0x48 0x41 0x54 0x53 0x20 0x20) 6
+    -- "NO RECENT MESSAGES IN INBOX"
+    drawPacked (x + 56) (y + 176) 3 colWhite bg (pack8 0x4E 0x4F 0x20 0x52 0x45 0x43 0x45 0x4E) 8
+    drawPacked (x + 248) (y + 176) 3 colWhite bg (pack8 0x54 0x20 0x4D 0x45 0x53 0x53 0x41 0x47) 8
+    drawPacked (x + 440) (y + 176) 3 colWhite bg (pack8 0x45 0x53 0x20 0x49 0x4E 0x20 0x49 0x4E) 8
+    drawPacked (x + 632) (y + 176) 3 colWhite bg (pack4 0x42 0x4F 0x58 0x20) 3
+  else
+    -- "NOT SYNCED YET"
+    drawPacked (x + 56) (y + 68) 5 fg bg (pack8 0x4E 0x4F 0x54 0x20 0x53 0x59 0x4E 0x43) 8
+    drawPacked (x + 376) (y + 68) 5 fg bg (pack8 0x45 0x44 0x20 0x59 0x45 0x54 0x20 0x20) 6
+    -- "CONNECT WI-FI OR USB PROXY"
+    drawPacked (x + 56) (y + 176) 3 colWhite bg (pack8 0x43 0x4F 0x4E 0x4E 0x45 0x43 0x54 0x20) 8
+    drawPacked (x + 248) (y + 176) 3 colWhite bg (pack8 0x57 0x49 0x2D 0x46 0x49 0x20 0x4F 0x52) 8
+    drawPacked (x + 440) (y + 176) 3 colWhite bg (pack8 0x20 0x55 0x53 0x42 0x20 0x50 0x52 0x4F) 8
+    drawPacked (x + 632) (y + 176) 3 colWhite bg (pack4 0x58 0x59 0x20 0x20) 2
+
 private partial def drawAllThreadsLoop (slot selectedSlot pressedBtn : UInt64) : BaseIO Unit := do
   if slot >= maxSlots then return ()
   drawThreadCard slot selectedSlot pressedBtn
   drawAllThreadsLoop (slot + 1) selectedSlot pressedBtn
 
-/-- Renders the quick-reply feedback strip (`y = 1656..1796`). -/
-private def drawStatusStrip (selectedSlot lastReplyId : UInt64) : BaseIO Unit := do
+/-- Renders the quick-reply & sync feedback strip (`y = 1656..1796`, right side `x>=860` kept clear
+    for `pixel_main.c:beeper_draw_compose_pill`). -/
+private def drawStatusStrip (selectedSlot lastReplyId uiFlags presentCount : UInt64) : BaseIO Unit := do
   drawBorderBox cardX statusStripY cardW statusStripH 2 colPanel colPanelBorder
-  -- Left: "SLOT #X" (scale 3 -> x = 80, y = 1712)
+  -- Left: "THREAD #X" (scale 3 -> x = 80..296, y = 1712)
   drawPacked 80 1712 3 colCyan colPanel
     (pack8 0x54 0x48 0x52 0x45 0x41 0x44 0x20 0x23) 8
   let sNum := if selectedSlot < maxSlots then selectedSlot + 1 else 1
   drawCh 272 1712 (0x30 + sNum) 3 colWhite colPanel
 
-  -- Right feedback status (x = 360, y = 1712, scale 3)
+  -- Middle feedback status (x = 360..840, y = 1712, scale 3 -> max 20 chars)
   if lastReplyId == 0 then
     -- "SENT: OK"
     drawPacked 360 1712 3 colEmerald colPanel
@@ -990,13 +1184,42 @@ private def drawStatusStrip (selectedSlot lastReplyId : UInt64) : BaseIO Unit :=
       (pack8 0x45 0x49 0x50 0x54 0x20 0x53 0x45 0x4E) 8
     drawCh 744 1712 0x54 3 colCyan colPanel
   else
-    -- "TAP QUICK REPLY TO SEND"
-    drawPacked 360 1712 3 colMuted colPanel
-      (pack8 0x54 0x41 0x50 0x20 0x51 0x55 0x49 0x43) 8
-    drawPacked 552 1712 3 colMuted colPanel
-      (pack8 0x4B 0x20 0x52 0x45 0x50 0x4C 0x59 0x20) 8
-    drawPacked 744 1712 3 colMuted colPanel
-      (pack8 0x54 0x4F 0x20 0x53 0x45 0x4E 0x44 0x20) 7
+    let sstat := extractSyncStatus uiFlags
+    if sstat == syncStatusOk then
+      -- "SYNCED N CHATS" (14 chars -> ends at 696 < 860)
+      drawPacked 360 1712 3 colEmerald colPanel (pack8 0x53 0x59 0x4E 0x43 0x45 0x44 0x20 0x20) 7
+      drawCh 528 1712 (0x30 + (if presentCount <= 9 then presentCount else 9)) 3 colEmerald colPanel
+      drawPacked 552 1712 3 colEmerald colPanel (pack8 0x20 0x43 0x48 0x41 0x54 0x53 0x20 0x20) 6
+    else if sstat == syncStatusNeedToken then
+      -- "NEED TOKEN (401)" (16 chars -> ends at 744 < 860)
+      drawPacked 360 1712 3 colRed colPanel (pack8 0x4E 0x45 0x45 0x44 0x20 0x54 0x4F 0x4B) 8
+      drawPacked 552 1712 3 colRed colPanel (pack8 0x45 0x4E 0x20 0x28 0x34 0x30 0x31 0x29) 8
+    else if sstat == syncStatusOffline then
+      -- "OFFLINE / NO WIFI" (17 chars -> ends at 768 < 860)
+      drawPacked 360 1712 3 colAmber colPanel (pack8 0x4F 0x46 0x46 0x4C 0x49 0x4E 0x45 0x20) 8
+      drawPacked 552 1712 3 colAmber colPanel (pack8 0x2F 0x20 0x4E 0x4F 0x20 0x57 0x49 0x46) 8
+      drawCh 744 1712 0x49 3 colAmber colPanel
+    else if sstat == syncStatusTimeout then
+      -- "HOST TIMEOUT"
+      drawPacked 360 1712 3 colAmber colPanel (pack8 0x48 0x4F 0x53 0x54 0x20 0x54 0x49 0x4D) 8
+      drawPacked 552 1712 3 colAmber colPanel (pack4 0x45 0x4F 0x55 0x54) 4
+    else if sstat == syncStatusNoHost then
+      -- "NO HOST (SLOT 1)"
+      drawPacked 360 1712 3 colAmber colPanel (pack8 0x4E 0x4F 0x20 0x48 0x4F 0x53 0x54 0x20) 8
+      drawPacked 552 1712 3 colAmber colPanel (pack8 0x28 0x53 0x4C 0x4F 0x54 0x20 0x31 0x29) 8
+    else if sstat == syncStatusHttpErr then
+      -- "HTTP SYNC ERROR"
+      drawPacked 360 1712 3 colRed colPanel (pack8 0x48 0x54 0x54 0x50 0x20 0x53 0x59 0x4E) 8
+      drawPacked 552 1712 3 colRed colPanel (pack8 0x43 0x20 0x45 0x52 0x52 0x4F 0x52 0x20) 7
+    else if sstat == syncStatusSyncing then
+      -- "SYNCING..."
+      drawPacked 360 1712 3 colCyan colPanel (pack8 0x53 0x59 0x4E 0x43 0x49 0x4E 0x47 0x2E) 8
+      drawPacked 552 1712 3 colCyan colPanel (pack4 0x2E 0x2E 0x20 0x20) 2
+    else
+      -- "TAP REPLY OR SEND" (17 chars -> ends at 768 < 860, no overlap with compose pill!)
+      drawPacked 360 1712 3 colMuted colPanel (pack8 0x54 0x41 0x50 0x20 0x52 0x45 0x50 0x4C) 8
+      drawPacked 552 1712 3 colMuted colPanel (pack8 0x59 0x20 0x4F 0x52 0x20 0x53 0x45 0x4E) 8
+      drawCh 744 1712 0x44 3 colMuted colPanel
 
 /-- Renders quick-reply buttons (`4..8`) and bottom nav buttons (`9..10`). -/
 private def drawActionButton (b pressedBtn : UInt64) : BaseIO Unit := do
@@ -1104,11 +1327,12 @@ private def drawFooter : BaseIO Unit := do
 
 /-- Full pure-Lean OLED renderer for the Pixel 9 Pro XL (`1344 × 2992`, `y >= 170`) Beeper Inbox UI.
     - `batteryPct`   : `0..100` (or `> 100` if unknown)
-    - `uiFlags`      : bit 0 = USB proxy online, bit 1 = E2EE active, bit 2 = touch pressed
+    - `uiFlags`      : bit 0 = proxy online, bit 1 = E2EE active, bit 2 = touch pressed,
+                       bits 6..4 = `syncStatus` (`0`=legacy, `1`=OK, `2`=401, `3`=OFFLINE, `4`=TIMEOUT, `5`=NO HOST, `6`=HTTP ERR, `7`=SYNCING)
     - `selectedSlot` : active thread index `0..3`
     - `pressedBtn`   : `0..10` to highlight pressed button, or `0xFF` for none
     - `totalUnread`  : `0..99`
-    - `lastReplyId`  : `0..4` ("SENT: ..."), `5` ("READ RECEIPT SENT"), `0xFF` (idle hint)
+    - `lastReplyId`  : `0..4` ("SENT: ..."), `5` ("READ RECEIPT SENT"), `0xFF` (sync/idle banner)
     - `touchX/Y`     : calibrated touch coordinates (`0..1343`, `0..2991`) -/
 @[export silo_beeper_draw_inbox]
 def drawInbox
@@ -1116,12 +1340,18 @@ def drawInbox
     BaseIO Unit := do
   -- Clear safe OLED area (`y = 170..2992`) without touching punch-hole camera (`y = 0..169`)
   fillRect 0 safeTopY displayWidth (displayHeight - safeTopY) colBg
-  drawHeaderBar batteryPct.toUInt64 uiFlags.toUInt64 totalUnread.toUInt64
-  drawAllThreadsLoop 0 selectedSlot.toUInt64 pressedBtn.toUInt64
-  drawStatusStrip selectedSlot.toUInt64 lastReplyId.toUInt64
+  let flags64 := uiFlags.toUInt64
+  let presentCount ← countPresentSlotsLoop 0 0
+  drawHeaderBar batteryPct.toUInt64 flags64 totalUnread.toUInt64
+  if presentCount == 0 then
+    drawEmptyStatusBanner flags64 0
+    drawAllThreadsLoop 1 selectedSlot.toUInt64 pressedBtn.toUInt64
+  else
+    drawAllThreadsLoop 0 selectedSlot.toUInt64 pressedBtn.toUInt64
+  drawStatusStrip selectedSlot.toUInt64 lastReplyId.toUInt64 flags64 presentCount
   drawActionButtonsLoop 4 pressedBtn.toUInt64
   drawFooter
-  if (uiFlags.toUInt64 &&& uiFlagTouchPressed) != 0 then
+  if (flags64 &&& uiFlagTouchPressed) != 0 then
     drawCrosshair touchX.toUInt64 touchY.toUInt64
 
 /-! ## 9. Free-Text QWERTY `MSG_TEXT_REPLY (0x08)` & Untethered Wi-Fi 7 UDP `SBP1` Transport -/

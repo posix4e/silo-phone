@@ -22,7 +22,7 @@ Every address, GPIO bank/pin, clock gate, and wake sequence is verified verbatim
 
 ---
 
-## 2. Exported C API (4 Exports, 0 New C Externs, 0 `lean.h` Changes, 0 Heap Allocs)
+## 2. Exported C API (6 Exports, 0 New C Externs, 0 `lean.h` Changes, 0 Heap Allocs)
 
 No `initialize_*()` call is required (all constants are `abbrev`-inlined). Reuses ONLY `el2_hw_read32`, `el2_hw_write32`, and `el2_delay_ms`.
 
@@ -41,6 +41,18 @@ extern uint64_t silo_ese_probe_safe(void);
 
 /* 100% read-only Qualcomm 3D Sonic Gen 2 (qfs4008) gpa7-6 IPC GPIO probe */
 extern uint64_t silo_fp_probe_safe(void);
+
+/* NCI 2.0 RF discovery for NFC-A Passive Poll over hsi2c_9@0x10C90000 (ST21NFC @ 0x08).
+ * Sends RF_DISCOVER_CMD (21 03 03 01 00 01), waits for RF_DISCOVER_RSP (41 03 01 00).
+ * Safety: ZERO access to TZPC-guarded PMU_ALIVE 0x15463E84, gpa0-1, gph1-5, or gph1-6.
+ * Returns (ok<<63) | (txOk<<62) | (rspOk<<61) | ((status&0xFF)<<8) | irq */
+extern uint64_t silo_nfc_rf_discover_start(void);
+
+/* Polls ST21NFC @ 0x08 for NCI 2.0 RF_INTF_ACTIVATED_NTF (61 05 ...), skipping other packets.
+ * Extracts up to 6 NFC-A UID bytes (big-endian wire order in uid48, full NFCID1 len in uidLen).
+ * Safety: ZERO access to TZPC-guarded PMU_ALIVE 0x15463E84, gpa0-1, gph1-5, or gph1-6.
+ * Returns (ok<<63) | ((tech&0x7F)<<56) | ((uidLen&0xFF)<<48) | uid48 (0 on timeout/truncation) */
+extern uint64_t silo_nfc_rf_poll_tag_uid(void);
 ```
 
 ---
@@ -79,15 +91,16 @@ uint64_t nfc_nci  = (!g_hw.is_qemu_virt) ? silo_nfc_probe_nci() : 0ULL;
 
 ## 4. Verification Summary
 
-- **Lean Compiler (`lean4-secret-handles` `-c`):** **0 warnings, 0 errors**, all **4** kernel-checked `decide` proof bundles verified:
+- **Safety Invariant (commit `e8b673c` preserved):** Zero writes to TZPC-guarded `PMU_ALIVE 0x15463E84` (read-only in probe exports, untouched in RF discovery exports) and zero toggles of `gpa0-1` (`ese_chip_enable`) or `gph1-5` (`esereset`).
+- **Lean Compiler (`lean4-stack-v4` `-c`):** **0 warnings, 0 errors**, all **5** kernel-checked `decide` proof bundles verified:
   - `nfc_nci20_framing_and_parse_proofs` (`CORE_RESET_CMD 20 00 01 01`, `CORE_INIT_CMD 20 01 02 00 00`, `0x7E` idle stripping, NCI 2.0 `CORE_RESET_NTF` `ver=0x20, mfg=0x06, fwVer32` extraction)
   - `nfc_hsi2c9_addr_and_alignment_proofs` (`ST21NFC 0x08 -> 0x2000`, 4-byte/4K alignment of all 14 MMIO bases)
   - `ese_st54l_and_fp_qbt_gpio_mask_proofs` (`gpa7-5` vs `gpa7-6` non-collision, `gph1-3/5/6` pairwise distinct, `gpa0-1` shifts)
   - `nfc_probe_result_packing_proofs` (zero-overlap bitfield packing `0xF020060201050A0D`)
-- **Freestanding AArch64 Compile & Zero-Alloc Link:**
-  - `clang --target=aarch64-unknown-none-elf -I include -DNDEBUG -Werror=implicit-function-declaration`: **0 warnings, 0 errors** (all 4 `silo_*` symbols exported).
-  - `ld64.lld -pie -nostdlib --no-dynamic-linker --gc-sections` linked with **ONLY `el2_hw_read32`/`el2_hw_write32`/`el2_delay_ms`** (no `lean_alloc_ctor`/`lean_dec_ref`): **`ZERO_ALLOC_LLD_LINK_OK (8.6K)`** — proves **0 heap allocations and 0 `Nat`/`Int`/`String` symbols**.
-- **Live Host C Mock-I2C / Mock-GPIO Smoke Test (asserts on, `-Wl,-dead_strip`, no `initialize_*`):**
-  - `SAFE PROBES OK (0 MMIO writes): nfc=0x8000000000000402 ese=0xf208122200410003 fp=0xc801f3000f000040` (verifies `spi_15` untouched while clock-gated, read cleanly when unmasked)
-  - `ST21NFC NCI 2.0 PROBE OK: res=0xf020060201050a0e (ver=0x20 mfg=0x06 fw=0x0201050a)` (verifies `PMU_ALIVE+0x3E84 BIT(16)`, 4-edge double LOW reset pulse, leading `0x7E` idle strip, `CORE_RESET_CMD` + `CORE_INIT_CMD` wire bytes)
+  - `nfc_rf_discover_and_activated_proofs` (`RF_DISCOVER_CMD` `21 03 03 01 00 01`, `RF_DISCOVER_RSP` `41 03`, `RF_INTF_ACTIVATED_NTF` `61 05`, `packRfActivatedResult`)
+- **Offline Zero-Alloc Check + Freestanding AArch64 `ld.lld -pie -nostdlib --gc-sections`:** `ZERO_ALLOC_OK` grep on generated C, `LINK_OK 33K` (combined with `SiloBluetooth` + `SiloBeeperHttp`) with **0 undefined `lean_*` symbols** reachable from exports.
+- **Host C Mock-I2C / Mock-GPIO Smoke Test (`SMOKE_ALL_PASS`):** verified exact 6-byte `21 03 03 01 00 01` TX, `0x7E` idle strip on `41 03 01 00`, skipping `60 06` before `61 05`, 4-byte NFC-A UID (`0x8004000004A1B2C3`), 7-byte UID truncation to 6 bytes preserving `uidLen=7` (`0x8007041122334455`), non-NFC-A tech (`0x8100000000000000`), and `forbidden_writes=0 nfc_reads=0` (zero access to `0x15463E84`, `gpa0-1`, `gph1-5`, `gph1-6`).
+- **Previous Live-Safe Host Smoke Test:**
+  - `SAFE PROBES OK (0 MMIO writes): nfc=0x8000000000000402 ese=0xf208122200410003 fp=0xc801f3000f000040`
+  - `ST21NFC NCI 2.0 PROBE OK: res=0xf020060201050a0e (ver=0x20 mfg=0x06 fw=0x0201050a)`
   - `ST21NFC NACK SAFETY OK: res=0x000000000000000e (nciOk=0)`

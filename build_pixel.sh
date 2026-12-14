@@ -27,12 +27,12 @@ CFLAGS=(
   --target=aarch64-unknown-none-elf
   -ffreestanding -nostdinc
   -isystem "$TOOLCHAIN/include/clang"
-  -O2 -fno-stack-protector -fpie
+  -Os -fno-stack-protector -fpie
   -DSILO_DEBUG_CRASH_GUARD=${SILO_DEBUG_CRASH_GUARD:-1}
   -mstrict-align -fdata-sections -ffunction-sections
 )
 
-echo "1. Compiling Pure-Lean 4 drivers with lean4-secret-handles (47 drivers: incremental, set FORCE_CLEAN=1 to rebuild all)..."
+echo "1. Compiling Pure-Lean 4 drivers with lean4-secret-handles (50 drivers: incremental, set FORCE_CLEAN=1 to rebuild all)..."
 compile_lean() {
   local mod="$1" src="$2"
   if [ "${FORCE_CLEAN:-0}" = "1" ] || [ ! -f "build/${mod}.o" ] || [ "$src" -nt "build/${mod}.o" ] || [ "include/lean/lean.h" -nt "build/${mod}.o" ]; then
@@ -53,12 +53,15 @@ compile_lean SiloAcpm drivers/touch/SiloAcpm.lean
 compile_lean SiloUsb drivers/usb/SiloUsb.lean
 compile_lean SiloS2mpu drivers/security/SiloS2mpu.lean
 compile_lean SiloSecElem drivers/security/SiloSecElem.lean
+compile_lean SiloTrustyTipc drivers/security/SiloTrustyTipc.lean
+compile_lean SiloShield drivers/security/SiloShield.lean
 compile_lean SiloPhoneUi drivers/ui/SiloPhoneUi.lean
 compile_lean SiloShell drivers/ui/SiloShell.lean
 compile_lean SiloKeyboard drivers/ui/SiloKeyboard.lean
 compile_lean SiloRadioUi drivers/ui/SiloRadioUi.lean
 compile_lean SiloCallUi drivers/ui/SiloCallUi.lean
 compile_lean SiloHwDash drivers/ui/SiloHwDash.lean
+compile_lean SiloSettingsUi drivers/ui/SiloSettingsUi.lean
 compile_lean SiloHaptics drivers/haptics/SiloHaptics.lean
 compile_lean SiloAudio drivers/audio/SiloAudio.lean
 compile_lean SiloMic drivers/audio/SiloMic.lean
@@ -104,13 +107,14 @@ echo "3. Building position-independent ARM64 EL2 Silo Image..."
   -o build/silo-pixel.Image \
   build/pixel_boot.o build/fdt.o build/pixel_main.o \
   build/SiloEl2.o build/SiloGpio.o build/SiloUfs.o build/SiloUfsRead.o build/SiloUfsScan.o build/SiloExt4.o build/SiloTouch.o \
-  build/SiloAcpm.o build/SiloUsb.o build/SiloS2mpu.o build/SiloSecElem.o build/SiloPhoneUi.o \
-  build/SiloShell.o build/SiloKeyboard.o build/SiloRadioUi.o build/SiloCallUi.o build/SiloHwDash.o build/SiloHaptics.o build/SiloAudio.o build/SiloMic.o \
+  build/SiloAcpm.o build/SiloUsb.o build/SiloS2mpu.o build/SiloSecElem.o build/SiloTrustyTipc.o build/SiloShield.o build/SiloPhoneUi.o \
+  build/SiloShell.o build/SiloKeyboard.o build/SiloRadioUi.o build/SiloCallUi.o build/SiloHwDash.o build/SiloSettingsUi.o build/SiloHaptics.o build/SiloAudio.o build/SiloMic.o \
   build/SiloBeeper.o build/SiloBeeperHttp.o build/SiloXhci.o build/SiloCamera.o build/SiloCameraHw.o build/SiloCameraCsis.o build/SiloCameraSensor.o build/SiloCameraDebayer.o build/SiloCameraOps.o build/SiloVault.o build/SiloSecretStore.o build/SiloNet.o build/SiloSipPhone.o build/SiloBluetooth.o build/SiloNfcFp.o build/SiloSensors.o \
   build/SiloWifiPcie.o build/SiloWifiS2mpu.o build/SiloWifiMsgBuf.o build/SiloWifiFlow.o build/SiloWifiNet.o build/SiloModemPcie.o build/SiloModemToc.o build/SiloModemIpc.o build/SiloModemBoot.o build/SiloModemControl.o build/SiloModemPktProc.o build/blob_vm_embed.o
 
 echo "4. Packing Android Header v4 boot.img..."
 python3 mkbootv4.py build/silo-pixel.Image build/silo-pixel-boot.img
+python3 -c 'import os, struct, sys; b=open("build/silo-pixel.Image","rb").read(64); _,isz=struct.unpack_from("<QQ",b,8); bsz=os.path.getsize("build/silo-pixel-boot.img"); end_pa=0x80080000+isz; print(f"  Image footprint: boot.img={bsz} B (max 1048576 B), end_pa={hex(end_pa)}"); sys.exit(1 if bsz >= 1048576 else 0)'
 
 if [ "${SILO_SKIP_QEMU:-0}" = "1" ]; then
   echo "5. Skipping QEMU boot (SILO_SKIP_QEMU=1)."

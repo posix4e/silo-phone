@@ -7,6 +7,7 @@ Commands:
   fault-test         Send '!' over USB-C and verify live recoverable EL2 Crash Guard trap.
   reboot-fb          Send 'F' over USB-C and wait until fastboot detects the device.
   dialer             Send 'U' over USB-C to toggle Console <-> Pure-Lean Phone Dialer UI.
+  cell-up [--timeout S]  Send 'D' over USB-C and stream standalone LTE bring-up + ping/DNS.
   deploy             If running Silo EL2, send 'F' -> wait for fastboot -> RAM-boot image -> wait for 18d1:5110 -> print full boot log!
 """
 import ctypes, json, os, subprocess, sys, time
@@ -217,6 +218,50 @@ def main():
             lib.libusb_release_interface(h, 0)
             lib.libusb_close(h)
             return 0
+        elif cmd == "cell-up":
+            timeout_s = 300.0
+            if len(sys.argv) >= 4 and sys.argv[2] == "--timeout":
+                timeout_s = float(sys.argv[3])
+            h, _ = open_silo(ctx, 5.0)
+            if not h:
+                print("ERROR: 18d1:5110 not found", file=sys.stderr)
+                return 1
+            buf = (ctypes.c_ubyte * 512)()
+            for _ in range(32):
+                got = ctypes.c_int(0)
+                if lib.libusb_bulk_transfer(h, 0x81, buf, 512, ctypes.byref(got), 25) != 0 or got.value == 0:
+                    break
+            rc = send_cmd(h, "D")
+            if rc != 0:
+                print(f"ERROR: Failed to send 'D' rc={rc}", file=sys.stderr)
+                lib.libusb_release_interface(h, 0)
+                lib.libusb_close(h)
+                return 1
+            out = bytearray()
+            t0 = time.monotonic()
+            done_at = None
+            while time.monotonic() - t0 < timeout_s:
+                got = ctypes.c_int(0)
+                r = lib.libusb_bulk_transfer(h, 0x81, buf, 512, ctypes.byref(got), 250)
+                if r == 0 and got.value > 0:
+                    chunk = bytes(buf[:got.value])
+                    out.extend(chunk)
+                    sys.stdout.write(chunk.decode("utf-8", "replace"))
+                    sys.stdout.flush()
+                    txt_now = out.decode("utf-8", "replace")
+                    if done_at is None and (
+                        "[CELL-UP] DONE " in txt_now or "[CELL-UP] FAIL " in txt_now
+                    ):
+                        done_at = time.monotonic()
+                elif done_at is not None and (time.monotonic() - done_at) >= 0.35:
+                    break
+            lib.libusb_release_interface(h, 0)
+            lib.libusb_close(h)
+            txt = out.decode("utf-8", "replace")
+            if txt and not txt.endswith("\n"):
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+            return 0 if ("[CELL-UP] DONE " in txt and "ping=OK(" in txt) else 1
         elif cmd == "reboot-fb":
             h, _ = open_silo(ctx, 3.0)
             if h:

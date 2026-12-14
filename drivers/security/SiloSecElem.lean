@@ -287,6 +287,19 @@ private def spi15PrepMode0 : BaseIO Unit := do
   hwWrite32 (spi15Base + regSpiChCfg) 0x00000003
   drainSpi15Rx 64
 
+private def spi15EnsureMode0 : BaseIO Unit := do
+  let con ← hwRead32 gpioGpp22Con
+  let chCfg ← hwRead32 (spi15Base + regSpiChCfg)
+  let modeCfg ← hwRead32 (spi15Base + regSpiModeCfg)
+  if ((con.toUInt64 &&& 0xF0) == 0x20) &&
+     ((chCfg.toUInt64 &&& 0x3F) == 0x03) &&
+     (modeCfg.toUInt64 == 0) then
+    hwWrite32 (spi15Base + regSpiSlaveSel) 1
+    hwWrite32 (spi15Base + regSpiPendingClr) 0x1F
+    drainSpi15Rx 64
+  else
+    spi15PrepMode0
+
 private def spi15XferByte (txb : UInt64) : BaseIO UInt64 := do
   hwWrite32 (spi15Base + regSpiTxData) (txb &&& 0xFF).toUInt32
   let r ← waitSpi15Rx 20000
@@ -353,10 +366,10 @@ private partial def lrcXorLoop (i len lrcAcc : UInt64) : BaseIO UInt64 := do
   let d ← spi15XferByte 0x00
   lrcXorLoop (i + 1) len (lrcAcc ^^^ d)
 
-/-- Attempts 1-byte XOR LRC T=1' S-Block `RESYNC_REQ` (`<txNad> C0 00 <lrc>`) over `spi_15`.
+/-- Attempts 1-byte XOR LRC T=1' S-Block `RESYNC_REQ` (`<txNad> C0 00 <lrc>`) over `spi_15`
+    without resetting SPI15.
     Returns `(ok << 63) | (lrcOk << 62) | (txNad << 32) | (rxNad << 24) | (pcb << 16) | (len << 8) | firstB`. -/
-private def tryResyncLrc (txNad : UInt64) : BaseIO UInt64 := do
-  spi15PrepMode0
+private def tryResyncLrcNoPrep (txNad : UInt64) : BaseIO UInt64 := do
   let lrc := lrc3 txNad t1PcbResyncReq 0x00
   hwWrite32 (spi15Base + regSpiSlaveSel) 0
   let _ ← spi15XferByte txNad
@@ -375,26 +388,46 @@ private def tryResyncLrc (txNad : UInt64) : BaseIO UInt64 := do
   let lFin ← if len <= 8 then lrcXorLoop 0 len l0 else pure l0
   let rxLrc ← spi15XferByte 0x00
   hwWrite32 (spi15Base + regSpiSlaveSel) 1
+  let expectRxNad : UInt64 := if txNad == t1NadStH2S then t1NadStS2H else t1NadStH2S
   let lrcOk : UInt64 := if len <= 8 && (rxLrc &&& 0xFF) == (lFin &&& 0xFF) then 1 else 0
-  let ok    : UInt64 := if pcb == t1PcbResyncRsp && len == 0 && lrcOk == 1 then 1 else 0
+  let ok    : UInt64 := if rxNad == expectRxNad && pcb == t1PcbResyncRsp && len == 0 && lrcOk == 1 then 1 else 0
   return (ok <<< 63) ||| (lrcOk <<< 62) |||
          ((txNad &&& 0xFF) <<< 32) ||| (rxNad <<< 24) |||
          ((pcb &&& 0xFF) <<< 16) ||| ((len &&& 0xFF) <<< 8) ||| (nadR &&& 0xFF)
 
 /-- Sends read-only ST54L T=1' S-Block `RESYNC_REQ` using 1-byte XOR LRC framing.
-    Tries `txNad = 0x12` first, then `0x21` if needed. Never toggles reset/enable! -/
+    Preps SPI once, tries `txNad = 0x12` first, and only falls back to `0x21` if `0x12`
+    receives no ST54L reply (`rxNad != 0x21`). Never toggles reset/enable! -/
 @[export silo_ese_t1_resync]
 def eseT1Resync : BaseIO UInt64 := do
   let err ← checkEseReadyReadOnly
   if err != 0 then return err
-  let r1 ← tryResyncLrc t1NadStH2S
+  spi15PrepMode0
+  let r1 ← tryResyncLrcNoPrep t1NadStH2S
   if (r1 >>> 63) != 0 then return r1
+  if ((r1 >>> 24) &&& 0xFF) == t1NadStS2H then return r1
   delayMs 5
-  let r2 ← tryResyncLrc t1NadStS2H
+  let r2 ← tryResyncLrcNoPrep t1NadStS2H
   if (r2 >>> 63) != 0 then return r2
   if ((r2 >>> 24) &&& 0xFF) != 0 then return r2
   if ((r1 >>> 24) &&& 0xFF) != 0 then return r1
   return r2
+
+private def sendApdu5Lrc (txNad ns cla ins p1 p2 le : UInt64) : BaseIO Unit := do
+  let pcb : UInt64 := if (ns &&& 1) != 0 then t1PcbIblockNs1 else t1PcbIblockNs0
+  let lrc := lrc8 (txNad &&& 0xFF) pcb 0x05
+                  (cla &&& 0xFF) (ins &&& 0xFF) (p1 &&& 0xFF) (p2 &&& 0xFF) (le &&& 0xFF)
+  hwWrite32 (spi15Base + regSpiSlaveSel) 0
+  let _ ← spi15XferByte (txNad &&& 0xFF)
+  let _ ← spi15XferByte pcb
+  let _ ← spi15XferByte 0x05
+  let _ ← spi15XferByte (cla &&& 0xFF)
+  let _ ← spi15XferByte (ins &&& 0xFF)
+  let _ ← spi15XferByte (p1 &&& 0xFF)
+  let _ ← spi15XferByte (p2 &&& 0xFF)
+  let _ ← spi15XferByte (le &&& 0xFF)
+  let _ ← spi15XferByte lrc
+  hwWrite32 (spi15Base + regSpiSlaveSel) 1
 
 private partial def readIblockPayloadLrc (rxNad pcb len idx lrcAcc r0 r1 r2 r3 r4 r5 prev2 prev1 : UInt64) :
     BaseIO UInt64 := do
@@ -403,7 +436,7 @@ private partial def readIblockPayloadLrc (rxNad pcb len idx lrcAcc r0 r1 r2 r3 r
     let lrcOk : UInt64 := if (rxLrc &&& 0xFF) == (lrcAcc &&& 0xFF) then 1 else 0
     let trng48 := (r0 <<< 40) ||| (r1 <<< 32) ||| (r2 <<< 24) ||| (r3 <<< 16) ||| (r4 <<< 8) ||| r5
     let sw16 := ((prev2 &&& 0xFF) <<< 8) ||| (prev1 &&& 0xFF)
-    if lrcOk == 1 && sw16 == 0x9000 then
+    if lrcOk == 1 && sw16 == 0x9000 && len >= 8 then
       return (sw16 <<< 48) ||| (trng48 &&& 0xFFFFFFFFFFFF)
     else
       return ((sw16 &&& 0x7FFF) <<< 48) ||| ((lrcOk &&& 1) <<< 32) |||
@@ -418,61 +451,6 @@ private partial def readIblockPayloadLrc (rxNad pcb len idx lrcAcc r0 r1 r2 r3 r
   let r5' := if idx == 5 then d else r5
   readIblockPayloadLrc rxNad pcb len (idx + 1) l' r0' r1' r2' r3' r4' r5' prev1 d
 
-private partial def waitChallengeRspLrc (txNad : UInt64) (wtxLeft : UInt32) : BaseIO UInt64 := do
-  let nadR ← pollNadCsLoop 64 0 0
-  if ((nadR >>> 16) &&& 1) == 0 then
-    return nadR &&& 0xFF
-  let rxNad := (nadR >>> 8) &&& 0xFF
-  let pcb ← spi15XferByte 0x00
-  let len ← spi15XferByte 0x00
-  if pcb == t1PcbWtxReq && len == 1 && wtxLeft != 0 then
-    let wtx ← spi15XferByte 0x00
-    let _ ← spi15XferByte 0x00 -- LRC
-    hwWrite32 (spi15Base + regSpiSlaveSel) 1
-    delayMs 1
-    spi15SendWtxRspLrc txNad wtx
-    delayMs 3
-    waitChallengeRspLrc txNad (wtxLeft - 1)
-  else if len >= 8 && len <= 64 then
-    let l0 := lrc3 rxNad pcb len
-    let res ← readIblockPayloadLrc rxNad pcb len 0 l0 0 0 0 0 0 0 0 0
-    hwWrite32 (spi15Base + regSpiSlaveSel) 1
-    return res
-  else
-    let _ ← spi15XferByte 0x00
-    hwWrite32 (spi15Base + regSpiSlaveSel) 1
-    return (rxNad <<< 24) ||| ((pcb &&& 0xFF) <<< 16) ||| (len &&& 0xFF)
-
-private def tryGetChallengeLrc (txNad : UInt64) : BaseIO UInt64 := do
-  spi15PrepMode0
-  let lrc := lrcGetChallenge txNad
-  hwWrite32 (spi15Base + regSpiSlaveSel) 0
-  let _ ← spi15XferByte txNad
-  let _ ← spi15XferByte t1PcbIblockNs0
-  let _ ← spi15XferByte 0x05
-  let _ ← spi15XferByte 0x00
-  let _ ← spi15XferByte 0x84
-  let _ ← spi15XferByte 0x00
-  let _ ← spi15XferByte 0x00
-  let _ ← spi15XferByte 0x06
-  let _ ← spi15XferByte lrc
-  hwWrite32 (spi15Base + regSpiSlaveSel) 1
-  delayMs 3
-  waitChallengeRspLrc txNad 4
-
-/-- Sends read-only ISO 7816-4 `GET CHALLENGE` (`00 84 00 00 06`, Le=6) over 1-byte LRC T=1'.
-    Tries `txNad = 0x12` then `0x21`. Returns `(SW1SW2 << 48) | rand48`. -/
-@[export silo_ese_t1_get_challenge]
-def eseT1GetChallenge : BaseIO UInt64 := do
-  let err ← checkEseReadyReadOnly
-  if err != 0 then return err
-  let r1 ← tryGetChallengeLrc t1NadStH2S
-  if (r1 >>> 48) == 0x9000 then return r1
-  delayMs 5
-  let r2 ← tryGetChallengeLrc t1NadStS2H
-  if (r2 >>> 48) == 0x9000 then return r2
-  return if r2 != 0 then r2 else r1
-
 private partial def readCplcPayloadLrc (rxNad pcb len idx lrcAcc d0 d1 d2 d3 d4 d5 d6 d7 d8 prev2 prev1 : UInt64) :
     BaseIO UInt64 := do
   if idx >= len then
@@ -484,7 +462,7 @@ private partial def readCplcPayloadLrc (rxNad pcb len idx lrcAcc d0 d1 d2 d3 d4 
     let osId16   := if hasTag then (d7 <<< 8) ||| d8 else (d4 <<< 8) ||| d5
     let packed48 := ((icFab16 &&& 0xFFFF) <<< 32) ||| ((icType16 &&& 0xFFFF) <<< 16) ||| (osId16 &&& 0xFFFF)
     let sw16 := ((prev2 &&& 0xFF) <<< 8) ||| (prev1 &&& 0xFF)
-    if lrcOk == 1 && sw16 == 0x9000 then
+    if lrcOk == 1 && sw16 == 0x9000 && len >= 8 then
       return (sw16 <<< 48) ||| (packed48 &&& 0xFFFFFFFFFFFF)
     else
       return ((sw16 &&& 0x7FFF) <<< 48) ||| ((lrcOk &&& 1) <<< 32) |||
@@ -502,60 +480,197 @@ private partial def readCplcPayloadLrc (rxNad pcb len idx lrcAcc d0 d1 d2 d3 d4 
   let d8' := if idx == 8 then d else d8
   readCplcPayloadLrc rxNad pcb len (idx + 1) l' d0' d1' d2' d3' d4' d5' d6' d7' d8' prev1 d
 
-private partial def waitCplcRspLrc (txNad : UInt64) (wtxLeft : UInt32) : BaseIO UInt64 := do
+/-- Waits for and handles a T=1' LRC response to an already-transmitted 5-byte read-only APDU.
+    Handles:
+      - S-block `WTX_REQ` (`0xC3`) -> replies `WTX_RSP` (`0xE3`) and continues waiting.
+      - R-block (`(pcb & 0xC0) == 0x80`) -> retransmits with matching `N(S) = (pcb >> 4) & 1`.
+      - I-block `SW1=0x6C` -> re-issues with `Le=SW2` and toggled `N(S)`.
+      - I-block `SW1=0x61` -> sends `GET RESPONSE` (`00 C0 00 00 SW2`) with toggled `N(S)`. -/
+private partial def waitApduRspLrc
+    (txNad curNs cla ins p1 p2 le isCplc : UInt64)
+    (wtxLeft rblkLeft swLeft : UInt32) : BaseIO UInt64 := do
   let nadR ← pollNadCsLoop 64 0 0
   if ((nadR >>> 16) &&& 1) == 0 then
     return nadR &&& 0xFF
   let rxNad := (nadR >>> 8) &&& 0xFF
   let pcb ← spi15XferByte 0x00
   let len ← spi15XferByte 0x00
-  if pcb == t1PcbWtxReq && len == 1 && wtxLeft != 0 then
+  if pcb == t1PcbWtxReq && len == 1 then
     let wtx ← spi15XferByte 0x00
-    let _ ← spi15XferByte 0x00 -- LRC
+    let rxLrc ← spi15XferByte 0x00
     hwWrite32 (spi15Base + regSpiSlaveSel) 1
-    delayMs 1
-    spi15SendWtxRspLrc txNad wtx
-    delayMs 3
-    waitCplcRspLrc txNad (wtxLeft - 1)
-  else if len >= 8 && len <= 128 then
+    let lrcOk : UInt64 := if (rxLrc &&& 0xFF) == lrc4 rxNad pcb len wtx then 1 else 0
+    if lrcOk == 1 && wtxLeft != 0 then
+      delayMs 1
+      spi15SendWtxRspLrc txNad wtx
+      delayMs 3
+      waitApduRspLrc txNad curNs cla ins p1 p2 le isCplc (wtxLeft - 1) rblkLeft swLeft
+    else
+      return ((lrcOk &&& 1) <<< 32) ||| ((rxNad &&& 0xFF) <<< 24) ||| ((pcb &&& 0xFF) <<< 16) ||| (len &&& 0xFF)
+  else if (pcb &&& 0xC0) == 0x80 then
     let l0 := lrc3 rxNad pcb len
-    let res ← readCplcPayloadLrc rxNad pcb len 0 l0 0 0 0 0 0 0 0 0 0 0 0
+    let lFin ← if len <= 64 then lrcXorLoop 0 len l0 else pure l0
+    let rxLrc ← spi15XferByte 0x00
     hwWrite32 (spi15Base + regSpiSlaveSel) 1
-    return res
+    let lrcOk : UInt64 := if len == 0 && (rxLrc &&& 0xFF) == (lFin &&& 0xFF) then 1 else 0
+    if lrcOk == 1 && rblkLeft != 0 then
+      let reqNs := (pcb >>> 4) &&& 1
+      delayMs 2
+      sendApdu5Lrc txNad reqNs cla ins p1 p2 le
+      delayMs 3
+      waitApduRspLrc txNad reqNs cla ins p1 p2 le isCplc wtxLeft (rblkLeft - 1) swLeft
+    else
+      return ((lrcOk &&& 1) <<< 32) ||| ((rxNad &&& 0xFF) <<< 24) ||| ((pcb &&& 0xFF) <<< 16) ||| (len &&& 0xFF)
+  else if (pcb &&& 0x80) == 0 then
+    let maxLen : UInt64 := if isCplc != 0 then 128 else 64
+    if len >= 2 && len <= maxLen then
+      let l0 := lrc3 rxNad pcb len
+      let res ←
+        if isCplc != 0 then
+          readCplcPayloadLrc rxNad pcb len 0 l0 0 0 0 0 0 0 0 0 0 0 0
+        else
+          readIblockPayloadLrc rxNad pcb len 0 l0 0 0 0 0 0 0 0 0
+      hwWrite32 (spi15Base + regSpiSlaveSel) 1
+      if (res >>> 48) == 0x9000 then
+        return res
+      let resLrcOk := ((res >>> 32) &&& 1) == 1
+      let sw1 := (res >>> 56) &&& 0xFF
+      let sw2 := (res >>> 48) &&& 0xFF
+      if !resLrcOk || swLeft == 0 then
+        return res
+      else if sw1 == 0x6C then
+        let nextNs := (curNs ^^^ 1) &&& 1
+        delayMs 2
+        sendApdu5Lrc txNad nextNs cla ins p1 p2 sw2
+        delayMs 3
+        waitApduRspLrc txNad nextNs cla ins p1 p2 sw2 isCplc wtxLeft rblkLeft (swLeft - 1)
+      else if sw1 == 0x61 then
+        let nextNs := (curNs ^^^ 1) &&& 1
+        delayMs 2
+        sendApdu5Lrc txNad nextNs 0x00 0xC0 0x00 0x00 sw2
+        delayMs 3
+        waitApduRspLrc txNad nextNs 0x00 0xC0 0x00 0x00 sw2 isCplc wtxLeft rblkLeft (swLeft - 1)
+      else
+        return res
+    else
+      let l0 := lrc3 rxNad pcb len
+      let lFin ← if len <= 128 then lrcXorLoop 0 len l0 else pure l0
+      let rxLrc ← spi15XferByte 0x00
+      hwWrite32 (spi15Base + regSpiSlaveSel) 1
+      let lrcOk : UInt64 := if len <= 128 && (rxLrc &&& 0xFF) == (lFin &&& 0xFF) then 1 else 0
+      return ((lrcOk &&& 1) <<< 32) ||| ((rxNad &&& 0xFF) <<< 24) ||| ((pcb &&& 0xFF) <<< 16) ||| (len &&& 0xFF)
   else
-    let _ ← spi15XferByte 0x00
+    -- Unexpected S-block (including unsolicited 0xE3 WTX_RSP): drain safely and report without echoing.
+    let l0 := lrc3 rxNad pcb len
+    let lFin ← if len <= 64 then lrcXorLoop 0 len l0 else pure l0
+    let rxLrc ← spi15XferByte 0x00
     hwWrite32 (spi15Base + regSpiSlaveSel) 1
-    return (rxNad <<< 24) ||| ((pcb &&& 0xFF) <<< 16) ||| (len &&& 0xFF)
+    let lrcOk : UInt64 := if len <= 64 && (rxLrc &&& 0xFF) == (lFin &&& 0xFF) then 1 else 0
+    return ((lrcOk &&& 1) <<< 32) ||| ((rxNad &&& 0xFF) <<< 24) ||| ((pcb &&& 0xFF) <<< 16) ||| (len &&& 0xFF)
 
-private def tryGetCplcLrc (txNad : UInt64) : BaseIO UInt64 := do
-  spi15PrepMode0
-  let lrc := lrcGetCplc txNad
-  hwWrite32 (spi15Base + regSpiSlaveSel) 0
-  let _ ← spi15XferByte txNad
-  let _ ← spi15XferByte t1PcbIblockNs1
-  let _ ← spi15XferByte 0x05
-  let _ ← spi15XferByte 0x80
-  let _ ← spi15XferByte 0xCA
-  let _ ← spi15XferByte 0x9F
-  let _ ← spi15XferByte 0x7F
-  let _ ← spi15XferByte 0x00
-  let _ ← spi15XferByte lrc
-  hwWrite32 (spi15Base + regSpiSlaveSel) 1
+private def apduExchangeLrc (txNad ns cla ins p1 p2 le isCplc : UInt64) : BaseIO UInt64 := do
+  let ns0 := ns &&& 1
+  sendApdu5Lrc txNad ns0 cla ins p1 p2 le
   delayMs 3
-  waitCplcRspLrc txNad 4
+  waitApduRspLrc txNad ns0 cla ins p1 p2 le isCplc 4 3 2
 
-/-- Sends read-only GlobalPlatform `GET DATA CPLC` (`80 CA 9F 7F 00`) over 1-byte LRC T=1'.
-    Tries `txNad = 0x12` then `0x21`. Returns `(SW1SW2 << 48) | (icFab16 << 32) | (icType16 << 16) | osId16`. -/
-@[export silo_ese_t1_get_cplc]
-def eseT1GetCplc : BaseIO UInt64 := do
+/-- Sends read-only ISO 7816-4 `GET CHALLENGE` (`00 84 00 00 06`, Le=6) over 1-byte LRC T=1'.
+    Avoids resetting SPI if already configured, stays on `txNad = 0x12` when it gets a real
+    `rxNad = 0x21` reply, and retries R-blocks / WTX / `61xx` / `6Cxx`.
+    Returns `(SW1SW2 << 48) | rand48`. -/
+@[export silo_ese_t1_get_challenge]
+def eseT1GetChallenge : BaseIO UInt64 := do
   let err ← checkEseReadyReadOnly
   if err != 0 then return err
-  let r1 ← tryGetCplcLrc t1NadStH2S
+  spi15EnsureMode0
+  let r1 ← apduExchangeLrc t1NadStH2S 0 0x00 0x84 0x00 0x00 0x06 0
   if (r1 >>> 48) == 0x9000 then return r1
+  if ((r1 >>> 24) &&& 0xFF) == t1NadStS2H then return r1
   delayMs 5
-  let r2 ← tryGetCplcLrc t1NadStS2H
+  let r2 ← apduExchangeLrc t1NadStS2H 0 0x00 0x84 0x00 0x00 0x06 0
   if (r2 >>> 48) == 0x9000 then return r2
   return if r2 != 0 then r2 else r1
+
+/-- Sends read-only GlobalPlatform `GET DATA CPLC` (`80 CA 9F 7F 00`) with explicit initial
+    T=1' sequence number `ns` (`0` or `1`). Avoids resetting SPI if already configured, stays
+    on `txNad = 0x12` when it gets a real `rxNad = 0x21` reply, and retries R-blocks / WTX /
+    `61xx` / `6Cxx`.
+    Returns `(SW1SW2 << 48) | (icFab16 << 32) | (icType16 << 16) | osId16`. -/
+@[export silo_ese_t1_get_cplc_ns]
+def eseT1GetCplcNs (ns : UInt64) : BaseIO UInt64 := do
+  let err ← checkEseReadyReadOnly
+  if err != 0 then return err
+  spi15EnsureMode0
+  let ns0 := ns &&& 1
+  let r1 ← apduExchangeLrc t1NadStH2S ns0 0x80 0xCA 0x9F 0x7F 0x00 1
+  if (r1 >>> 48) == 0x9000 then return r1
+  if ((r1 >>> 24) &&& 0xFF) == t1NadStS2H then return r1
+  delayMs 5
+  let r2 ← apduExchangeLrc t1NadStS2H ns0 0x80 0xCA 0x9F 0x7F 0x00 1
+  if (r2 >>> 48) == 0x9000 then return r2
+  return if r2 != 0 then r2 else r1
+
+/-- Sends read-only GlobalPlatform `GET DATA CPLC` (`80 CA 9F 7F 00`) starting at `N(S)=1`.
+    Returns `(SW1SW2 << 48) | (icFab16 << 32) | (icType16 << 16) | osId16`. -/
+@[export silo_ese_t1_get_cplc]
+def eseT1GetCplc : BaseIO UInt64 :=
+  eseT1GetCplcNs 1
+
+/-- Single-session probe: preps SPI15 once, sends `RESYNC` (`12 C0 00 D2`), waits for
+    `21 E0 00 C1`, and immediately sends `GET CHALLENGE` (`N(S)=0`) without re-resetting SPI
+    or falling through to `txNad = 0x21`. Returns RESYNC failure word if resync fails,
+    otherwise `(SW1SW2 << 48) | rand48` (or diagnostic word). -/
+@[export silo_ese_t1_session_probe]
+def eseT1SessionProbe : BaseIO UInt64 := do
+  let err ← checkEseReadyReadOnly
+  if err != 0 then return err
+  spi15PrepMode0
+  let rs ← tryResyncLrcNoPrep t1NadStH2S
+  if (rs >>> 63) == 0 then return rs
+  delayMs 2
+  apduExchangeLrc t1NadStH2S 0 0x00 0x84 0x00 0x00 0x06 0
+
+@[inline]
+private def mulBit (acc a b bit : UInt64) : UInt64 :=
+  acc + ((a <<< bit) &&& ((0 : UInt64) - ((b >>> bit) &&& 1)))
+
+@[inline]
+private def mul8Bits (acc a b base : UInt64) : UInt64 :=
+  let s0 := mulBit acc a b base
+  let s1 := mulBit s0  a b (base + 1)
+  let s2 := mulBit s1  a b (base + 2)
+  let s3 := mulBit s2  a b (base + 3)
+  let s4 := mulBit s3  a b (base + 4)
+  let s5 := mulBit s4  a b (base + 5)
+  let s6 := mulBit s5  a b (base + 6)
+  mulBit s6 a b (base + 7)
+
+/-- Branchless pure-Lean `UInt64` wrapping multiply (`a * b mod 2^64`) using only
+    `+`, `-`, `<<<`, `>>>`, `&&&` (avoids needing `lean_uint64_mul` in freestanding `lean.h`). -/
+def mul64 (a b : UInt64) : UInt64 :=
+  let r0 := mul8Bits 0  a b 0
+  let r1 := mul8Bits r0 a b 8
+  let r2 := mul8Bits r1 a b 16
+  let r3 := mul8Bits r2 a b 24
+  let r4 := mul8Bits r3 a b 32
+  let r5 := mul8Bits r4 a b 40
+  let r6 := mul8Bits r5 a b 48
+  mul8Bits r6 a b 56
+
+/-- SplitMix64 invertible avalanche finalizer over `UInt64` (bijection on 64-bit words). -/
+@[inline]
+def splitmix64 (x : UInt64) : UInt64 :=
+  let z0 := x + 0x9E3779B97F4A7C15
+  let z1 := mul64 (z0 ^^^ (z0 >>> 30)) 0xBF58476D1CE4E5B9
+  let z2 := mul64 (z1 ^^^ (z1 >>> 27)) 0x94D049BB133111EB
+  z2 ^^^ (z2 >>> 31)
+
+/-- Pure-Lean bijective entropy mixer combining 48-bit eSE TRNG (`trng48`) and 64-bit `salt64`.
+    For any fixed `salt64`, `trng48 ↦ eseMixEntropy trng48 salt64` is a bijection on `UInt64`
+    (and vice versa for fixed `trng48`). Zero heap allocations, zero `Nat`. -/
+@[export silo_ese_mix_entropy]
+def eseMixEntropy (trng48 salt64 : UInt64) : UInt64 :=
+  splitmix64 (trng48 ^^^ mul64 salt64 0xD6E8FEB86659FD93)
 
 /-! ## 6. Kernel-Checked `decide` Proof Bundles -/
 
@@ -600,6 +715,23 @@ theorem st54l_lrc_vectors_exact :
     lrc3 0x21 0xC0 0x00 = 0xE1 ∧
     lrcGetChallenge 0x12 = 0x95 ∧
     lrcGetCplc 0x12 = 0xFD := by
+  decide
+
+set_option maxRecDepth 16384 in
+theorem mix_entropy_bijective_proofs :
+    mul64 0xBF58476D1CE4E5B9 0x96DE1B173F119089 = 1 ∧
+    mul64 0x94D049BB133111EB 0x319642B2D24D8EC3 = 1 ∧
+    mul64 0xBF58476D1CE4E5B9 0x123456789ABCDEF1 =
+      (0xBF58476D1CE4E5B9 : UInt64) * 0x123456789ABCDEF1 ∧
+    (0xD6E8FEB86659FD93 : UInt64) &&& 1 = 1 ∧
+    eseMixEntropy 0 0 ≠ 0 ∧
+    eseMixEntropy 0 0 ≠ eseMixEntropy 1 0 ∧
+    eseMixEntropy 0 0 ≠ eseMixEntropy 0 1 ∧
+    eseMixEntropy 1 0 ≠ eseMixEntropy 0 1 ∧
+    eseMixEntropy 0x123456789ABC 0xDEADBEEFCAFEBABE ≠
+      eseMixEntropy 0x123456789ABD 0xDEADBEEFCAFEBABE ∧
+    eseMixEntropy 0x123456789ABC 0xDEADBEEFCAFEBABE ≠
+      eseMixEntropy 0x123456789ABC 0xDEADBEEFCAFEBABF := by
   decide
 
 end SiloSecElem

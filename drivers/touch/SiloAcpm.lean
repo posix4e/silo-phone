@@ -373,6 +373,156 @@ def acpmMfdUpdate (pmicCh slaveType reg val mask : UInt64) : BaseIO UInt64 := do
 def acpmProbeChipId : BaseIO UInt64 :=
   acpmMfdRead s2mpg14SpeedyCh s2mpg14TypeTop s2mpg14RegChipId
 
+/-! ## 5b. Read-Only `S2MPG14` PMIC RTC Reader (`ch = 0, slaveType = 0x02`)
+
+Verified verbatim from AOSP/GrapheneOS `kernel_google-modules_soc_gs/16`:
+  - `include/linux/mfd/samsung/s2mpg14-register.h`: `I2C_ADDR_RTC = 0x02`
+  - `include/linux/mfd/samsung/rtc-s2mpg14.h`:
+    `CTRL=0x00` (`BCD_EN=bit0`, `MODEL24=bit1`), `UPDATE=0x01` (NEVER written here!),
+    `SEC=0x06`, `MIN=0x07`, `HOUR=0x08` (`HOUR_PM=bit6`), `WEEK=0x09`,
+    `DAY=0x0A`, `MON=0x0B`, `YEAR=0x0C` (years since 2000).
+  - Strictly **zero writes** to any PMIC RTC register (`FUNC_READ = 0` only).
+    Double-reads `SEC` to detect rollover tearing.
+  - Packed 64-bit return format:
+    `[63] = valid (1)`, `[55:40] = year (2020..2099)`, `[39:32] = mon (1..12)`,
+    `[31:24] = day (1..31)`, `[23:16] = hour (0..23)`, `[15:8] = min (0..59)`,
+    `[7:0] = sec (0..59)`. Returns `0` on error, QEMU, torn read, or invalid/unset time. -/
+
+abbrev s2mpg14TypeRtc      : UInt64 := 0x02
+abbrev s2mpg14RtcCtrl      : UInt64 := 0x00
+abbrev s2mpg14RtcSec       : UInt64 := 0x06
+abbrev s2mpg14RtcMin       : UInt64 := 0x07
+abbrev s2mpg14RtcHour      : UInt64 := 0x08
+abbrev s2mpg14RtcDay       : UInt64 := 0x0A
+abbrev s2mpg14RtcMon       : UInt64 := 0x0B
+abbrev s2mpg14RtcYear      : UInt64 := 0x0C
+abbrev s2mpg14RtcBcdEnBit  : UInt64 := 0x01
+abbrev s2mpg14RtcModel24   : UInt64 := 0x02
+abbrev s2mpg14RtcHourPmBit : UInt64 := 0x40
+abbrev rtcValidBit63       : UInt64 := (1 : UInt64) <<< 63
+
+/-- Converts an 8-bit BCD byte to binary without multiply (`hi*10 + lo`); returns `0xFF` on invalid digit. -/
+@[inline]
+private def bcdByteToBin (b : UInt64) : UInt64 :=
+  let hi := (b >>> 4) &&& 0x0F
+  let lo := b &&& 0x0F
+  if hi <= 9 && lo <= 9 then (hi <<< 3) + (hi <<< 1) + lo else 0xFF
+
+/-- Exact days-in-month for Gregorian years `2000..2099` (`year &&& 3 == 0` is exact in this range). -/
+@[inline]
+private def daysInMonth20xx (year mon : UInt64) : UInt64 :=
+  if mon == 2 then (if (year &&& 3) == 0 then 29 else 28)
+  else if mon == 4 || mon == 6 || mon == 9 || mon == 11 then 30
+  else 31
+
+/-- Packs validated calendar time as `(1<<63)|(year<<40)|(mon<<32)|(day<<24)|(hour<<16)|(min<<8)|sec`. -/
+def packRtcTime (year mon day hour min sec : UInt64) : UInt64 :=
+  if year < 2020 || year > 2099 || mon < 1 || mon > 12 ||
+     day < 1 || day > daysInMonth20xx year mon ||
+     hour > 23 || min > 59 || sec > 59 then
+    0
+  else
+    rtcValidBit63 ||| (year <<< 40) ||| (mon <<< 32) ||| (day <<< 24) |||
+      (hour <<< 16) ||| (min <<< 8) ||| sec
+
+@[inline]
+private def decRtcField (isBcd : Bool) (v : UInt64) : UInt64 :=
+  if isBcd then bcdByteToBin v else v
+
+/-- Decodes raw `S2MPG14` RTC registers (`CTRL`, `SEC`, `MIN`, `HOUR`, `DAY`, `MON`, `YEAR`)
+    supporting both binary (AOSP `rtc-s2mpg14.c` default) and BCD modes, and 24h/12h hour formats. -/
+def decodeS2mpg14Rtc (ctrl rawSec rawMin rawHour rawDay rawMon rawYear : UInt64) : UInt64 :=
+  let isBcd := (ctrl &&& s2mpg14RtcBcdEnBit) != 0
+  let is24h := (ctrl &&& s2mpg14RtcModel24) != 0
+  let sec  := decRtcField isBcd (rawSec &&& 0x7F)
+  let min  := decRtcField isBcd (rawMin &&& 0x7F)
+  let hour :=
+    if is24h then decRtcField isBcd (rawHour &&& 0x3F)
+    else
+      let h12 := decRtcField isBcd (rawHour &&& 0x1F)
+      let isPm := (rawHour &&& s2mpg14RtcHourPmBit) != 0
+      if h12 >= 1 && h12 <= 12 then
+        if isPm then (if h12 == 12 then 12 else h12 + 12)
+        else (if h12 == 12 then 0 else h12)
+      else 0xFF
+  let day  := decRtcField isBcd (rawDay &&& 0x3F)
+  let mon  := decRtcField isBcd (rawMon &&& 0x1F)
+  let yOff := decRtcField isBcd (rawYear &&& 0x7F)
+  if sec == 0xFF || min == 0xFF || hour == 0xFF || day == 0xFF || mon == 0xFF || yOff == 0xFF then
+    0
+  else
+    packRtcTime (2000 + yOff) mon day hour min sec
+
+private def rtcReadRegOnce (reg : UInt64) : BaseIO UInt64 :=
+  acpmMfdRead s2mpg14SpeedyCh s2mpg14TypeRtc reg
+
+/-- Strictly read-only `S2MPG14` PMIC RTC read (`ch=0, slaveType=0x02`, ZERO writes to PMIC RTC).
+    Returns `0` on QEMU, ACPM error, torn read after 1 retry, or unset/invalid date. -/
+private partial def rtcReadAttempt (retriesLeft : UInt32) : BaseIO UInt64 := do
+  let rCtrl ← rtcReadRegOnce s2mpg14RtcCtrl
+  if (rCtrl >>> 32) != 1 then return 0
+  let rSec1 ← rtcReadRegOnce s2mpg14RtcSec
+  if (rSec1 >>> 32) != 1 then return 0
+  let rMin  ← rtcReadRegOnce s2mpg14RtcMin
+  if (rMin >>> 32) != 1 then return 0
+  let rHour ← rtcReadRegOnce s2mpg14RtcHour
+  if (rHour >>> 32) != 1 then return 0
+  let rDay  ← rtcReadRegOnce s2mpg14RtcDay
+  if (rDay >>> 32) != 1 then return 0
+  let rMon  ← rtcReadRegOnce s2mpg14RtcMon
+  if (rMon >>> 32) != 1 then return 0
+  let rYear ← rtcReadRegOnce s2mpg14RtcYear
+  if (rYear >>> 32) != 1 then return 0
+  let rSec2 ← rtcReadRegOnce s2mpg14RtcSec
+  if (rSec2 >>> 32) != 1 then return 0
+  if (rSec1 &&& 0x7F) != (rSec2 &&& 0x7F) then
+    if retriesLeft == 0 then return 0
+    else rtcReadAttempt (retriesLeft - 1)
+  else
+    return decodeS2mpg14Rtc
+      (rCtrl &&& 0xFF) (rSec1 &&& 0xFF) (rMin &&& 0xFF) (rHour &&& 0xFF)
+      (rDay &&& 0xFF)  (rMon &&& 0xFF)  (rYear &&& 0xFF)
+
+@[export silo_acpm_rtc_read]
+def acpmRtcRead : BaseIO UInt64 :=
+  rtcReadAttempt 1
+
+theorem s2mpg14_rtc_cmd0_verified :
+    packMfdCmd0 0 s2mpg14SpeedyCh s2mpg14TypeRtc s2mpg14RtcCtrl = 0x00000200 ∧
+    packMfdCmd0 0 s2mpg14SpeedyCh s2mpg14TypeRtc s2mpg14RtcSec  = 0x00000206 ∧
+    packMfdCmd0 0 s2mpg14SpeedyCh s2mpg14TypeRtc s2mpg14RtcYear = 0x0000020C := by
+  decide
+
+theorem s2mpg14_rtc_decode_and_bounds_verified :
+    -- Binary 24h: 2026-12-14 13:15:42
+    decodeS2mpg14Rtc 0x02 42 15 13 14 12 26 =
+      (rtcValidBit63 ||| ((2026 : UInt64) <<< 40) ||| ((12 : UInt64) <<< 32) ||| ((14 : UInt64) <<< 24) |||
+       ((13 : UInt64) <<< 16) ||| ((15 : UInt64) <<< 8) ||| (42 : UInt64)) ∧
+    -- BCD 24h: exact same packed result
+    decodeS2mpg14Rtc 0x03 0x42 0x15 0x13 0x14 0x12 0x26 =
+      decodeS2mpg14Rtc 0x02 42 15 13 14 12 26 ∧
+    -- 12h AM/PM edge cases (12 AM -> 0, 12 PM -> 12, 1 PM -> 13)
+    decodeS2mpg14Rtc 0x00 0 0 12 14 12 26 =
+      (rtcValidBit63 ||| ((2026 : UInt64) <<< 40) ||| ((12 : UInt64) <<< 32) ||| ((14 : UInt64) <<< 24)) ∧
+    decodeS2mpg14Rtc 0x00 0 0 (0x40 ||| 12) 14 12 26 =
+      (rtcValidBit63 ||| ((2026 : UInt64) <<< 40) ||| ((12 : UInt64) <<< 32) ||| ((14 : UInt64) <<< 24) ||| ((12 : UInt64) <<< 16)) ∧
+    decodeS2mpg14Rtc 0x00 0 0 (0x40 ||| 1) 14 12 26 =
+      (rtcValidBit63 ||| ((2026 : UInt64) <<< 40) ||| ((12 : UInt64) <<< 32) ||| ((14 : UInt64) <<< 24) ||| ((13 : UInt64) <<< 16)) ∧
+    -- Leap year (2024-02-29 valid, 2025-02-29 rejected)
+    (decodeS2mpg14Rtc 0x02 0 0 0 29 2 24 >>> 63) = 1 ∧
+    decodeS2mpg14Rtc 0x02 0 0 0 29 2 25 = 0 ∧
+    -- Unset epoch-2000 & invalid ranges rejected strictly to 0
+    decodeS2mpg14Rtc 0x02 0 0 0 1 1 0 = 0 ∧
+    decodeS2mpg14Rtc 0x02 0 0 0 14 0 26 = 0 ∧
+    decodeS2mpg14Rtc 0x02 0 0 0 14 13 26 = 0 ∧
+    decodeS2mpg14Rtc 0x02 0 0 0 32 1 26 = 0 ∧
+    decodeS2mpg14Rtc 0x02 0 0 24 14 12 26 = 0 ∧
+    decodeS2mpg14Rtc 0x02 0 60 12 14 12 26 = 0 ∧
+    decodeS2mpg14Rtc 0x02 60 0 12 14 12 26 = 0 ∧
+    -- Invalid BCD nibble rejected to 0
+    decodeS2mpg14Rtc 0x03 0x1A 0 12 14 12 26 = 0 := by
+  decide
+
 /-! ## 6. `CMU_HSI0` Clock Ungate, `SYSREG_HSI0` USI2 Mux & `TS1_RESET_L` Helpers -/
 
 private partial def waitCmuNotBusy (regAddr : UInt64) (fuel : UInt32) : BaseIO Unit := do

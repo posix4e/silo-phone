@@ -2,10 +2,11 @@
 
 Pure-Lean 4 HTTP/1.0 request builder & streaming JSON parser for **Beeper Client API v5.0.0** (`GET /v1/chats?limit=4` and `POST /v1/chats/{chatID}/messages`) over Wi-Fi 7 TCP (`SiloWifiNet` + `SiloWifiFlow`) — **zero Python proxy required** at runtime.
 
-- **Source**: `drivers/beeper/SiloBeeperHttp.lean`
-- **Exports**: 6 C-ABI functions (`silo_beeper_http_*`), 0 new C externs, 0 `include/lean/lean.h` changes, 0 heap allocations, 0 `Nat`/`Int`/`String`/`Array` symbols.
+- **Source**: `drivers/beeper/SiloBeeperHttp.lean` & `drivers/beeper/SiloBeeper.lean`
+- **Exports (`SiloBeeperHttp`)**: 10 C-ABI functions (`silo_beeper_http_*`, incl. depth-aware JSON scanners + `classify_status`), 0 new C externs, 0 `include/lean/lean.h` changes, 0 heap allocations, 0 `Nat`/`Int`/`String`/`Array` symbols.
+- **New `SiloBeeper` exports**: `silo_beeper_pack_ui_flags`, `silo_beeper_sync_status_from_rc` (backward-compatible `uiFlags[6:4]` actionable banner codes `0..7` in `silo_beeper_draw_inbox`).
 - **Reused staging externs** (already in `pixel_main.c`): `el2_net_rx_read8`, `el2_net_tx_read8`, `el2_net_tx_write8` (`1600 B` `g_net_rx_buf` / `g_net_tx_buf`).
-- **Kernel-checked proofs**: 3 `decide` bundles (`beeper_http_csum_decimal_and_escape_exact`, `beeper_http_keys_and_bounds_verified`, `beeper_http_json_sample_layout_exact`).
+- **Kernel-checked proofs**: 5 `decide` bundles in `SiloBeeperHttp.lean` (incl. `beeper_http_json_depth_state_exact`, exact worst-case GET `250 B`, POST `437 B`) + `beeper_sync_status_mapping_exact` in `SiloBeeper.lean`.
 
 ---
 
@@ -60,8 +61,11 @@ extern void silo_beeper_http_zeroize_tx(uint32_t startOff, uint32_t len);
 /* Parses `HTTP/1.x NNN` status code from g_net_rx_buf[0..bufLen-1] (returns e.g. 200, 401, 404, or 0). */
 extern uint32_t silo_beeper_http_parse_status(uint32_t bufLen);
 
+/* Classifies HTTP status: 0=NET_ERR, 1=OK(2xx), 2=AUTH_EXPIRED(401/403), 3=RETRY(429/5xx), 4=OTHER_4XX, 5=UNKNOWN. */
+extern uint32_t silo_beeper_http_classify_status(uint32_t status);
+
 /* Scans g_net_rx_buf[startOff..bufLen-1] for `"<key>":"<val>"` (handles whitespace around `:` and `\"`/`\\`).
- * keyTag: 0="id", 1="title", 2="network", 3="accountID", 4="text", 5="body", 6="lastActivity".
+ * keyTag: 0="id", 1="title", 2="network", 3="accountID", 4="text", 5="body", 6="lastActivity", 7="localChatID".
  * Returns 0 if not found, else:
  *   bit 63       = 1 (found)
  *   bits 62..48  = valLen (15-bit byte length in g_net_rx_buf)
@@ -69,6 +73,25 @@ extern uint32_t silo_beeper_http_parse_status(uint32_t bufLen);
  *   bits 31..0   = nextOff (byte offset immediately after closing `"`) */
 extern uint64_t silo_beeper_http_find_json_str(
     uint32_t bufLen, uint32_t keyTag, uint32_t startOff);
+
+/* Depth-aware, string-escape-aware JSON scanners for ChatWithPreview (start at HTTP body after \r\n\r\n!).
+ * state = (esc << 17) | (inStr << 16) | depth (0 at body start).
+ * depthSpec = (minDepth << 16) | matchDepth:
+ *   next chat "id":           minDepth=0 (first chat) or 2 (next chats), matchDepth=3 (skips participants/preview!)
+ *   current chat fields:      (3u << 16) | 3u  ("localChatID"=7, "network"=2, "accountID"=3, "title"=1, "unreadCount"=0)
+ *   current preview text/body:(3u << 16) | 4u  ("text"=4, "body"=5; stops at chat closing '}') */
+extern uint32_t silo_beeper_http_scan_depth(
+    uint32_t bufLen, uint32_t startOff, uint32_t endOff, uint32_t initState);
+extern uint64_t silo_beeper_http_find_json_str_depth(
+    uint32_t bufLen, uint32_t keyTag, uint32_t startOff, uint32_t initState, uint32_t depthSpec);
+extern uint64_t silo_beeper_http_find_json_uint_depth(
+    uint32_t bufLen, uint32_t keyTag, uint32_t startOff, uint32_t initState, uint32_t depthSpec);
+
+/* SiloBeeper actionable status helpers (backward-compatible uiFlags[6:4] codes 0..7):
+ * 0=legacy, 1=SYNCED N CHATS, 2=NEED TOKEN (401), 3=OFFLINE/NO WIFI, 4=HOST TIMEOUT,
+ * 5=NO HOST (SLOT 1), 6=HTTP SYNC ERROR, 7=SYNCING CHATS... */
+extern uint32_t silo_beeper_pack_ui_flags(uint32_t baseFlags, uint32_t syncStatus);
+extern uint32_t silo_beeper_sync_status_from_rc(uint32_t rc);
 
 /* Scans g_net_rx_buf[startOff..bufLen-1] for `"<key>":<uint>` (keyTag: 0="unreadCount", 1="unreadMentionsCount").
  * Returns 0 if not found, else:
@@ -284,13 +307,28 @@ static int beeper_wifi_direct_sync(
 
 ## 5. Verification Log
 
-- **Lean -> C**: `lean -c` (lean4-secret-handles) succeeded cleanly with all 3 `decide` proof bundles kernel-checked.
-- **Freestanding AArch64**: `clang --target=aarch64-unknown-none-elf -ffreestanding -nostdinc -O2 -fpie -mstrict-align -I ../../include -DNDEBUG -Werror=implicit-function-declaration` -> 0 errors, 0 warnings.
-- **Freestanding ELF Link**: `ld64.lld -flavor gnu -pie -nostdlib --gc-sections` across all 6 `silo_beeper_http_*` exports against ONLY `el2_net_rx_read8` / `el2_net_tx_read8` / `el2_net_tx_write8` -> **11 KiB** AArch64 PIE ELF, 0 `Nat`/`Int`/`String`/`Array` symbols, 0 Lean heap runtime symbols.
-- **Compiled `.dylib` Smoke Test (6/6 PASS)**:
-  1. `GET /v1/chats?limit=4` with Bearer token (`198 B` frame): exact HTTP/1.0 wire bytes, RFC 1071 IPv4 csum `== 0`, RFC 793 TCP csum `== 0`, `zeroize_tx` wiped all token bytes.
-  2. `GET /v1/chats?limit=4` with `tokenLen = 0` (`153 B` frame): cleanly omits `Authorization:` header, valid checksums.
-  3. `POST /v1/chats/{id}/messages` (`281 B` frame): JSON-escaped `"` and `\`, exact `Content-Length`, valid IPv4 + TCP checksums, `zeroize_tx` wiped token bytes.
-  4. Bounds rejection (`tokenLen > 64`, `chatIdLen == 0 / > 48`, `msgLen == 0 / > 48` -> `0`).
-  5. `silo_beeper_http_parse_status` (`200`, `401`, `404`, `503`, malformed -> `0`).
-  6. `silo_beeper_http_find_json_str` & `silo_beeper_http_find_json_uint` streaming across multi-chat Beeper Client API v5.0.0 `ListChatsOutput` JSON (keys `0..6` + `unreadCount`, whitespace around `:`, `\"` & `\\` escapes inside preview text).
+- **Lean -> C**: `lean -c` (`lean4-stack-v4`) succeeded cleanly for both `SiloBeeperHttp.lean` (5 `decide` proof bundles, exact worst-case GET `250 B <= 512 B`, POST `437 B <= 512 B`) and `SiloBeeper.lean` (incl. `beeper_sync_status_mapping_exact`).
+- **Freestanding AArch64**: `clang --target=aarch64-unknown-none-elf -ffreestanding -nostdinc -Os -fpie -mstrict-align -fdata-sections -ffunction-sections -I include -DNDEBUG -Werror=implicit-function-declaration` -> 0 errors, 0 warnings, 0 `lean_uint32_once` / `lean_uint64_once`.
+- **Freestanding ELF Link** (`/tmp/silo_beeper_verify/`): `build/ld.lld -pie -nostdlib --no-dynamic-linker --gc-sections`:
+  - `SiloBeeperHttp.elf`: **16 KiB** PIE ELF, 10/10 exported `silo_beeper_http_*` symbols, 0 undefined symbols, 0 Lean runtime symbols.
+  - `SiloBeeper.elf`: **24 KiB** PIE ELF, all exports clean (incl. `pack_ui_flags`, `sync_status_from_rc`, `draw_inbox`), 0 undefined symbols, 0 Lean runtime symbols.
+- **Host `.dylib` Wire, Depth-JSON & UI Banner Verification**:
+  1. `GET /v1/chats?limit=4 HTTP/1.0` with 48 B mock token (`232 B` frame): exact wire bytes, IPv4 & TCP csum `== 0`, `zeroize_tx` wiped all token bytes.
+  2. Worst-case GET (`255.255.255.255:65535`, 64 B token) == `250 B`; worst-case POST (48 B chatID, 48 B all-`"` msg) == `437 B` (`Content-Length: 109`, IPv4 & TCP csum `== 0`).
+  3. Live `HTTP/1.1 401 Unauthorized` response captured from `http://192.168.2.114:23373` -> `parse_status == 401`, `classify_status == 2` (`AUTH_EXPIRED`).
+  4. Depth-aware `ChatWithPreview` parser (`scan_depth` + `find_json_str_depth` + `find_json_uint_depth` + `localChatID` tag `7`): **3/3 chats exact** on live `/v1/spec` `ChatWithPreview.example` (no `preview`), chat with `{braces}`/`\"id\":\"fake\"`, and chat missing `unreadCount`/`preview` — skipped `participants.items[*].id` & `preview.id`, 0 cross-chat bleed, extracted `localChatID` (`"5639"`). Verified re-centered `1024 B` sliding-window scan across a `2011 B` payload (**3/3 chats exact, 0 duplicates, 0 truncation**).
+  5. `SiloBeeper` UI status banners (`0..7`): all 8 empty-state banners exact (`NOT SYNCED YET`, `SYNCED 0 CHATS`, `NEED TOKEN (401)`, `OFFLINE / NO WIFI`, `HOST TIMEOUT`, `NO HOST (SLOT 1)`, `HTTP SYNC ERROR`, `SYNCING CHATS...`), populated inbox + expired `401` renders `'401ERR'` header + `'NEED TOKEN (401)'` strip while preserving cards, **0 OOB**, **0 overlap** with `pixel_main.c:beeper_draw_compose_pill` (`x >= 860`).
+- **Live Mac Probe (`2026-12-14`, `192.168.2.114:23373`)**:
+  - `Beeper Desktop` (`X-Beeper-Desktop-Version: 4.3.418`, API spec `5.0.0`) listening on `*:23373`, `remote_access: true`, allowed in macOS Application Firewall.
+  - `GET /v1/spec` (`200`, `784848 B`), `GET /v1/info` (`200`), `GET /.well-known/oauth-authorization-server` (`200`, DCR + PKCE `S256`, scopes `read write`, `token_endpoint_auth_method: none`).
+  - `GET /v1/chats?limit=4` unauthenticated (`HTTP/1.0`) -> `HTTP/1.1 401 Unauthorized`, `Connection: close`, `Content-Length: 74`.
+  - No `~/.silo/beeper_token` file exists yet (only `vault.silo`).
+- **`beeper_direct_setup.py --self-test`**: **7/7 PASS** (IPv4 `host:port`, `SVL1` slot 0/1 framing & CRC, direct-sync log parser with `auth_ok`/`reauth_required`, OAuth2 DCR+PKCE loopback `<= 48 B` Vault seal + CSRF rejection, `> 48 B` proxy handoff, Bearer token ASCII/control-byte validation without echo, atomic `0600` cache write + read-only `/v1/chats?limit=1` probe + error redaction).
+- **Minimal `pixel_main.c` Wiring Recipe (for `@integrator-3`)**:
+  1. Add `static uint32_t g_beeper_sync_status = 0u;`, externs for `silo_beeper_http_{scan_depth,find_json_str_depth,find_json_uint_depth}` and `silo_beeper_{pack_ui_flags,sync_status_from_rc}`.
+  2. In `beeper_wifi_direct_sync`: find HTTP body offset `body_off` right after `\r\n\r\n`; replace flat `find_json_str`/`find_json_uint` calls with `find_json_str_depth` (`minDepth=0` for chat 0, `2` for chats 1..3, `matchDepth=3` for `id`/`localChatID`/`network`/`accountID`/`title`, `minDepth=3,matchDepth=4` for `preview.text`/`body`) and `find_json_uint_depth` (`(3u<<16)|3u` for `unreadCount`), carrying `win_state = silo_beeper_http_scan_depth(win_len, 0, 1024, win_state)` across `1024 B` shifts. Save `id` before re-centering `win_base = abs_pos` when `pos > 256 && win_base + win_len < acc_len`, and prefer `localChatID` (tag `7`, if `1..48 B`) in `g_beeper_chat_ids[parsed]` for `POST /v1/chats/{chatID}/messages`.
+  3. Set `g_beeper_sync_status = silo_beeper_sync_status_from_rc((uint32_t)rc);` on sync return (and `1u` on proxy `MSG_INBOX_ITEM` RX); pass `silo_beeper_pack_ui_flags(g_beeper_flags, g_beeper_sync_status)` to `silo_beeper_draw_inbox`.
+- **Provisioning CLI (`beeper_direct_setup.py`)**:
+  - Update Vault slot 1 (`beeper_host`) only: `python3 drivers/beeper/beeper_direct_setup.py --host 192.168.2.114 --port 23373 --allow-empty-token`
+  - Provision in-app token safely without shell history: `python3 drivers/beeper/beeper_direct_setup.py --host 192.168.2.114 --port 23373 --token-stdin` (or `BEEPER_TOKEN=...` / `--token-file <path>`; validates token via `GET /v1/chats?limit=1` first).
+  - Run OAuth 2.0 DCR + PKCE without blocking forever on `> 48 B` tokens: `python3 drivers/beeper/beeper_direct_setup.py --oauth --host 192.168.2.114 --port 23373 --no-proxy` (caches mode `0600` to `~/.silo/beeper_token`).

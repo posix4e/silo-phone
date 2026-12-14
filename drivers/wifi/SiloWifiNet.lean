@@ -134,6 +134,15 @@ def dhcpOptParamReqList  : UInt64 := 55
 def dhcpOptClientId      : UInt64 := 61
 def dhcpOptEnd           : UInt64 := 255
 
+-- Saved-Wi-Fi scan-on-unlock best-RSSI selector staging layout in `rx_buf`
+-- `[0..131]`: 4 saved SSID slots x 33 B (`len:u8`, `ssid[32]`)
+-- `[132..675]`: up to 16 scanned AP entries x 34 B (`len:u8`, `rssi_i8:u8`, `ssid[32]`)
+def savedWifiMaxSlots    : UInt64 := 4
+def savedWifiSlotStride  : UInt64 := 33
+def scanApMaxCount       : UInt64 := 16
+def scanApTableOff       : UInt64 := 132 -- 4 * 33
+def scanApEntryStride    : UInt64 := 34
+
 /-! ## 3. Pure RFC 1071 Checksum, MAC/IP Packers & Pure Parsers (for `decide` Proofs) -/
 
 /-- Fold a 32-bit one's-complement sum into a 16-bit RFC 1071 Internet Checksum (`~sum16`). -/
@@ -236,6 +245,41 @@ def icmpSiloPingCsumPure (icmpType seq : UInt64) : UInt64 :=
   let s1 := s0 + icmpSiloId + (seq &&& (0xFFFF : UInt64))
   let s2 := s1 + 0x5349 + 0x4C4F + 0x2D57 + 0x4946 + 0x4937
   foldCsum16 s2
+
+/-- Byte offset of saved SSID slot `slot` (`slot * 33`, mul-free) inside `rx_buf[0..131]`. -/
+@[inline]
+def savedSsidOff (slot : UInt64) : UInt64 :=
+  (slot <<< 5) + slot
+
+/-- Byte offset of scanned AP entry `apIdx` (`132 + apIdx * 34`, mul-free) inside `rx_buf[132..675]`. -/
+@[inline]
+def scanApOff (apIdx : UInt64) : UInt64 :=
+  scanApTableOff + (apIdx <<< 5) + (apIdx <<< 1)
+
+/-- Order-preserving unsigned rank for two's-complement `int8_t` RSSI dBm (`-128 -> 0`, `-1 -> 127`, `0 -> 128`). -/
+@[inline]
+def rssiSignedRank (rssiU8 : UInt64) : UInt64 :=
+  (rssiU8 &&& 0xFF) ^^^ 0x80
+
+/-- Pack `silo_wifinet_select_best_saved_ap` result word:
+    `(1 <<< 63) | (rssiU8 <<< 16) | (apIdx <<< 8) | savedSlot`. -/
+@[inline]
+def packBestSavedAp (savedSlot apIdx rssiU8 : UInt64) : UInt64 :=
+  okBit |||
+  ((rssiU8 &&& 0xFF) <<< 16) |||
+  ((apIdx &&& 0xFF) <<< 8) |||
+  (savedSlot &&& 0xFF)
+
+/-- Pure 1-step best-RSSI candidate update (strict `>` preserves earlier match on ties). -/
+def selectBestCandidate (curBest candSaved candAp candRssiU8 : UInt64) : UInt64 :=
+  if (curBest &&& okBit) == 0 then
+    packBestSavedAp candSaved candAp candRssiU8
+  else
+    let curRssi := (curBest >>> 16) &&& 0xFF
+    if rssiSignedRank candRssiU8 > rssiSignedRank curRssi then
+      packBestSavedAp candSaved candAp candRssiU8
+    else
+      curBest
 
 /-! ## 4. Staging Buffer Byte Helpers (`g_net_rx_buf` / `g_net_tx_buf`) -/
 
@@ -1070,6 +1114,55 @@ def parseTcpSeg (ethLen32 expectedSrcIp32 expectedSrcPort32 expectedDstPort32 : 
   let tcpFlags ← rxByte (tcpOff + 13)
   return packTcpSegResult tcpFlags payLen payOff segSeq
 
+/-! ## 8b. Saved-Wi-Fi Scan-On-Unlock Best-RSSI Selector -/
+
+private partial def eqRxSlicesLoop (aOff bOff idx len : UInt64) : BaseIO Bool := do
+  if idx >= len then return true
+  let ba ← rxByte (aOff + idx)
+  let bb ← rxByte (bOff + idx)
+  if ba != bb then return false
+  eqRxSlicesLoop aOff bOff (idx + 1) len
+
+private partial def matchSavedForApLoop
+    (savedIdx savedCount apIdx apOff apLen apRssi best : UInt64) : BaseIO UInt64 := do
+  if savedIdx >= savedCount then return best
+  let sOff := savedSsidOff savedIdx
+  let sLen ← rxByte sOff
+  if sLen >= 1 && sLen <= 32 && sLen == apLen then
+    let eq ← eqRxSlicesLoop (sOff + 1) (apOff + 2) 0 sLen
+    if eq then
+      let nextBest := selectBestCandidate best savedIdx apIdx apRssi
+      -- First matching saved slot wins for this AP entry; move on to next AP
+      return nextBest
+  matchSavedForApLoop (savedIdx + 1) savedCount apIdx apOff apLen apRssi best
+
+private partial def selectBestSavedApLoop
+    (apIdx apCount savedCount best : UInt64) : BaseIO UInt64 := do
+  if apIdx >= apCount then return best
+  let aOff := scanApOff apIdx
+  let aLen ← rxByte aOff
+  let aRssi ← rxByte (aOff + 1)
+  if aLen >= 1 && aLen <= 32 then
+    let nextBest ← matchSavedForApLoop 0 savedCount apIdx aOff aLen aRssi best
+    selectBestSavedApLoop (apIdx + 1) apCount savedCount nextBest
+  else
+    selectBestSavedApLoop (apIdx + 1) apCount savedCount best
+
+/-- Pure-Lean zero-alloc strongest-RSSI selector across up to `4` saved SSIDs and up to `16` scanned APs.
+    Staging layout in `rx_buf` (fits strictly inside `g_net_rx_buf[1600]`, max `676 B`):
+      - `rx_buf[slot*33 + 0]`: `savedLen` (`0`=empty/skip, `1..32`=active)
+      - `rx_buf[slot*33 + 1 .. +savedLen]`: exact saved SSID bytes (`slot ∈ 0..savedCount-1`)
+      - `rx_buf[132 + ap*34 + 0]`: `apLen` (`0`=skip, `1..32`=valid)
+      - `rx_buf[132 + ap*34 + 1]`: `rssiU8` (two's-complement `int8_t` dBm, e.g. `-50`=`0xCE`, `-80`=`0xB0`)
+      - `rx_buf[132 + ap*34 + 2 .. +1+apLen]`: exact scanned SSID bytes (`ap ∈ 0..apCount-1`).
+    Returns `0` if invalid args or no match, else `(1 <<< 63) | (rssiU8 <<< 16) | (apIdx <<< 8) | savedSlot`. -/
+@[export silo_wifinet_select_best_saved_ap]
+def selectBestSavedAp (savedCount32 apCount32 : UInt32) : BaseIO UInt64 := do
+  let sc := savedCount32.toUInt64
+  let ac := apCount32.toUInt64
+  if sc == 0 || sc > savedWifiMaxSlots || ac == 0 || ac > scanApMaxCount then return 0
+  selectBestSavedApLoop 0 ac sc 0
+
 /-! ## 9. Kernel-Checked `decide` Proof Bundles (6 Suites) -/
 
 set_option maxRecDepth 16384
@@ -1247,6 +1340,39 @@ theorem tcp_multi_seg_ack_and_parse_verified :
     ((seg >>> 40) &&& 0xFFF) == 1440 &&
     ((seg >>> 32) &&& 0xFF) == 54 &&
     (seg &&& 0xFFFFFFFF) == 0xAABBCCDD := by
+  decide
+
+/-- Proof 7: Saved-Wi-Fi best-RSSI selector offsets (disjoint, <= 676 B), signed `int8_t` RSSI rank
+    ordering, tie-breaking, and non-overlapping packed result word. -/
+theorem saved_wifi_best_rssi_selector_verified :
+    let b0 := selectBestCandidate 0 2 0 0xB0       -- -80 dBm (slot 2, ap 0)
+    let b1 := selectBestCandidate b0 0 1 0xCE      -- -50 dBm (slot 0, ap 1) -> beats -80!
+    let b2 := selectBestCandidate b1 1 2 0xA6      -- -90 dBm (slot 1, ap 2) -> ignored
+    let b3 := selectBestCandidate b2 3 3 0xCE      -- -50 dBm tie -> keeps earlier winner!
+    let b4 := selectBestCandidate b3 3 4 0xD8      -- -40 dBm (slot 3, ap 4) -> beats -50!
+    savedSsidOff 0 == 0 &&
+    savedSsidOff 1 == 33 &&
+    savedSsidOff 2 == 66 &&
+    savedSsidOff 3 == 99 &&
+    savedSsidOff 4 == scanApTableOff &&
+    scanApOff 0 == 132 &&
+    scanApOff 1 == 166 &&
+    scanApOff 15 + scanApEntryStride == 676 &&
+    676 <= 1600 &&
+    rssiSignedRank 0xDD > rssiSignedRank 0xC9 &&    -- -35 > -55
+    rssiSignedRank 0xC9 > rssiSignedRank 0xB8 &&    -- -55 > -72
+    rssiSignedRank 0xB8 > rssiSignedRank 0xA4 &&    -- -72 > -92
+    rssiSignedRank 0xA4 > rssiSignedRank 0x80 &&    -- -92 > -128
+    (b1 &&& okBit) != 0 &&
+    ((b1 >>> 16) &&& 0xFF) == 0xCE &&
+    ((b1 >>> 8) &&& 0xFF) == 1 &&
+    (b1 &&& 0xFF) == 0 &&
+    b2 == b1 &&
+    b3 == b1 &&
+    (b4 &&& okBit) != 0 &&
+    ((b4 >>> 16) &&& 0xFF) == 0xD8 &&
+    ((b4 >>> 8) &&& 0xFF) == 4 &&
+    (b4 &&& 0xFF) == 3 := by
   decide
 
 end SiloWifiNet

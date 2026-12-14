@@ -52,6 +52,13 @@ opaque cmTxRead8 (idx : UInt32) : BaseIO UInt32
 /-! ## 2. Verified `komodo` MCLK (`CMU_TOP`/`PERIC0`), Sensor Bus, CCS/SMIA & `SCM1` Constants -/
 
 def okBit                : UInt64 := (1 : UInt64) <<< 63
+def isSonyBit            : UInt64 := (1 : UInt64) <<< 62
+
+-- Front 42 MP selfie (`Taotie@0x1A` on `hsi2c_3@0x108A0000`) status codes
+def frontErrBadId        : UInt64 := 0x01
+def frontErrWriteNack    : UInt64 := 0x02
+def frontErrProbeFail    : UInt64 := 0x03
+def frontErrStandbyFail  : UInt64 := 0x04
 
 -- Sensor selector IDs
 def sensorSelRearGnk     : UInt64 := 0 -- Rear 50 MP Samsung S5KGNK @ hsi2c_5 (0x3D)
@@ -295,6 +302,28 @@ def packWriteFail (step reg16 : UInt64) : UInt64 :=
 
 def isSafeSensorBus (busBase : UInt64) : Bool :=
   busBase == hsi2c3Base || busBase == hsi2c5Base
+
+/-- True iff `addr` lies in any forbidden register window (`CMU_ISPFE`/`D_TZPC`, `S2MPU_ISPFE`,
+    or `CSIS_CORE`/`ebuf_fifo_intf*_ctl_0/1`). -/
+def isForbiddenCameraReg (addr : UInt64) : Bool :=
+  (addr >= 0x1C000000 && addr <= 0x1C01FFFF) ||
+  (addr >= 0x1C140000 && addr <= 0x1C1FFFFF) ||
+  (addr >= 0x1C320000 && addr <= 0x1C32FFFF)
+
+def isValidChipId (chipId : UInt64) : Bool :=
+  let id := chipId &&& 0xFFFF
+  id != 0 && id != 0xFFFF
+
+/-- Pack `silo_cam_front_probe` result: `(ok<<63)|(isSony<<62)|(regAddr<<16)|chipId`. -/
+def packFrontProbe (ok isSony regAddr chipId : UInt64) : UInt64 :=
+  (if ok != 0 then okBit else 0) |||
+  (if isSony != 0 then isSonyBit else 0) |||
+  ((regAddr &&& (0xFFFF : UInt64)) <<< (16 : UInt64)) |||
+  (chipId &&& (0xFFFF : UInt64))
+
+/-- Pack `silo_cam_front_start_stream` / `silo_cam_front_stop_stream` result: `(ok<<63)|status`. -/
+def packFrontStreamStatus (ok status : UInt64) : UInt64 :=
+  (if ok != 0 then okBit else 0) ||| (status &&& 0x7FFFFFFFFFFFFFFF)
 
 def extractTestPattern (flags : UInt64) : UInt64 := flags &&& (0x0F : UInt64)
 def isCphyFlag (flags : UInt64) : Bool := (flags &&& streamFlagCphy) != 0
@@ -1147,6 +1176,53 @@ def stopStream (sensorSel32 : UInt32) : BaseIO UInt32 := do
   if (rMode &&& okBit) != 0 && (rMode &&& 0xFF) == 0 then return 1
   return 0
 
+/-- Probe Front 42 MP selfie sensor (`Taotie@0x1A` on `hsi2c_3@0x108A0000`).
+    Reads 16-bit Model ID at Sony IMX register `0x0016`, falling back to Samsung S5K `0x0000`.
+    Returns `(ok<<63) | (isSony<<62) | (regAddr<<16) | chipId`. -/
+@[export silo_cam_front_probe]
+def frontProbe : BaseIO UInt64 := do
+  i2cInitBus hsi2c3Base
+  let rSony ← i2cRead16 hsi2c3Base addrFrontImx858 regSonyModelId 2
+  let sonyId := rSony &&& 0xFFFF
+  if (rSony &&& okBit) != 0 && isValidChipId sonyId then
+    return packFrontProbe 1 1 regSonyModelId sonyId
+  let rS5k ← i2cRead16 hsi2c3Base addrFrontImx858 regS5kModelId 2
+  let s5kId := rS5k &&& 0xFFFF
+  if (rS5k &&& okBit) != 0 && isValidChipId s5kId then
+    return packFrontProbe 1 0 regS5kModelId s5kId
+  return packFrontProbe 0 0 0 0
+
+/-- Start Front 42 MP selfie sensor (`Taotie@0x1A` on `hsi2c_3@0x108A0000`) streaming.
+    Verifies a valid chip ID (`!= 0 && != 0xFFFF`) via `frontProbe`, then writes `0x0100 = 0x01`.
+    Caller must ensure rails and `CIS_CLK1` MCLK (`silo_cam_sensor_enable_mclk(1)`) are enabled.
+    Returns `(ok<<63) | status`. -/
+@[export silo_cam_front_start_stream]
+def frontStartStream : BaseIO UInt64 := do
+  let pr ← frontProbe
+  if (pr &&& okBit) == 0 then
+    return packFrontStreamStatus 0 frontErrProbeFail
+  let chipId := pr &&& 0xFFFF
+  if !isValidChipId chipId then
+    return packFrontStreamStatus 0 (frontErrBadId ||| (chipId <<< 16))
+  let wOk ← i2cWrite16Val8 hsi2c3Base addrFrontImx858 regModeSelect 0x01
+  if wOk == 0 then
+    return packFrontStreamStatus 0 frontErrWriteNack
+  return packFrontStreamStatus 1 ((regModeSelect <<< 16) ||| chipId)
+
+/-- Stop Front 42 MP selfie sensor (`Taotie@0x1A` on `hsi2c_3@0x108A0000`) into standby
+    by writing `0x0100 = 0x00` and verifying readback `0x00`. Returns `(ok<<63) | status`. -/
+@[export silo_cam_front_stop_stream]
+def frontStopStream : BaseIO UInt64 := do
+  i2cInitBus hsi2c3Base
+  let wOk ← i2cWrite16Val8 hsi2c3Base addrFrontImx858 regModeSelect 0x00
+  if wOk == 0 then
+    return packFrontStreamStatus 0 frontErrWriteNack
+  delayMs 10
+  let rMode ← i2cRead16 hsi2c3Base addrFrontImx858 regModeSelect 1
+  if (rMode &&& okBit) != 0 && (rMode &&& 0xFF) == 0 then
+    return packFrontStreamStatus 1 (regModeSelect <<< 16)
+  return packFrontStreamStatus 0 (frontErrStandbyFail ||| (rMode &&& 0xFFFF))
+
 @[export silo_cam_sensor_set_pattern]
 def setPattern (sensorSel32 patMode32 : UInt32) : BaseIO UInt32 := do
   let sel := sensorSel32.toUInt64
@@ -1488,6 +1564,52 @@ theorem imx858_mipi_tx_cphy_and_30fps_verified :
     (d &&& okBit) != 0 && ((d >>> 56) &&& 0x3F) == 0x3F && ((d >>> 48) &&& 0xFF) == 0x12 &&
     ((d >>> 32) &&& 0xFFFF) == 0x0B84 && ((d >>> 24) &&& 0xFF) == 0x02 &&
     ((d >>> 16) &&& 0xFF) == 0x03 && ((d >>> 8) &&& 0xFF) == 0x02 && (d &&& 0xFF) == 0x01 := by
+  decide
+
+/-- Proof 7: Front 42 MP selfie (`Taotie@0x1A` on `hsi2c_3@0x108A0000`) constants,
+    4 KiB bus & 4-byte register offset alignment, zero forbidden registers, chip-ID validation,
+    and `packFrontProbe`/`packFrontStreamStatus` bit layout. -/
+theorem taotie_front_selfie_constants_and_safety_verified :
+    let pSony := packFrontProbe 1 1 regSonyModelId chipIdFrontImx858
+    let pS5k  := packFrontProbe 1 0 regS5kModelId 0x08EF
+    let sOk   := packFrontStreamStatus 1 ((regModeSelect <<< 16) ||| chipIdFrontImx858)
+    let sErr  := packFrontStreamStatus 0 frontErrWriteNack
+    hsi2c3Base == 0x108A0000 &&
+    addrFrontImx858 == 0x1A &&
+    addrFrontImx858 < 0x80 &&
+    regSonyModelId == 0x0016 &&
+    regS5kModelId == 0x0000 &&
+    regModeSelect == 0x0100 &&
+    (hsi2c3Base &&& 0xFFF) == 0 &&
+    ((0x00 : UInt64) &&& 3) == 0 && ((0x04 : UInt64) &&& 3) == 0 &&
+    ((0x08 : UInt64) &&& 3) == 0 && ((0x20 : UInt64) &&& 3) == 0 &&
+    ((0x24 : UInt64) &&& 3) == 0 && ((0x30 : UInt64) &&& 3) == 0 &&
+    ((0x34 : UInt64) &&& 3) == 0 && ((0x38 : UInt64) &&& 3) == 0 &&
+    ((0x40 : UInt64) &&& 3) == 0 && ((0x44 : UInt64) &&& 3) == 0 &&
+    ((0x48 : UInt64) &&& 3) == 0 && ((0x60 : UInt64) &&& 3) == 0 &&
+    ((0x64 : UInt64) &&& 3) == 0 && ((0x68 : UInt64) &&& 3) == 0 &&
+    ((0x70 : UInt64) &&& 3) == 0 &&
+    !isForbiddenCameraReg hsi2c3Base &&
+    !isForbiddenCameraReg (hsi2c3Base + 0x70) &&
+    !isForbiddenCameraReg hsi2c5Base &&
+    !isForbiddenCameraReg cmuTopCis1Mux &&
+    !isForbiddenCameraReg cmuTopCis1Qch &&
+    !isForbiddenCameraReg gpioGpp5Con &&
+    isForbiddenCameraReg 0x1C000000 &&
+    isForbiddenCameraReg 0x1C010204 &&
+    isForbiddenCameraReg 0x1C140000 &&
+    isForbiddenCameraReg 0x1C321C00 &&
+    !isValidChipId 0x0000 &&
+    !isValidChipId 0xFFFF &&
+    isValidChipId chipIdFrontImx858 &&
+    isValidChipId 0x08EF &&
+    ((pSony >>> 63) &&& 1) == 1 && ((pSony >>> 62) &&& 1) == 1 &&
+    ((pSony >>> 16) &&& 0xFFFF) == 0x0016 && (pSony &&& 0xFFFF) == 0x0858 &&
+    ((pS5k >>> 63) &&& 1) == 1 && ((pS5k >>> 62) &&& 1) == 0 &&
+    ((pS5k >>> 16) &&& 0xFFFF) == 0x0000 && (pS5k &&& 0xFFFF) == 0x08EF &&
+    packFrontProbe 0 0 0 0 == 0 &&
+    ((sOk >>> 63) &&& 1) == 1 && (sOk &&& 0x7FFFFFFFFFFFFFFF) == 0x01000858 &&
+    ((sErr >>> 63) &&& 1) == 0 && sErr == 0x02 := by
   decide
 
 end SiloCameraSensor

@@ -122,8 +122,15 @@ abbrev nfcIdleByte          : UInt64 := 0x7E
 abbrev nciMtCmdCore         : UInt64 := 0x20 -- MT=1 (CMD), PBF=0, GID=0 (CORE)
 abbrev nciMtRspCore         : UInt64 := 0x40 -- MT=2 (RSP), PBF=0, GID=0 (CORE)
 abbrev nciMtNtfCore         : UInt64 := 0x60 -- MT=3 (NTF), PBF=0, GID=0 (CORE)
+abbrev nciMtCmdRf           : UInt64 := 0x21 -- MT=1 (CMD), PBF=0, GID=1 (RF)
+abbrev nciMtRspRf           : UInt64 := 0x41 -- MT=2 (RSP), PBF=0, GID=1 (RF)
+abbrev nciMtNtfRf           : UInt64 := 0x61 -- MT=3 (NTF), PBF=0, GID=1 (RF)
 abbrev nciOidCoreReset      : UInt64 := 0x00
 abbrev nciOidCoreInit       : UInt64 := 0x01
+abbrev nciOidRfDiscover     : UInt64 := 0x03
+abbrev nciOidRfIntfActivated : UInt64 := 0x05
+abbrev nciRfTechNfcAPassivePoll : UInt64 := 0x00
+abbrev nciRfDiscoverFreqEvery   : UInt64 := 0x01
 abbrev nciResetConfig       : UInt64 := 0x01 -- Reset Configuration
 abbrev nciStatusOk          : UInt64 := 0x00
 abbrev nciVer20             : UInt64 := 0x20
@@ -155,6 +162,33 @@ def nciCoreResetCmdWord : UInt64 :=
 @[inline]
 def nciCoreInit20CmdWord : UInt64 :=
   (nciMtCmdCore <<< 32) ||| (nciOidCoreInit <<< 24) ||| ((2 : UInt64) <<< 16)
+
+/-- Packs the 6-byte NCI 2.0 `RF_DISCOVER_CMD` (`21 03 03 01 00 01`, NFC-A Passive Poll)
+    into a 48-bit BE word. -/
+@[inline]
+def nciRfDiscoverCmdWord : UInt64 :=
+  (nciMtCmdRf <<< 40) ||| (nciOidRfDiscover <<< 32) |||
+  ((3 : UInt64) <<< 24) ||| ((1 : UInt64) <<< 16) |||
+  (nciRfTechNfcAPassivePoll <<< 8) ||| nciRfDiscoverFreqEvery
+
+/-- Classifies a 3-byte NCI RF header `(h0, h1, plen)`:
+    - `1` = `RF_DISCOVER_RSP`       (`41 03`, `plen >= 1`)
+    - `2` = `RF_INTF_ACTIVATED_NTF` (`61 05`, `plen >= 7`)
+    - `0` = other / invalid (`plen > 255`) -/
+def classifyNciRfHdr (h0 h1 plen : UInt64) : UInt64 :=
+  if plen > 255 then 0
+  else if h0 == nciMtRspRf && h1 == nciOidRfDiscover && plen >= 1 then 1
+  else if h0 == nciMtNtfRf && h1 == nciOidRfIntfActivated && plen >= 7 then 2
+  else 0
+
+/-- Packs `silo_nfc_rf_poll_tag_uid` return word:
+    `(ok <<< 63) | ((tech & 0x7F) <<< 56) | ((uidLen & 0xFF) <<< 48) | (uid48)`.
+    `uid48` stores up to the first 6 NFC-A UID bytes in big-endian wire order (`uid[0]` highest). -/
+def packRfActivatedResult (ok tech uidLen uid48 : UInt64) : UInt64 :=
+  ((ok &&& 1) <<< 63) |||
+  ((tech &&& 0x7F) <<< 56) |||
+  ((uidLen &&& 0xFF) <<< 48) |||
+  (uid48 &&& 0x0000FFFFFFFFFFFF)
 
 /-- Counts leading `0x7E` (`IDLE_CHARACTER`) bytes in a 3-byte ST21NFC I2C header read. -/
 def countIdlePrefix3 (b0 b1 b2 : UInt64) : UInt64 :=
@@ -309,9 +343,9 @@ private partial def pollRxByte (fuel : UInt64) : BaseIO UInt64 := do
     return 0x100 ||| (b.toUInt64 &&& 0xFF)
   pollRxByte (fuel - 1)
 
-/-- Raw I2C master write of `nBytes` (`3..5`) NCI command bytes to `ST21NFC @ 0x08` with STOP.
+/-- Raw I2C master write of `nBytes` (`3..6`) NCI command bytes to `ST21NFC @ 0x08` with STOP.
     Returns `1` on ACK+TRANS_DONE, `0` on NACK/timeout. -/
-private def st21i2cWrite (b0 b1 b2 b3 b4 nBytes : UInt64) : BaseIO UInt64 := do
+private def st21i2cWriteN (b0 b1 b2 b3 b4 b5 nBytes : UInt64) : BaseIO UInt64 := do
   let st0 ← hwRead32 (hsi2c9Base + regI2cIntStat)
   hwWrite32 (hsi2c9Base + regI2cIntStat) st0
   drainRxFifo 64
@@ -328,9 +362,13 @@ private def st21i2cWrite (b0 b1 b2 b3 b4 nBytes : UInt64) : BaseIO UInt64 := do
   if nBytes >= 3 then hwWrite32 (hsi2c9Base + regI2cTxData) (b2 &&& 0xFF).toUInt32
   if nBytes >= 4 then hwWrite32 (hsi2c9Base + regI2cTxData) (b3 &&& 0xFF).toUInt32
   if nBytes >= 5 then hwWrite32 (hsi2c9Base + regI2cTxData) (b4 &&& 0xFF).toUInt32
+  if nBytes >= 6 then hwWrite32 (hsi2c9Base + regI2cTxData) (b5 &&& 0xFF).toUInt32
   let stTx ← pollTransDone 250000
   hwWrite32 (hsi2c9Base + regI2cIntEn) 0
   if (stTx &&& 0x0080) != 0 && (stTx &&& 0x0F00) == 0 then return 1 else return 0
+
+private def st21i2cWrite (b0 b1 b2 b3 b4 nBytes : UInt64) : BaseIO UInt64 :=
+  st21i2cWriteN b0 b1 b2 b3 b4 0 nBytes
 
 /-- Starts an Exynos HSI2C raw master read of `nBytes` (`1..64`) from `ST21NFC @ 0x08` with STOP. -/
 private def st21i2cStartRead (nBytes : UInt64) : BaseIO Unit := do
@@ -385,16 +423,9 @@ private partial def readPayloadLoop (idx plen p0 p1 p2 p3 p4 p5 p6 p7 p8 : UInt6
   let p8' := if idx == 8 then v else p8
   readPayloadLoop (idx + 1) plen p0' p1' p2' p3' p4' p5' p6' p7' p8'
 
-/-- Reads one raw NCI packet from `ST21NFC @ 0x08` with `st21nfc.c:457-471` `0x7E` idle stripping.
-    Returns packed:
-    - `[63]`    = `1` iff valid NCI packet read
-    - `[62:60]` = class (`1=CORE_RESET_NTF`, `2=CORE_RESET_RSP`, `3=CORE_INIT_RSP`)
-    - `[55:48]` = `nciVer8` (for `CORE_RESET_NTF` / NCI 1.0 `CORE_RESET_RSP`)
-    - `[47:40]` = `mfgId8` (for `CORE_RESET_NTF`)
-    - `[39:8]`  = `fwVer32` (for `CORE_RESET_NTF`) or `features32` (`p1..p4` for `CORE_INIT_RSP`)
-    - `[7:0]`   = `statusOrLen` (`p0` status for RSP, `plen` for NTF) -/
-private def readOneNciPacket : BaseIO UInt64 := do
-  -- Phase 1: 3-byte NCI header read
+/-- Reads a 3-byte NCI packet header from `ST21NFC @ 0x08` with `0x7E` idle stripping.
+    Returns `(1 << 63) | (h0 << 16) | (h1 << 8) | h2` on success, or `0` on timeout / all-idle. -/
+private def readNciHdr3 : BaseIO UInt64 := do
   st21i2cStartRead 3
   let r0 ← pollRxByte 250000
   let r1 ← pollRxByte 250000
@@ -406,7 +437,6 @@ private def readOneNciPacket : BaseIO UInt64 := do
   let b2 := r2 &&& 0xFF
   let idle := countIdlePrefix3 b0 b1 b2
   if idle == 3 then return 0
-  -- Align header if 1 or 2 leading 0x7E idle bytes were present
   let mut h0 := b0
   let mut h1 := b1
   let mut h2 := b2
@@ -423,6 +453,65 @@ private def readOneNciPacket : BaseIO UInt64 := do
     st21i2cFinishRead
     if (x0 >>> 8) == 0 || (x1 >>> 8) == 0 then return 0
     h0 := b2; h1 := x0 &&& 0xFF; h2 := x1 &&& 0xFF
+  return okBit63 ||| (h0 <<< 16) ||| (h1 <<< 8) ||| h2
+
+/-- Reads and discards `plen` payload bytes from an already-started I2C RX transfer. -/
+private partial def discardNciPayloadLoop (idx plen : UInt64) : BaseIO Unit := do
+  if idx >= plen then
+    st21i2cFinishRead
+    return ()
+  let rb ← pollRxByte 250000
+  if (rb >>> 8) == 0 then
+    st21i2cFinishRead
+    return ()
+  discardNciPayloadLoop (idx + 1) plen
+
+/-- Reads an `RF_INTF_ACTIVATED_NTF` (`61 05`) payload of `plen` bytes and extracts NFC-A UID
+    (up to 6 bytes from `p[10..]`, using `p[3]=tech`, `p[6]=techLen`, `p[9]=uidLen`).
+    Returns `(1 << 63) | ((tech & 0x7F) << 56) | ((uidLen & 0xFF) << 48) | uid48`, or `0`. -/
+private partial def readRfActivatedLoop
+    (idx plen tech techLen uidLen uidAcc : UInt64) : BaseIO UInt64 := do
+  if idx >= plen then
+    st21i2cFinishRead
+    if tech == nciRfTechNfcAPassivePoll then
+      let copyLen := if uidLen > 6 then 6 else uidLen
+      if plen >= 10 && techLen >= 3 && uidLen > 0 &&
+         plen >= 10 + copyLen && techLen >= 3 + copyLen then
+        return packRfActivatedResult 1 tech uidLen uidAcc
+      else
+        return 0
+    else
+      return packRfActivatedResult 1 tech 0 0
+  let rb ← pollRxByte 250000
+  if (rb >>> 8) == 0 then
+    st21i2cFinishRead
+    return 0
+  let v := rb &&& 0xFF
+  let tech'    := if idx == 3 then v else tech
+  let techLen' := if idx == 6 then v else techLen
+  let uidLen'  := if idx == 9 then v else uidLen
+  let copyLen  := if uidLen' > 6 then 6 else uidLen'
+  let uidAcc'  :=
+    if tech' == nciRfTechNfcAPassivePoll && techLen' >= 3 && idx >= 10 && idx < 10 + copyLen then
+      (uidAcc <<< 8) ||| v
+    else
+      uidAcc
+  readRfActivatedLoop (idx + 1) plen tech' techLen' uidLen' uidAcc'
+
+/-- Reads one raw NCI packet from `ST21NFC @ 0x08` with `st21nfc.c:457-471` `0x7E` idle stripping.
+    Returns packed:
+    - `[63]`    = `1` iff valid NCI packet read
+    - `[62:60]` = class (`1=CORE_RESET_NTF`, `2=CORE_RESET_RSP`, `3=CORE_INIT_RSP`)
+    - `[55:48]` = `nciVer8` (for `CORE_RESET_NTF` / NCI 1.0 `CORE_RESET_RSP`)
+    - `[47:40]` = `mfgId8` (for `CORE_RESET_NTF`)
+    - `[39:8]`  = `fwVer32` (for `CORE_RESET_NTF`) or `features32` (`p1..p4` for `CORE_INIT_RSP`)
+    - `[7:0]`   = `statusOrLen` (`p0` status for RSP, `plen` for NTF) -/
+private def readOneNciPacket : BaseIO UInt64 := do
+  let hdr ← readNciHdr3
+  if (hdr >>> 63) == 0 then return 0
+  let h0 := (hdr >>> 16) &&& 0xFF
+  let h1 := (hdr >>> 8)  &&& 0xFF
+  let h2 := hdr &&& 0xFF
   let cls := classifyNciHdr h0 h1 h2
   if cls == 0 then return 0
   -- Phase 2: Read `h2` payload bytes
@@ -459,7 +548,7 @@ private partial def waitNfcIrqHigh (stepsLeft : UInt64) : BaseIO UInt64 := do
   delayMs 2
   waitNfcIrqHigh (stepsLeft - 1)
 
-/-! ## 5. Public Exported C API (4 Exports — 0 New C Externs, 0 Heap Allocs) -/
+/-! ## 5. Public Exported C API (6 Exports — 0 New C Externs, 0 Heap Allocs) -/
 
 /-- 100% read-only boot-safe probe of `ST21NFC` GPIOs, external clock pad (`PMU_ALIVE+0x3E84`),
     and `USI9` mode (`SYSREG_PERIC1+0x04`). Never toggles any pin or writes any register.
@@ -630,6 +719,80 @@ def fpProbeSafe : BaseIO UInt64 := do
          (((con.toUInt64 >>> 16) &&& (0xFFFF : UInt64)) <<< 16) |||
          (dat.toUInt64 &&& (0xFFFF : UInt64))
 
+private partial def pollRfDiscoverRspLoop (attempts : UInt64) : BaseIO UInt64 := do
+  if attempts == 0 then return 0
+  let _ ← waitNfcIrqHigh 10
+  let hdr ← readNciHdr3
+  if (hdr >>> 63) == 0 then
+    pollRfDiscoverRspLoop (attempts - 1)
+  else
+    let h0 := (hdr >>> 16) &&& 0xFF
+    let h1 := (hdr >>> 8)  &&& 0xFF
+    let plen := hdr &&& 0xFF
+    if classifyNciRfHdr h0 h1 plen == 1 then
+      st21i2cStartRead plen
+      let rb ← pollRxByte 250000
+      if (rb >>> 8) == 0 then
+        st21i2cFinishRead
+        return 0
+      if plen > 1 then
+        discardNciPayloadLoop 1 plen
+      else
+        st21i2cFinishRead
+      let status := rb &&& 0xFF
+      return okBit63 ||| status
+    else
+      if plen > 0 then
+        st21i2cStartRead plen
+        discardNciPayloadLoop 0 plen
+      pollRfDiscoverRspLoop (attempts - 1)
+
+private partial def pollRfActivatedLoop (attempts : UInt64) : BaseIO UInt64 := do
+  if attempts == 0 then return 0
+  let _ ← waitNfcIrqHigh 10
+  let hdr ← readNciHdr3
+  if (hdr >>> 63) == 0 then
+    pollRfActivatedLoop (attempts - 1)
+  else
+    let h0 := (hdr >>> 16) &&& 0xFF
+    let h1 := (hdr >>> 8)  &&& 0xFF
+    let plen := hdr &&& 0xFF
+    if classifyNciRfHdr h0 h1 plen == 2 then
+      st21i2cStartRead plen
+      readRfActivatedLoop 0 plen 0 0 0 0
+    else
+      if plen > 0 then
+        st21i2cStartRead plen
+        discardNciPayloadLoop 0 plen
+      pollRfActivatedLoop (attempts - 1)
+
+/-- Starts NCI 2.0 RF discovery for NFC-A Passive Poll over `hsi2c_9@0x10C90000` (`ST21NFC @ 0x08`).
+    Sends `RF_DISCOVER_CMD` (`21 03 03 01 00 01`) and waits for `RF_DISCOVER_RSP` (`41 03 01 00`).
+    Safety: ZERO access to TZPC-guarded `PMU_ALIVE 0x15463E84`, `gpa0-1`, `gph1-5`, or `gph1-6`.
+    Returns `(ok <<< 63) | (txOk <<< 62) | (rspOk <<< 61) | ((status & 0xFF) <<< 8) | irq`. -/
+@[export silo_nfc_rf_discover_start]
+def nfcRfDiscoverStart : BaseIO UInt64 := do
+  setGpioFunc gpioGpa7Con pinNfcIrq 0 -- NFC_IRQ input (leaves gpa0-1, gph1-5, gph1-6 untouched)
+  initHsi2c9ForNfc
+  let txOk ← st21i2cWriteN nciMtCmdRf nciOidRfDiscover 3 1 nciRfTechNfcAPassivePoll nciRfDiscoverFreqEvery 6
+  if txOk == 0 then
+    let irq ← readGpioBit gpioGpa7Dat pinNfcIrq
+    return irq
+  let rsp ← pollRfDiscoverRspLoop 4
+  let gotRsp : UInt64 := if (rsp >>> 63) != 0 then 1 else 0
+  let status : UInt64 := if gotRsp != 0 then rsp &&& 0xFF else 0xFF
+  let rspOk : UInt64 := if gotRsp != 0 && status == nciStatusOk then 1 else 0
+  let irq ← readGpioBit gpioGpa7Dat pinNfcIrq
+  return (rspOk <<< 63) ||| (txOk <<< 62) ||| (rspOk <<< 61) ||| (status <<< 8) ||| irq
+
+/-- Polls `ST21NFC @ 0x08` (`hsi2c_9`) for NCI 2.0 `RF_INTF_ACTIVATED_NTF` (`61 05 ...`).
+    Extracts NFC-A UID (up to 6 bytes, big-endian wire order) when `tech == 0x00`.
+    Safety: ZERO access to TZPC-guarded `PMU_ALIVE 0x15463E84`, `gpa0-1`, `gph1-5`, or `gph1-6`.
+    Returns `(ok <<< 63) | ((tech & 0x7F) <<< 56) | ((uidLen & 0xFF) <<< 48) | uid48`, or `0`. -/
+@[export silo_nfc_rf_poll_tag_uid]
+def nfcRfPollTagUid : BaseIO UInt64 :=
+  pollRfActivatedLoop 4
+
 /-! ## 6. Kernel-Checked `decide` Proof Bundles -/
 
 /-- NCI 2.0 command framing (`CORE_RESET_CMD`, `CORE_INIT_CMD`), `0x7E` idle-byte prefix counter,
@@ -676,5 +839,26 @@ theorem ese_st54l_and_fp_qbt_gpio_mask_proofs :
 theorem nfc_probe_result_packing_proofs :
     packNfcProbeResult 1 1 1 1 0x20 0x06 0x0201050A 0x0D =
       0xF020060201050A0D := by decide
+
+/-- NCI 2.0 RF discovery command (`21 03 03 01 00 01`), `RF_DISCOVER_RSP` (`41 03`) /
+    `RF_INTF_ACTIVATED_NTF` (`61 05`) header constants, and UID result bit layout. -/
+theorem nfc_rf_discover_and_activated_proofs :
+    nciRfDiscoverCmdWord = 0x210303010001 ∧
+    ((nciRfDiscoverCmdWord >>> 40) &&& 0xFF) = 0x21 ∧
+    ((nciRfDiscoverCmdWord >>> 32) &&& 0xFF) = 0x03 ∧
+    ((nciRfDiscoverCmdWord >>> 24) &&& 0xFF) = 0x03 ∧
+    ((nciRfDiscoverCmdWord >>> 16) &&& 0xFF) = 0x01 ∧
+    ((nciRfDiscoverCmdWord >>> 8)  &&& 0xFF) = 0x00 ∧
+    (nciRfDiscoverCmdWord &&& 0xFF) = 0x01 ∧
+    nciMtRspRf = 0x41 ∧
+    nciOidRfDiscover = 0x03 ∧
+    nciMtNtfRf = 0x61 ∧
+    nciOidRfIntfActivated = 0x05 ∧
+    classifyNciRfHdr 0x41 0x03 0x01 = 1 ∧
+    classifyNciRfHdr 0x61 0x05 0x0E = 2 ∧
+    classifyNciRfHdr 0x61 0x05 0x06 = 0 ∧
+    classifyNciRfHdr 0x60 0x00 0x09 = 0 ∧
+    packRfActivatedResult 1 0x00 4 0x04A1B2C3 = 0x8004000004A1B2C3 ∧
+    packRfActivatedResult 1 0x01 0 0 = 0x8100000000000000 := by decide
 
 end SiloNfcFp

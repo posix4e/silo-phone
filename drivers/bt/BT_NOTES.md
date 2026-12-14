@@ -1,7 +1,7 @@
 # SiloBluetooth — Onboard Broadcom `BCM4390` Bluetooth 5.4 HCI UART Notes
 
 Target: **Google Pixel 9 Pro XL (`komodo`, Tensor G4 / `zumapro`, zero Linux)**  
-Driver: `drivers/bt/SiloBluetooth.lean` (4 exports, 3 kernel-checked `decide` proof bundles, **10 KiB** standalone ARM64 PIE ELF, 0 `lean_*` runtime symbols, 0 new C externs).
+Driver: `drivers/bt/SiloBluetooth.lean` (7 exports, 4 kernel-checked `decide` proof bundles, 0 `lean_*` runtime symbols reachable from exports, 0 new C externs).
 
 ---
 
@@ -57,6 +57,9 @@ extern uint64_t silo_bt_probe_safe(void);
 extern uint64_t silo_bt_power_and_hci_probe(void);
 extern uint64_t silo_bt_read_bd_addr(void);
 extern void     silo_bt_power_off(void);
+extern uint64_t silo_bt_le_scan_start(void);
+extern uint64_t silo_bt_le_scan_stop(void);
+extern uint64_t silo_bt_le_poll_adv(void);
 ```
 
 ### Usage & Bit Unpacking
@@ -89,15 +92,30 @@ uint64_t bd = bd_ok ? silo_bt_read_bd_addr() : 0ULL;
 
 /* 3. Optional zero-idle-power shutdown after probe: */
 silo_bt_power_off();
+
+/* 4. On-demand BLE passive scan (requires BT_REG_ON / gpn8-0 HIGH): */
+uint64_t sc = silo_bt_le_scan_start();
+/* Sends HCI 0x200B (01 0B 20 07 00 60 00 30 00 00 00, passive 60ms/30ms) +
+ * HCI 0x200C(1,1) (01 0C 20 02 01 01).
+ * Returns (allOk<<63) | (paramsOk<<62) | (enableOk<<61) | rxBytes16. */
+uint64_t adv = silo_bt_le_poll_adv();
+/* Parses HCI 0x3E subevent 0x02 (LE_Advertising_Report).
+ * Returns (ok<<63) | ((rssi&0xFF)<<56) | addr48 (0 on timeout/powered off).
+ * Note: negative BLE RSSI (-127..-1 dBm) already has bit 7 = 1, so [63:56] holds
+ * the exact signed int8_t dBm alongside ok=1 in bit 63. */
+uint64_t st = silo_bt_le_scan_stop();
+/* Sends HCI 0x200C(0,0) (01 0C 20 02 00 00); returns (ok<<63) | rxBytes16. */
 ```
 
 ---
 
 ## 4. Verification Results
 
-- **Lean 4 (`lean4-secret-handles -c`)**: 0 errors; all 3 kernel-checked `decide` proof bundles verified:
+- **Lean 4 (`lean4-stack-v4` `-c`)**: 0 errors; all 4 kernel-checked `decide` proof bundles verified:
   1. `exynos_115200_baud_and_apm_div_verified` (`UBRDIV=12`, `UFRACVAL=5`, `115,380` baud `< 0.2%` error, all 5 `CMU_APM` clock-mux divider cases).
   2. `hci_opcodes_broadcom_and_packing_verified` (`HCI_RESET=0x0C03`, `READ_LOCAL_VERSION=0x1001`, `READ_BD_ADDR=0x1009`, Broadcom `0x000F`, `HCI_Command_Complete` status validation, 48-bit `BD_ADDR` & probe word packing).
   3. `bt_mmio_alignment_and_windows_verified` (4-byte alignment & exact `BLK_ALIVE` offsets).
-- **Freestanding AArch64 `clang` + `ld64.lld -pie -nostdlib --gc-sections`**: **11 KiB** standalone ARM64 PIE ELF linking all 4 exports with **0 `lean_*` runtime symbols**, **0 `Nat`/`Int`/`String`**, only `el2_hw_read32`/`el2_hw_write32`/`el2_delay_ms`.
-- **Host C Mock-UART + D-Flip-Flop Smoke Test (`3/3 PASS`)**: verified `gpp24-3` D-Flip-Flop rising-edge latch of `BT_REG_ON` (strict RMW preserving `gpp24-0..2`), `MANUAL|CG_VAL` (`0x00300000`) `CMU_APM` clock ungate, 5-divider sweep `{0, 1, 3, 7, 15}` with `UMCON=0x01` (`RTS=1, AFC=0`), `HCI_RESET` (`0x0C03`), `HCI_READ_LOCAL_VERSION_INFO` (`MFG=0x000F` Broadcom, `HCI=0x0D` BT 5.4, `LMP=0x220E`), `HCI_READ_BD_ADDR` (`11:22:33:44:55:66`), worst-case timeout **`<= 350 ms`**, non-zero `resetOk=0` diagnostic word packing `gpp24Dat[3]`/`gpn8Dat[0]`/`umstat`, and clean `silo_bt_power_off`.
+  4. `ble_scan_opcodes_and_adv_report_verified` (`0x200B`/`0x200C` LE wire bytes `0B 20`/`0C 20`, `0x04 0x3E` / subevent `0x02` constants, `HCI_Command_Complete` validation, `packLeAdvReport`).
+- **Offline Zero-Alloc Check + Freestanding AArch64 `ld.lld -pie -nostdlib --gc-sections`**: `ZERO_ALLOC_OK` grep on generated C, `LINK_OK 33K` (combined with `SiloNfcFp` + `SiloBeeperHttp`) with **0 undefined `lean_*` symbols** reachable from exports.
+- **Host C Mock-UART Smoke Test (`SMOKE_ALL_PASS`)**: verified exact `01 0B 20 07 00 60 00 30 00 00 00` + `01 0C 20 02 01 01` TX, non-`0x02` LE meta subevent skipping, `0x3E/0x02` report parsing (`11:22:33:44:55:66`, `-55 dBm` -> `0xC900112233445566`), `01 0C 20 02 00 00` stop, and `BT_REG_ON=0` safety guard returning `0`.
+- **Previous Bring-Up Host Smoke Test (`3/3 PASS`)**: verified `gpp24-3` D-Flip-Flop rising-edge latch of `BT_REG_ON` (strict RMW preserving `gpp24-0..2`), `MANUAL|CG_VAL` (`0x00300000`) `CMU_APM` clock ungate, 5-divider sweep `{0, 1, 3, 7, 15}` with `UMCON=0x01` (`RTS=1, AFC=0`), `HCI_RESET` (`0x0C03`), `HCI_READ_LOCAL_VERSION_INFO` (`MFG=0x000F` Broadcom, `HCI=0x0D` BT 5.4, `LMP=0x220E`), `HCI_READ_BD_ADDR` (`11:22:33:44:55:66`), worst-case timeout **`<= 350 ms`**, non-zero `resetOk=0` diagnostic word, and clean `silo_bt_power_off`.

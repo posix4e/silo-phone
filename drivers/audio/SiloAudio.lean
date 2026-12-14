@@ -11,12 +11,13 @@ Amps:
                                       Reset `gph2-1` (`GPIO_HSI1 0x12040040..44`, ACTIVE_HIGH; RMW-safe vs `gph2-3` haptics!)
 Rails:  `VA = s_bucka_reg` (`S2MPG15_BUCKA`, `regulator-always-on`), `VP = V_SYS` (always-on) — zero ACPM steps needed!
 Acoustic Cue Path (Zero-AoC):
-  - CS35L41's DAC mux (`DAC_PCM1_SRC`, `0x4C00`) accepts only `ASPRX1/2` (AoC TDM) or `DSP1_TX1/2` (loaded `.wmfw`),
-    with no hardware sine generator; CS35L41's internal oscillator (`PLLSRC_SELF = 3`, `PLL_OPENLOOP = 1`) still lets
-    EL2 probe, configure boost (`1.0 uH`, `4 uF`, `3.5 A`), and verify OTP/silicon health without AoC!
-  - For immediate audible DTMF keypad cues & ringtone cadences without AoC TDM, `silo_audio_dtmf_tone` and
-    `silo_audio_ringtone` drive Pixel 9 Pro XL's live `CS40L26A@0x43` (`hsi2c_9@10C90000`) Halo ROM DSP
-    (`DSP_VIRTUAL1_MBOX_1 = 0x00013020`, ROM waves + OTP `BUZZGEN 1`), paired with ITU-T Q.23 DTMF frequency tables.
+  - CS35L41's DAC mux (`DAC_PCM1_SRC`, `0x4C00`) accepts only `ZERO`, `ASPRX1/2` (AoC TDM), sensor/error paths,
+    or `DSP1_TX` (loaded `.wmfw`), with NO hardware standalone sine/tone generator. Bare-metal EL2 can probe,
+    configure verified `komodo` boost (`1.0 uH`, `4 uF`, `3.5 A`), apply safe mute (`AMP_DIG_VOL_CTRL = 0xA678`,
+    `AMP_OUT_MUTE = 0x10`, `PWR_CTRL1 = 0`), pre-route `ASPRX1/2`, and verify OTP/silicon health without AoC!
+  - `silo_audio_dtmf_tone` and `silo_audio_ringtone` do NOT drive the `CS35L41` stereo speakers — they drive
+    Pixel 9 Pro XL's live `CS40L26A@0x43` (`hsi2c_9@10C90000`) LRA haptics motor via Halo ROM waves
+    (`DSP_VIRTUAL1_MBOX_1 = 0x00013020`). `dtmfFreqs` computes ITU-T Q.23 frequencies for return/display only.
 
 Verified verbatim against AOSP `android-gs-caimito-6.1-android16`:
   - `kernel/devices/google/caimito/dts/zuma-caimito-audio.dtsi`
@@ -128,7 +129,7 @@ def cs35RegPwrCtrl1      : UInt64 := 0x00002014 -- bit 0 = GLOBAL_EN
 def cs35RegPwrCtrl2      : UInt64 := 0x00002018 -- bit 0 = AMP_EN, [5:4] = BST_EN (0x2=active)
 def cs35RegPwrCtrl3      : UInt64 := 0x0000201C -- WKFET_AMP_EN / CLASSH_EN / SYNC_EN
 def cs35RegAmpOutMute    : UInt64 := 0x00002024 -- bit 4 = AMP_OUT_MUTE
-def cs35RegPllClkCtrl    : UInt64 := 0x00002C04 -- [2:0]=PLL_CLK_SEL (3=SELF), [4]=PLL_CLK_EN, [11]=PLL_OPENLOOP
+def cs35RegPllClkCtrl    : UInt64 := 0x00002C04 -- PLL_CLK_CTRL (e.g. 0x00000430 = 3.072 MHz BCLK, PLL_REFCLK_EN=1)
 def cs35RegDspClkCtrl    : UInt64 := 0x00002C08
 def cs35RegGlobalClkCtrl : UInt64 := 0x00002C0C -- [4:0]=GLOBAL_FS (0x03=48 kHz)
 def cs35RegBstVctrl1     : UInt64 := 0x00003800 -- Boost target voltage
@@ -138,7 +139,7 @@ def cs35RegBstCoeff      : UInt64 := 0x00003810 -- [15:8]=K2, [7:0]=K1 (`komodo`
 def cs35RegBstSlopeLbst  : UInt64 := 0x00003814 -- [15:8]=SLOPE (0x75), [1:0]=LBST (0=1.0uH) -> 0x7500
 def cs35RegSpEnables     : UInt64 := 0x00004800 -- ASP TX/RX enables
 def cs35RegDacPcm1Src    : UInt64 := 0x00004C00 -- 0x08=ASPRX1, 0x32=DSP1_TX1
-def cs35RegAmpDigVol     : UInt64 := 0x00006000 -- Digital volume (0x0200 = mute)
+def cs35RegAmpDigVol     : UInt64 := 0x00006000 -- AMP_HPF_PCM_EN[15] | AMP_VOL_PCM (0xA678 = HPF + MUTE; 0x0000 = 0 dB)
 def cs35RegAmpGainCtrl   : UInt64 := 0x00006C04
 def cs35RegIrq1Status1   : UInt64 := 0x00010010
 def cs35RegIrq1Status3   : UInt64 := 0x00010018 -- bit 31 = OTP_BOOT_ERR
@@ -155,8 +156,12 @@ def komodoBstCoeff       : UInt64 := 0x00002424 -- K2=0x24 << 8 | K1=0x24
 def komodoBstSlopeLbst   : UInt64 := 0x00007500 -- SLOPE=0x75 << 8 | LBST=0 (1.0 uH)
 def komodoBstIpk3500mA   : UInt64 := 0x00000036 -- ((3500 - 1600) / 50) + 0x10 = 54 = 0x36
 
--- Self-clocked open-loop PLL word (`PLL_OPENLOOP=1 (1<<11) | PLL_CLK_EN=1 (1<<4) | PLLSRC_SELF=3`)
-def cs35PllSelfOpenLoop  : UInt64 := 0x00000813
+-- Verified `cs35l41_hda.c` mute & clock words (`AMP_DIG_VOL_CTRL = 0x6000`, `PLL_CLK_CTRL = 0x2C04`):
+-- Previous 0x00000200 was +8 dB (0x40 << 3), NOT mute; 0x0000A678 sets AMP_HPF_PCM_EN=1 + AMP_VOL_PCM=0x4CF (MUTE).
+def cs35AmpDigVolMute    : UInt64 := 0x0000A678
+-- Verified `cs35l41_hda.c` external BCLK word (3.072 MHz BCLK input, PLL_REFCLK_EN = 1; requires live AoC BCLK!).
+-- Note: do NOT write CS40L26's BIT(11) open-loop bit (0x0813) into CS35L41_PLL_CLK_CTRL!
+def cs35PllBclk3072k     : UInt64 := 0x00000430
 
 /-! ## 4. Pure SPI Command Framing, Validators, DTMF Table & Kernel `decide` Proofs -/
 
@@ -329,6 +334,9 @@ theorem cs35_stereo_cs_modes_and_rmw_safe :
     ((slaveSelAutoForceQuiesce &&& 0x02) != 0) = true ∧
     ((slaveSelAutoForceQuiesce &&& 0x20) != 0) = true ∧
     ((slaveSelQuiesce &&& 0x02) == 0) = true ∧
+    cs35AmpDigVolMute = 0x0000A678 ∧
+    cs35AmpDigVolMute ≠ 0x00000200 ∧
+    cs35PllBclk3072k = 0x00000430 ∧
     dacPcm1SrcForAmp 0 = 0x08 ∧
     dacPcm1SrcForAmp 1 = 0x09 ∧
     stereoDiagPack 0x00000001035A40B2 0x00000001035A40B2 = 0x035A40B2035A40B2 ∧
@@ -640,33 +648,40 @@ def audioProbeStereoDiag : BaseIO UInt64 := do
   return stereoDiagPack pL pR
 
 /-- Configures one CS35L41 amp with verified `komodo` boost parameters (`1.0 uH`, `4 uF`, `3.5 A`),
-    self-clocked open-loop PLL (`PLLSRC_SELF = 3`, `48 kHz`), per-channel ASP RX routing
-    (`ASPRX1` Left / `ASPRX2` Right), and safe output mute (`GLOBAL_EN = 0`, no DC pop without AoC). -/
+    48 kHz global sample rate (`GLOBAL_CLK_CTRL = 0x03`), per-channel ASP RX routing
+    (`ASPRX1` Left / `ASPRX2` Right), and safe standby mute (`GLOBAL_EN = 0`, `AMP_DIG_VOL_CTRL = 0xA678`,
+    `AMP_OUT_MUTE = 0x10`). Leaves `PLL_CLK_CTRL` untouched until AoC supplies live BCLK/FSYNC.
+    Fails closed (`return 0`) if `IRQ1_STATUS3` read fails, `OTP_BOOT_ERR` is set, or any SPI write fails. -/
 private def initOneAmp (ampIdx : UInt64) : BaseIO UInt64 := do
   let p ← probeAmp ampIdx
   if (p >>> 32) == 0 then return 0
-  -- Verify zero OTP_BOOT_ERR and read back PWR_CTRL1 cleanly
+  -- Fail closed on SPI read error or OTP_BOOT_ERR in IRQ1_STATUS3
   let s3 ← cs35Read32 ampIdx cs35RegIrq1Status3
-  if (s3 >>> 32) == 1 && ((s3 &&& cs35OtpBootErrBit) != 0) then
+  if (s3 >>> 32) != 1 || ((s3 &&& cs35OtpBootErrBit) != 0) then
     return 0
-  let _ ← cs35Read32 ampIdx cs35RegPwrCtrl1
-  -- Keep amplifier in safe muted standby (GLOBAL_EN = 0) while configuring boost & self-clocked PLL
-  let _ ← cs35Write32 ampIdx cs35RegPwrCtrl1 0x00000000
-  let _ ← cs35Write32 ampIdx cs35RegAmpDigVol 0x00000200
-  let _ ← cs35Write32 ampIdx cs35RegAmpOutMute 0x00000010
-  -- Exact `komodo` boost parameters (`zuma-caimito-audio.dtsi` + `cs35l41_boost_config`)
-  let _ ← cs35Write32 ampIdx cs35RegBstCoeff komodoBstCoeff
-  let _ ← cs35Write32 ampIdx cs35RegBstSlopeLbst komodoBstSlopeLbst
-  let _ ← cs35Write32 ampIdx cs35RegBstPeakCur komodoBstIpk3500mA
-  -- Configure internal self-clocked open-loop PLL (`PLLSRC_SELF = 3`, 48 kHz global FS)
-  let _ ← cs35Write32 ampIdx cs35RegGlobalClkCtrl 0x00000003
-  let _ ← cs35Write32 ampIdx cs35RegPllClkCtrl cs35PllSelfOpenLoop
+  let p1 ← cs35Read32 ampIdx cs35RegPwrCtrl1
+  if (p1 >>> 32) != 1 then
+    return 0
+  -- Keep amplifier in safe muted standby (GLOBAL_EN = 0) while configuring boost & ASP routing
+  let w0 ← cs35Write32 ampIdx cs35RegPwrCtrl1 0x00000000
+  let w1 ← cs35Write32 ampIdx cs35RegAmpDigVol cs35AmpDigVolMute
+  let w2 ← cs35Write32 ampIdx cs35RegAmpOutMute 0x00000010
+  -- Exact `komodo` boost parameters (`zuma-caimito-audio.dtsi` + `cs35l41-lib.c`)
+  let w3 ← cs35Write32 ampIdx cs35RegBstCoeff komodoBstCoeff
+  let w4 ← cs35Write32 ampIdx cs35RegBstSlopeLbst komodoBstSlopeLbst
+  let w5 ← cs35Write32 ampIdx cs35RegBstPeakCur komodoBstIpk3500mA
+  -- 48 kHz global FS (`cs35l41-lib.c`); read PLL_CLK_CTRL without writing unverified open-loop bits
+  let w6 ← cs35Write32 ampIdx cs35RegGlobalClkCtrl 0x00000003
+  let pllR ← cs35Read32 ampIdx cs35RegPllClkCtrl
   -- Route DAC PCM1 to ASPRX1 (Left) or ASPRX2 (Right) ready for AoC TDM handoff
-  let _ ← cs35Write32 ampIdx cs35RegDacPcm1Src (dacPcm1SrcForAmp ampIdx)
+  let w7 ← cs35Write32 ampIdx cs35RegDacPcm1Src (dacPcm1SrcForAmp ampIdx)
+  if w0 != 1 || w1 != 1 || w2 != 1 || w3 != 1 || w4 != 1 || w5 != 1 ||
+     w6 != 1 || (pllR >>> 32) != 1 || w7 != 1 then
+    return 0
   return p
 
 /-- Probes & safely initializes both Pixel 9 Pro XL CS35L41 speaker amplifiers (`komodo` boost +
-    self-clocked open-loop PLL, safely muted until AoC TDM or Halo DSP `.wmfw` supplies PCM).
+    48 kHz `GLOBAL_CLK_CTRL`, safely muted until AoC TDM BCLK/FSYNC or Halo DSP `.wmfw` supplies PCM).
     Returns `(onlineMask <<< 32) | ((devId24 <<< 8) | revId8)` on success, or diagnostic error. -/
 @[export silo_audio_init]
 def audioInit : BaseIO UInt64 := do
@@ -699,8 +714,9 @@ private partial def waitI2cTxSpace (fuel : UInt32) : BaseIO UInt64 := do
   else waitI2cTxSpace (fuel - 1)
 
 /-- Sends a single 32-bit mailbox command to Pixel 9 Pro XL's `CS40L26A@0x43` (`hsi2c_9@10C90000`).
-    Assumes `SiloHaptics.silo_haptics_init` has already brought up `hsi2c_9` + `CS40L26A`.
-    Returns `1` on ACK, `0` on timeout/NACK (non-fatal). -/
+    Assumes `SiloHaptics.silo_haptics_init` has already brought up `hsi2c_9` + `PREVENT_HIBER`.
+    Note: does NOT poll `MBOX_1` back to 0 (prefer `SiloHaptics.silo_haptics_play_rom` for ACK polling).
+    Returns `1` on I2C ACK, `0` on timeout/NACK (non-fatal). -/
 private def cs40l26MboxTrigger (cmd : UInt64) : BaseIO UInt64 := do
   let st0 ← hwRead32 (hsi2c9Base + regI2cIntStat)
   hwWrite32 (hsi2c9Base + regI2cIntStat) st0
@@ -726,9 +742,10 @@ private def cs40l26MboxTrigger (cmd : UInt64) : BaseIO UInt64 := do
   hwWrite32 (hsi2c9Base + regI2cIntEn) 0
   if (st &&& 0x0080) != 0 then return 1 else return 0
 
-/-- Plays crisp acoustic/haptic DTMF keypad feedback for dialer key `0..11` (`0..9`, `*`, `#`)
-    via CS40L26A's Halo ROM DSP (`hsi2c_9@10C90000`) with distinct ROM waveforms per key.
-    Returns `(1 <<< 32) | ((highHz <<< 16) | lowHz)` on success, or `0` on invalid key/NACK. -/
+/-- Plays tactile/LRA-buzz DTMF keypad feedback for dialer key `0..11` (`0..9`, `*`, `#`)
+    via `CS40L26A` haptics (`hsi2c_9@10C90000`) — NOT the `CS35L41` stereo speakers, and does NOT
+    synthesize dual-tone ITU-T Q.23 audio (the Q.23 frequencies are returned in `[31:0]` only).
+    Returns `(1 <<< 32) | ((highHz <<< 16) | lowHz)` on I2C ACK, or `0` on invalid key/NACK. -/
 @[export silo_audio_dtmf_tone]
 def audioDtmfTone (key : UInt64) : BaseIO UInt64 := do
   let freqs := dtmfFreqs key
@@ -740,9 +757,9 @@ def audioDtmfTone (key : UInt64) : BaseIO UInt64 := do
     let _ ← cs40l26MboxTrigger 0x05000000 -- CS40L26_STOP_PLAYBACK active brake
     return ((1 : UInt64) <<< 32) ||| freqs
   else
-    return freqs
+    return 0
 
-/-- Plays a gentle acoustic/haptic ringtone cadence on Pixel 9 Pro XL without AoC TDM:
+/-- Plays a gentle tactile/LRA-buzz ringtone cadence via `CS40L26A` haptics (NOT `CS35L41` speakers!):
     - `pattern == 0` : Incoming Call Ring (brief ROM pulse pairs with active brake)
     - `pattern == 1` : Beeper / SMS Chime (crisp gentle double-tick)
     - `pattern == 2` : Urgent Alarm (3 short ROM pulses)

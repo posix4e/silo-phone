@@ -1027,4 +1027,431 @@ def drawVault (unlocked pinLen keyFp32 : UInt32) (gptHash64 : UInt64)
   drawVaultBtn vKeyLock (pk64 == vKeyLock)
   drawVaultBtn vKeyHashGpt (pk64 == vKeyHashGpt)
 
+/-! ## 6. Full-Screen Boot PIN (BFU) & AFU Lock Screen (`1344 × 2992`, Zero Alloc) -/
+
+-- Full-screen safe bounds (Pixel 9 Pro XL: clear top punch-hole camera `y >= 170` and bottom gesture edge)
+abbrev displayHeight : UInt64 := 2992
+abbrev lockSafeTopY  : UInt64 := 170
+abbrev lockSafeBotY  : UInt64 := 2920
+
+-- Lock screen modes & status codes
+abbrev lockModeBootBfu : UInt64 := 0   -- Before First Unlock: PIN only, UDFPS gated
+abbrev lockModeAfu     : UInt64 := 1   -- After First Unlock: PIN or UDFPS + HARD LOCK
+
+abbrev lockTimeSrcNone : UInt64 := 0
+abbrev lockTimeSrcRtc  : UInt64 := 1
+abbrev lockTimeSrcNitz : UInt64 := 2
+
+abbrev lockFpIdle      : UInt64 := 0
+abbrev lockFpWrongPin  : UInt64 := 1
+abbrev lockFpPinReq    : UInt64 := 2
+abbrev lockFpUnlocked  : UInt64 := 3
+abbrev lockFpHardLock  : UInt64 := 4
+abbrev lockFpThrottle  : UInt64 := 5
+
+abbrev lockUdBfuGated  : UInt64 := 0
+abbrev lockUdReady     : UInt64 := 1
+abbrev lockUdScanning  : UInt64 := 2
+abbrev lockUdUnavail   : UInt64 := 3
+abbrev lockUdRetry     : UInt64 := 4
+
+-- Lock screen button codes (`0..14`, `0xFF` = miss)
+abbrev lkKeyUnlock   : UInt64 := 12
+abbrev lkKeyHardLock : UInt64 := 13
+abbrev lkKeyUdfps    : UInt64 := 14
+
+-- Symmetric 3-column geometry (`96 + 352 + 48 + 352 + 48 + 352 + 96 = 1344`)
+abbrev lkCol0X    : UInt64 := 96
+abbrev lkCol1X    : UInt64 := 496
+abbrev lkCol2X    : UInt64 := 896
+abbrev lkBtnW     : UInt64 := 352
+abbrev lkPadH     : UInt64 := 220
+abbrev lkRow0Y    : UInt64 := 856
+abbrev lkRow1Y    : UInt64 := 1104
+abbrev lkRow2Y    : UInt64 := 1352
+abbrev lkRow3Y    : UInt64 := 1600
+abbrev lkActY     : UInt64 := 1864
+abbrev lkActH     : UInt64 := 180
+abbrev lkUnlockW  : UInt64 := 752  -- spans col 0 + gap + col 1 (`96..848`)
+
+-- Lower-center QFS4008 ultrasonic fingerprint target zone (`x = 452..892`, `y = 2220..2660`)
+abbrev lkUdfpsX   : UInt64 := 452
+abbrev lkUdfpsY   : UInt64 := 2220
+abbrev lkUdfpsW   : UInt64 := 440
+abbrev lkUdfpsH   : UInt64 := 440
+
+@[inline] def lkBtnX (k : UInt64) : UInt64 :=
+  if k == vKey1 || k == vKey4 || k == vKey7 || k == vKeyClr || k == lkKeyUnlock then lkCol0X
+  else if k == vKey2 || k == vKey5 || k == vKey8 || k == vKey0 then lkCol1X
+  else if k == lkKeyUdfps then lkUdfpsX
+  else lkCol2X
+
+@[inline] def lkBtnY (k : UInt64) : UInt64 :=
+  if k == vKey1 || k == vKey2 || k == vKey3 then lkRow0Y
+  else if k == vKey4 || k == vKey5 || k == vKey6 then lkRow1Y
+  else if k == vKey7 || k == vKey8 || k == vKey9 then lkRow2Y
+  else if k == vKeyClr || k == vKey0 || k == vKeyDel then lkRow3Y
+  else if k == lkKeyUnlock || k == lkKeyHardLock then lkActY
+  else lkUdfpsY
+
+@[inline] def lkBtnWidth (k : UInt64) : UInt64 :=
+  if k == lkKeyUnlock then lkUnlockW
+  else if k == lkKeyUdfps then lkUdfpsW
+  else lkBtnW
+
+@[inline] def lkBtnHeight (k : UInt64) : UInt64 :=
+  if k <= vKeyDel then lkPadH
+  else if k == lkKeyUnlock || k == lkKeyHardLock then lkActH
+  else lkUdfpsH
+
+/-- Packs live clock fields into one `UInt32`:
+    `bit 31 = valid`, `bits [25:24] = src (0=NONE, 1=RTC, 2=NITZ)`,
+    `bits [15:8] = hour (0..23)`, `bits [7:0] = min (0..59)`.
+    Out-of-range hour/min clears `valid` cleanly to `0`. -/
+def packLockClock (valid src hour min : UInt64) : UInt64 :=
+  if valid != 0 && hour <= 23 && min <= 59 then
+    ((1 : UInt64) <<< 31) ||| ((src &&& 0x03) <<< 24) ||| (hour <<< 8) ||| min
+  else
+    0
+
+/-- Packs Gregorian date into one `UInt32`:
+    `bits [31:16] = year`, `bits [15:8] = mon (1..12)`, `bits [7:0] = day (1..31)`.
+    Returns `0` if invalid. -/
+def packLockDate (year mon day : UInt64) : UInt64 :=
+  if year >= 2000 && year <= 2099 && mon >= 1 && mon <= 12 && day >= 1 && day <= 31 then
+    (year <<< 16) ||| (mon <<< 8) ||| day
+  else
+    0
+
+@[export silo_vault_pack_clock]
+def packLockClockExport (valid src hour min : UInt32) : UInt32 :=
+  (packLockClock valid.toUInt64 src.toUInt64 hour.toUInt64 min.toUInt64).toUInt32
+
+@[export silo_vault_pack_date]
+def packLockDateExport (year mon day : UInt32) : UInt32 :=
+  (packLockDate year.toUInt64 mon.toUInt64 day.toUInt64).toUInt32
+
+/-- Full-screen Lock Screen touch hit-tester (`1344 × 2992`).
+    Returns `0..9`, `10` (`CLR`), `11` (`DEL`), `12` (`UNLOCK`), `13` (`HARD LOCK`),
+    `14` (`UDFPS` ultrasonic target), or `0xFF` (miss). -/
+@[export silo_vault_lock_hit_test]
+def lockHitTest (x y : UInt32) : UInt32 :=
+  let x64 := x.toUInt64
+  let y64 := y.toUInt64
+  if x64 >= displayWidth || y64 >= displayHeight || y64 < lockSafeTopY || y64 >= lockSafeBotY then
+    vKeyNone.toUInt32
+  else if inRect x64 y64 lkCol0X  lkRow0Y  lkBtnW    lkPadH   then vKey1.toUInt32
+  else if inRect x64 y64 lkCol1X  lkRow0Y  lkBtnW    lkPadH   then vKey2.toUInt32
+  else if inRect x64 y64 lkCol2X  lkRow0Y  lkBtnW    lkPadH   then vKey3.toUInt32
+  else if inRect x64 y64 lkCol0X  lkRow1Y  lkBtnW    lkPadH   then vKey4.toUInt32
+  else if inRect x64 y64 lkCol1X  lkRow1Y  lkBtnW    lkPadH   then vKey5.toUInt32
+  else if inRect x64 y64 lkCol2X  lkRow1Y  lkBtnW    lkPadH   then vKey6.toUInt32
+  else if inRect x64 y64 lkCol0X  lkRow2Y  lkBtnW    lkPadH   then vKey7.toUInt32
+  else if inRect x64 y64 lkCol1X  lkRow2Y  lkBtnW    lkPadH   then vKey8.toUInt32
+  else if inRect x64 y64 lkCol2X  lkRow2Y  lkBtnW    lkPadH   then vKey9.toUInt32
+  else if inRect x64 y64 lkCol0X  lkRow3Y  lkBtnW    lkPadH   then vKeyClr.toUInt32
+  else if inRect x64 y64 lkCol1X  lkRow3Y  lkBtnW    lkPadH   then vKey0.toUInt32
+  else if inRect x64 y64 lkCol2X  lkRow3Y  lkBtnW    lkPadH   then vKeyDel.toUInt32
+  else if inRect x64 y64 lkCol0X  lkActY   lkUnlockW lkActH   then lkKeyUnlock.toUInt32
+  else if inRect x64 y64 lkCol2X  lkActY   lkBtnW    lkActH   then lkKeyHardLock.toUInt32
+  else if inRect x64 y64 lkUdfpsX lkUdfpsY lkUdfpsW  lkUdfpsH then lkKeyUdfps.toUInt32
+  else vKeyNone.toUInt32
+
+/-- Mode-aware Lock Screen hit-tester:
+    - In `mode == 0` (Boot/BFU): `HARD LOCK` (`13`) is suppressed (`0xFF`); `UDFPS` (`14`) still
+      reports `14` so the caller can flash `"BFU: PIN FIRST"`.
+    - In `mode != 0` (AFU): all 15 controls (`0..14`) are active. -/
+@[export silo_vault_lock_hit_test_mode]
+def lockHitTestMode (mode x y : UInt32) : UInt32 :=
+  let k := lockHitTest x y
+  if mode.toUInt64 == lockModeBootBfu && k.toUInt64 == lkKeyHardLock then
+    vKeyNone.toUInt32
+  else
+    k
+
+/-- Returns packed `(x << 48) | (y << 32) | (w << 16) | h` for lock-screen button `0..14`, or `0`. -/
+@[export silo_vault_lock_btn_bounds]
+def lockBtnBounds (key : UInt32) : UInt64 :=
+  let k := key.toUInt64
+  if k > lkKeyUdfps then 0
+  else (lkBtnX k <<< 48) ||| (lkBtnY k <<< 32) ||| (lkBtnWidth k <<< 16) ||| lkBtnHeight k
+
+/-! ### Kernel-Checked Lock Screen Geometry, Mode & Clock Proofs -/
+
+theorem all_lock_button_centers_hit_exact_key :
+    ∀ k : Fin 15,
+      let k64 : UInt64 := UInt64.ofNat k.val
+      let cx := (lkBtnX k64 + (lkBtnWidth k64 >>> 1)).toUInt32
+      let cy := (lkBtnY k64 + (lkBtnHeight k64 >>> 1)).toUInt32
+      lockHitTest cx cy = k64.toUInt32 := by decide
+
+theorem all_lock_button_corners_hit_exact_key :
+    ∀ k : Fin 15,
+      let k64 : UInt64 := UInt64.ofNat k.val
+      let x0 := lkBtnX k64
+      let y0 := lkBtnY k64
+      let x1 := x0 + lkBtnWidth k64 - 1
+      let y1 := y0 + lkBtnHeight k64 - 1
+      lockHitTest x0.toUInt32 y0.toUInt32 = k64.toUInt32 ∧
+      lockHitTest x1.toUInt32 y0.toUInt32 = k64.toUInt32 ∧
+      lockHitTest x0.toUInt32 y1.toUInt32 = k64.toUInt32 ∧
+      lockHitTest x1.toUInt32 y1.toUInt32 = k64.toUInt32 := by decide
+
+theorem lock_buttons_never_overlap :
+    ∀ i j : Fin 15, i ≠ j →
+      let ki : UInt64 := UInt64.ofNat i.val
+      let kj : UInt64 := UInt64.ofNat j.val
+      rectsDisjoint (lkBtnX ki) (lkBtnY ki) (lkBtnWidth ki) (lkBtnHeight ki)
+                    (lkBtnX kj) (lkBtnY kj) (lkBtnWidth kj) (lkBtnHeight kj) = true := by decide
+
+theorem all_lock_buttons_in_safe_bounds :
+    ∀ k : Fin 15,
+      let k64 : UInt64 := UInt64.ofNat k.val
+      lkBtnX k64 + lkBtnWidth k64 <= displayWidth ∧
+      lkBtnY k64 >= lockSafeTopY ∧
+      lkBtnY k64 + lkBtnHeight k64 <= lockSafeBotY := by decide
+
+theorem lock_mode_and_clock_proofs :
+    -- HARD LOCK suppressed in Boot/BFU (0), active in AFU (1)
+    lockHitTestMode 0 1072 1954 = 0xFF ∧
+    lockHitTestMode 1 1072 1954 = 13 ∧
+    -- UDFPS zone hits 14 in both modes; clock header & punch-hole margin miss
+    lockHitTestMode 0 672 2440 = 14 ∧
+    lockHitTestMode 1 672 2440 = 14 ∧
+    lockHitTest 672 100 = 0xFF ∧
+    lockHitTest 672 400 = 0xFF ∧
+    lockHitTest 672 2950 = 0xFF ∧
+    -- Clock & date packing validation
+    packLockClock 1 lockTimeSrcRtc 23 59 = 0x8100173B ∧
+    packLockClock 1 lockTimeSrcNitz 24 0 = 0 ∧
+    packLockClock 0 lockTimeSrcRtc 12 30 = 0 ∧
+    packLockDate 2026 12 14 = 0x07EA0C0E ∧
+    packLockDate 1999 12 14 = 0 ∧
+    packLockDate 2026 13 14 = 0 := by decide
+
+/-! ### Full-Screen Lock Screen Renderer (Zero Heap Allocations, Zero Division) -/
+
+private def drawDec2 (x y val scale fg bg : UInt64) : BaseIO Unit := do
+  let step := scale <<< 3
+  let v := if val > 99 then 99 else val
+  let tr := subCount v 10 0
+  let t : UInt64 := tr >>> 32
+  let o : UInt64 := tr &&& 0xFFFFFFFF
+  drawCh x          y (48 + t) scale fg bg
+  drawCh (x + step) y (48 + o) scale fg bg
+
+private def drawDec4 (x y val scale fg bg : UInt64) : BaseIO Unit := do
+  let step := scale <<< 3
+  let v := if val > 9999 then 9999 else val
+  let r1 := subCount v 1000 0
+  let th : UInt64 := r1 >>> 32
+  let r2 := subCount (r1 &&& 0xFFFFFFFF) 100 0
+  let h  : UInt64 := r2 >>> 32
+  let r3 := subCount (r2 &&& 0xFFFFFFFF) 10 0
+  let t  : UInt64 := r3 >>> 32
+  let o  : UInt64 := r3 &&& 0xFFFFFFFF
+  drawCh x                         y (48 + th) scale fg bg
+  drawCh (x + step)                y (48 + h)  scale fg bg
+  drawCh (x + (step <<< 1))        y (48 + t)  scale fg bg
+  drawCh (x + step + (step <<< 1)) y (48 + o)  scale fg bg
+
+private partial def drawLockPinDots (idx pinLen : UInt64) (accent : UInt64) : BaseIO Unit := do
+  if idx >= 8 then return ()
+  let dx := (152 : UInt64) + (idx <<< 7) + (idx <<< 2)  -- 152 + idx * 132
+  let filled := idx < pinLen
+  let border := if filled then accent else colPanelBorder
+  let fill   := if filled then colKeyBg else colBg
+  drawBorderBox dx 644 88 80 border fill
+  if filled then
+    fillRect64 (dx + 24) 664 40 40 accent
+  drawLockPinDots (idx + 1) pinLen accent
+
+private def drawLockBtn (mode k : UInt64) (pressed : Bool) : BaseIO Unit := do
+  let isAfu := mode != lockModeBootBfu
+  let x := lkBtnX k
+  let y := lkBtnY k
+  let w := lkBtnWidth k
+  let h := lkBtnHeight k
+  let bg :=
+    if k == lkKeyUnlock then if pressed then colEmerald else colEmeraldDark
+    else if k == lkKeyHardLock then
+      if isAfu then if pressed then colRed else colRedDark else colPanel
+    else if k == vKeyClr || k == vKeyDel then if pressed then colAmber else colAmberDark
+    else if pressed then colCyan else colKeyBg
+  let border :=
+    if pressed then colWhite
+    else if k == lkKeyUnlock then colEmerald
+    else if k == lkKeyHardLock then if isAfu then colRed else colPanelBorder
+    else if k == vKeyClr || k == vKeyDel then colAmber
+    else colKeyBorder
+  let fg :=
+    if pressed then colKeyPressFg
+    else if k == lkKeyUnlock then colEmerald
+    else if k == lkKeyHardLock then if isAfu then colRed else colMuted
+    else if k == vKeyClr || k == vKeyDel then colAmber
+    else colWhite
+  drawBorderBox x y w h border bg
+  if k <= vKey9 then
+    drawCh (x + 140) (y + 74) (48 + k) 9 fg bg
+  else if k == vKeyClr then
+    drawPack8 (x + 104) (y + 86) 0x0000000000524C43 6 fg bg  -- "CLR"
+  else if k == vKeyDel then
+    drawPack8 (x + 104) (y + 86) 0x00000000004C4544 6 fg bg  -- "DEL"
+  else if k == lkKeyUnlock then
+    drawPack8 (x + 232) (y + 66) 0x00004B434F4C4E55 6 fg bg  -- "UNLOCK"
+  else if isAfu then
+    drawPack8 (x + 112) (y + 42) 0x0000000044524148 4 fg bg  -- "HARD"
+    drawPack8 (x + 112) (y + 102) 0x000000004B434F4C 4 fg bg -- "LOCK"
+  else
+    drawPack8 (x + 48)  (y + 74) 0x4546415320554642 4 fg bg  -- "BFU SAFE"
+
+/-- Draws the lower-center QFS4008 ultrasonic fingerprint target reticle (`440 × 440` at `452, 2220`). -/
+private def drawUdfpsTarget (mode udStatus : UInt64) (pressed : Bool) : BaseIO Unit := do
+  let isAfu := mode != lockModeBootBfu
+  let accent :=
+    if pressed then colWhite
+    else if udStatus == lockUdScanning then colCyan
+    else if udStatus == lockUdRetry then colRed
+    else if udStatus == lockUdReady && isAfu then colEmerald
+    else if udStatus == lockUdUnavail then colAmber
+    else colPanelBorder
+  let fill := if pressed then colCyanDark else colPanel
+  drawBorderBox lkUdfpsX lkUdfpsY lkUdfpsW lkUdfpsH accent fill
+  -- Concentric ultrasonic target rings + simplified ridge bars (zero trig/floats)
+  drawBorderBox (lkUdfpsX + 56)  (lkUdfpsY + 56)  328 328 accent colBg
+  drawBorderBox (lkUdfpsX + 108) (lkUdfpsY + 108) 224 224 accent fill
+  drawBorderBox (lkUdfpsX + 156) (lkUdfpsY + 156) 128 128 accent colBg
+  fillRect64 (lkUdfpsX + 196) (lkUdfpsY + 188) 48 64 accent
+
+  -- Label & status lines strictly below target (`y = 2690..2810`)
+  drawPack8 480 2692 0x4553205350464455 4 colWhite colBg  -- "UDFPS SE"
+  drawPack8 736 2692 0x00000000524F534E 4 colWhite colBg  -- "NSOR"
+  if udStatus == lockUdBfuGated || !isAfu then
+    drawPack8 448 2756 0x4E4950203A554642 4 colAmber colBg -- "BFU: PIN"
+    drawPack8 704 2756 0x0000545352494620 4 colAmber colBg -- " FIRST"
+  else if udStatus == lockUdScanning then
+    drawPack8 496 2756 0x474E494E4E414353 4 colCyan colBg  -- "SCANNING"
+    drawPack8 752 2756 0x00000000002E2E2E 4 colCyan colBg  -- "..."
+  else if udStatus == lockUdUnavail then
+    drawPack8 480 2756 0x5350464455204F4E 4 colAmber colBg -- "NO UDFPS"
+    drawPack8 736 2756 0x0000000054455920 4 colAmber colBg -- " YET"
+  else if udStatus == lockUdRetry then
+    drawPack8 544 2756 0x5046205952544552 4 colRed colBg   -- "RETRY FP"
+  else
+    drawPack8 480 2756 0x4553204843554F54 4 colEmerald colBg -- "TOUCH SE"
+    drawPack8 736 2756 0x00000000524F534E 4 colEmerald colBg -- "NSOR"
+
+/-- Renders the full-screen **Boot PIN (BFU)** or **AFU Lock Screen** (`1344 × 2992`):
+    - `mode`       : `0` = Boot/BFU Lock Screen, `1` = AFU Lock Screen
+    - `pinLen`     : entered PIN digits `0..8` (never echoes cleartext)
+    - `fpStatus`   : `0`=idle, `1`=wrong PIN, `2`=PIN req (BFU), `3`=unlocked, `4`=hard lock, `5`=throttled
+    - `udStatus`   : `0`=BFU gated, `1`=ready, `2`=scanning, `3`=unavailable, `4`=retry
+    - `clockPacked`: `(valid<<31)|(src<<24)|(hour<<8)|min` (`src`: `0`=NONE, `1`=RTC, `2`=NITZ)
+    - `datePacked` : `(year<<16)|(mon<<8)|day` (or `0` when unknown)
+    - `pressedKey` : `0..14` or `0xFF`. -/
+@[export silo_vault_lock_draw]
+def drawLockScreen
+    (mode pinLen fpStatus udStatus clockPacked datePacked pressedKey : UInt32) : BaseIO Unit := do
+  let m64 := mode.toUInt64
+  let isAfu := m64 != lockModeBootBfu
+  let accent := if isAfu then colCyan else colAmber
+  let clk := clockPacked.toUInt64
+  let dt  := datePacked.toUInt64
+  let pk  := pressedKey.toUInt64
+  let st  := fpStatus.toUInt64
+
+  -- Full OLED clear (`1344 × 2992`)
+  fillRect64 0 0 displayWidth displayHeight colBg
+
+  -- 1. Security mode pill (`y = 192..268`, clear of punch-hole cutout `y < 170`)
+  drawBorderBox 240 192 864 76 accent (if isAfu then colCyanDark else colAmberDark)
+  if isAfu then
+    drawPack8 480 214 0x000044454B434F4C 4 colCyan colCyanDark -- "LOCKED"
+    drawPack8 672 214 0x0000554641202D20 4 colCyan colCyanDark -- " - AFU"
+  else
+    drawPack8 368 214 0x4E495020544F4F42 4 colAmber colAmberDark -- "BOOT PIN"
+    drawPack8 624 214 0x202D204B434F4C20 4 colAmber colAmberDark -- " LOCK - "
+    drawPack8 880 214 0x0000000000554642 4 colAmber colAmberDark -- "BFU"
+
+  -- 2. Clock & date header (`y = 304..590`)
+  drawBorderBox 96 304 1152 288 colPanelBorder colPanel
+  let timeValid := (clk >>> 31) != 0
+  let timeSrc := (clk >>> 24) &&& 0x03
+  if timeValid then
+    let hh := (clk >>> 8) &&& 0xFF
+    let mm := clk &&& 0xFF
+    drawDec2 312 332 hh 18 colWhite colPanel
+    drawCh   600 332 58 18 accent   colPanel -- ':'
+    drawDec2 744 332 mm 18 colWhite colPanel
+  else
+    drawCh 312 332 45 18 colMuted colPanel -- '-'
+    drawCh 456 332 45 18 colMuted colPanel -- '-'
+    drawCh 600 332 58 18 accent   colPanel -- ':'
+    drawCh 744 332 45 18 colMuted colPanel -- '-'
+    drawCh 888 332 45 18 colMuted colPanel -- '-'
+
+  if dt != 0 then
+    let yr := (dt >>> 16) &&& 0xFFFF
+    let mo := (dt >>> 8) &&& 0xFF
+    let dy := dt &&& 0xFF
+    drawDec4 384 512 yr 4 colMuted colPanel
+    drawCh   512 512 45 4 colMuted colPanel -- '-'
+    drawDec2 544 512 mo 4 colMuted colPanel
+    drawCh   608 512 45 4 colMuted colPanel -- '-'
+    drawDec2 640 512 dy 4 colMuted colPanel
+  else
+    drawPack8 416 512 0x00454D4954204F4E 4 colMuted colPanel -- "NO TIME"
+
+  if timeSrc == lockTimeSrcRtc then
+    drawPack8 768 512 0x0000000000435452 4 colEmerald colPanel -- "RTC"
+  else if timeSrc == lockTimeSrcNitz then
+    drawPack8 768 512 0x000000005A54494E 4 colCyan colPanel    -- "NITZ"
+
+  -- 3. Non-echoing 8-digit PIN indicator bar (`y = 620..748`)
+  drawBorderBox 96 620 1152 128 colPanelBorder colPanel
+  drawLockPinDots 0 pinLen.toUInt64 accent
+
+  -- 4. Status strip (`y = 772..832`)
+  if st == lockFpWrongPin then
+    drawPack8 400 784 0x495020474E4F5257 4 colRed colBg      -- "WRONG PI"
+    drawPack8 656 784 0x52544552202D204E 4 colRed colBg      -- "N - RETR"
+    drawPack8 912 784 0x0000000000000059 4 colRed colBg      -- "Y"
+  else if st == lockFpPinReq then
+    drawPack8 384 784 0x55514552204E4950 4 colAmber colBg    -- "PIN REQU"
+    drawPack8 640 784 0x4642282044455249 4 colAmber colBg    -- "IRED (BF"
+    drawPack8 896 784 0x0000000000002955 4 colAmber colBg    -- "U)"
+  else if st == lockFpHardLock then
+    drawPack8 416 784 0x504957205359454B 4 colRed colBg      -- "KEYS WIP"
+    drawPack8 672 784 0x2955464228204445 4 colRed colBg      -- "ED (BFU)"
+  else if st == lockFpThrottle then
+    drawPack8 416 784 0x54202D2054494157 4 colAmber colBg    -- "WAIT - T"
+    drawPack8 672 784 0x44454C54544F5248 4 colAmber colBg    -- "HROTTLED"
+  else if st == lockFpUnlocked then
+    drawPack8 544 784 0x44454B434F4C4E55 4 colEmerald colBg  -- "UNLOCKED"
+  else
+    drawPack8 368 784 0x2D34205245544E45 4 colMuted colBg    -- "ENTER 4-"
+    drawPack8 624 784 0x2054494749442038 4 colMuted colBg    -- "8 DIGIT "
+    drawPack8 880 784 0x00000000004E4950 4 colMuted colBg    -- "PIN"
+
+  -- 5. 3×4 PIN Keypad (`0..9`, `CLR`, `DEL`)
+  drawLockBtn m64 vKey1 (pk == vKey1)
+  drawLockBtn m64 vKey2 (pk == vKey2)
+  drawLockBtn m64 vKey3 (pk == vKey3)
+  drawLockBtn m64 vKey4 (pk == vKey4)
+  drawLockBtn m64 vKey5 (pk == vKey5)
+  drawLockBtn m64 vKey6 (pk == vKey6)
+  drawLockBtn m64 vKey7 (pk == vKey7)
+  drawLockBtn m64 vKey8 (pk == vKey8)
+  drawLockBtn m64 vKey9 (pk == vKey9)
+  drawLockBtn m64 vKeyClr (pk == vKeyClr)
+  drawLockBtn m64 vKey0 (pk == vKey0)
+  drawLockBtn m64 vKeyDel (pk == vKeyDel)
+
+  -- 6. Primary actions: `UNLOCK` + `HARD LOCK`
+  drawLockBtn m64 lkKeyUnlock (pk == lkKeyUnlock)
+  drawLockBtn m64 lkKeyHardLock (pk == lkKeyHardLock)
+
+  -- 7. Lower-center UDFPS ultrasonic fingerprint target + status text
+  drawUdfpsTarget m64 udStatus.toUInt64 (pk == lkKeyUdfps)
+
 end SiloVault

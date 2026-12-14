@@ -11,9 +11,10 @@ JWT exceeds the 48-byte Vault slot limit).
 
 Usage:
   python3 beeper_direct_setup.py --self-test
-  python3 beeper_direct_setup.py --oauth --host <lan-ip> [--port 23373] [--pin 1337] [--pixel-ip <pixel-ip>]
+  python3 beeper_direct_setup.py --oauth --host <lan-ip> [--port 23373] [--pin 1337] [--pixel-ip <pixel-ip>] [--no-proxy]
   BEEPER_TOKEN=... python3 beeper_direct_setup.py --host <lan-ip> [--port 23373] [--pin 1337]
-  python3 beeper_direct_setup.py --host <lan-ip> --allow-empty-token  # unauthenticated 401/health probe
+  python3 beeper_direct_setup.py --host <lan-ip> --token-stdin [--pin 1337]
+  python3 beeper_direct_setup.py --host <lan-ip> --allow-empty-token  # update slot 1 / 401 probe
   python3 beeper_direct_setup.py --sync-now
 """
 import argparse
@@ -155,6 +156,28 @@ def build_svl1_put_payload(slot: int, label: bytes, secret: bytes) -> bytes:
     return bytes([slot, len(secret)]) + lbl16 + secret
 
 
+def validate_bearer_token(token: str) -> bytes:
+    """Validate Bearer token for ASCII header safety without ever echoing the token."""
+    cleaned = token.strip()
+    if not cleaned:
+        raise ValueError("Bearer token is empty")
+    if any(ch.isspace() or ord(ch) < 0x21 or ord(ch) > 0x7E for ch in cleaned):
+        raise ValueError("Bearer token contains invalid whitespace or non-printable ASCII characters")
+    return cleaned.encode("ascii")
+
+
+def write_secret_file_0600(path: str, secret: str) -> None:
+    """Atomically create/overwrite a secret file with mode 0600 (no world-readable window)."""
+    cache_dir = os.path.dirname(os.path.abspath(path))
+    os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, (secret + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
 def parse_direct_sync_log(text: str) -> dict:
     """Summarize live Pixel direct-Beeper Wi-Fi sync log output."""
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -179,6 +202,8 @@ def parse_direct_sync_log(text: str) -> dict:
         "chats": chats,
         "lines": lines,
         "ok": http_status in (200, 401),
+        "auth_ok": http_status == 200,
+        "reauth_required": http_status in (401, 403),
     }
 
 
@@ -316,6 +341,41 @@ def generate_pkce_pair() -> tuple[str, str]:
     return verifier, challenge
 
 
+def _redact_error_detail(detail: str) -> str:
+    if "access_token" in detail.lower():
+        return "<redacted response containing access_token>"
+    return detail[:300]
+
+
+def verify_beeper_token(base_url: str, access_token: str, timeout_s: float = 5.0) -> int:
+    """Read-only probe against GET /v1/chats?limit=1; returns HTTP status (0 on network error).
+
+    Never prints, logs, or returns the Bearer token or response body.
+    """
+    url = f"{base_url.rstrip('/')}/v1/chats?limit=1"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/json",
+            "Connection": "close",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            resp.read(64)
+            return int(resp.status)
+    except urllib.error.HTTPError as exc:
+        try:
+            exc.read(64)
+        except Exception:
+            pass
+        return int(exc.code)
+    except Exception:
+        return 0
+
+
 def _http_post_json(url: str, body: dict, timeout_s: float = 10.0) -> dict:
     raw = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
@@ -328,7 +388,7 @@ def _http_post_json(url: str, body: dict, timeout_s: float = 10.0) -> dict:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        detail = _redact_error_detail(exc.read().decode("utf-8", errors="replace"))
         raise RuntimeError(f"POST {url} failed (HTTP {exc.code}): {detail}") from exc
 
 
@@ -347,7 +407,7 @@ def _http_post_form(url: str, fields: dict, timeout_s: float = 10.0) -> dict:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        detail = _redact_error_detail(exc.read().decode("utf-8", errors="replace"))
         raise RuntimeError(f"POST {url} failed (HTTP {exc.code}): {detail}") from exc
 
 
@@ -373,6 +433,10 @@ def oauth_acquire_token(
             parsed = urllib.parse.urlparse(self.path)
             if parsed.path != "/callback":
                 self.send_response(404)
+                self.end_headers()
+                return
+            if done_evt.is_set():
+                self.send_response(409)
                 self.end_headers()
                 return
             qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
@@ -447,14 +511,17 @@ def oauth_acquire_token(
 
         if not quiet:
             print("[OAUTH] Registered dynamic OAuth 2.0 PKCE client with Beeper Desktop.")
-            print(f"[OAUTH] Approve access in your browser (waiting up to {int(timeout_s)}s):")
+            print(f"[OAUTH] Approve access in your browser (callback http://127.0.0.1:{cb_port}/callback, waiting up to {int(timeout_s)}s):")
             print(f"        {auth_url}", flush=True)
 
         opener = open_browser_fn if open_browser_fn is not None else webbrowser.open
+        opened = False
         try:
-            opener(auth_url)
+            opened = bool(opener(auth_url))
         except Exception:
-            pass  # URL was already printed for manual click
+            opened = False
+        if not quiet and not opened:
+            print("[OAUTH] Could not auto-open browser; open the URL above manually to approve access.", flush=True)
 
         deadline = time.monotonic() + timeout_s
         while not done_evt.is_set():
@@ -703,10 +770,10 @@ def run_self_test() -> int:
     # 3. Direct-sync response log summary parser
     ok_log = "BEEPER DIRECT SYNC: host=192.0.2.10:23373 STATUS=200 CHATS=4 rtt=18ms\n"
     s_ok = parse_direct_sync_log(ok_log)
-    assert s_ok["ok"] and s_ok["http_status"] == 200 and s_ok["chats"] == 4
+    assert s_ok["ok"] and s_ok["auth_ok"] and not s_ok["reauth_required"] and s_ok["http_status"] == 200 and s_ok["chats"] == 4
     unauth_log = "BEEPER DIRECT SYNC: STATUS=401 CHATS=0\n"
     s_401 = parse_direct_sync_log(unauth_log)
-    assert s_401["ok"] and s_401["http_status"] == 401
+    assert s_401["ok"] and not s_401["auth_ok"] and s_401["reauth_required"] and s_401["http_status"] == 401
     tests.append("Direct zero-proxy Wi-Fi 7 Beeper sync log parser (HTTP 200 & 401 probe)")
 
     # 4. Full loopback OAuth 2.0 DCR + PKCE S256 -> short token (<= 48 B) Vault seal + state CSRF rejection
@@ -743,6 +810,50 @@ def run_self_test() -> int:
     assert all(long_jwt not in arg for arg in plan_wifi["argv"]), "Token must never appear in proxy argv!"
     tests.append("OAuth2 DCR + PKCE S256 loopback (>48B JWT in-memory proxy handoff USB-C & Wi-Fi 7)")
 
+    # 6. Bearer token validation (rejects whitespace/CR/LF/empty/non-ASCII without echoing token)
+    assert validate_bearer_token("  bpr_valid_tok-123  ") == b"bpr_valid_tok-123"
+    for bad_tok in ("", "   ", "bad\ntoken", "bad token", "bad\rtoken", "bad\x00token", "caf\u00e9"):
+        try:
+            validate_bearer_token(bad_tok)
+            raise AssertionError("Should reject invalid Bearer token")
+        except ValueError as exc:
+            assert bad_tok.strip() == "" or bad_tok.strip() not in str(exc), "Token leaked in error!"
+    tests.append("Bearer token ASCII/control-byte validation (no secret echo)")
+
+    # 7. Token verification probe + atomic 0600 cache write (never leaks token)
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        tpath = os.path.join(td, "beeper_token")
+        write_secret_file_0600(tpath, "mock_tok_for_perm_test")
+        assert (os.stat(tpath).st_mode & 0o777) == 0o600
+        with open(tpath, "r", encoding="utf-8") as fh:
+            assert fh.read().strip() == "mock_tok_for_perm_test"
+
+    class _VerifyHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            auth = self.headers.get("Authorization", "")
+            code = 200 if auth == "Bearer mock_good_tok" else 401
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"items":[]}' if code == 200 else b'{"code":"unauthorized"}')
+
+    vsrv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _VerifyHandler)
+    vt = threading.Thread(target=vsrv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    vt.start()
+    try:
+        vurl = f"http://127.0.0.1:{vsrv.server_address[1]}"
+        assert verify_beeper_token(vurl, "mock_good_tok") == 200
+        assert verify_beeper_token(vurl, "mock_stale_tok") == 401
+    finally:
+        vsrv.shutdown()
+        vsrv.server_close()
+    assert _redact_error_detail('{"access_token":"secret"}') != '{"access_token":"secret"}'
+    tests.append("Atomic 0600 cache write + read-only token probe (200/401) + error redaction")
+
     for i, name in enumerate(tests, 1):
         print(f"  [PASS {i}/{len(tests)}] {name}")
     print(f"ALL {len(tests)}/{len(tests)} Silo beeper_direct_setup.py self-tests PASSED!")
@@ -752,8 +863,12 @@ def run_self_test() -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Silo EL2 Direct Zero-Proxy Wi-Fi 7 Beeper Provisioning & Sync CLI")
     ap.add_argument("--self-test", action="store_true", help="Run offline SVL1/OAuth2-PKCE/host:port/sync-parser self-tests")
-    ap.add_argument("--oauth", action="store_true", help="Acquire Beeper Desktop v5.0.0 token via OAuth 2.0 DCR + PKCE S256 (caches 0600 in ~/.silo/beeper_token)")
+    ap.add_argument("--oauth", action="store_true", help="Acquire Beeper Desktop token via OAuth 2.0 DCR + PKCE S256 (caches 0600 in ~/.silo/beeper_token)")
     ap.add_argument("--reauth", action="store_true", help="Force fresh browser OAuth flow instead of reusing ~/.silo/beeper_token")
+    ap.add_argument("--no-proxy", action="store_true", help="Do not launch blocking beeper_usb_proxy.py when an OAuth token exceeds the 48 B Vault slot cap")
+    ap.add_argument("--skip-verify", action="store_true", help="Skip read-only GET /v1/chats?limit=1 token check before Vault provisioning")
+    ap.add_argument("--token-file", default="", help="Read Beeper Bearer token from a file (stripped; never echoed)")
+    ap.add_argument("--token-stdin", action="store_true", help="Read Beeper Bearer token from stdin (avoids shell history/argv)")
     ap.add_argument("--host", help="LAN IPv4 address of Beeper Desktop host (e.g. 192.168.x.y)")
     ap.add_argument("--port", type=int, default=23373, help="Beeper Desktop Client API port (default: 23373)")
     ap.add_argument("--pin", default="1337", help="Silo Vault PIN to unlock before provisioning (default: 1337)")
@@ -782,6 +897,7 @@ def main() -> int:
 
     if args.oauth:
         oauth_host = args.host or "127.0.0.1"
+        base_url = f"http://{oauth_host}:{args.port}"
         tok_cache_path = os.path.expanduser("~/.silo/beeper_token")
         access_token = ""
         if not args.reauth and os.path.isfile(tok_cache_path):
@@ -789,25 +905,49 @@ def main() -> int:
                 with open(tok_cache_path, "r", encoding="utf-8") as fh:
                     access_token = fh.read().strip()
                 if access_token:
-                    print(f"[OAUTH] Reusing cached token from {tok_cache_path} (redacted).")
-            except OSError:
+                    validate_bearer_token(access_token)
+                    if not args.skip_verify:
+                        st = verify_beeper_token(base_url, access_token)
+                        if st in (401, 403):
+                            print(f"[OAUTH] Cached token rejected by {base_url} (HTTP {st}); starting fresh OAuth PKCE flow.")
+                            access_token = ""
+                        elif st == 200:
+                            print(f"[OAUTH] Reusing verified cached token from {tok_cache_path} (HTTP 200, redacted).")
+                        else:
+                            print(f"[OAUTH] Reusing cached token from {tok_cache_path} (probe HTTP {st}, redacted).")
+                    else:
+                        print(f"[OAUTH] Reusing cached token from {tok_cache_path} (redacted).")
+            except (OSError, ValueError):
                 access_token = ""
         if not access_token:
             access_token = oauth_acquire_token(
-                f"http://{oauth_host}:{args.port}",
+                base_url,
                 timeout_s=args.oauth_timeout,
             )
+            validate_bearer_token(access_token)
             try:
-                cache_dir = os.path.dirname(tok_cache_path)
-                os.makedirs(cache_dir, mode=0o700, exist_ok=True)
-                with open(tok_cache_path, "w", encoding="utf-8") as fh:
-                    fh.write(access_token + "\n")
-                os.chmod(tok_cache_path, 0o600)
+                write_secret_file_0600(tok_cache_path, access_token)
                 print(f"[OAUTH] Cached token in {tok_cache_path} (mode 0600, redacted).")
             except OSError as exc:
                 print(f"[OAUTH] WARN: could not cache token: {exc}", file=sys.stderr)
-        tok_len = len(access_token.encode("utf-8"))
+        token_bytes = validate_bearer_token(access_token)
+        tok_len = len(token_bytes)
         if tok_len > SLOT_MAX_PT_BYTES:
+            if args.no_proxy or args.no_sync:
+                print(
+                    f"[OAUTH] Access token is {tok_len} B (> {SLOT_MAX_PT_BYTES} B Vault slot limit — redacted). "
+                    "Skipping blocking proxy handoff."
+                )
+                print(
+                    f"[OAUTH] To run proxy: python3 drivers/beeper/beeper_usb_proxy.py --beeper-local-url {base_url} "
+                    "(token cached in ~/.silo/beeper_token)"
+                )
+                if args.host:
+                    print(
+                        f"[OAUTH] To update Vault slot 1 host only: "
+                        f"python3 drivers/beeper/beeper_direct_setup.py --host {args.host} --port {args.port} --allow-empty-token"
+                    )
+                return 0
             return handoff_to_proxy(
                 access_token,
                 oauth_host,
@@ -819,22 +959,38 @@ def main() -> int:
         if not args.host:
             print("ERROR: Pass --host <lan-ip> with --oauth so the Pixel Vault Slot 1 can store your Mac's LAN IP.", file=sys.stderr)
             return 1
-        token_bytes = access_token.encode("utf-8")
     elif args.host:
-        raw_tok = os.environ.get(args.token_env, "").strip()
+        if args.token_stdin:
+            raw_tok = sys.stdin.read()
+        elif args.token_file:
+            with open(os.path.expanduser(args.token_file), "r", encoding="utf-8") as fh:
+                raw_tok = fh.read()
+        else:
+            raw_tok = os.environ.get(args.token_env, "")
+        raw_tok = raw_tok.strip()
         if raw_tok:
-            token_bytes = raw_tok.encode("utf-8")
+            token_bytes = validate_bearer_token(raw_tok)
+            if not args.skip_verify:
+                st = verify_beeper_token(f"http://{args.host}:{args.port}", token_bytes.decode("ascii"))
+                if st in (401, 403):
+                    print(
+                        f"ERROR: Beeper Desktop rejected token with HTTP {st} (token redacted). "
+                        "Refusing to seal a bad token into Vault slot 0 (pass --skip-verify to override).",
+                        file=sys.stderr,
+                    )
+                    return 4
+                print(f"[BEEPER] Token check against http://{args.host}:{args.port}/v1/chats?limit=1 -> HTTP {st} ({len(token_bytes)} B, redacted)")
             if len(token_bytes) > SLOT_MAX_PT_BYTES:
                 print(
-                    f"ERROR: Token in ${args.token_env} is {len(token_bytes)} B (Vault slot max is {SLOT_MAX_PT_BYTES} B). "
-                    "Use beeper_usb_proxy.py or --oauth for automatic proxy handoff.",
+                    f"ERROR: Token is {len(token_bytes)} B (Vault slot max is {SLOT_MAX_PT_BYTES} B). "
+                    "Use beeper_usb_proxy.py or --oauth for proxy handoff.",
                     file=sys.stderr,
                 )
                 return 1
         elif not args.allow_empty_token:
             print(
-                f"ERROR: Set ${args.token_env} in environment, pass --oauth for 1-click Beeper Desktop PKCE login, "
-                "or pass --allow-empty-token for a 401 health probe.",
+                f"ERROR: Set ${args.token_env}, pass --token-stdin/--token-file, pass --oauth for Beeper Desktop PKCE login, "
+                "or pass --allow-empty-token to update slot 1 / run a 401 probe.",
                 file=sys.stderr,
             )
             return 1
@@ -876,6 +1032,11 @@ def main() -> int:
             summary = parse_direct_sync_log(log)
             if summary["http_status"]:
                 print(f"[BEEPER] Direct sync summary: HTTP {summary['http_status']}  chats={summary['chats']}")
+                if summary["reauth_required"]:
+                    print(
+                        "[BEEPER] Auth required: create an in-app token in Beeper Desktop (Settings -> Integrations) "
+                        "or run with --oauth --reauth (tokens > 48 B require beeper_usb_proxy.py)."
+                    )
             else:
                 print("[BEEPER] Sync trigger sent (check Pixel OLED Beeper tab / `silo_ctl.py log`).")
         return 0

@@ -3,8 +3,8 @@
 Bare-metal, zero-allocation Cirrus Logic **CS35L41** dual stereo speaker amplifier driver (`spi_19@0x111C0000`, **Left `@0` + Right `@1` -> `MASK=3`**) plus zero-AoC acoustic **DTMF keypad & ringtone cadence engine** for Google Pixel 9 Pro XL (`komodo`, Tensor G4 / `zumapro`).
 
 - **Source**: `drivers/audio/SiloAudio.lean`
-- **Compiler**: `lean -c` (`lean4-secret-handles`) + freestanding AArch64 `clang --target=aarch64-unknown-none-elf -ffreestanding -nostdinc -I include -DNDEBUG -Werror=implicit-function-declaration` → **0 errors, 0 warnings, 0 `Nat`/`Int`/`String` symbols, 0 heap runtime required** (`ld64.lld -flavor gnu -pie -nostdlib --gc-sections` across all **9** exported symbols → **9.2 KiB** standalone ARM64 PIE ELF).
-- **Kernel-Checked Proofs (`decide`)**: **7** theorem suites verifying CS35L41 10-byte SPI READ/WRITE framing (`read_flag_mask = 0x80` + 16-bit pad), `CS35L41`/`CS35L41R` chip IDs, `komodo` 3.5 A boost peak current code (`0x36`), `spi_19` & `CS35L41` 4-byte register alignment, ITU-T Q.23 DTMF dual-frequency uniqueness across all 12 dialer keys (`Fin 12`), and **stereo CS modes (`MANUAL` `0x00` vs `AUTO_CS_MODE_FORCE_QUIESCE` `0x23` vs quiesce `0x01`), `ASPRX1/2` routing, `stereoDiagPack`, and strict RMW preservation of `gph2-3` (`CS40L26A` haptics reset)** (`cs35_stereo_cs_modes_and_rmw_safe`).
+- **Compiler**: `lean -c` (`lean4-stack-v4`) + freestanding AArch64 `clang --target=aarch64-unknown-none-elf -ffreestanding -nostdinc -I include -DNDEBUG -Werror=implicit-function-declaration` → **0 errors, 0 warnings, 0 `Nat`/`Int`/`String` symbols, 0 heap runtime required in exported `silo_*` functions** (9 exports; `___boxed` / `initialize_*` stripped by `--gc-sections`).
+- **Kernel-Checked Proofs (`decide`)**: **7** theorem suites verifying CS35L41 10-byte SPI READ/WRITE framing (`read_flag_mask = 0x80` + 16-bit pad), `CS35L41`/`CS35L41R` chip IDs, `komodo` 3.5 A boost peak current code (`0x36`), `spi_19` & `CS35L41` 4-byte register alignment, ITU-T Q.23 DTMF dual-frequency uniqueness across all 12 dialer keys (`Fin 12`), and **stereo CS modes (`MANUAL` `0x00` vs `AUTO_CS_MODE_FORCE_QUIESCE` `0x23` vs quiesce `0x01`), `cs35AmpDigVolMute = 0xA678` (not `0x0200`), `cs35PllBclk3072k = 0x0430`, `ASPRX1/2` routing, `stereoDiagPack`, and strict RMW preservation of `gph2-3` (`CS40L26A` haptics reset)** (`cs35_stereo_cs_modes_and_rmw_safe`).
 
 ---
 
@@ -26,7 +26,7 @@ In Wave 1, Left `CS35L41` (`cs35l41_1@0`) came online (`0x035A40B2`, Rev B2), wh
    - `gph2-1` (`0x12040040..48`): sets `PUD[7:4] = 0` (`PULL_NONE`) and `CON`/`DAT` via proven RMW helpers (`rmwGph2Pin1*`) that **strictly preserve `gph2-3` (`CS40L26A` haptics reset)**.
    - `gpp6-3` (`0x108400C0..C8`): sets `PUD[15:12] = 0` (`PULL_NONE`) via RMW.
    - `probeAmp`: 2 ms LOW → 5 ms HIGH reset settle + 25 ms `OTP_BOOT_DONE` poll.
-   - `initOneAmp`: verifies zero `OTP_BOOT_ERR`, reads/writes `PWR_CTRL1 = 0` (`GLOBAL_EN = 0` safe standby), configures `komodo` boost (`1.0 uH / 4 uF / 3.5 A`), `PLLSRC_SELF = 3` (`0x0813`), and routes `DAC_PCM1_SRC` to `0x08` (`ASPRX1`, Left) vs `0x09` (`ASPRX2`, Right, per `cirrus,right-channel-amp`).
+   - `initOneAmp`: fails closed on `IRQ1_STATUS3` read error or `OTP_BOOT_ERR`, writes `PWR_CTRL1 = 0` (`GLOBAL_EN = 0` safe standby), `AMP_DIG_VOL_CTRL = 0x0000A678` (`AMP_HPF_PCM_EN=1` + `AMP_VOL_PCM=0x4CF` mute), `AMP_OUT_MUTE = 0x10`, verified `komodo` boost (`0x2424` / `0x7500` / `0x36`), `GLOBAL_CLK_CTRL = 0x03` (48 kHz), reads `PLL_CLK_CTRL` without poking unverified open-loop bits, routes `DAC_PCM1_SRC` to `0x08` (`ASPRX1`, Left) vs `0x09` (`ASPRX2`, Right), and checks every `cs35Write32` return value (fails closed on timeout).
 
 ---
 
@@ -96,12 +96,29 @@ Expected live silicon output:
 
 ---
 
-## 5. Verification Log
+## 5. Audit Findings & Bare-Metal vs AoC/I2S Honesty Matrix
 
-- **Lean -> C**: `lean -c` (`lean4-secret-handles`) cleanly checked all **7** `decide` proof bundles (`cs35_spi_read_write_framing`, `cs35_devid_and_komodo_boost_exact`, `all_spi19_offsets_aligned`, `all_cs35l41_regs_aligned`, `dtmf_all_12_keys_valid_and_distinct`, `dtmf_standard_reference_pairs`, `cs35_stereo_cs_modes_and_rmw_safe`).
-- **Freestanding AArch64 Compile & Link**: `clang --target=aarch64-unknown-none-elf -ffreestanding -nostdinc -O2 -fpie -mstrict-align -I ../../include -DNDEBUG -Werror=implicit-function-declaration` (0 warnings/errors, 0 `Nat`/`Int`/`String`) + `ld64.lld -flavor gnu -pie -nostdlib --gc-sections` across all 9 exports → **9.2 KiB** PIE ELF.
-- **Host C Dual-CS35L41 Smoke Test (5/5 PASS)**:
+### Fixed Bugs (2026-12-14 Audit)
+1. **`CS35L41_AMP_DIG_VOL_CTRL` (`0x6000`) mute word was wrong:** Previous code wrote `0x00000200` (`+8.0 dB` gain in `AMP_VOL_PCM`, not mute!). Fixed to `cs35AmpDigVolMute = 0x0000A678` (`AMP_HPF_PCM_EN=1` + `AMP_VOL_PCM=0x4CF` mute, verbatim from Linux `cs35l41_hda.c`).
+2. **`CS35L41_PLL_CLK_CTRL` (`0x2C04`) wrote `CS40L26` bit layout (`0x0813`):** `BIT(11)` was copied from `CS40L26_REFCLK_INPUT` (`0x2C04`), NOT `CS35L41_PLL_CLK_CTRL` (where Linux `cs35l41_hda.c` uses `0x00000430` for 3.072 MHz external BCLK + `PLL_REFCLK_EN=1`). Removed the bogus write in `initOneAmp`; now reads `PLL_CLK_CTRL` read-only and leaves it untouched until AoC supplies live BCLK/FSYNC.
+3. **`initOneAmp` ignored SPI errors:** Now fails closed if `IRQ1_STATUS3` read fails, `PWR_CTRL1` read fails, `PLL_CLK_CTRL` read fails, or any `cs35Write32` times out.
+4. **`silo_audio_dtmf_tone` NACK return:** Previously returned `freqs` (nonzero) on I2C NACK/timeout, contradicting its docstring; now returns `0` on invalid key or NACK.
+
+### Bare-Metal (Zero-AoC) vs AoC/I2S Requirements
+- **Does `CS35L41` have a standalone internal tone/sine generator?** **No.** `DAC_PCM1_SRC` (`0x4C00`) accepts only `ZERO` (`0x00`), `ASPRX1/2` (`0x08`/`0x09`, requiring AoC TDM `BCLK`/`FSYNC`), sensor/error paths, or `DSP1_TX` (`0x32`, requiring a loaded Halo DSP `.wmfw` patch + live PLL refclk).
+- **What `silo_audio_dtmf_tone` / `silo_audio_ringtone` actually drive:** They do **NOT** drive the `CS35L41` stereo speakers. They send ROM wavetable triggers (`0x01800000 | romIdx`, note `romCueForDtmfKey` skips index `4`) + active brake (`0x05000000`) to **`CS40L26A@0x43`** (the LRA **haptics motor** on `hsi2c_9@10C90000`). ITU-T Q.23 frequencies are computed and returned only — not synthesized as dual-tone speaker audio. Note: `cs40l26MboxTrigger` assumes `SiloHaptics.silo_haptics_init` already ran `PREVENT_HIBER` and does NOT poll `MBOX_1` back to `0` (prefer `SiloHaptics.silo_haptics_play_rom` for ACK-polled triggers).
+- **Works bare-metal today (Zero-AoC):** Dual `CS35L41` SPI probe (`MASK=3`), safe reset release (`gpp6-3` / `gph2-1` strictly preserving `gph2-3` haptics reset and `gpp6-2` `FCAM_RST_L`), `komodo` boost config (`0x2424` / `0x7500` / `0x36`), safe standby mute (`PWR_CTRL1=0`, `0xA678`, `0x10`), `GLOBAL_CLK_CTRL=0x03`, `ASPRX1/2` pre-routing, and `CS40L26A` LRA tactile/buzz cues.
+- **Requires AoC + TDM clocks (or `.wmfw` DSP patch):** Audible speaker playback from `CS35L41` (needs active `BCLK`/`FSYNC`, `PLL_CLK_CTRL` locked to refclk e.g. `0x00000430` for 3.072 MHz, `ASP_ENABLES1`, `GLOBAL_EN=1`, `AMP_EN=1`, `BST_EN=2`, unmuting `0x6000`/`0x2024`). On fused `komodo`, `BLK_AOC` requires GSA + Trusty `com.android.trusty.gsa.hwmgr.aoc`.
+- **Note for `@integrator-2` (`pixel_main.c:10267-10268, 13867-13868`):** Calling `silo_audio_probe_stereo_diag()` immediately after `silo_audio_init()` re-runs `spi19Init` + `probeAmp` unnecessarily (and if a transient read glitched, `probeAmp` would pulse amp reset and clear the `komodo` boost/mute registers just written by `init`). Consider caching or printing `aud` directly unless `aud >> 32 != 3`.
+
+---
+
+## 6. Verification Log
+
+- **Lean -> C (`lean4-stack-v4 -c`)**: All **7** `decide` proof bundles PASS (`cs35_spi_read_write_framing`, `cs35_devid_and_komodo_boost_exact`, `all_spi19_offsets_aligned`, `all_cs35l41_regs_aligned`, `dtmf_all_12_keys_valid_and_distinct`, `dtmf_standard_reference_pairs`, `cs35_stereo_cs_modes_and_rmw_safe`).
+- **Freestanding AArch64 Compile**: `clang --target=aarch64-unknown-none-elf -ffreestanding -nostdinc -O2 -fpie -mstrict-align -I ../../include -DNDEBUG -Werror=implicit-function-declaration` → **0 warnings, 0 errors, 0 heap/`Nat`/`Int`/`String` calls in all 9 `silo_*` exports** (`nm -u` shows only `el2_delay_ms`, `el2_hw_read32`, `el2_hw_write32` plus GC-stripped `initialize_Init`/`lean_alloc_ctor`/`lean_dec_ref`).
+- **Historical Wave 1/2 Host C Dual-CS35L41 Smoke Test (5/5 PASS prior to 2026-12-14 audit; re-run live after `@integrator-2` deploys with USB-C token)**:
   - Strictly modeled Exynos `SLAVE_SEL == 0x01` SCLK quiesce + non-overlapping CS0/CS1 + `gph2-3` haptics RMW assertions:
   - `silo_audio_probe()` = `0x00000003035a40b2` (`MASK=3`)
   - `silo_audio_probe_stereo_diag()` = `0x035a40b2035a40b2` (and `0x035a40b2035b40b0` with asymmetric Right ID)
-  - `silo_audio_init()` = `0x00000003035a40b2`, verified `ASPRX1 (0x08)` Left, `ASPRX2 (0x09)` Right, `PLLSRC_SELF (0x0813)`, `PWR_CTRL1 = 0`, `komodo` boost registers, `gpn1-0` (`PUD=0, DRV=1, DAT=1`), `SLAVE_SEL = 0x01` at rest, and `gph2-3` 100% preserved.
+  - `silo_audio_init()` = `0x00000003035a40b2` (note: pre-audit version wrote `0x0200`/`0x0813`; updated version writes `0xA678`, skips bogus `0x0813`, and checks all write return values).

@@ -236,6 +236,82 @@ def detectNonzeroFrame (w0 w1 w2 w3 w4 w5 w6 w7 : UInt64) : UInt64 :=
   let andAll := w0 &&& w1 &&& w2 &&& w3 &&& w4 &&& w5 &&& w6 &&& w7
   if orAll != andAll then 1 else 0
 
+-- Gray-World AWB Q8 fixed-point bounds (`[0.75x, 2.00x]`, neutral `G = 1.00x`)
+def awbGainMinQ8   : UInt64 := 192
+def awbGainUnityQ8 : UInt64 := 256
+def awbGainMaxQ8   : UInt64 := 512
+
+-- Auto-Exposure exposure-line bounds and Q8 step ratio bounds (`[0.50x, 2.00x]`)
+def aeExpMin       : UInt64 := 16
+def aeExpMax       : UInt64 := 4096
+def aeScaleMinQ8   : UInt64 := 128
+def aeScaleMaxQ8   : UInt64 := 512
+
+/-- Exact division-free restoring quotient `clamp(floor((numBase << 8) / denom), minQ, maxQ)`
+    for `denom > 0` and `minQ <= maxQ <= 512`. Zero `/`, zero `*`, zero recursion, zero overflow
+    for all 32-bit `numBase`, `denom`. -/
+private def divClampedQ8 (numBase denom minQ maxQ : UInt64) : UInt64 :=
+  let num := numBase <<< 8
+  if num >= (denom <<< 9) then maxQ
+  else
+    let d8 := denom <<< 8
+    let r8 := if num >= d8 then num - d8 else num
+    let q8 : UInt64 := if num >= d8 then 256 else 0
+    let d7 := denom <<< 7
+    let r7 := if r8 >= d7 then r8 - d7 else r8
+    let q7 := if r8 >= d7 then q8 ||| 128 else q8
+    let d6 := denom <<< 6
+    let r6 := if r7 >= d6 then r7 - d6 else r7
+    let q6 := if r7 >= d6 then q7 ||| 64 else q7
+    let d5 := denom <<< 5
+    let r5 := if r6 >= d5 then r6 - d5 else r6
+    let q5 := if r6 >= d5 then q6 ||| 32 else q6
+    let d4 := denom <<< 4
+    let r4 := if r5 >= d4 then r5 - d4 else r5
+    let q4 := if r5 >= d4 then q5 ||| 16 else q5
+    let d3 := denom <<< 3
+    let r3 := if r4 >= d3 then r4 - d3 else r4
+    let q3 := if r4 >= d3 then q4 ||| 8 else q4
+    let d2 := denom <<< 2
+    let r2 := if r3 >= d2 then r3 - d2 else r3
+    let q2 := if r3 >= d2 then q3 ||| 4 else q3
+    let d1 := denom <<< 1
+    let r1 := if r2 >= d1 then r2 - d1 else r2
+    let q1 := if r2 >= d1 then q2 ||| 2 else q2
+    let q0 := if r1 >= denom then q1 ||| 1 else q1
+    if q0 < minQ then minQ
+    else if q0 > maxQ then maxQ
+    else q0
+
+/-- Pure Gray-World AWB gain calculator (Q8 fixed-point, zero div-by-zero, zero `Nat`).
+    Returns `(gainR <<< 32) | (256 <<< 16) | gainB` with `gainR, gainB ∈ [192, 512]`. -/
+def awbComputeGainsPure (avgR avgG avgB : UInt64) : UInt64 :=
+  let gainR :=
+    if avgR == 0 || avgG == 0 then awbGainUnityQ8
+    else divClampedQ8 avgG avgR awbGainMinQ8 awbGainMaxQ8
+  let gainB :=
+    if avgB == 0 || avgG == 0 then awbGainUnityQ8
+    else divClampedQ8 avgG avgB awbGainMinQ8 awbGainMaxQ8
+  (gainR <<< 32) ||| (awbGainUnityQ8 <<< 16) ||| gainB
+
+/-- Pure deterministic, monotonic Auto-Exposure step calculator (zero `/`, zero `*`, zero `Nat`).
+    Clamps `curExp` to `[16, 4096]`, scales by `clamp((targetLuma << 8) / lumaAvg, 128, 512)`
+    (with `targetLuma == 0 -> 16`, `lumaAvg == 0 -> 2.00x`), and clamps output to `[16, 4096]`. -/
+def aeStepPure (lumaAvg targetLuma curExp : UInt64) : UInt64 :=
+  if targetLuma == 0 then aeExpMin
+  else
+    let expC :=
+      if curExp < aeExpMin then aeExpMin
+      else if curExp > aeExpMax then aeExpMax
+      else curExp
+    let scaleQ8 :=
+      if lumaAvg == 0 then aeScaleMaxQ8
+      else divClampedQ8 targetLuma lumaAvg aeScaleMinQ8 aeScaleMaxQ8
+    let scaled := (mul13Bit expC scaleQ8) >>> 8
+    if scaled < aeExpMin then aeExpMin
+    else if scaled > aeExpMax then aeExpMax
+    else scaled
+
 /-! ## 4. Kernel-Checked `decide` Proof Bundles -/
 
 theorem raw10_unpack_roundtrip_exact :
@@ -330,6 +406,62 @@ theorem cam_raw10_row_offset_and_variance_exact :
     detectNonzeroFrame 0 0 0 0 0 0 0 0x004080FF = 1 := by
   decide
 
+theorem awb_gains_clamping_and_zero_safety :
+    let gZero := awbComputeGainsPure 0 0 0
+    let gR0   := awbComputeGainsPure 0 128 64
+    let gG0   := awbComputeGainsPure 100 0 200
+    let gB0   := awbComputeGainsPure 64 128 0
+    let gEq   := awbComputeGainsPure 128 128 128
+    let gExt  := awbComputeGainsPure 1 200 400
+    let gHi   := awbComputeGainsPure 0xFFFFFFFF 0xFFFFFFFF 0xFFFFFFFF
+    let gMid  := awbComputeGainsPure 128 100 80
+    -- Zero-safety: any zero channel falls back cleanly to neutral 256 (1.00x)
+    gZero = ((256 : UInt64) <<< 32) ||| ((256 : UInt64) <<< 16) ||| 256 ∧
+    gR0   = ((256 : UInt64) <<< 32) ||| ((256 : UInt64) <<< 16) ||| 512 ∧
+    gG0   = ((256 : UInt64) <<< 32) ||| ((256 : UInt64) <<< 16) ||| 256 ∧
+    gB0   = ((512 : UInt64) <<< 32) ||| ((256 : UInt64) <<< 16) ||| 256 ∧
+    -- Balanced gray world -> 1.00x on all channels (incl. 32-bit max without overflow)
+    gEq   = ((256 : UInt64) <<< 32) ||| ((256 : UInt64) <<< 16) ||| 256 ∧
+    gHi   = ((256 : UInt64) <<< 32) ||| ((256 : UInt64) <<< 16) ||| 256 ∧
+    -- Extreme ratios clamp to [192, 512] with gainG = 256
+    ((gExt >>> 32) &&& 0xFFFF) = 512 ∧
+    ((gExt >>> 16) &&& 0xFFFF) = 256 ∧
+    (gExt &&& 0xFFFF) = 192 ∧
+    -- Exact Q8 ratios: 100/128*256 = 200, 100/80*256 = 320
+    ((gMid >>> 32) &&& 0xFFFF) = 200 ∧
+    ((gMid >>> 16) &&& 0xFFFF) = 256 ∧
+    (gMid &&& 0xFFFF) = 320 := by
+  decide
+
+theorem ae_step_clamping_and_monotonicity :
+    -- Clamping bounds [16, 4096]
+    aeStepPure 128 128 0 = 16 ∧
+    aeStepPure 128 128 10000 = 4096 ∧
+    aeStepPure 255 0 500 = 16 ∧
+    aeStepPure 0 0 500 = 16 ∧
+    aeStepPure 255 10 20 = 16 ∧
+    aeStepPure 1 200 3000 = 4096 ∧
+    aeStepPure 0 128 100 = 200 ∧
+    -- Exact fixed-point & proportional steps
+    aeStepPure 100 100 500 = 500 ∧
+    aeStepPure 50 100 200 = 400 ∧
+    aeStepPure 200 100 400 = 200 ∧
+    -- Monotonic in targetLuma (non-decreasing)
+    aeStepPure 100 0 500 <= aeStepPure 100 50 500 ∧
+    aeStepPure 100 50 500 <= aeStepPure 100 100 500 ∧
+    aeStepPure 100 100 500 <= aeStepPure 100 150 500 ∧
+    aeStepPure 100 150 500 <= aeStepPure 100 255 500 ∧
+    -- Anti-monotonic in lumaAvg (brighter -> lower or equal exposure)
+    aeStepPure 255 128 500 <= aeStepPure 180 128 500 ∧
+    aeStepPure 180 128 500 <= aeStepPure 128 128 500 ∧
+    aeStepPure 128 128 500 <= aeStepPure 64 128 500 ∧
+    aeStepPure 64 128 500 <= aeStepPure 0 128 500 ∧
+    -- Monotonic in curExp (non-decreasing)
+    aeStepPure 128 160 16 <= aeStepPure 128 160 200 ∧
+    aeStepPure 128 160 200 <= aeStepPure 128 160 1000 ∧
+    aeStepPure 128 160 1000 <= aeStepPure 128 160 4096 := by
+  decide
+
 /-! ## 5. Pure-Lean Exports for Fast 60 FPS Pixel Math -/
 
 /-- Unpacks 4 × 10-bit MIPI CSI-2 `RAW10` (`DT = 0x2B`) pixels from `(w0, b4)` into 4 × 16-bit lanes. -/
@@ -359,6 +491,17 @@ def camRaw10RowOffset (y width : UInt32) : UInt32 :=
 def camDetectNonzeroFrame (w0 w1 w2 w3 w4 w5 w6 w7 : UInt32) : UInt32 :=
   (detectNonzeroFrame w0.toUInt64 w1.toUInt64 w2.toUInt64 w3.toUInt64
                       w4.toUInt64 w5.toUInt64 w6.toUInt64 w7.toUInt64).toUInt32
+
+/-- Zero-alloc Gray-World AWB gain calculator (Q8 fixed-point, zero div-by-zero).
+    Returns `(gainR <<< 32) | (256 <<< 16) | gainB` with `gainR, gainB ∈ [192, 512]`. -/
+@[export silo_cam_awb_compute_gains]
+def camAwbComputeGains (avgR avgG avgB : UInt32) : UInt64 :=
+  awbComputeGainsPure avgR.toUInt64 avgG.toUInt64 avgB.toUInt64
+
+/-- Zero-alloc deterministic, monotonic Auto-Exposure step calculator clamped to `[16, 4096]`. -/
+@[export silo_cam_ae_step]
+def camAeStep (lumaAvg targetLuma curExp : UInt32) : UInt32 :=
+  (aeStepPure lumaAvg.toUInt64 targetLuma.toUInt64 curExp.toUInt64).toUInt32
 
 /-! ## 6. Compact OLED Text & Live Viewfinder / HUD Renderer (Zero `String`, Zero Heap) -/
 

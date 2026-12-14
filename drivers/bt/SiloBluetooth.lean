@@ -113,10 +113,23 @@ def usiOptionClkReqOn   : UInt32 := 0x00000002 -- USI_HWACG_CLKREQ_ON
 def hciPktCmd           : UInt32 := 0x01
 def hciPktEvt           : UInt32 := 0x04
 def hciEvtCmdComplete   : UInt32 := 0x0E
+def hciEvtLeMeta        : UInt64 := 0x3E -- LE Meta Event
+def hciLeSubAdvReport   : UInt64 := 0x02 -- LE_Advertising_Report subevent
 
 def hciOpReset          : UInt64 := 0x0C03 -- OGF=0x03, OCF=0x0003 (HCI_Reset)
 def hciOpReadLocalVer   : UInt64 := 0x1001 -- OGF=0x04, OCF=0x0001 (HCI_Read_Local_Version_Information)
 def hciOpReadBdAddr     : UInt64 := 0x1009 -- OGF=0x04, OCF=0x0009 (HCI_Read_BD_ADDR)
+def hciOpLeSetScanParams : UInt64 := 0x200B -- OGF=0x08, OCF=0x000B (HCI_LE_Set_Scan_Parameters)
+def hciOpLeSetScanEnable : UInt64 := 0x200C -- OGF=0x08, OCF=0x000C (HCI_LE_Set_Scan_Enable)
+
+-- Passive BLE scan parameters (60 ms interval / 30 ms window, public addr, unfiltered)
+def bleScanPassive      : UInt32 := 0x00
+def bleScanIntervalLo   : UInt32 := 0x60 -- 0x0060 * 0.625 ms = 60 ms
+def bleScanIntervalHi   : UInt32 := 0x00
+def bleScanWindowLo     : UInt32 := 0x30 -- 0x0030 * 0.625 ms = 30 ms
+def bleScanWindowHi     : UInt32 := 0x00
+def bleOwnAddrPublic    : UInt32 := 0x00
+def bleFilterAcceptAll  : UInt32 := 0x00
 
 def btMfgBroadcom       : UInt64 := 0x000F -- Bluetooth SIG Assigned Number for Broadcom Corporation
 
@@ -194,6 +207,15 @@ def packBtProbeResult (resetOk verOk bdOk mfgId16 lmpSub16 hciVer8 rxCount16 : U
   ((hciVer8 &&& 0xFF) <<< 16)    |||
   (rxCount16 &&& 0xFFFF)
 
+/-- Packs `silo_bt_le_poll_adv` return word:
+    `(ok <<< 63) | ((rssi & 0xFF) << 56) | addr48`.
+    Note: for standard negative BLE RSSI (`-127..-1` dBm), bit 7 of `rssi` is `1`, so `[63:56]`
+    holds the exact signed `int8_t` dBm value while bit 63 is `1` (`ok`). -/
+def packLeAdvReport (ok rssi addr48 : UInt64) : UInt64 :=
+  ((ok &&& 1) <<< 63)      |||
+  ((rssi &&& 0xFF) <<< 56) |||
+  (addr48 &&& 0x0000FFFFFFFFFFFF)
+
 /-- Kernel-checked proof bundle 1: Exynos `115200` baud divider math at `24.576 MHz` (`UBRDIV=12`,
     `UFRACVAL=5`, achieved baud `115,380 Hz`, `< 0.2%` error) and `CMU_APM` divider normalization
     across all 5 clock-mux configurations (`OSCCLK` and `PLL_ALV_DIV{2,4,8,16}`). -/
@@ -246,6 +268,28 @@ theorem bt_mmio_alignment_and_windows_verified :
     gpioGpn8Con != gpioGpn9Con ∧
     uart18Base + regUsiCon = 0x155D00C4 ∧
     uart18Base + regUsiOption = 0x155D00C8 := by
+  decide
+
+/-- Kernel-checked proof bundle 4: BLE passive scan HCI opcodes (`0x200B`, `0x200C`) exact
+    little-endian wire encoding, LE Meta Advertising Report header constants (`0x3E`/`0x02`),
+    command-complete validation, and `packLeAdvReport` bit layout. -/
+theorem ble_scan_opcodes_and_adv_report_verified :
+    hciOpcode 0x08 0x000B = hciOpLeSetScanParams ∧
+    hciOpcode 0x08 0x000C = hciOpLeSetScanEnable ∧
+    (hciOpLeSetScanParams &&& 0xFF) = 0x0B ∧
+    ((hciOpLeSetScanParams >>> 8) &&& 0xFF) = 0x20 ∧
+    (hciOpLeSetScanEnable &&& 0xFF) = 0x0C ∧
+    ((hciOpLeSetScanEnable >>> 8) &&& 0xFF) = 0x20 ∧
+    le16 0x0B 0x20 = 0x200B ∧
+    le16 0x0C 0x20 = 0x200C ∧
+    hciPktEvt = 0x04 ∧
+    hciEvtLeMeta = 0x3E ∧
+    hciLeSubAdvReport = 0x02 ∧
+    isValidHciCmdComplete 0x04 0x0E 4 0x0B 0x20 0x00 hciOpLeSetScanParams 4 = true ∧
+    isValidHciCmdComplete 0x04 0x0E 4 0x0C 0x20 0x00 hciOpLeSetScanEnable 4 = true ∧
+    isValidHciCmdComplete 0x04 0x0E 4 0x0C 0x20 0x01 hciOpLeSetScanEnable 4 = false ∧
+    packLeAdvReport 1 0xC9 (packBdAddr48 0x66 0x55 0x44 0x33 0x22 0x11) = 0xC900112233445566 ∧
+    packLeAdvReport 0 0 0 = 0 := by
   decide
 
 /-! ## 4. Low-Level `CMU_APM`, `BLK_ALIVE` GPIO & Exynos USI v2 UART Helpers -/
@@ -545,7 +589,7 @@ private def hciDoReadBdAddrInternal : BaseIO UInt64 := do
   else
     return rxTot <<< 48
 
-/-! ## 5. Exported C ABI Entry Points (4 Exports, 0 Heap Allocations) -/
+/-! ## 5. Exported C ABI Entry Points (7 Exports, 0 Heap Allocations) -/
 
 /-- 100% SError-safe read-only probe of always-on `BLK_ALIVE` Bluetooth GPIOs (`BT_REG_ON`,
     `BT_DEV_WAKE`, `BT_HOST_WAKE`), `CMU_APM` UART18 clocks/gates/QCH, and `SYSREG_APM` USI1 mux.
@@ -688,5 +732,154 @@ def siloBtPowerOff : BaseIO Unit := do
   setSinglePinOutput gpioGpn8Con gpioGpn8Dat gpioGpn8Pud false -- BT_REG_ON LOW
   toggleDboFlipFlop                                          -- Latch REG_ON=0 into board D-FF
   delayMs 20
+
+/-! ### BLE Passive Scan Helpers & Exports -/
+
+/-- Sends `HCI_LE_Set_Scan_Parameters` (`01 0B 20 07 00 60 00 30 00 00 00`) for passive scan. -/
+private def hciSendLeSetScanParams : BaseIO Unit := do
+  uartPutByte hciPktCmd
+  uartPutByte (hciOpLeSetScanParams &&& 0xFF).toUInt32
+  uartPutByte ((hciOpLeSetScanParams >>> 8) &&& 0xFF).toUInt32
+  uartPutByte 0x07
+  uartPutByte bleScanPassive
+  uartPutByte bleScanIntervalLo
+  uartPutByte bleScanIntervalHi
+  uartPutByte bleScanWindowLo
+  uartPutByte bleScanWindowHi
+  uartPutByte bleOwnAddrPublic
+  uartPutByte bleFilterAcceptAll
+
+/-- Sends `HCI_LE_Set_Scan_Enable` (`01 0C 20 02 <enable> <filterDup>`). -/
+private def hciSendLeSetScanEnable (enable filterDup : UInt32) : BaseIO Unit := do
+  uartPutByte hciPktCmd
+  uartPutByte (hciOpLeSetScanEnable &&& 0xFF).toUInt32
+  uartPutByte ((hciOpLeSetScanEnable >>> 8) &&& 0xFF).toUInt32
+  uartPutByte 0x02
+  uartPutByte (enable &&& 0x01)
+  uartPutByte (filterDup &&& 0x01)
+
+/-- Waits for `HCI_Command_Complete` matching `expectedOp` with `status == 0x00`.
+    Returns `(ok <<< 32) | (rxBytes &&& 0xFFFF)`. -/
+private def hciWaitCmdCompleteForOp (expectedOp : UInt64) (maxSkip : UInt32) : BaseIO UInt64 := do
+  let hdr ← hciWaitCmdCompleteHdr maxSkip 0
+  let rx0 := hdr &&& 0xFFFF
+  if (hdr >>> 32) == 0 then return rx0
+  let plen := (hdr >>> 16) &&& 0xFF
+  if plen < 4 then
+    let extra ← hciDiscardBytes plen.toUInt32 0
+    return (rx0 + extra) &&& 0xFFFF
+  let b3 ← uartGetBytePoll 1024 -- Num_HCI_Command_Packets
+  let b4 ← uartGetBytePoll 1024 -- Opcode LSB
+  let b5 ← uartGetBytePoll 1024 -- Opcode MSB
+  let b6 ← uartGetBytePoll 1024 -- Status
+  let got := (b3 >>> 8) + (b4 >>> 8) + (b5 >>> 8) + (b6 >>> 8)
+  let extra ← if plen > 4 then hciDiscardBytes (plen - 4).toUInt32 0 else pure 0
+  let rxTot := (rx0 + got + extra) &&& 0xFFFF
+  if got == 4 && isValidHciCmdComplete 0x04 0x0E plen (b4 &&& 0xFF) (b5 &&& 0xFF) (b6 &&& 0xFF) expectedOp 4 then
+    return ((1 : UInt64) <<< 32) ||| rxTot
+  else
+    return rxTot
+
+/-- Reads/parses an HCI `0x3E` subevent `0x02` (`LE_Advertising_Report`) packet on `serial_18`.
+    Returns `(ok <<< 63) | ((rssi & 0xFF) <<< 56) | addr48`, or `0` on timeout. -/
+private partial def hciWaitLeAdvReport (maxSkip : UInt32) : BaseIO UInt64 := do
+  if maxSkip == 0 then return 0
+  let r0 ← uartGetBytePoll 7680
+  if (r0 &&& 0x100) == 0 then return 0
+  if (r0 &&& 0xFF) != hciPktEvt.toUInt64 then
+    hciWaitLeAdvReport (maxSkip - 1)
+  else
+    let r1 ← uartGetBytePoll 2048
+    if (r1 &&& 0x100) == 0 then return 0
+    if (r1 &&& 0xFF) != hciEvtLeMeta then
+      hciWaitLeAdvReport (maxSkip - 1)
+    else
+      let r2 ← uartGetBytePoll 2048
+      if (r2 &&& 0x100) == 0 then return 0
+      let plen := r2 &&& 0xFF
+      if plen == 0 then
+        hciWaitLeAdvReport (maxSkip - 1)
+      else
+        let r3 ← uartGetBytePoll 2048 -- Subevent_Code
+        if (r3 &&& 0x100) == 0 then return 0
+        let subEvt := r3 &&& 0xFF
+        if subEvt != hciLeSubAdvReport || plen < 12 then
+          let _ ← hciDiscardBytes (plen - 1).toUInt32 0
+          hciWaitLeAdvReport (maxSkip - 1)
+        else
+          let pNum   ← uartGetBytePoll 1024 -- Num_Reports
+          let pType  ← uartGetBytePoll 1024 -- Event_Type[0]
+          let pAddrT ← uartGetBytePoll 1024 -- Address_Type[0]
+          let a0     ← uartGetBytePoll 1024 -- Address[0] (LSB)
+          let a1     ← uartGetBytePoll 1024
+          let a2     ← uartGetBytePoll 1024
+          let a3     ← uartGetBytePoll 1024
+          let a4     ← uartGetBytePoll 1024
+          let a5     ← uartGetBytePoll 1024 -- Address[5] (MSB)
+          let pDLen  ← uartGetBytePoll 1024 -- Data_Length[0]
+          let got := (pNum >>> 8) + (pType >>> 8) + (pAddrT >>> 8) +
+                     (a0 >>> 8) + (a1 >>> 8) + (a2 >>> 8) +
+                     (a3 >>> 8) + (a4 >>> 8) + (a5 >>> 8) + (pDLen >>> 8)
+          if got != 10 then return 0
+          let dataLen := pDLen &&& 0xFF
+          if dataLen > 31 || 12 + dataLen > plen then
+            let _ ← hciDiscardBytes (plen - 11).toUInt32 0
+            hciWaitLeAdvReport (maxSkip - 1)
+          else
+            let skipped ← hciDiscardBytes dataLen.toUInt32 0
+            if skipped != dataLen then return 0
+            let pRssi ← uartGetBytePoll 1024
+            if (pRssi >>> 8) == 0 then return 0
+            let trail := plen - (12 + dataLen)
+            if trail > 0 then
+              let _ ← hciDiscardBytes trail.toUInt32 0
+            if (pNum &&& 0xFF) == 0 then
+              hciWaitLeAdvReport (maxSkip - 1)
+            else
+              let addr48 := packBdAddr48 (a0 &&& 0xFF) (a1 &&& 0xFF) (a2 &&& 0xFF)
+                                         (a3 &&& 0xFF) (a4 &&& 0xFF) (a5 &&& 0xFF)
+              return packLeAdvReport 1 (pRssi &&& 0xFF) addr48
+
+/-- Starts BLE passive scanning on an already-powered `BCM4390` (`BT_REG_ON` high):
+    sends `HCI_LE_Set_Scan_Parameters` (`0x200B`, passive) followed by
+    `HCI_LE_Set_Scan_Enable(1, 1)` (`0x200C`).
+    Returns `(allOk <<< 63) | (paramsOk <<< 62) | (enableOk <<< 61) | rxBytes16`. -/
+@[export silo_bt_le_scan_start]
+def siloBtLeScanStart : BaseIO UInt64 := do
+  let regOn ← hwRead32 gpioGpn8Dat
+  if (regOn &&& 1) == 0 then return 0
+  uartDrainRx 256
+  hciSendLeSetScanParams
+  let pRes ← hciWaitCmdCompleteForOp hciOpLeSetScanParams 32
+  let pOk : UInt64 := if (pRes >>> 32) != 0 then 1 else 0
+  let rx1 : UInt64 := pRes &&& 0xFFFF
+  if pOk == 0 then return rx1
+  hciSendLeSetScanEnable 1 1
+  let eRes ← hciWaitCmdCompleteForOp hciOpLeSetScanEnable 32
+  let eOk : UInt64 := if (eRes >>> 32) != 0 then 1 else 0
+  let rx2 : UInt64 := (rx1 + (eRes &&& 0xFFFF)) &&& 0xFFFF
+  return (eOk <<< 63) ||| (pOk <<< 62) ||| (eOk <<< 61) ||| rx2
+
+/-- Stops BLE passive scanning on an already-powered `BCM4390`:
+    sends `HCI_LE_Set_Scan_Enable(0, 0)` (`0x200C`).
+    Returns `(ok <<< 63) | rxBytes16`. -/
+@[export silo_bt_le_scan_stop]
+def siloBtLeScanStop : BaseIO UInt64 := do
+  let regOn ← hwRead32 gpioGpn8Dat
+  if (regOn &&& 1) == 0 then return 0
+  uartDrainRx 256
+  hciSendLeSetScanEnable 0 0
+  let eRes ← hciWaitCmdCompleteForOp hciOpLeSetScanEnable 64
+  let eOk : UInt64 := if (eRes >>> 32) != 0 then 1 else 0
+  let rx : UInt64 := eRes &&& 0xFFFF
+  return (eOk <<< 63) ||| rx
+
+/-- Polls `serial_18` for an HCI `0x3E` subevent `0x02` (`LE_Advertising_Report`).
+    Returns `(ok <<< 63) | ((rssi & 0xFF) <<< 56) | addr48`, or `0` if powered off / timed out. -/
+@[export silo_bt_le_poll_adv]
+def siloBtLePollAdv : BaseIO UInt64 := do
+  let regOn ← hwRead32 gpioGpn8Dat
+  if (regOn &&& 1) == 0 then return 0
+  hciWaitLeAdvReport 64
 
 end SiloBluetooth

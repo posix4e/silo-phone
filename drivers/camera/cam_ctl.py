@@ -437,6 +437,110 @@ STREAM_FLAG_AUTO_PHY = 0x20
 STREAM_FLAG_2LANE = 0x40
 STREAM_FLAG_LOW_RATE = 0x80
 
+# Front 42 MP selfie (Taotie) hardware constants (must match SiloCameraSensor.lean)
+TAOTIE_HSI2C3_BASE = 0x108A0000
+TAOTIE_I2C_ADDR = 0x1A
+TAOTIE_REG_SONY_MODEL_ID = 0x0016
+TAOTIE_REG_S5K_MODEL_ID = 0x0000
+TAOTIE_REG_MODE_SELECT = 0x0100
+TAOTIE_CHIP_ID_IMX858 = 0x0858
+
+# AWB Q8 / AE / Snapshot Metadata constants (must match SiloCameraDebayer.lean & SiloCameraOps.lean)
+AWB_GAIN_MIN_Q8 = 192
+AWB_GAIN_UNITY_Q8 = 256
+AWB_GAIN_MAX_Q8 = 512
+AE_EXP_MIN = 16
+AE_EXP_MAX = 4096
+AE_SCALE_MIN_Q8 = 128
+AE_SCALE_MAX_Q8 = 512
+SNAP_META_MAGIC = 0x53
+SNAP_META_VERSION = 1
+SNAP_META_DIM_MAX = 0x3FFF
+SNAP_FLAG_AWB_PRESENT = 0x1
+SNAP_FLAG_DIM_CLAMPED = 0x2
+SNAP_FLAG_RAW10 = 0x4
+
+
+def is_forbidden_camera_reg(addr: int) -> bool:
+    return (
+        (0x1C000000 <= addr <= 0x1C01FFFF)
+        or (0x1C140000 <= addr <= 0x1C1FFFFF)
+        or (0x1C320000 <= addr <= 0x1C32FFFF)
+    )
+
+
+def pack_front_probe(ok: int, is_sony: int, reg_addr: int, chip_id: int) -> int:
+    return (
+        ((1 if ok else 0) << 63)
+        | ((1 if is_sony else 0) << 62)
+        | ((reg_addr & 0xFFFF) << 16)
+        | (chip_id & 0xFFFF)
+    )
+
+
+def decode_front_probe(word: int) -> dict:
+    return {
+        "ok": bool((word >> 63) & 1),
+        "is_sony": bool((word >> 62) & 1),
+        "reg_addr": (word >> 16) & 0xFFFF,
+        "chip_id": word & 0xFFFF,
+    }
+
+
+def awb_compute_gains_q8(avg_r: int, avg_g: int, avg_b: int) -> int:
+    def ch_gain(avg_c: int) -> int:
+        if avg_c == 0 or avg_g == 0:
+            return AWB_GAIN_UNITY_Q8
+        q = (avg_g << 8) // avg_c
+        return max(AWB_GAIN_MIN_Q8, min(AWB_GAIN_MAX_Q8, q))
+
+    gain_r = ch_gain(avg_r & 0xFFFFFFFF)
+    gain_b = ch_gain(avg_b & 0xFFFFFFFF)
+    return (gain_r << 32) | (AWB_GAIN_UNITY_Q8 << 16) | gain_b
+
+
+def ae_step_clamped(luma_avg: int, target_luma: int, cur_exp: int) -> int:
+    if target_luma == 0:
+        return AE_EXP_MIN
+    exp_c = max(AE_EXP_MIN, min(AE_EXP_MAX, cur_exp & 0xFFFFFFFF))
+    if luma_avg == 0:
+        scale_q8 = AE_SCALE_MAX_Q8
+    else:
+        scale_q8 = max(AE_SCALE_MIN_Q8, min(AE_SCALE_MAX_Q8, (target_luma << 8) // luma_avg))
+    return max(AE_EXP_MIN, min(AE_EXP_MAX, (exp_c * scale_q8) >> 8))
+
+
+def snap_pack_meta(width: int, height: int, sensor_id: int, awb_gains_lo: int) -> int:
+    clamped = width > SNAP_META_DIM_MAX or height > SNAP_META_DIM_MAX
+    w = min(width, SNAP_META_DIM_MAX)
+    h = min(height, SNAP_META_DIM_MAX)
+    flags = (
+        SNAP_FLAG_RAW10
+        | (SNAP_FLAG_AWB_PRESENT if (awb_gains_lo & 0xFFFFFFFF) != 0 else 0)
+        | (SNAP_FLAG_DIM_CLAMPED if clamped else 0)
+    )
+    return (
+        (SNAP_META_MAGIC << 56)
+        | (SNAP_META_VERSION << 52)
+        | ((flags & 0xF) << 48)
+        | ((sensor_id & 0xF) << 44)
+        | ((w & SNAP_META_DIM_MAX) << 30)
+        | ((h & SNAP_META_DIM_MAX) << 16)
+        | (awb_gains_lo & 0xFFFF)
+    )
+
+
+def snap_unpack_meta(meta: int) -> dict:
+    return {
+        "magic": (meta >> 56) & 0xFF,
+        "version": (meta >> 52) & 0xF,
+        "flags": (meta >> 48) & 0xF,
+        "sensor_id": (meta >> 44) & 0xF,
+        "width": (meta >> 30) & SNAP_META_DIM_MAX,
+        "height": (meta >> 16) & SNAP_META_DIM_MAX,
+        "awb_lo16": meta & 0xFFFF,
+    }
+
 
 def decode_mipi_regs_dump(word: int) -> dict:
     """Decode `silo_cam_sensor_dump_mipi_regs(sensorSel)` packed u64."""
@@ -818,6 +922,61 @@ def run_self_test() -> int:
     png16 = encode_rgb24_png(debayer_plane_to_rgb24(p16, w, h, "bggr"), w, h)
     assert png16[:8] == b"\x89PNG\r\n\x1a\n"
     tests.append("CM_CMD_CSIS_RD/WR (7/8), --golden-cphy (0xB0) & raw16 1280B/row PNG + pixel stats")
+
+    # 9. Taotie front selfie constants, forbidden-reg safety & probe packing
+    assert TAOTIE_HSI2C3_BASE == 0x108A0000 and (TAOTIE_HSI2C3_BASE & 0xFFF) == 0
+    assert TAOTIE_I2C_ADDR == 0x1A and sensor_sel_id("taotie") == 1
+    assert TAOTIE_REG_SONY_MODEL_ID == 0x0016 and TAOTIE_REG_S5K_MODEL_ID == 0x0000
+    assert TAOTIE_REG_MODE_SELECT == 0x0100
+    assert not is_forbidden_camera_reg(TAOTIE_HSI2C3_BASE)
+    assert not is_forbidden_camera_reg(TAOTIE_HSI2C3_BASE + 0x70)
+    assert is_forbidden_camera_reg(0x1C000000) and is_forbidden_camera_reg(0x1C010204)
+    assert is_forbidden_camera_reg(0x1C140000) and is_forbidden_camera_reg(0x1C321C00)
+    fp_sony = decode_front_probe(pack_front_probe(1, 1, TAOTIE_REG_SONY_MODEL_ID, TAOTIE_CHIP_ID_IMX858))
+    assert fp_sony == {"ok": True, "is_sony": True, "reg_addr": 0x0016, "chip_id": 0x0858}
+    fp_s5k = decode_front_probe(pack_front_probe(1, 0, TAOTIE_REG_S5K_MODEL_ID, 0x08EF))
+    assert fp_s5k == {"ok": True, "is_sony": False, "reg_addr": 0x0000, "chip_id": 0x08EF}
+    tests.append("Taotie front selfie constants, forbidden-reg guards & probe word layout")
+
+    # 10. Gray-World AWB Q8 bounds & zero-safety
+    for ar, ag, ab in ((0, 0, 0), (0, 128, 64), (100, 0, 200), (64, 128, 0), (1, 255, 255), (255, 1, 128), (128, 128, 128)):
+        gw = awb_compute_gains_q8(ar, ag, ab)
+        gr, gg, gb = (gw >> 32) & 0xFFFF, (gw >> 16) & 0xFFFF, gw & 0xFFFF
+        assert AWB_GAIN_MIN_Q8 <= gr <= AWB_GAIN_MAX_Q8
+        assert gg == AWB_GAIN_UNITY_Q8
+        assert AWB_GAIN_MIN_Q8 <= gb <= AWB_GAIN_MAX_Q8
+    assert awb_compute_gains_q8(0, 0, 0) == ((256 << 32) | (256 << 16) | 256)
+    assert awb_compute_gains_q8(1, 200, 400) == ((512 << 32) | (256 << 16) | 192)
+    assert awb_compute_gains_q8(128, 100, 80) == ((200 << 32) | (256 << 16) | 320)
+    tests.append("Gray-World AWB Q8 fixed-point bounds [192, 512] & zero-safety")
+
+    # 11. AE step clamping & monotonicity
+    assert ae_step_clamped(128, 128, 0) == 16 and ae_step_clamped(128, 128, 10000) == 4096
+    assert ae_step_clamped(255, 0, 500) == 16 and ae_step_clamped(0, 0, 500) == 16
+    assert ae_step_clamped(0, 128, 100) == 200
+    assert ae_step_clamped(100, 100, 500) == 500
+    assert ae_step_clamped(50, 100, 200) == 400 and ae_step_clamped(200, 100, 400) == 200
+    targets = [0, 32, 64, 100, 128, 192, 255]
+    t_out = [ae_step_clamped(100, t, 500) for t in targets]
+    assert all(AE_EXP_MIN <= v <= AE_EXP_MAX for v in t_out) and t_out == sorted(t_out)
+    lumas = [0, 32, 64, 128, 180, 255]
+    l_out = [ae_step_clamped(lv, 128, 500) for lv in lumas]
+    assert all(AE_EXP_MIN <= v <= AE_EXP_MAX for v in l_out) and l_out == sorted(l_out, reverse=True)
+    exps = [0, 16, 64, 200, 1000, 4096, 9999]
+    e_out = [ae_step_clamped(128, 160, e) for e in exps]
+    assert all(AE_EXP_MIN <= v <= AE_EXP_MAX for v in e_out) and e_out == sorted(e_out)
+    tests.append("AE step clamping [16, 4096] & target/luma/exposure monotonicity")
+
+    # 12. Snapshot metadata header packing round-trip
+    m_front = snap_unpack_meta(snap_pack_meta(1920, 1080, 1, 0x01000120))
+    assert m_front == {"magic": 0x53, "version": 1, "flags": 0x5, "sensor_id": 1, "width": 1920, "height": 1080, "awb_lo16": 0x0120}
+    m_noawb = snap_unpack_meta(snap_pack_meta(640, 480, 0, 0))
+    assert m_noawb == {"magic": 0x53, "version": 1, "flags": 0x4, "sensor_id": 0, "width": 640, "height": 480, "awb_lo16": 0}
+    m_50mp = snap_unpack_meta(snap_pack_meta(8160, 6144, 1, 0x0200))
+    assert m_50mp == {"magic": 0x53, "version": 1, "flags": 0x5, "sensor_id": 1, "width": 8160, "height": 6144, "awb_lo16": 0x0200}
+    m_clamp = snap_unpack_meta(snap_pack_meta(20000, 16384, 2, 0x00C0))
+    assert m_clamp == {"magic": 0x53, "version": 1, "flags": 0x7, "sensor_id": 2, "width": 16383, "height": 16383, "awb_lo16": 0x00C0}
+    tests.append("Snapshot metadata 64-bit header pack/unpack round-trip & dim clamping")
 
     for i, name in enumerate(tests, 1):
         print(f"  [PASS {i}/{len(tests)}] {name}")

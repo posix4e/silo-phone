@@ -149,13 +149,20 @@ def make_sdp_body(local_ip: str, rtp_port: int) -> bytes:
     sdp = (
         "v=0\r\n"
         f"o=- 0 0 IN IP4 {local_ip}\r\n"
-        "s=SiloEcho\r\n"
+        "s=-\r\n"
         f"c=IN IP4 {local_ip}\r\n"
         "t=0 0\r\n"
         f"m=audio {rtp_port} RTP/AVP 0\r\n"
         "a=rtpmap:0 PCMU/8000\r\n"
     )
     return sdp.encode("ascii")
+
+
+def make_pcmu_sine_frame(freq_hz: float, sample_offset: int, samples: int = 160, amp: float = 12000.0) -> bytes:
+    return bytes(
+        ulaw_encode(int(amp * math.sin(2.0 * math.pi * freq_hz * (sample_offset + i) / 8000.0)))
+        for i in range(samples)
+    )
 
 
 def make_sip_response(
@@ -166,15 +173,17 @@ def make_sip_response(
     sip_port: int,
     to_tag: str = "silo99",
     sdp_body: bytes = b"",
+    extra_headers: list[str] | None = None,
+    cseq_override: str | None = None,
 ) -> bytes:
     h = req["headers"]
     via = h.get("via", f"SIP/2.0/UDP {local_ip}:{sip_port}")
-    frm = h.get("from", f"<sip:pixel@{local_ip}>")
-    to = h.get("to", f"<sip:echo@{local_ip}>")
+    frm = h.get("from", f"<sip:s@{local_ip}>")
+    to = h.get("to", f"<sip:s@{local_ip}>")
     if ";tag=" not in to.lower() and status_code > 100:
         to = f"{to};tag={to_tag}"
     cid = h.get("call-id", "00000000")
-    cseq = h.get("cseq", "1 INVITE")
+    cseq = cseq_override or h.get("cseq", "1 INVITE")
     lines = [
         f"SIP/2.0 {status_code} {reason}",
         f"Via: {via}",
@@ -182,8 +191,11 @@ def make_sip_response(
         f"To: {to}",
         f"Call-ID: {cid}",
         f"CSeq: {cseq}",
-        f"Contact: <sip:silo@{local_ip}:{sip_port}>",
     ]
+    if status_code >= 200 and not cseq.upper().endswith("BYE") and not cseq.upper().endswith("CANCEL"):
+        lines.append(f"Contact: <sip:s@{local_ip}:{sip_port}>")
+    if extra_headers:
+        lines.extend(extra_headers)
     if sdp_body:
         lines.append("Content-Type: application/sdp")
     lines.append(f"Content-Length: {len(sdp_body)}")
@@ -226,14 +238,23 @@ class SiloSipEchoServer:
         sip_port: int = 5060,
         rtp_port: int = 5062,
         ring_ms: int = 300,
+        mode: str = "echo",
+        tone_hz: float = 440.0,
+        greeting_ms: int = 0,
+        bridge_peer: tuple[str, int] | None = None,
         quiet: bool = False,
     ):
         self.bind_ip = bind_ip
         self.sip_port = sip_port
         self.rtp_port = rtp_port
-        self.ring_ms = ring_ms
+        self.ring_ms = max(0, ring_ms)
+        self.mode = mode
+        self.tone_hz = tone_hz
+        self.greeting_ms = max(0, greeting_ms)
+        self.bridge_peer = bridge_peer
         self.quiet = quiet
         self._stop = threading.Event()
+        self._lock = threading.Lock()
         self.sip_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sip_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sip_sock.bind((bind_ip, sip_port))
@@ -249,6 +270,8 @@ class SiloSipEchoServer:
         self.rtp_tx_count = 0
         self.last_rtp_ts = 0.0
         self.jitter_ms = 0.0
+        self._tx_seq = 1
+        self._tx_ts = 160
         self._threads: list[threading.Thread] = []
 
     def _log(self, msg: str) -> None:
@@ -267,6 +290,77 @@ class SiloSipEchoServer:
         except OSError:
             return "127.0.0.1"
 
+    def _send_sip(self, pkt: bytes, addr: tuple[str, int]) -> None:
+        try:
+            self.sip_sock.sendto(pkt, addr)
+        except OSError:
+            pass
+
+    def _send_rtp(self, pkt: bytes, addr: tuple[str, int]) -> bool:
+        try:
+            self.rtp_sock.sendto(pkt, addr)
+            with self._lock:
+                self.rtp_tx_count += 1
+            return True
+        except OSError:
+            return False
+
+    def _answer_call(self, cid: str) -> None:
+        with self._lock:
+            call = self.active_calls.get(cid)
+            if call is None or call["state"] != "ringing" or self._stop.is_set():
+                return
+            call["state"] = "answered"
+            call["timer"] = None
+            inv_msg = call["invite_msg"]
+            addr = call["peer_sip"]
+            peer_rtp = call["peer_rtp"]
+            local_ip = call["local_ip"]
+        sdp = make_sdp_body(local_ip, self.actual_rtp_port)
+        resp_200 = make_sip_response(inv_msg, 200, "OK", local_ip, self.actual_sip_port, sdp_body=sdp)
+        self._send_sip(resp_200, addr)
+        if not peer_rtp[0].startswith("127."):
+            # Open host firewall stateful UDP pinhole for inbound peer RTP frames
+            self._send_rtp(build_rtp_packet(0, 0, 0x5110EC40, bytes([0xFF]) * 160, pt=0), peer_rtp)
+        self._log(f"[SIP] 200 OK sent ({len(resp_200)}B SIP, localRTP={local_ip}:{self.actual_rtp_port})")
+
+    def _run_outbound_media(self, cid: str, send_greeting_only: bool) -> None:
+        with self._lock:
+            call = self.active_calls.get(cid)
+            if call is None:
+                return
+            peer_rtp = call["peer_rtp"]
+        start_t = time.monotonic()
+        frame_idx = 0
+        greet_frames = (self.greeting_ms + 19) // 20 if self.greeting_ms > 0 else 0
+        while not self._stop.is_set():
+            with self._lock:
+                call = self.active_calls.get(cid)
+                if call is None or call["state"] != "answered":
+                    return
+                peer_rtp = call["peer_rtp"]
+                seq = self._tx_seq
+                ts = self._tx_ts
+                self._tx_seq = (seq + 1) & 0xFFFF
+                self._tx_ts = (ts + 160) & 0xFFFFFFFF
+            if send_greeting_only:
+                if frame_idx >= greet_frames:
+                    return
+                freq = 440.0 if frame_idx < (greet_frames // 2) else 660.0
+            else:
+                freq = self.tone_hz
+            pay = make_pcmu_sine_frame(freq, frame_idx * 160, 160, 12000.0)
+            self._send_rtp(build_rtp_packet(seq, ts, 0x5110EC40, pay, pt=0), peer_rtp)
+            with self._lock:
+                call = self.active_calls.get(cid)
+                if call is not None:
+                    call["rtp_tx"] += 1
+            frame_idx += 1
+            target = start_t + frame_idx * 0.020
+            rem = target - time.monotonic()
+            if rem > 0 and self._stop.wait(rem):
+                return
+
     def start(self) -> None:
         t1 = threading.Thread(target=self._sip_loop, daemon=True)
         t2 = threading.Thread(target=self._rtp_loop, daemon=True)
@@ -276,6 +370,11 @@ class SiloSipEchoServer:
 
     def stop(self) -> None:
         self._stop.set()
+        with self._lock:
+            timers = [c["timer"] for c in self.active_calls.values() if c.get("timer") is not None]
+            self.active_calls.clear()
+        for tm in timers:
+            tm.cancel()
         for t in self._threads:
             t.join(timeout=1.0)
         self.sip_sock.close()
@@ -298,38 +397,107 @@ class SiloSipEchoServer:
             method = msg["method"].upper()
             cid = msg["headers"].get("call-id", "unknown")
             local_ip = self._local_ip_for(addr[0])
-            if method == "INVITE":
-                peer_rtp = (msg["sdp_ip"] or addr[0], msg["sdp_audio_port"] or 5062)
-                self.active_calls[cid] = {
-                    "peer_sip": addr,
-                    "peer_rtp": peer_rtp,
-                    "started": time.monotonic(),
-                    "uri": msg["uri"],
-                    "acked": False,
-                }
+            if method == "OPTIONS":
+                self._send_sip(
+                    make_sip_response(
+                        msg, 200, "OK", local_ip, self.actual_sip_port,
+                        extra_headers=["Allow: INVITE, ACK, CANCEL, BYE, OPTIONS"],
+                    ),
+                    addr,
+                )
+            elif method == "INVITE":
+                with self._lock:
+                    existing = self.active_calls.get(cid)
+                if existing is not None:
+                    # Idempotent INVITE retransmission handling
+                    if existing["state"] == "ringing":
+                        self._send_sip(make_sip_response(msg, 180, "Ringing", local_ip, self.actual_sip_port), addr)
+                    elif existing["state"] == "answered":
+                        sdp = make_sdp_body(existing["local_ip"], self.actual_rtp_port)
+                        self._send_sip(make_sip_response(existing["invite_msg"], 200, "OK", existing["local_ip"], self.actual_sip_port, sdp_body=sdp), addr)
+                    continue
+                sdp_ip = msg["sdp_ip"]
+                if not sdp_ip or sdp_ip == "0.0.0.0":
+                    sdp_ip = addr[0]
+                peer_rtp = (sdp_ip, msg["sdp_audio_port"] or 5062)
+                with self._lock:
+                    self.active_calls[cid] = {
+                        "peer_sip": addr,
+                        "peer_rtp": peer_rtp,
+                        "local_ip": local_ip,
+                        "invite_msg": msg,
+                        "started": time.monotonic(),
+                        "uri": msg["uri"],
+                        "state": "ringing",
+                        "acked": False,
+                        "rtp_rx": 0,
+                        "rtp_tx": 0,
+                        "peak_max": 0,
+                        "timer": None,
+                        "media_started": False,
+                    }
                 self._log(f"[SIP] INVITE {msg['uri']} from {addr[0]}:{addr[1]} (Call-ID={cid}, peerRTP={peer_rtp[0]}:{peer_rtp[1]})")
-                self.sip_sock.sendto(make_sip_response(msg, 100, "Trying", local_ip, self.actual_sip_port), addr)
-                self.sip_sock.sendto(make_sip_response(msg, 180, "Ringing", local_ip, self.actual_sip_port), addr)
-                if self.ring_ms > 0:
-                    time.sleep(self.ring_ms / 1000.0)
-                sdp = make_sdp_body(local_ip, self.actual_rtp_port)
-                self.sip_sock.sendto(make_sip_response(msg, 200, "OK", local_ip, self.actual_sip_port, sdp_body=sdp), addr)
-                if not peer_rtp[0].startswith("127."):
-                    try:
-                        # Open host firewall stateful UDP pinhole for inbound peer RTP frames
-                        self.rtp_sock.sendto(build_rtp_packet(0, 0, 0x5110EC40, bytes([0xFF]) * 160, pt=0), peer_rtp)
-                    except OSError:
-                        pass
-                self._log(f"[SIP] 200 OK sent (localRTP={local_ip}:{self.actual_rtp_port})")
+                self._send_sip(make_sip_response(msg, 100, "Trying", local_ip, self.actual_sip_port), addr)
+                self._send_sip(make_sip_response(msg, 180, "Ringing", local_ip, self.actual_sip_port), addr)
+                if self.ring_ms <= 0:
+                    self._answer_call(cid)
+                else:
+                    tm = threading.Timer(self.ring_ms / 1000.0, self._answer_call, args=(cid,))
+                    tm.daemon = True
+                    with self._lock:
+                        if cid in self.active_calls:
+                            self.active_calls[cid]["timer"] = tm
+                    tm.start()
             elif method == "ACK":
-                if cid in self.active_calls:
-                    self.active_calls[cid]["acked"] = True
-                self._log(f"[SIP] ACK received (Call-ID={cid}) — RTP PCMU active!")
+                start_media = False
+                send_greeting = False
+                with self._lock:
+                    call = self.active_calls.get(cid)
+                    if call is not None and not call["acked"]:
+                        call["acked"] = True
+                        if not call["media_started"]:
+                            call["media_started"] = True
+                            if self.mode == "tone":
+                                start_media = True
+                            elif self.mode == "echo" and self.greeting_ms > 0:
+                                start_media = True
+                                send_greeting = True
+                if start_media:
+                    mt = threading.Thread(target=self._run_outbound_media, args=(cid, send_greeting), daemon=True)
+                    mt.start()
+                self._log(f"[SIP] ACK received (Call-ID={cid}) — RTP PCMU mode={self.mode} active!")
+            elif method == "CANCEL":
+                tm = None
+                inv_msg = None
+                with self._lock:
+                    call = self.active_calls.get(cid)
+                    if call is not None and call["state"] == "ringing":
+                        tm = call.pop("timer", None)
+                        inv_msg = call["invite_msg"]
+                        self.active_calls.pop(cid, None)
+                if tm is not None:
+                    tm.cancel()
+                self._send_sip(make_sip_response(msg, 200, "OK", local_ip, self.actual_sip_port), addr)
+                if inv_msg is not None:
+                    self._send_sip(make_sip_response(inv_msg, 487, "Request Terminated", local_ip, self.actual_sip_port), addr)
+                self._log(f"[SIP] CANCEL -> 200 OK / 487 (Call-ID={cid})")
             elif method == "BYE":
-                call = self.active_calls.pop(cid, None)
+                tm = None
+                with self._lock:
+                    call = self.active_calls.pop(cid, None)
+                    if call is not None:
+                        tm = call.get("timer")
+                if tm is not None:
+                    tm.cancel()
                 dur = (time.monotonic() - call["started"]) if call else 0.0
-                self.sip_sock.sendto(make_sip_response(msg, 200, "OK", local_ip, self.actual_sip_port), addr)
-                self._log(f"[SIP] BYE -> 200 OK (Call-ID={cid}, duration={dur:.2f}s, rtp_rx={self.rtp_rx_count}, jitter={self.jitter_ms:.2f}ms)")
+                crx = call["rtp_rx"] if call else 0
+                ctx = call["rtp_tx"] if call else 0
+                cpeak = call["peak_max"] if call else 0
+                self._send_sip(make_sip_response(msg, 200, "OK", local_ip, self.actual_sip_port), addr)
+                self._log(
+                    f"[SIP] BYE -> 200 OK (Call-ID={cid}, duration={dur:.2f}s, "
+                    f"rtp_rx={crx}/{self.rtp_rx_count}, rtp_tx={ctx}/{self.rtp_tx_count}, peak={cpeak}, jitter={self.jitter_ms:.2f}ms)"
+                )
 
     def _rtp_loop(self) -> None:
         while not self._stop.is_set():
@@ -344,20 +512,48 @@ class SiloSipEchoServer:
             except ValueError:
                 continue
             now = time.monotonic()
-            if self.last_rtp_ts > 0:
-                delta_ms = abs(((now - self.last_rtp_ts) * 1000.0) - 20.0)
-                self.jitter_ms += (delta_ms - self.jitter_ms) / 16.0
-            self.last_rtp_ts = now
-            self.rtp_rx_count += 1
             peak = rtp_peak_amplitude(pkt["payload"])
-            # Echo back with our gateway SSRC (keeps seq & ts aligned for immediate Pixel VU meter + audio loopback!)
-            echo_pkt = build_rtp_packet(pkt["seq"], pkt["ts"], 0x5110EC40, pkt["payload"], pt=pkt["pt"])
-            self.rtp_sock.sendto(echo_pkt, addr)
-            self.rtp_tx_count += 1
-            if self.rtp_rx_count == 1 or (self.rtp_rx_count % 25) == 0:
+            with self._lock:
+                if self.last_rtp_ts > 0:
+                    delta_ms = abs(((now - self.last_rtp_ts) * 1000.0) - 20.0)
+                    self.jitter_ms += (delta_ms - self.jitter_ms) / 16.0
+                self.last_rtp_ts = now
+                self.rtp_rx_count += 1
+                rx_n = self.rtp_rx_count
+                jit = self.jitter_ms
+                target_call = None
+                for c in self.active_calls.values():
+                    if c["peer_rtp"][0] == addr[0] or addr == c["peer_rtp"]:
+                        target_call = c
+                        break
+                if target_call is not None:
+                    target_call["rtp_rx"] += 1
+                    target_call["peer_rtp"] = addr  # Symmetric RTP (RFC 4961)
+                    if peak > target_call["peak_max"]:
+                        target_call["peak_max"] = peak
+                bridge_target = None
+                if self.mode == "bridge" and self.bridge_peer is not None:
+                    if addr == self.bridge_peer:
+                        if target_call is None and self.active_calls:
+                            bridge_target = next(iter(self.active_calls.values()))["peer_rtp"]
+                        elif target_call is not None:
+                            bridge_target = target_call["peer_rtp"]
+                    else:
+                        bridge_target = self.bridge_peer
+            if self.mode == "echo":
+                # Echo back with our gateway SSRC (keeps seq & ts aligned for Pixel VU meter + audio loopback!)
+                echo_pkt = build_rtp_packet(pkt["seq"], pkt["ts"], 0x5110EC40, pkt["payload"], pt=pkt["pt"])
+                if self._send_rtp(echo_pkt, addr) and target_call is not None:
+                    with self._lock:
+                        target_call["rtp_tx"] += 1
+            elif self.mode == "bridge" and bridge_target is not None:
+                if self._send_rtp(data, bridge_target) and target_call is not None:
+                    with self._lock:
+                        target_call["rtp_tx"] += 1
+            if rx_n == 1 or (rx_n % 25) == 0:
                 self._log(
-                    f"[RTP] #{self.rtp_rx_count} from {addr[0]}:{addr[1]} seq={pkt['seq']} "
-                    f"len={len(pkt['payload'])}B peak={peak} jitter={self.jitter_ms:.2f}ms"
+                    f"[RTP] #{rx_n} from {addr[0]}:{addr[1]} seq={pkt['seq']} "
+                    f"len={len(pkt['payload'])}B peak={peak} jitter={jit:.2f}ms"
                 )
 
 
@@ -470,6 +666,7 @@ def run_self_test() -> int:
         remote_rtp_port = 0
         for _ in range(3):
             raw, _ = cli_sip.recvfrom(4096)
+            assert len(raw) + 42 <= 512, f"SIP response exceeds 512B Eth frame ({len(raw) + 42}B)"
             m = parse_sip_message(raw)
             statuses.append(m["status"])
             if m["status"] == 200:
@@ -479,7 +676,7 @@ def run_self_test() -> int:
 
         ack = (
             f"ACK sip:+17875551234@127.0.0.1 SIP/2.0\r\n"
-            f"Via: SIP/2.0/UDP 127.0.0.1:{c_sip_port};branch=z9hG4bK5110\r\n"
+            f"Via: SIP/2.0/UDP 127.0.0.1:{c_sip_port};branch=z9hG4bKace0\r\n"
             f"From: <sip:s@127.0.0.1>;tag=5110\r\n"
             f"To: <sip:+17875551234@127.0.0.1>;tag=silo99\r\n"
             f"Call-ID: 5110cafe@127.0.0.1\r\n"
@@ -487,10 +684,10 @@ def run_self_test() -> int:
             f"Content-Length: 0\r\n\r\n"
         ).encode("ascii")
         cli_sip.sendto(ack, ("127.0.0.1", srv.actual_sip_port))
-        tests.append("SIP INVITE -> 100 Trying -> 180 Ringing -> 200 OK (SDP) -> ACK handshake")
+        tests.append("SIP INVITE -> 100 Trying -> 180 Ringing -> 200 OK (SDP, <=512B Eth) -> ACK handshake")
 
         # 10 bidirectional RTP PCMU packets (160 B / 20 ms each, 440 Hz tone)
-        tone = bytes(ulaw_encode(int(12000 * math.sin(2 * math.pi * 440 * i / 8000))) for i in range(160))
+        tone = make_pcmu_sine_frame(440.0, 0, 160, 12000.0)
         for seq in range(1, 11):
             pkt = build_rtp_packet(seq, seq * 160, 0x12345678, tone, pt=0)
             cli_rtp.sendto(pkt, ("127.0.0.1", remote_rtp_port))
@@ -503,7 +700,7 @@ def run_self_test() -> int:
 
         bye = (
             f"BYE sip:+17875551234@127.0.0.1 SIP/2.0\r\n"
-            f"Via: SIP/2.0/UDP 127.0.0.1:{c_sip_port};branch=z9hG4bK5111\r\n"
+            f"Via: SIP/2.0/UDP 127.0.0.1:{c_sip_port};branch=z9hG4bKbeef\r\n"
             f"From: <sip:s@127.0.0.1>;tag=5110\r\n"
             f"To: <sip:+17875551234@127.0.0.1>;tag=silo99\r\n"
             f"Call-ID: 5110cafe@127.0.0.1\r\n"
@@ -513,11 +710,125 @@ def run_self_test() -> int:
         cli_sip.sendto(bye, ("127.0.0.1", srv.actual_sip_port))
         bye_resp_raw, _ = cli_sip.recvfrom(4096)
         assert parse_sip_message(bye_resp_raw)["status"] == 200
-        tests.append("SIP BYE -> 200 OK clean call teardown")
+        # Idempotent BYE retransmit
+        cli_sip.sendto(bye, ("127.0.0.1", srv.actual_sip_port))
+        bye_resp_raw2, _ = cli_sip.recvfrom(4096)
+        assert parse_sip_message(bye_resp_raw2)["status"] == 200
+        tests.append("SIP BYE -> 200 OK clean & idempotent call teardown")
     finally:
         cli_sip.close()
         cli_rtp.close()
         srv.stop()
+
+    # 4. OPTIONS + INVITE retransmit + CANCEL -> 200 OK + 487 Request Terminated
+    srv2 = SiloSipEchoServer(bind_ip="127.0.0.1", sip_port=0, rtp_port=0, ring_ms=500, quiet=True)
+    srv2.start()
+    c2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    c2.bind(("127.0.0.1", 0))
+    c2.settimeout(2.0)
+    try:
+        cp = c2.getsockname()[1]
+        opt = (
+            f"OPTIONS sip:127.0.0.1 SIP/2.0\r\n"
+            f"Via: SIP/2.0/UDP 127.0.0.1:{cp};branch=z9hG4bKopt1\r\n"
+            f"From: <sip:s@127.0.0.1>;tag=o1\r\n"
+            f"To: <sip:127.0.0.1>\r\n"
+            f"Call-ID: opt1@127.0.0.1\r\n"
+            f"CSeq: 1 OPTIONS\r\n"
+            f"Content-Length: 0\r\n\r\n"
+        ).encode("ascii")
+        c2.sendto(opt, ("127.0.0.1", srv2.actual_sip_port))
+        assert parse_sip_message(c2.recvfrom(4096)[0])["status"] == 200
+
+        inv2 = (
+            f"INVITE sip:100@127.0.0.1 SIP/2.0\r\n"
+            f"Via: SIP/2.0/UDP 127.0.0.1:{cp};branch=z9hG4bKcnc1\r\n"
+            f"From: <sip:s@127.0.0.1>;tag=c1\r\n"
+            f"To: <sip:100@127.0.0.1>\r\n"
+            f"Call-ID: cnc1@127.0.0.1\r\n"
+            f"CSeq: 1 INVITE\r\n"
+            f"Content-Length: 0\r\n\r\n"
+        ).encode("ascii")
+        c2.sendto(inv2, ("127.0.0.1", srv2.actual_sip_port))
+        assert parse_sip_message(c2.recvfrom(4096)[0])["status"] == 100
+        assert parse_sip_message(c2.recvfrom(4096)[0])["status"] == 180
+        # Retransmit INVITE while ringing -> expects single 180 (not blocking or duplicating 200)
+        c2.sendto(inv2, ("127.0.0.1", srv2.actual_sip_port))
+        assert parse_sip_message(c2.recvfrom(4096)[0])["status"] == 180
+
+        cancel = (
+            f"CANCEL sip:100@127.0.0.1 SIP/2.0\r\n"
+            f"Via: SIP/2.0/UDP 127.0.0.1:{cp};branch=z9hG4bKcnc1\r\n"
+            f"From: <sip:s@127.0.0.1>;tag=c1\r\n"
+            f"To: <sip:100@127.0.0.1>\r\n"
+            f"Call-ID: cnc1@127.0.0.1\r\n"
+            f"CSeq: 1 CANCEL\r\n"
+            f"Content-Length: 0\r\n\r\n"
+        ).encode("ascii")
+        c2.sendto(cancel, ("127.0.0.1", srv2.actual_sip_port))
+        got = sorted(parse_sip_message(c2.recvfrom(4096)[0])["status"] for _ in range(2))
+        assert got == [200, 487], f"Expected [200, 487] for CANCEL, got {got}"
+        tests.append("SIP OPTIONS -> 200 OK, INVITE retransmit -> 180, CANCEL -> 200 + 487")
+    finally:
+        c2.close()
+        srv2.stop()
+
+    # 5. Paced outbound tone mode (5+ RTP PCMU frames @ 20 ms, peak > 10000)
+    srv3 = SiloSipEchoServer(bind_ip="127.0.0.1", sip_port=0, rtp_port=0, ring_ms=0, mode="tone", tone_hz=440.0, quiet=True)
+    srv3.start()
+    c3s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    c3s.bind(("127.0.0.1", 0))
+    c3s.settimeout(2.0)
+    c3r = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    c3r.bind(("127.0.0.1", 0))
+    c3r.settimeout(2.0)
+    try:
+        sp3 = c3s.getsockname()[1]
+        rp3 = c3r.getsockname()[1]
+        sdp3 = make_sdp_body("127.0.0.1", rp3)
+        inv3 = (
+            f"INVITE sip:440@127.0.0.1 SIP/2.0\r\n"
+            f"Via: SIP/2.0/UDP 127.0.0.1:{sp3};branch=z9hG4bKtn01\r\n"
+            f"From: <sip:s@127.0.0.1>;tag=t1\r\n"
+            f"To: <sip:440@127.0.0.1>\r\n"
+            f"Call-ID: tone1@127.0.0.1\r\n"
+            f"CSeq: 1 INVITE\r\n"
+            f"Content-Type: application/sdp\r\n"
+            f"Content-Length: {len(sdp3)}\r\n\r\n"
+        ).encode("ascii") + sdp3
+        c3s.sendto(inv3, ("127.0.0.1", srv3.actual_sip_port))
+        st3 = [parse_sip_message(c3s.recvfrom(4096)[0])["status"] for _ in range(3)]
+        assert st3 == [100, 180, 200]
+        ack3 = (
+            f"ACK sip:440@127.0.0.1 SIP/2.0\r\n"
+            f"Via: SIP/2.0/UDP 127.0.0.1:{sp3};branch=z9hG4bKtn02\r\n"
+            f"From: <sip:s@127.0.0.1>;tag=t1\r\n"
+            f"To: <sip:440@127.0.0.1>;tag=silo99\r\n"
+            f"Call-ID: tone1@127.0.0.1\r\n"
+            f"CSeq: 1 ACK\r\n"
+            f"Content-Length: 0\r\n\r\n"
+        ).encode("ascii")
+        c3s.sendto(ack3, ("127.0.0.1", srv3.actual_sip_port))
+        for i in range(5):
+            ep3 = parse_rtp_packet(c3r.recvfrom(2048)[0])
+            assert ep3["pt"] == 0 and len(ep3["payload"]) == 160
+            assert rtp_peak_amplitude(ep3["payload"]) > 10000
+        bye3 = (
+            f"BYE sip:440@127.0.0.1 SIP/2.0\r\n"
+            f"Via: SIP/2.0/UDP 127.0.0.1:{sp3};branch=z9hG4bKtn03\r\n"
+            f"From: <sip:s@127.0.0.1>;tag=t1\r\n"
+            f"To: <sip:440@127.0.0.1>;tag=silo99\r\n"
+            f"Call-ID: tone1@127.0.0.1\r\n"
+            f"CSeq: 2 BYE\r\n"
+            f"Content-Length: 0\r\n\r\n"
+        ).encode("ascii")
+        c3s.sendto(bye3, ("127.0.0.1", srv3.actual_sip_port))
+        assert parse_sip_message(c3s.recvfrom(4096)[0])["status"] == 200
+        tests.append("Outbound paced RTP PCMU tone mode (5 x 160B frames, peak>10000, BYE stop)")
+    finally:
+        c3s.close()
+        c3r.close()
+        srv3.stop()
 
     for i, name in enumerate(tests, 1):
         print(f"  [PASS {i}/{len(tests)}] {name}")
@@ -529,10 +840,14 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Silo EL2 SIP + RTP (G.711 u-law PCMU) VoIP Echo Server & PSTN Gateway")
     ap.add_argument("--self-test", action="store_true", help="Run full offline loopback SIP+RTP call test")
     ap.add_argument("--echo-server", action="store_true", help="Run live LAN/Wi-Fi 7 SIP+RTP voice echo server")
-    ap.add_argument("--bind", default="0.0.0.0", help="Bind IP (default: 0.0.0.0)")
+    ap.add_argument("--bind", default="0.0.0.0", help="Bind IP (default: 0.0.0.0; e.g. 192.168.2.114)")
     ap.add_argument("--port", type=int, default=5060, help="SIP UDP port (default: 5060)")
     ap.add_argument("--rtp-port", type=int, default=5062, help="RTP UDP port (default: 5062)")
     ap.add_argument("--ring-ms", type=int, default=300, help="Simulated ring duration ms before 200 OK (default: 300)")
+    ap.add_argument("--mode", choices=("echo", "tone", "bridge"), default="echo", help="RTP media mode (default: echo)")
+    ap.add_argument("--tone-hz", type=float, default=440.0, help="Tone frequency Hz for --mode tone (default: 440)")
+    ap.add_argument("--greeting-ms", type=int, default=0, help="Optional 440/660 Hz confirmation burst ms on ACK in echo mode (e.g. 600)")
+    ap.add_argument("--bridge-peer", help="Optional IP:PORT peer for --mode bridge raw UDP PCMU relay")
     ap.add_argument("--pixel-ip", help="Optional Pixel Wi-Fi 7 IP: send SIP OPTIONS every 10s so Pixel auto-learns gateway IP/MAC")
     ap.add_argument("--trunk-host", help="Optional PSTN SIP trunk hostname (reads SIP_PASSWORD from env)")
     ap.add_argument("--trunk-port", type=int, default=5060, help="PSTN SIP trunk UDP port (default: 5060)")
@@ -546,29 +861,46 @@ def main() -> int:
             ap.error("--trunk-host requires --trunk-user")
         return run_trunk_proxy(args.bind, args.port, args.trunk_host, args.trunk_port, args.trunk_user)
     if args.echo_server:
-        srv = SiloSipEchoServer(bind_ip=args.bind, sip_port=args.port, rtp_port=args.rtp_port, ring_ms=args.ring_ms)
+        bridge_peer = None
+        if args.mode == "bridge":
+            if not args.bridge_peer or ":" not in args.bridge_peer:
+                ap.error("--mode bridge requires --bridge-peer IP:PORT")
+            bhost, bport_s = args.bridge_peer.rsplit(":", 1)
+            bridge_peer = (bhost, int(bport_s))
+        srv = SiloSipEchoServer(
+            bind_ip=args.bind,
+            sip_port=args.port,
+            rtp_port=args.rtp_port,
+            ring_ms=args.ring_ms,
+            mode=args.mode,
+            tone_hz=args.tone_hz,
+            greeting_ms=args.greeting_ms,
+            bridge_peer=bridge_peer,
+        )
         srv.start()
-        print(f"[SILO SIP] Echo server live on SIP UDP {args.bind}:{srv.actual_sip_port}, RTP UDP {args.bind}:{srv.actual_rtp_port} (Ctrl-C to stop)", flush=True)
+        print(
+            f"[SILO SIP] Server live on SIP UDP {args.bind}:{srv.actual_sip_port}, "
+            f"RTP UDP {args.bind}:{srv.actual_rtp_port} mode={args.mode} greeting={args.greeting_ms}ms (Ctrl-C to stop)",
+            flush=True,
+        )
         last_opt = 0.0
         opt_cseq = 1
         try:
             while True:
                 if args.pixel_ip and (time.monotonic() - last_opt) >= 10.0:
+                    local_ip = srv._local_ip_for(args.pixel_ip)
                     opt_pkt = (
-                        f"OPTIONS sip:silo@{args.pixel_ip} SIP/2.0\r\n"
-                        f"Via: SIP/2.0/UDP 0.0.0.0:{srv.actual_sip_port};branch=z9hG4bKopt{opt_cseq}\r\n"
-                        f"From: <sip:gw@silo>;tag=gw5110\r\n"
-                        f"To: <sip:silo@{args.pixel_ip}>\r\n"
+                        f"OPTIONS sip:s@{args.pixel_ip} SIP/2.0\r\n"
+                        f"Via: SIP/2.0/UDP {local_ip}:{srv.actual_sip_port};branch=z9hG4bKopt{opt_cseq}\r\n"
+                        f"From: <sip:gw@{local_ip}>;tag=gw5110\r\n"
+                        f"To: <sip:s@{args.pixel_ip}>\r\n"
                         f"Call-ID: opt-{opt_cseq}@silo\r\n"
                         f"CSeq: {opt_cseq} OPTIONS\r\n"
                         f"Content-Length: 0\r\n\r\n"
                     ).encode("ascii")
-                    try:
-                        srv.sip_sock.sendto(opt_pkt, (args.pixel_ip, 5060))
-                        if opt_cseq == 1:
-                            print(f"[SILO SIP] Sent OPTIONS announce to Pixel {args.pixel_ip}:5060 (auto-pairing every 10s)", flush=True)
-                    except OSError:
-                        pass
+                    srv._send_sip(opt_pkt, (args.pixel_ip, 5060))
+                    if opt_cseq == 1:
+                        print(f"[SILO SIP] Sent OPTIONS announce to Pixel {args.pixel_ip}:5060 from {local_ip} (every 10s)", flush=True)
                     opt_cseq += 1
                     last_opt = time.monotonic()
                 time.sleep(0.5)

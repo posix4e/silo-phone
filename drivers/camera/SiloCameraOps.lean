@@ -74,6 +74,17 @@ def fieldStreamActive : UInt64 := 6
 def fieldCsisLock     : UInt64 := 7
 def fieldActionReq    : UInt64 := 8
 
+-- Snapshot metadata header layout (64-bit word for Vault/UFS slot persistence):
+--   bits [63:56] magic (`0x53` = 'S') | [55:52] version (`1`) | [51:48] flags
+--   bits [47:44] sensorId (4b)        | [43:30] width (14b, 0..16383)
+--   bits [29:16] height (14b, 0..16383) | [15:0] awbGainsLo16 (16b)
+def snapMetaMagic      : UInt64 := 0x53
+def snapMetaVersion    : UInt64 := 0x1
+def snapMetaDimMax     : UInt64 := 0x3FFF
+def snapFlagAwbPresent : UInt64 := 0x1
+def snapFlagDimClamped : UInt64 := 0x2
+def snapFlagRaw10      : UInt64 := 0x4
+
 /-! ## 2. Pure Bitfield Pack / Unpack Helpers -/
 
 def clampEv (ev : UInt64) : UInt64 :=
@@ -193,6 +204,36 @@ def camOpsGetField (state : UInt64) (fieldId : UInt32) : UInt32 :=
   else if f == fieldActionReq then (getActionReq state).toUInt32
   else 0xFF
 
+def packSnapMetaPure (width height sensorId awbGainsLo : UInt64) : UInt64 :=
+  let clamped := width > snapMetaDimMax || height > snapMetaDimMax
+  let w := if width > snapMetaDimMax then snapMetaDimMax else width
+  let h := if height > snapMetaDimMax then snapMetaDimMax else height
+  let flags :=
+    snapFlagRaw10 |||
+    (if awbGainsLo != 0 then snapFlagAwbPresent else 0) |||
+    (if clamped then snapFlagDimClamped else 0)
+  (snapMetaMagic <<< 56) |||
+  (snapMetaVersion <<< 52) |||
+  ((flags &&& 0xF) <<< 48) |||
+  ((sensorId &&& 0xF) <<< 44) |||
+  ((w &&& snapMetaDimMax) <<< 30) |||
+  ((h &&& snapMetaDimMax) <<< 16) |||
+  (awbGainsLo &&& 0xFFFF)
+
+def snapMetaGetMagic (hdr : UInt64) : UInt64 := (hdr >>> 56) &&& 0xFF
+def snapMetaGetVersion (hdr : UInt64) : UInt64 := (hdr >>> 52) &&& 0xF
+def snapMetaGetFlags (hdr : UInt64) : UInt64 := (hdr >>> 48) &&& 0xF
+def snapMetaGetSensorId (hdr : UInt64) : UInt64 := (hdr >>> 44) &&& 0xF
+def snapMetaGetWidth (hdr : UInt64) : UInt64 := (hdr >>> 30) &&& snapMetaDimMax
+def snapMetaGetHeight (hdr : UInt64) : UInt64 := (hdr >>> 16) &&& snapMetaDimMax
+def snapMetaGetAwbLo16 (hdr : UInt64) : UInt64 := hdr &&& 0xFFFF
+
+/-- Packs snapshot metadata header for encrypted Vault/UFS slot persistence:
+    `[63:56]=magic(0x53) | [55:52]=ver(1) | [51:48]=flags | [47:44]=sensorId | [43:30]=width | [29:16]=height | [15:0]=awbGainsLo16`. -/
+@[export silo_cam_snap_pack_meta]
+def camSnapPackMeta (width height sensorId awbGainsLo : UInt32) : UInt64 :=
+  packSnapMetaPure width.toUInt64 height.toUInt64 sensorId.toUInt64 awbGainsLo.toUInt64
+
 /-! ## 4. Kernel-Checked `decide` Proofs -/
 
 theorem cam_ops_init_defaults :
@@ -269,6 +310,40 @@ theorem cam_ops_relock_and_status_update :
     camOpsGetField miss 7 = 1 ∧
     camOpsGetField miss 8 = 0 ∧
     camOpsGetField locked 99 = 0xFF := by
+  decide
+
+theorem cam_snap_meta_roundtrip :
+    let mFront := camSnapPackMeta 1920 1080 1 0x01000120
+    let mNoAwb := camSnapPackMeta 640 480 0 0
+    let m50Mp  := camSnapPackMeta 8160 6144 1 0x00000200
+    let mClamp := camSnapPackMeta 20000 16384 2 0x000000C0
+    -- 1920x1080 front IMX858 with AWB
+    snapMetaGetMagic mFront = 0x53 ∧
+    snapMetaGetVersion mFront = 1 ∧
+    snapMetaGetFlags mFront = 0x5 ∧ -- RAW10 | AWB_PRESENT
+    snapMetaGetSensorId mFront = 1 ∧
+    snapMetaGetWidth mFront = 1920 ∧
+    snapMetaGetHeight mFront = 1080 ∧
+    snapMetaGetAwbLo16 mFront = 0x0120 ∧
+    -- 640x480 without AWB
+    snapMetaGetMagic mNoAwb = 0x53 ∧
+    snapMetaGetVersion mNoAwb = 1 ∧
+    snapMetaGetFlags mNoAwb = 0x4 ∧ -- RAW10 only
+    snapMetaGetSensorId mNoAwb = 0 ∧
+    snapMetaGetWidth mNoAwb = 640 ∧
+    snapMetaGetHeight mNoAwb = 480 ∧
+    snapMetaGetAwbLo16 mNoAwb = 0 ∧
+    -- Full 50 MP (8160x6144) fits without clamping
+    snapMetaGetFlags m50Mp = 0x5 ∧
+    snapMetaGetWidth m50Mp = 8160 ∧
+    snapMetaGetHeight m50Mp = 6144 ∧
+    snapMetaGetAwbLo16 m50Mp = 0x0200 ∧
+    -- Oversized dimensions saturate at 14-bit max (16383) and set DIM_CLAMPED
+    snapMetaGetFlags mClamp = 0x7 ∧
+    snapMetaGetSensorId mClamp = 2 ∧
+    snapMetaGetWidth mClamp = 16383 ∧
+    snapMetaGetHeight mClamp = 16383 ∧
+    snapMetaGetAwbLo16 mClamp = 0x00C0 := by
   decide
 
 end SiloCameraOps

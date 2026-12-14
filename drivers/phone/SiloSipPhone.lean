@@ -6,22 +6,26 @@ Provides a complete, standalone, freestanding VoIP phone engine riding directly 
      - `silo_sip_ulaw_encode(pcm16)` / `silo_sip_ulaw_decode(ulaw)`: exact 14-bit linear PCM <-> 8-bit µ-law.
      - `silo_sip_synth_pcm_sample(phase, freqStep)`: pure-Lean quarter-wave sine LUT synthesizer (zero floats,
        supports 440/880 Hz voice test tones, US 440+480 Hz ringback, and all 12 dual-tone DTMF digits!).
-  2. **RFC 3261 SIP + RFC 4566 SDP Client (`UDP 5060 -> 5060`, fits `<= 512 B`!)**:
-     - `silo_sip_build_invite`: complete 802.3 + IPv4 + UDP + `INVITE sip:<num>@<dstIp> SIP/2.0` + SDP
-       (`m=audio 5062 RTP/AVP 0`, `a=rtpmap:0 PCMU/8000`) with exact RFC 1071 IPv4 & RFC 768 UDP checksums.
-     - `silo_sip_build_ack_or_bye`: complete 802.3 + IPv4 + UDP `SIP ACK` (`isBye=0`) or `SIP BYE` (`isBye=1`).
-     - `silo_sip_parse_response`: validates incoming `SIP/2.0 NNN` (`100`/`180`/`200`/`401`/`407`/`486`/`603`)
-       or incoming `BYE` request + parses SDP `m=audio <rtpPort>`.
+  2. **RFC 3261 SIP + RFC 4566 SDP Client (`UDP 5060 -> 5060` or custom `<dstPort>`, fits `<= 512 B` @ 5060)**:
+     - `silo_sip_build_invite` / `silo_sip_build_invite_port`: complete 802.3 + IPv4 + UDP +
+       `INVITE sip:<num>@<dstIp>[:<dstPort>] SIP/2.0` + SDP (`m=audio 5062 RTP/AVP 0`, `a=rtpmap:0 PCMU/8000`)
+       with exact RFC 1071 IPv4 & RFC 768 UDP checksums.
+     - `silo_sip_build_ack_or_bye` / `silo_sip_build_ack_or_bye_port`: complete 802.3 + IPv4 + UDP
+       `SIP ACK` (`isBye=0`) or `SIP BYE` (`isBye=1`) with distinct RFC 3261 `Via` branches.
+     - `silo_sip_parse_response`: validates incoming `SIP/2.0 NNN` (`100..699`, e.g. `100`/`180`/`200`/`401`/`407`/`486`/`603`)
+       or incoming `BYE` request (verifies IPv4 + UDP checksums and lengths) + parses SDP `m=audio <rtpPort>`.
   3. **RFC 3550 RTP G.711 µ-law PCMU Voice Engine (`UDP 5062 <-> remoteRtpPort`, 20 ms / 160 B frames)**:
-     - `silo_sip_build_rtp_pcmu`: builds `214 B` (`14 Eth + 20 IP + 8 UDP + 12 RTP + 160 PCMU`) voice frames.
-     - `silo_sip_parse_rtp_pcmu`: validates incoming `V=2, PT=0` RTP packets and computes peak audio amplitude
-       (`0..32767`) for the OLED live voice VU meter.
+     - `silo_sip_build_rtp_pcmu`: builds `214 B` (`14 Eth + 20 IP + 8 UDP + 12 RTP + 160 PCMU`) voice frames
+       with continuous cross-packet tone phase derived from `ts * freqStep (mod 65536)`.
+     - `silo_sip_parse_rtp_pcmu`: validates incoming `V=2, PT=0` RTP packets (skipping CSRC & extension headers)
+       and computes peak audio amplitude (`0..32767`) for the OLED live voice VU meter.
+     - `silo_sip_rtp_payload_offset`: returns byte offset of G.711 µ-law payload inside `rx_buf` (`0` if invalid).
 
 Freestanding ARM64 EL2 invariants:
   - Zero Linux, zero `Nat` / `Int` / `String` runtime symbols, zero heap allocations, zero floats,
     zero `lean_uint64_mul`, zero changes to `include/lean/lean.h`, **zero new C externs**
     (reuses existing `el2_net_rx_read8`, `el2_net_tx_read8`, `el2_net_tx_write8`).
-  - 4 kernel-checked `decide` proof bundles.
+  - 5 kernel-checked `decide` proof bundles.
 -/
 
 namespace SiloSipPhone
@@ -147,6 +151,28 @@ def pcmAvg2Pure (a b : UInt64) : UInt64 :=
   else
     let avg := (bMag - aMag) >>> 1
     if bNeg then (0x10000 - avg) &&& 0xFFFF else avg &&& 0xFFFF
+
+/-- Unrolled 16-bit modular shift-add multiply `(a * b) &&& 0xFFFF` (zero `lean_uint64_mul`). -/
+def mulU16Mod (a b : UInt64) : UInt64 :=
+  let x := a &&& 0xFFFF
+  let y := b &&& 0xFFFF
+  let r0  : UInt64 := if (y &&& (0x0001 : UInt64)) != 0 then x else 0
+  let r1  := r0  + (if (y &&& (0x0002 : UInt64)) != 0 then (x <<< 1)  else 0)
+  let r2  := r1  + (if (y &&& (0x0004 : UInt64)) != 0 then (x <<< 2)  else 0)
+  let r3  := r2  + (if (y &&& (0x0008 : UInt64)) != 0 then (x <<< 3)  else 0)
+  let r4  := r3  + (if (y &&& (0x0010 : UInt64)) != 0 then (x <<< 4)  else 0)
+  let r5  := r4  + (if (y &&& (0x0020 : UInt64)) != 0 then (x <<< 5)  else 0)
+  let r6  := r5  + (if (y &&& (0x0040 : UInt64)) != 0 then (x <<< 6)  else 0)
+  let r7  := r6  + (if (y &&& (0x0080 : UInt64)) != 0 then (x <<< 7)  else 0)
+  let r8  := r7  + (if (y &&& (0x0100 : UInt64)) != 0 then (x <<< 8)  else 0)
+  let r9  := r8  + (if (y &&& (0x0200 : UInt64)) != 0 then (x <<< 9)  else 0)
+  let r10 := r9  + (if (y &&& (0x0400 : UInt64)) != 0 then (x <<< 10) else 0)
+  let r11 := r10 + (if (y &&& (0x0800 : UInt64)) != 0 then (x <<< 11) else 0)
+  let r12 := r11 + (if (y &&& (0x1000 : UInt64)) != 0 then (x <<< 12) else 0)
+  let r13 := r12 + (if (y &&& (0x2000 : UInt64)) != 0 then (x <<< 13) else 0)
+  let r14 := r13 + (if (y &&& (0x4000 : UInt64)) != 0 then (x <<< 14) else 0)
+  let r15 := r14 + (if (y &&& (0x8000 : UInt64)) != 0 then (x <<< 15) else 0)
+  r15 &&& 0xFFFF
 
 /-- Phase step (`round(f * 65536 / 8000)`) for tone/DTMF low frequency. -/
 def toneStepLo (toneCode : UInt64) : UInt64 :=
@@ -362,6 +388,16 @@ private def txWritePort5060 (off : UInt64) : BaseIO UInt64 := do
   txByte (off + 3) 0x36; txByte (off + 4) 0x30
   return off + 5
 
+private def normalizeSipPort (dport : UInt64) : UInt64 :=
+  let p := dport &&& 0xFFFF
+  if p == 0 then sipPortDefault else p
+
+private def txWriteDstPortIfCustom (off dport : UInt64) : BaseIO UInt64 := do
+  let p := normalizeSipPort dport
+  if p == sipPortDefault then return off
+  txByte off 0x3A -- ':'
+  txWriteDecU16 (off + 1) p
+
 /-- Write common 802.3 + IPv4 + UDP headers at `tx_buf[0..41]` and compute exact IPv4 & UDP checksums
     for a UDP payload already written at `tx_buf[42 .. endOff-1]`. Returns `endOff`. -/
 private def finalizeEthIpv4Udp
@@ -385,10 +421,15 @@ private def finalizeEthIpv4Udp
   txWriteU16BE 40 (foldUdpCsum16 acc)
   return endOff
 
-/-- Write shared SIP headers (`Via`, `From`, `To`, `Call-ID`, `CSeq`, `Max-Forwards`). -/
-private def txWriteSipCommonHdrs
-    (off srcIp dstIp callId cseq numLen methodKind : UInt64) : BaseIO UInt64 := do
-  -- Via: SIP/2.0/UDP <srcIp>:5060;branch=z9hG4bK<callIdLo16>\r\n
+/-- Write shared SIP headers (`Via`, `From`, `To`, `Call-ID`, `CSeq`, `Max-Forwards`).
+    Uses distinct RFC 3261 `Via` branch suffixes for `INVITE` (`0`), 2xx `ACK` (`1`), and `BYE` (`2`). -/
+private def txWriteSipCommonHdrsPort
+    (off srcIp dstIp dstPort callId cseq numLen methodKind : UInt64) : BaseIO UInt64 := do
+  let branchId :=
+    if methodKind == 0 then callId &&& 0xFFFF
+    else if methodKind == 1 then (callId ^^^ 0xACE0) &&& 0xFFFF
+    else (callId ^^^ 0xBEEF) &&& 0xFFFF
+  -- Via: SIP/2.0/UDP <srcIp>:5060;branch=z9hG4bK<branchId>\r\n
   let mut p := off
   txByte p 0x56; txByte (p+1) 0x69; txByte (p+2) 0x61; txByte (p+3) 0x3A; txByte (p+4) 0x20 -- "Via: "
   txByte (p+5) 0x53; txByte (p+6) 0x49; txByte (p+7) 0x50; txByte (p+8) 0x2F; txByte (p+9) 0x32
@@ -400,7 +441,7 @@ private def txWriteSipCommonHdrs
   txByte p 0x3B; txByte (p+1) 0x62; txByte (p+2) 0x72; txByte (p+3) 0x61; txByte (p+4) 0x6E
   txByte (p+5) 0x63; txByte (p+6) 0x68; txByte (p+7) 0x3D; txByte (p+8) 0x7A; txByte (p+9) 0x39
   txByte (p+10) 0x68; txByte (p+11) 0x47; txByte (p+12) 0x34; txByte (p+13) 0x62; txByte (p+14) 0x4B
-  p ← txWriteHex16 (p + 15) (callId &&& 0xFFFF)
+  p ← txWriteHex16 (p + 15) branchId
   p ← txWriteCrlf p
   -- From: <sip:s@<srcIp>>;tag=<callIdLo16>\r\n
   txByte p 0x46; txByte (p+1) 0x72; txByte (p+2) 0x6F; txByte (p+3) 0x6D
@@ -411,12 +452,13 @@ private def txWriteSipCommonHdrs
   txByte p 0x3E; txByte (p+1) 0x3B; txByte (p+2) 0x74; txByte (p+3) 0x61; txByte (p+4) 0x67; txByte (p+5) 0x3D -- ">;tag="
   p ← txWriteHex16 (p + 6) (callId &&& 0xFFFF)
   p ← txWriteCrlf p
-  -- To: <sip:<num>@<dstIp>>\r\n
+  -- To: <sip:<num>@<dstIp>[:<dstPort>]>\r\n
   txByte p 0x54; txByte (p+1) 0x6F; txByte (p+2) 0x3A; txByte (p+3) 0x20; txByte (p+4) 0x3C -- "To: <"
   p ← txWriteSipColon (p + 5)
   p ← txWriteDialNum p numLen
   txByte p 0x40
   p ← txWriteIpDotted (p + 1) dstIp
+  p ← txWriteDstPortIfCustom p dstPort
   txByte p 0x3E
   p ← txWriteCrlf (p + 1)
   -- Call-ID: <callIdHex32>@<srcIp>\r\n
@@ -498,26 +540,28 @@ def sdpBodyLenPure (srcIp : UInt64) : UInt64 :=
 
 /-! ## 5. Exported RFC 3261 SIP + SDP Client API -/
 
-/-- Build a complete 802.3 + IPv4 + UDP (`5060 -> 5060`) `SIP INVITE` + `SDP` packet in `tx_buf`
-    (guaranteed `<= 512 B`!). Reads dialed ASCII number from `rx_buf[0..numLen-1]`.
-    Returns total Ethernet frame length. -/
-@[export silo_sip_build_invite]
-def buildSipInvite
-    (srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp32 dstIp32 callId32 cseq32 numLen32 : UInt32)
+/-- Build a complete 802.3 + IPv4 + UDP (`5060 -> dstPort`, `0` defaults to `5060`) `SIP INVITE` + `SDP`
+    packet in `tx_buf` (`<= 512 B` for port 5060, `<= 524 B` worst-case for custom 5-digit port).
+    Reads dialed ASCII number from `rx_buf[0..numLen-1]`. Returns total Ethernet frame length. -/
+@[export silo_sip_build_invite_port]
+def buildSipInvitePort
+    (srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp32 dstIp32 dstPort32 callId32 cseq32 numLen32 : UInt32)
     : BaseIO UInt64 := do
   let sip := srcIp32.toUInt64; let dip := dstIp32.toUInt64
+  let dport := normalizeSipPort dstPort32.toUInt64
   let cid := callId32.toUInt64; let csq := cseq32.toUInt64
   let nlen := numLen32.toUInt64
   let mut p : UInt64 := ethIpUdpLen -- 42
-  -- "INVITE sip:<num>@<dstIp> SIP/2.0\r\n"
+  -- "INVITE sip:<num>@<dstIp>[:<dstPort>] SIP/2.0\r\n"
   txByte p 0x49; txByte (p+1) 0x4E; txByte (p+2) 0x56; txByte (p+3) 0x49
   txByte (p+4) 0x54; txByte (p+5) 0x45; txByte (p+6) 0x20
   p ← txWriteSipColon (p + 7)
   p ← txWriteDialNum p nlen
   txByte p 0x40
   p ← txWriteIpDotted (p + 1) dip
+  p ← txWriteDstPortIfCustom p dport
   p ← txWriteSip20Crlf p
-  p ← txWriteSipCommonHdrs p sip dip cid csq nlen 0
+  p ← txWriteSipCommonHdrsPort p sip dip dport cid csq nlen 0
   -- Contact: <sip:s@<srcIp>:5060>\r\n
   txByte p 0x43; txByte (p+1) 0x6F; txByte (p+2) 0x6E; txByte (p+3) 0x74
   txByte (p+4) 0x61; txByte (p+5) 0x63; txByte (p+6) 0x74; txByte (p+7) 0x3A
@@ -547,16 +591,27 @@ def buildSipInvite
   p ← txWriteSdpBody p sip
   finalizeEthIpv4Udp
     srcMacHi16.toUInt64 srcMacLo32.toUInt64 dstMacHi16.toUInt64 dstMacLo32.toUInt64
-    sip dip sipPortDefault sipPortDefault (cid &&& 0xFFFF) p
+    sip dip sipPortDefault dport (cid &&& 0xFFFF) p
 
-/-- Build a complete 802.3 + IPv4 + UDP (`5060 -> 5060`) `SIP ACK` (`isBye=0`) or `SIP BYE` (`isBye!=0`)
-    packet in `tx_buf`. Reads dialed ASCII number from `rx_buf[0..numLen-1]`. Returns total Ethernet length. -/
-@[export silo_sip_build_ack_or_bye]
-def buildSipAckOrBye
-    (isBye32 srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp32 dstIp32 callId32 cseq32 numLen32 : UInt32)
+/-- Build a complete 802.3 + IPv4 + UDP (`5060 -> 5060`) `SIP INVITE` + `SDP` packet in `tx_buf`
+    (guaranteed `<= 512 B`!). Reads dialed ASCII number from `rx_buf[0..numLen-1]`.
+    Returns total Ethernet frame length. -/
+@[export silo_sip_build_invite]
+def buildSipInvite
+    (srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp32 dstIp32 callId32 cseq32 numLen32 : UInt32)
+    : BaseIO UInt64 :=
+  buildSipInvitePort srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp32 dstIp32 5060 callId32 cseq32 numLen32
+
+/-- Build a complete 802.3 + IPv4 + UDP (`5060 -> dstPort`, `0` defaults to `5060`) `SIP ACK` (`isBye=0`)
+    or `SIP BYE` (`isBye!=0`) packet in `tx_buf`. Reads dialed ASCII number from `rx_buf[0..numLen-1]`.
+    Returns total Ethernet length. -/
+@[export silo_sip_build_ack_or_bye_port]
+def buildSipAckOrByePort
+    (isBye32 srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp32 dstIp32 dstPort32 callId32 cseq32 numLen32 : UInt32)
     : BaseIO UInt64 := do
   let isBye := isBye32 != 0
   let sip := srcIp32.toUInt64; let dip := dstIp32.toUInt64
+  let dport := normalizeSipPort dstPort32.toUInt64
   let cid := callId32.toUInt64; let csq := cseq32.toUInt64
   let nlen := numLen32.toUInt64
   let mut p : UInt64 := ethIpUdpLen
@@ -568,8 +623,9 @@ def buildSipAckOrBye
   p ← txWriteDialNum p nlen
   txByte p 0x40
   p ← txWriteIpDotted (p + 1) dip
+  p ← txWriteDstPortIfCustom p dport
   p ← txWriteSip20Crlf p
-  p ← txWriteSipCommonHdrs p sip dip cid csq nlen (if isBye then 2 else 1)
+  p ← txWriteSipCommonHdrsPort p sip dip dport cid csq nlen (if isBye then 2 else 1)
   -- Content-Length: 0\r\n\r\n
   txByte p 0x43; txByte (p+1) 0x6F; txByte (p+2) 0x6E; txByte (p+3) 0x74; txByte (p+4) 0x65
   txByte (p+5) 0x6E; txByte (p+6) 0x74; txByte (p+7) 0x2D; txByte (p+8) 0x4C; txByte (p+9) 0x65
@@ -579,7 +635,15 @@ def buildSipAckOrBye
   p ← txWriteCrlf p
   finalizeEthIpv4Udp
     srcMacHi16.toUInt64 srcMacLo32.toUInt64 dstMacHi16.toUInt64 dstMacLo32.toUInt64
-    sip dip sipPortDefault sipPortDefault ((cid ^^^ (if isBye then 0xBEEF else 0xACE0)) &&& 0xFFFF) p
+    sip dip sipPortDefault dport ((cid ^^^ (if isBye then 0xBEEF else 0xACE0)) &&& 0xFFFF) p
+
+/-- Build a complete 802.3 + IPv4 + UDP (`5060 -> 5060`) `SIP ACK` (`isBye=0`) or `SIP BYE` (`isBye!=0`)
+    packet in `tx_buf`. Reads dialed ASCII number from `rx_buf[0..numLen-1]`. Returns total Ethernet length. -/
+@[export silo_sip_build_ack_or_bye]
+def buildSipAckOrBye
+    (isBye32 srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp32 dstIp32 callId32 cseq32 numLen32 : UInt32)
+    : BaseIO UInt64 :=
+  buildSipAckOrByePort isBye32 srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp32 dstIp32 5060 callId32 cseq32 numLen32
 
 /-- Parse decimal unsigned integer (`1..65535`) starting at `rx_buf[pos..limit-1]`. -/
 private partial def parseDecPortLoop (pos limit acc digits : UInt64) : BaseIO UInt64 := do
@@ -639,20 +703,27 @@ def parseSipResponse (ethLen32 expectedCallId32 : UInt32) : BaseIO UInt64 := do
   if ihl < 5 then return 0
   let ipHdrLen := ihl <<< 2
   let ipTotalLen ← rxReadU16BE 16
-  if ipTotalLen < ipHdrLen + udpHdrLen + 12 then return 0
+  if ipTotalLen < ipHdrLen + udpHdrLen + 12 || ethHdrLen + ipTotalLen > rlen then return 0
   let proto ← rxByte 23
   if proto != ipv4ProtoUdp then return 0
   let ipAcc ← csumRxRangeLoop ethHdrLen (ethHdrLen + ipHdrLen) 0
   if foldCsum16 ipAcc != 0 then return 0
   let udpOff := ethHdrLen + ipHdrLen
-  if udpOff + udpHdrLen + 12 > rlen then return 0
+  if udpOff + udpHdrLen + 12 > ethHdrLen + ipTotalLen then return 0
   let sport ← rxReadU16BE udpOff
   let dport ← rxReadU16BE (udpOff + 2)
   if sport != sipPortDefault && dport != sipPortDefault then return 0
   let udpLen ← rxReadU16BE (udpOff + 4)
-  if udpLen < udpHdrLen + 12 then return 0
+  if udpLen < udpHdrLen + 12 || udpOff + udpLen > ethHdrLen + ipTotalLen then return 0
+  let udpCsum ← rxReadU16BE (udpOff + 6)
+  if udpCsum != 0 then
+    let srcIp ← rxReadU32BE 26
+    let dstIp ← rxReadU32BE 30
+    let pseudo := csumAddIp32 (csumAddIp32 0 srcIp) dstIp + ipv4ProtoUdp + udpLen
+    let uAcc ← csumRxRangeLoop udpOff (udpOff + udpLen) pseudo
+    if foldCsum16 uAcc != 0 then return 0
   let sipOff := udpOff + udpHdrLen
-  let sipEnd := if udpOff + udpLen <= rlen then udpOff + udpLen else rlen
+  let sipEnd := udpOff + udpLen
   if expectedCallId32 != 0 then
     let okCid ← findCallIdHexLoop sipOff sipEnd expectedCallId32.toUInt64
     if !okCid then return 0
@@ -667,7 +738,7 @@ def parseSipResponse (ethLen32 expectedCallId32 : UInt32) : BaseIO UInt64 := do
     return 0
   let d0 ← rxByte (sipOff + 8); let d1 ← rxByte (sipOff + 9); let d2 ← rxByte (sipOff + 10)
   let status := parseDec3Pure d0 d1 d2
-  if status < 100 then return 0
+  if status < 100 || status > 699 then return 0
   let rtpPort ← findSdpAudioPortLoop (sipOff + 12) sipEnd
   return packSipRespResult 0 status rtpPort
 
@@ -702,11 +773,11 @@ def buildRtpPcmu
   txWriteU16BE 44 seq
   txWriteU32BE 46 ts
   txWriteU32BE 50 ssrc
-  -- 160 bytes G.711 u-law PCMU at tx_buf[54..213] (continuous phase across packets via ts!)
+  -- 160 bytes G.711 u-law PCMU at tx_buf[54..213] (exact continuous phase across packets via ts * step!)
   let s1 := toneStepLo tcode
   let s2 := toneStepHi tcode
-  let initP1 := ((seq &&& 0xFF) <<< 8) &&& 0xFFFF
-  let initP2 := ((seq &&& 0xFF) <<< 9) &&& 0xFFFF
+  let initP1 := mulU16Mod ts s1
+  let initP2 := mulU16Mod ts s2
   fillRtpPcmuLoop 0 54 initP1 initP2 s1 s2
   finalizeEthIpv4Udp
     srcMacHi16.toUInt64 srcMacLo32.toUInt64 dstMacHi16.toUInt64 dstMacLo32.toUInt64
@@ -717,6 +788,40 @@ private partial def rtpPeakAmpLoop (pos stop best : UInt64) : BaseIO UInt64 := d
   let u ← rxByte pos
   let amp := pcmAbs16Pure (ulawDecodePure u)
   rtpPeakAmpLoop (pos + 1) stop (if amp > best then amp else best)
+
+private def rtpResolvePayloadOff (rlen : UInt64) : BaseIO UInt64 := do
+  if rlen < ethIpUdpLen + rtpHdrLen + 1 || rlen > ethMaxFrameLen then return 0
+  let verIhl ← rxByte 14
+  if (verIhl >>> 4) != 4 then return 0
+  let ihl := verIhl &&& 0xF
+  if ihl < 5 then return 0
+  let ipHdrLen := ihl <<< 2
+  let ipTotalLen ← rxReadU16BE 16
+  if ipTotalLen < ipHdrLen + udpHdrLen + rtpHdrLen + 1 || ethHdrLen + ipTotalLen > rlen then return 0
+  let udpOff := ethHdrLen + ipHdrLen
+  let udpLen ← rxReadU16BE (udpOff + 4)
+  if udpLen < udpHdrLen + rtpHdrLen + 1 || udpOff + udpLen > ethHdrLen + ipTotalLen then return 0
+  let rtpOff := udpOff + udpHdrLen
+  let b0 ← rxByte rtpOff
+  if (b0 >>> 6) != 2 then return 0
+  let csrcBytes := (b0 &&& 0x0F) <<< 2
+  let rtpEnd := udpOff + udpLen
+  let mut payOff := rtpOff + rtpHdrLen + csrcBytes
+  if (b0 &&& 0x10) != 0 then
+    if payOff + 4 > rtpEnd then return 0
+    let extWords ← rxReadU16BE (payOff + 2)
+    let extBytes : UInt64 := (4 : UInt64) + (extWords <<< 2)
+    if payOff + extBytes >= rtpEnd then return 0
+    payOff := payOff + extBytes
+  if payOff >= rtpEnd then return 0
+  return payOff
+
+/-- Return byte offset of G.711 µ-law PCMU payload in `rx_buf[0..ethLen-1]` (typically `54`),
+    or `0` if invalid/truncated. -/
+@[export silo_sip_rtp_payload_offset]
+def rtpPayloadOffset (ethLen32 : UInt32) : BaseIO UInt32 := do
+  let off ← rtpResolvePayloadOff ethLen32.toUInt64
+  return off.toUInt32
 
 /-- Validate an incoming 802.3 + IPv4 + UDP (`dport == expectedDstPort`) + RFC 3550 RTP (`V=2, PT=0 PCMU`)
     packet in `rx_buf[0..ethLen-1]` and compute peak audio amplitude (`0..32767`) for live OLED VU meter.
@@ -752,12 +857,10 @@ def parseRtpPcmu (ethLen32 expectedDstPort32 : UInt32) : BaseIO UInt64 := do
     let uAcc ← csumRxRangeLoop udpOff (udpOff + udpLen) pseudo
     if foldCsum16 uAcc != 0 then return 0
   let rtpOff := udpOff + udpHdrLen
-  let b0 ← rxByte rtpOff
   let b1 ← rxByte (rtpOff + 1)
-  if (b0 >>> 6) != 2 then return 0          -- require RTP V=2
   if (b1 &&& 0x7F) != rtpPtPcmu then return 0 -- require PT=0 (PCMU)
-  let csrcBytes := (b0 &&& 0x0F) <<< 2
-  let payOff := rtpOff + rtpHdrLen + csrcBytes
+  let payOff ← rtpResolvePayloadOff rlen
+  if payOff == 0 then return 0
   let rtpEnd := udpOff + udpLen
   if payOff >= rtpEnd then return 0
   let payLen := rtpEnd - payOff
@@ -766,7 +869,7 @@ def parseRtpPcmu (ethLen32 expectedDstPort32 : UInt32) : BaseIO UInt64 := do
   let peak ← rtpPeakAmpLoop payOff rtpEnd 0
   return packRtpRxResult peak payLen seq ssrcLo16
 
-/-! ## 7. Kernel-Checked `decide` Proof Bundles (4 Suites) -/
+/-! ## 7. Kernel-Checked `decide` Proof Bundles (5 Suites) -/
 
 set_option maxRecDepth 16384
 
@@ -830,6 +933,19 @@ theorem dial_sanitizer_and_hex_verified :
     !isValidDialChar 0x0D && !isValidDialChar 0x0A && !isValidDialChar 0x20 &&
     hexCharPure 0 == 0x30 && hexCharPure 9 == 0x39 &&
     hexCharPure 10 == 0x61 && hexCharPure 15 == 0x66 := by
+  decide
+
+/-- Proof 5: Continuous RTP phase multiplier (`ts * step mod 65536`, zero `lean_uint64_mul`)
+    and `normalizeSipPort` defaults. -/
+theorem rtp_phase_continuity_and_port_verified :
+    mulU16Mod 0 3604 == 0 &&
+    mulU16Mod 1 3604 == 3604 &&
+    mulU16Mod 160 3604 == ((160 * 3604) &&& 0xFFFF) &&
+    mulU16Mod 320 3604 == ((mulU16Mod 160 3604 + mulU16Mod 160 3604) &&& 0xFFFF) &&
+    mulU16Mod 160 6308 == ((160 * 6308) &&& 0xFFFF) &&
+    mulU16Mod 160 10945 == ((160 * 10945) &&& 0xFFFF) &&
+    normalizeSipPort 0 == 5060 &&
+    normalizeSipPort 5080 == 5080 := by
   decide
 
 end SiloSipPhone

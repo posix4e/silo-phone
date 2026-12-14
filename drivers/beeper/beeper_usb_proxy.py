@@ -536,7 +536,8 @@ class UdpWifiTransport:
         self.sock.settimeout(max(0.005, timeout_ms / 1000.0))
         try:
             data, peer = self.sock.recvfrom(max_bytes)
-            if not self.pixel_ip:
+            if peer and peer[0] and peer[0] != self.pixel_ip:
+                print(f"[WIFI] Learned Pixel IP -> {peer[0]}", flush=True)
                 self.pixel_ip = peer[0]
             return data
         except socket.timeout:
@@ -1143,6 +1144,7 @@ class BeeperProxyEngine:
 
         elif frame.msg_type == MSG_PING:
             self.send_fn(encode_ack(MSG_PING, frame.seq, ACK_OK, self._next_seq()))
+            self.push_sync(force_all=True)
 
 
 # ---------------------------------------------------------------------------

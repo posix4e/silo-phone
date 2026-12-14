@@ -285,9 +285,13 @@ def write_silo_file(path: str, records: list) -> None:
     for r in records:
         if len(r) != SLOT_RECORD_BYTES:
             raise ValueError(f"Expected {SLOT_RECORD_BYTES}-byte sealed record, got {len(r)}")
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent and not os.path.exists(parent):
+        os.makedirs(parent, mode=0o700, exist_ok=True)
     data = SILO_FILE_MAGIC + struct.pack("<I", len(records)) + b"".join(records)
     with open(path, "wb") as f:
         f.write(data)
+    os.chmod(path, 0o600)
 
 
 def read_silo_file(path: str) -> list:
@@ -478,11 +482,20 @@ def main() -> int:
     ap.add_argument("--get", type=int, metavar="SLOT", help="Retrieve decrypted secret from slot 0..7")
     ap.add_argument("--list", action="store_true", help="List all 8 vault slots (0..7)")
     ap.add_argument("--delete", type=int, metavar="SLOT", help="Delete and wipe slot 0..7")
-    ap.add_argument("--export", metavar="FILE", help="Export encrypted-at-rest sealed records to .silo file")
-    ap.add_argument("--import", dest="import_file", metavar="FILE", help="Import sealed .silo records into RAM vault")
+    ap.add_argument("--export", nargs="?", const=os.path.expanduser("~/.silo/vault.silo"), metavar="FILE",
+                    help="Export encrypted-at-rest sealed records to .silo file (default: ~/.silo/vault.silo)")
+    ap.add_argument("--import", dest="import_file", nargs="?", const=os.path.expanduser("~/.silo/vault.silo"),
+                    metavar="FILE", help="Import sealed .silo records into RAM/UFS vault (default: ~/.silo/vault.silo)")
+    ap.add_argument("--backup", action="store_true", help="Alias for --export ~/.silo/vault.silo (mode 0600)")
+    ap.add_argument("--restore", action="store_true", help="Alias for --import ~/.silo/vault.silo")
     ap.add_argument("--verify-file", metavar="FILE", help="Offline verify/decrypt a .silo backup file (requires --pin)")
     ap.add_argument("--pin", metavar="PIN", help="PIN for --verify-file")
     args = ap.parse_args()
+
+    if args.backup and not args.export:
+        args.export = os.path.expanduser("~/.silo/vault.silo")
+    if args.restore and not args.import_file:
+        args.import_file = os.path.expanduser("~/.silo/vault.silo")
 
     if args.self_test:
         return run_self_test()

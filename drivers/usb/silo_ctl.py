@@ -167,6 +167,16 @@ def main():
             lib.libusb_release_interface(h, 0)
             lib.libusb_close(h)
             return 0
+        elif cmd == "gpt":
+            h, _ = open_silo(ctx, 5.0)
+            if not h:
+                print("ERROR: 18d1:5110 not found", file=sys.stderr)
+                return 1
+            txt = send_payload_read_text(h, b"g", timeout_s=5.0, idle_stop_s=0.5, initial_wait_s=1.5)
+            lib.libusb_release_interface(h, 0)
+            lib.libusb_close(h)
+            sys.stdout.write(txt if txt.endswith("\n") or not txt else txt + "\n")
+            return 0 if "LUN0 GPT AUDIT" in txt else 1
         elif cmd == "faults":
             log_path = None
             if len(sys.argv) >= 4 and sys.argv[2] == "--log":

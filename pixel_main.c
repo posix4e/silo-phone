@@ -30,6 +30,7 @@ extern uint64_t silo_ufs_nop_ping(uint64_t dmaPhysBase);
 extern uint64_t silo_ufs_device_init(uint64_t dmaPhysBase);
 extern uint64_t silo_ufs_read_block(uint64_t dmaPhysBase, uint64_t lun, uint64_t lba);
 extern uint64_t silo_ufs_read_gpt(uint64_t dmaPhysBase);
+extern uint64_t silo_ufs_write_block(uint64_t dmaPhysBase, uint64_t lun, uint64_t lba);
 extern uint64_t silo_touch_init(void);
 extern uint64_t silo_touch_cfg_enable(uint64_t proto);
 extern uint64_t silo_touch_peek_raw(void);
@@ -949,6 +950,7 @@ static uint32_t g_beeper_sel_slot = 0;
 static uint32_t g_beeper_last_reply = 0xFFu;
 static uint32_t g_beeper_pressed = 0xFFu;
 static uint32_t g_beeper_rx_from_wifi = 0u;
+static uint32_t g_beeper_proxy_rx_cnt = 0u;
 static void beeper_wifi_send_sbp1(const uint8_t * sbp, uint32_t sbp_len);
 static int      g_hapt_online = 0;
 
@@ -8396,6 +8398,361 @@ static uint32_t g_svl_rx_need       = 0u;
 static void silo_zero_volatile(volatile uint8_t * p, uint32_t n) {
     for (uint32_t i = 0u; i < n; i++) p[i] = 0u;
 }
+static void vault_hydrate_settings_from_slots(void);
+
+/* Persistent encrypted UFS A/B container (SILOVLT1, 4096 B, zero plaintext on flash) */
+#define SILO_UFS_STORE_MAGIC 0x31544C564F4C4953ULL /* "SILOVLT1" LE */
+static uint8_t  g_ufs_store_stage[4096] __attribute__((aligned(64)));
+static uint64_t g_ufs_store_lba_a    = 0ULL;
+static uint64_t g_ufs_store_lba_b    = 0ULL;
+static uint32_t g_ufs_store_ready    = 0u;
+static uint32_t g_ufs_store_seq      = 0u;
+static uint32_t g_ufs_store_loaded   = 0u;
+static uint32_t g_ufs_store_last_err = 0u;
+static char     g_ufs_store_part[16] = "NONE";
+static int      g_ufs_gpt_ready      = 0;
+
+/* Vault-hydrated settings cache (PSK is NEVER cached in plaintext RAM) */
+static char     g_saved_wifi_ssid[36];
+static uint32_t g_saved_wifi_ssid_len = 0u;
+static uint32_t g_saved_wifi_ready    = 0u;
+
+/* On-phone unlocked Vault UI state */
+static uint32_t g_vault_reveal_slot = 0xFFu;
+static char     g_vault_reveal_buf[56];
+static uint32_t g_vault_edit_slot   = 0xFFu;
+static char     g_vault_edit_buf[56];
+static uint32_t g_vault_edit_len    = 0u;
+static char     g_vault_ui_msg[64]  = "READY";
+
+static const char * vault_default_slot_label(uint32_t slot) {
+    static const char * const defs[8] = {
+        "beeper_tok", "beeper_host", "wifi_ssid", "wifi_psk",
+        "cam_cfg", "sip_host", "secret_6", "secret_7"
+    };
+    return (slot < 8u) ? defs[slot] : "secret";
+}
+
+static uint32_t vlt_copy_str(char * dst, uint32_t cap, uint32_t pos, const char * s) {
+    if (!dst || cap == 0u) return 0u;
+    while (s && *s && pos + 1u < cap) dst[pos++] = *s++;
+    dst[pos] = '\0';
+    return pos;
+}
+
+static uint32_t vlt_append_u32(char * dst, uint32_t cap, uint32_t pos, uint32_t v) {
+    char tmp[12];
+    uint32_t n = 0u;
+    if (v == 0u) tmp[n++] = '0';
+    else {
+        while (v > 0u && n < 10u) {
+            tmp[n++] = (char)('0' + (v % 10u));
+            v /= 10u;
+        }
+    }
+    while (n > 0u && pos + 1u < cap) dst[pos++] = tmp[--n];
+    dst[pos] = '\0';
+    return pos;
+}
+
+static uint32_t vlt_append_hex32(char * dst, uint32_t cap, uint32_t pos, uint32_t v) {
+    static const char hx[] = "0123456789ABCDEF";
+    for (int i = 28; i >= 0; i -= 4) {
+        if (pos + 1u < cap) dst[pos++] = hx[(v >> (uint32_t)i) & 0xFu];
+    }
+    dst[pos] = '\0';
+    return pos;
+}
+
+static uint32_t vlt_append_ipv4(char * dst, uint32_t cap, uint32_t pos, uint32_t ip) {
+    pos = vlt_append_u32(dst, cap, pos, (ip >> 24) & 0xFFu);
+    pos = vlt_copy_str(dst, cap, pos, ".");
+    pos = vlt_append_u32(dst, cap, pos, (ip >> 16) & 0xFFu);
+    pos = vlt_copy_str(dst, cap, pos, ".");
+    pos = vlt_append_u32(dst, cap, pos, (ip >> 8) & 0xFFu);
+    pos = vlt_copy_str(dst, cap, pos, ".");
+    return vlt_append_u32(dst, cap, pos, ip & 0xFFu);
+}
+
+static void vault_set_msg(const char * s) {
+    (void)vlt_copy_str(g_vault_ui_msg, sizeof(g_vault_ui_msg), 0u, s);
+}
+
+static uint64_t le64_read(const uint8_t * p) {
+    return (uint64_t)le32_read(p) | ((uint64_t)le32_read(p + 4u) << 32);
+}
+
+static void le32_write_buf(uint8_t * p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void le64_write_buf(uint8_t * p, uint64_t v) {
+    le32_write_buf(p, (uint32_t)(v & 0xFFFFFFFFULL));
+    le32_write_buf(p + 4u, (uint32_t)(v >> 32));
+}
+
+static int ufs_store_validate_dma_block(uint32_t * out_seq, uint32_t * out_occ, uint64_t * out_nonce) {
+    uint8_t * blk = &g_ufs_dma_buf[0x1000u];
+    if (le64_read(blk + 0u) != SILO_UFS_STORE_MAGIC) return 0;
+    uint32_t ver = le32_read(blk + 8u);
+    uint32_t seq = le32_read(blk + 12u);
+    uint32_t occ = le32_read(blk + 16u);
+    uint64_t nce = le64_read(blk + 24u);
+    if (ver != 1u || occ > 0xFFu) return 0;
+
+    uint64_t saved_tag = le64_read(blk + 4088u);
+    le64_write_buf(blk + 4088u, 0ULL);
+    uint64_t calc_tag = silo_vault_hash_ufs_dma(0x1000ULL);
+    le64_write_buf(blk + 4088u, saved_tag);
+    if (calc_tag != saved_tag) return 0;
+
+    if (out_seq)   *out_seq   = seq;
+    if (out_occ)   *out_occ   = occ;
+    if (out_nonce) *out_nonce = nce;
+    return 1;
+}
+
+static int ufs_store_block_is_zero(void) {
+    const uint8_t * blk = &g_ufs_dma_buf[0x1000u];
+    for (uint32_t i = 0u; i < 4096u; i++) {
+        if (blk[i] != 0u) return 0;
+    }
+    return 1;
+}
+
+static int ufs_store_block_safe_to_write(uint64_t lba) {
+    if (lba < 34ULL) return 0;
+    uint64_t r = silo_ufs_read_block((uint64_t)(uintptr_t)g_ufs_dma_buf, 0ULL, lba);
+    if ((r >> 32) != 1ULL) return 0;
+    const uint8_t * blk = &g_ufs_dma_buf[0x1000u];
+    if (le64_read(blk + 0u) == SILO_UFS_STORE_MAGIC) return 1;
+    if (ufs_store_block_is_zero()) return 1;
+    return 0;
+}
+
+static void ufs_audit_print_slot_status(const char * tag, uint64_t lba) {
+    usb_push_str("  "); usb_push_str(tag); usb_push_str(" LBA="); usb_push_dec(lba); usb_push_str(": ");
+    uint64_t r = silo_ufs_read_block((uint64_t)(uintptr_t)g_ufs_dma_buf, 0ULL, lba);
+    if ((r >> 32) != 1ULL) {
+        usb_push_str("READ_ERR="); usb_push_hex64(r); usb_push_str("\n");
+        return;
+    }
+    const uint8_t * blk = &g_ufs_dma_buf[0x1000u];
+    if (ufs_store_block_is_zero()) {
+        usb_push_str("EMPTY_ZERO\n");
+    } else if (le64_read(blk + 0u) == SILO_UFS_STORE_MAGIC) {
+        uint32_t seq = 0u, occ = 0u;
+        uint64_t nce = 0ULL;
+        int ok = ufs_store_validate_dma_block(&seq, &occ, &nce);
+        usb_push_str("SILOVLT1(seq="); usb_push_dec((uint64_t)(ok ? seq : le32_read(blk + 12u)));
+        usb_push_str(", occ="); usb_push_hex64((uint64_t)(ok ? occ : le32_read(blk + 16u)));
+        usb_push_str(ok ? ", b3=OK)\n" : ", b3=BAD)\n");
+    } else {
+        usb_push_str("NON_ZERO_REFUSED(first32="); usb_push_hex64((uint64_t)le32_read(blk + 0u)); usb_push_str(")\n");
+    }
+}
+
+static int ufs_name_eq_ascii(const char * a, uint32_t alen, const char * lit) {
+    uint32_t i = 0u;
+    while (lit[i] != '\0') {
+        if (i >= alen || a[i] != lit[i]) return 0;
+        i++;
+    }
+    return i == alen;
+}
+
+static void ufs_gpt_audit_and_locate(uint64_t ufs_dma_phys, int log_usb) {
+    if (g_hw.is_qemu_virt || !g_ufs_gpt_ready) {
+        if (log_usb) usb_push_str("UFS GPT AUDIT: unavailable (QEMU or GPT not ready)\n");
+        return;
+    }
+    uint64_t r1 = silo_ufs_read_block(ufs_dma_phys, 0ULL, 1ULL);
+    if ((r1 >> 32) != 1ULL) {
+        if (log_usb) { usb_push_str("UFS GPT AUDIT: LBA1 READ ERR="); usb_push_hex64(r1); usb_push_str("\n"); }
+        return;
+    }
+    if (el2_dma_read32(0x1000ULL) != 0x20494645u || el2_dma_read32(0x1004ULL) != 0x54524150u) {
+        if (log_usb) usb_push_str("UFS GPT AUDIT: bad EFI PART signature\n");
+        return;
+    }
+    uint32_t num_ent = el2_dma_read32(0x1050ULL);
+    uint32_t blk_cnt = (num_ent + 31u) / 32u;
+    if (blk_cnt < 1u) blk_cnt = 1u;
+    if (blk_cnt > 4u) blk_cnt = 4u;
+
+    uint64_t misc_first = 0ULL, misc_last = 0ULL;
+    uint64_t klog_first = 0ULL, klog_last = 0ULL;
+    int have_misc = 0, have_klog = 0;
+
+    if (log_usb) {
+        usb_push_str("=== LUN0 GPT AUDIT (entries=");
+        usb_push_dec((uint64_t)num_ent);
+        usb_push_str(") ===\n");
+    }
+
+    for (uint32_t b = 0u; b < blk_cnt; b++) {
+        uint64_t rb = silo_ufs_read_block(ufs_dma_phys, 0ULL, 2ULL + (uint64_t)b);
+        if ((rb >> 32) != 1ULL) break;
+        for (uint32_t e = 0u; e < 32u; e++) {
+            uint32_t idx = b * 32u + e;
+            if (idx >= num_ent) break;
+            const uint8_t * ent = &g_ufs_dma_buf[0x1000u + e * 128u];
+            uint64_t g0 = le64_read(ent + 0u);
+            if (g0 == 0ULL) continue;
+            uint64_t first_lba = le64_read(ent + 32u);
+            uint64_t last_lba  = le64_read(ent + 40u);
+            char name[40];
+            uint32_t nlen = 0u;
+            for (uint32_t c = 0u; c < 36u; c++) {
+                uint16_t ch = (uint16_t)ent[56u + c * 2u] | ((uint16_t)ent[57u + c * 2u] << 8);
+                if (ch == 0u) break;
+                name[nlen++] = (ch >= 32u && ch <= 126u) ? (char)ch : '?';
+            }
+            name[nlen] = '\0';
+            if (log_usb) {
+                uint64_t kib = (last_lba >= first_lba) ? ((last_lba - first_lba + 1ULL) * 4ULL) : 0ULL;
+                usb_push_str("  #"); usb_push_dec((uint64_t)idx);
+                usb_push_str(" "); usb_push_str(name);
+                usb_push_str(" "); usb_push_dec(first_lba);
+                usb_push_str(".."); usb_push_dec(last_lba);
+                usb_push_str(" ("); usb_push_dec(kib); usb_push_str(" KiB)\n");
+            }
+            if (ufs_name_eq_ascii(name, nlen, "misc")) {
+                misc_first = first_lba; misc_last = last_lba; have_misc = 1;
+            } else if (ufs_name_eq_ascii(name, nlen, "klog")) {
+                klog_first = first_lba; klog_last = last_lba; have_klog = 1;
+            }
+        }
+    }
+
+    if (have_misc && misc_last >= misc_first + 15ULL) {
+        g_ufs_store_lba_a = misc_last - 1ULL;
+        g_ufs_store_lba_b = misc_last;
+        g_ufs_store_ready = 1u;
+        (void)vlt_copy_str(g_ufs_store_part, sizeof(g_ufs_store_part), 0u, "MISC");
+    } else if (have_klog && klog_last >= klog_first + 15ULL) {
+        g_ufs_store_lba_a = klog_last - 1ULL;
+        g_ufs_store_lba_b = klog_last;
+        g_ufs_store_ready = 1u;
+        (void)vlt_copy_str(g_ufs_store_part, sizeof(g_ufs_store_part), 0u, "KLOG");
+    } else {
+        g_ufs_store_ready = 0u;
+        (void)vlt_copy_str(g_ufs_store_part, sizeof(g_ufs_store_part), 0u, "NONE");
+    }
+
+    if (log_usb) {
+        usb_push_str("UFS STORE TARGET: part="); usb_push_str(g_ufs_store_part);
+        usb_push_str(" ready="); usb_push_dec((uint64_t)g_ufs_store_ready);
+        usb_push_str(" loaded="); usb_push_dec((uint64_t)g_ufs_store_loaded);
+        usb_push_str(" seq="); usb_push_dec((uint64_t)g_ufs_store_seq);
+        usb_push_str(" lbaA="); usb_push_dec(g_ufs_store_lba_a);
+        usb_push_str(" lbaB="); usb_push_dec(g_ufs_store_lba_b);
+        usb_push_str(" lastErr=0x"); usb_push_hex64((uint64_t)g_ufs_store_last_err);
+        usb_push_str("\n");
+        if (g_ufs_store_ready) {
+            ufs_audit_print_slot_status("SLOT_A", g_ufs_store_lba_a);
+            ufs_audit_print_slot_status("SLOT_B", g_ufs_store_lba_b);
+        }
+    }
+}
+
+static void silo_ufs_store_load(void) {
+    if (g_hw.is_qemu_virt || !g_ufs_store_ready) return;
+    int have_best = 0;
+    uint32_t best_seq = 0u, best_occ = 0u;
+    uint64_t best_nonce = 0ULL;
+    uint64_t cands[2] = { g_ufs_store_lba_a, g_ufs_store_lba_b };
+    for (uint32_t i = 0u; i < 2u; i++) {
+        uint64_t r = silo_ufs_read_block((uint64_t)(uintptr_t)g_ufs_dma_buf, 0ULL, cands[i]);
+        if ((r >> 32) != 1ULL) continue;
+        uint32_t seq = 0u, occ = 0u;
+        uint64_t nce = 0ULL;
+        if (ufs_store_validate_dma_block(&seq, &occ, &nce)) {
+            if (!have_best || seq > best_seq) {
+                have_best  = 1;
+                best_seq   = seq;
+                best_occ   = occ;
+                best_nonce = nce;
+                for (uint32_t b = 0u; b < 736u; b++) g_ufs_store_stage[b] = g_ufs_dma_buf[0x1000u + 32u + b];
+            }
+        }
+    }
+    if (have_best) {
+        for (uint32_t s = 0u; s < 8u; s++) {
+            for (uint32_t j = 0u; j < 92u; j++) {
+                g_secret_slots[s][j] = g_ufs_store_stage[s * 92u + j];
+            }
+        }
+        silo_zero_volatile(g_ufs_store_stage, 736u);
+        g_secret_occ_mask  = (uint8_t)(best_occ & 0xFFu);
+        g_ufs_store_seq    = best_seq;
+        g_secret_nonce_ctr = best_nonce + 16ULL;
+        g_ufs_store_loaded = 1u;
+    }
+}
+
+static int silo_ufs_store_save(void) {
+    if (g_hw.is_qemu_virt || !g_ufs_store_ready) {
+        g_ufs_store_last_err = 0xE0u;
+        return 0;
+    }
+    uint64_t target_lba = ((g_ufs_store_seq & 1u) == 0u) ? g_ufs_store_lba_a : g_ufs_store_lba_b;
+    if (!ufs_store_block_safe_to_write(target_lba)) {
+        g_ufs_store_last_err = 0xEEu;
+        vault_set_msg("UFS WRITE REFUSED (NON-ZERO)");
+        return 0;
+    }
+    uint32_t new_seq = g_ufs_store_seq + 1u;
+    silo_zero_volatile(g_ufs_store_stage, sizeof(g_ufs_store_stage));
+    le64_write_buf(g_ufs_store_stage + 0u, SILO_UFS_STORE_MAGIC);
+    le32_write_buf(g_ufs_store_stage + 8u, 1u);
+    le32_write_buf(g_ufs_store_stage + 12u, new_seq);
+    le32_write_buf(g_ufs_store_stage + 16u, (uint32_t)g_secret_occ_mask);
+    le32_write_buf(g_ufs_store_stage + 20u, 0u);
+    le64_write_buf(g_ufs_store_stage + 24u, g_secret_nonce_ctr);
+    for (uint32_t s = 0u; s < 8u; s++) {
+        for (uint32_t j = 0u; j < 92u; j++) {
+            g_ufs_store_stage[32u + s * 92u + j] = g_secret_slots[s][j];
+        }
+    }
+    for (uint32_t i = 0u; i < 4096u; i++) g_ufs_dma_buf[0x1000u + i] = g_ufs_store_stage[i];
+    uint64_t tag = silo_vault_hash_ufs_dma(0x1000ULL);
+    le64_write_buf(&g_ufs_dma_buf[0x1000u + 4088u], tag);
+
+    uint64_t wr = silo_ufs_write_block((uint64_t)(uintptr_t)g_ufs_dma_buf, 0ULL, target_lba);
+    if ((wr >> 32) != 1ULL || ((wr >> 24) & 0xFFu) != 0x21u ||
+        ((wr >> 16) & 0xFFu) != 0u || ((wr >> 8) & 0xFFu) != 0u) {
+        g_ufs_store_last_err = (uint32_t)(wr >> 56);
+        usb_push_str("UFS STORE WRITE ERR lba="); usb_push_dec(target_lba);
+        usb_push_str(" res="); usb_push_hex64(wr); usb_push_str("\n");
+        vault_set_msg("UFS WRITE ERROR");
+        return 0;
+    }
+
+    /* Read back and verify BLAKE3 integrity + monotonic sequence */
+    uint64_t rd = silo_ufs_read_block((uint64_t)(uintptr_t)g_ufs_dma_buf, 0ULL, target_lba);
+    uint32_t rb_seq = 0u, rb_occ = 0u;
+    uint64_t rb_nonce = 0ULL;
+    if ((rd >> 32) != 1ULL || !ufs_store_validate_dma_block(&rb_seq, &rb_occ, &rb_nonce) || rb_seq != new_seq) {
+        g_ufs_store_last_err = 0xEFu;
+        vault_set_msg("UFS READBACK VERIFY FAILED");
+        return 0;
+    }
+
+    g_ufs_store_seq      = new_seq;
+    g_ufs_store_loaded   = 1u;
+    g_ufs_store_last_err = 0u;
+    char m[64];
+    uint32_t p = vlt_copy_str(m, sizeof(m), 0u, "SAVED UFS ");
+    p = vlt_copy_str(m, sizeof(m), p, g_ufs_store_part);
+    p = vlt_copy_str(m, sizeof(m), p, " SEQ=");
+    (void)vlt_append_u32(m, sizeof(m), p, new_seq);
+    vault_set_msg(m);
+    return 1;
+}
 
 static void handle_svl1_frame(uint32_t flen) {
     uint64_t vr = silo_secret_svl1_validate_rx(flen);
@@ -8416,17 +8773,27 @@ static void handle_svl1_frame(uint32_t flen) {
             g_secret_pin_len    = pl;
             g_secret_unlocked   = 1u;
             g_secret_fp32       = (uint32_t)(fp & 0xFFFFFFFFULL);
+            vault_hydrate_settings_from_slots();
             tx_n = silo_secret_svl1_build_ack8(0x82u, seq, 1u, g_secret_fp32);
         } else {
             tx_n = silo_secret_svl1_build_ack8(0x82u, seq, 0u, 0u);
         }
     } else if (cmd == 3u) { /* VL_CMD_LOCK */
-        g_secret_pin_packed = 0ULL;
-        g_secret_pin_len    = 0ULL;
-        g_secret_unlocked   = 0u;
-        g_secret_fp32       = 0u;
+        g_secret_pin_packed   = 0ULL;
+        g_secret_pin_len      = 0ULL;
+        g_secret_unlocked     = 0u;
+        g_secret_fp32         = 0u;
+        g_saved_wifi_ready    = 0u;
+        g_saved_wifi_ssid_len = 0u;
+        silo_zero_volatile((volatile uint8_t *)g_saved_wifi_ssid, sizeof(g_saved_wifi_ssid));
+        g_vault_reveal_slot   = 0xFFu;
+        silo_zero_volatile((volatile uint8_t *)g_vault_reveal_buf, sizeof(g_vault_reveal_buf));
+        g_vault_edit_slot     = 0xFFu;
+        g_vault_edit_len      = 0u;
+        silo_zero_volatile((volatile uint8_t *)g_vault_edit_buf, sizeof(g_vault_edit_buf));
         silo_zero_volatile(g_net_rx_buf, 512u);
         (void)silo_secret_zeroize_buf(0u, 512u);
+        vault_set_msg("LOCKED");
         tx_n = silo_secret_svl1_build_ack8(0x83u, seq, 1u, (uint32_t)total_secret_wipes);
     } else if (cmd == 4u) { /* VL_CMD_PUT: [slot, ptLen, label(16), pt(ptLen)] at rx[8..] */
         uint32_t slot = g_net_rx_buf[8], ptlen = g_net_rx_buf[9];
@@ -8444,6 +8811,7 @@ static void handle_svl1_frame(uint32_t flen) {
             if (sr >> 63) {
                 for (uint32_t i = 0u; i < 92u; i++) g_secret_slots[slot][i] = g_net_tx_buf[i];
                 g_secret_occ_mask |= (uint8_t)(1u << slot);
+                if (g_ufs_store_ready && !g_hw.is_qemu_virt) (void)silo_ufs_store_save();
                 tx_n = silo_secret_svl1_build_ack8(0x84u, seq, 1u, slot | (ptlen << 8));
             } else {
                 tx_n = silo_secret_svl1_build_ack8(0x84u, seq, 0u, 2u);
@@ -8478,6 +8846,7 @@ static void handle_svl1_frame(uint32_t flen) {
         if (slot < 8u) {
             silo_zero_volatile(g_secret_slots[slot], 92u);
             g_secret_occ_mask &= (uint8_t)~(1u << slot);
+            if (g_ufs_store_ready && !g_hw.is_qemu_virt) (void)silo_ufs_store_save();
             tx_n = silo_secret_svl1_build_ack8(0x86u, seq, 1u, g_secret_occ_mask);
         } else {
             tx_n = silo_secret_svl1_build_ack8(0x86u, seq, 0u, g_secret_occ_mask);
@@ -8511,6 +8880,7 @@ static void handle_svl1_frame(uint32_t flen) {
         if (magic == 0x534Cu && slot < 8u && (flags & 0x80u) && (flags & 0x3Fu) <= 48u) {
             for (uint32_t i = 0u; i < 92u; i++) g_secret_slots[slot][i] = g_net_rx_buf[8u + i];
             g_secret_occ_mask |= (uint8_t)(1u << slot);
+            if (g_ufs_store_ready && !g_hw.is_qemu_virt) (void)silo_ufs_store_save();
             tx_n = silo_secret_svl1_build_ack8(0x89u, seq, 1u, slot | (flags << 8));
         } else {
             tx_n = silo_secret_svl1_build_ack8(0x89u, seq, 0u, 0u);
@@ -8562,6 +8932,7 @@ static int beeper_try_rx_wifi_udp(const uint8_t * eth_frame, uint32_t eth_len, i
     uint64_t r = silo_beeper_unwrap_udp_sbp1(eth_len);
     if ((r >> 63) == 0ULL) return 0;
     uint32_t sbp_len = (uint32_t)((r >> 32) & 0xFFFFu);
+    g_beeper_proxy_rx_cnt++;
     g_beeper_proxy_ip = ((uint32_t)eth_frame[26] << 24) | ((uint32_t)eth_frame[27] << 16)
                       | ((uint32_t)eth_frame[28] << 8)  | (uint32_t)eth_frame[29];
     g_beeper_proxy_mac_hi = ((uint32_t)eth_frame[6] << 8) | (uint32_t)eth_frame[7];
@@ -9443,19 +9814,170 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
     }
 }
 
+static uint32_t beeper_msg_copy(char * dst, uint32_t cap, uint32_t pos, const char * s) {
+    if (!dst || cap == 0u) return 0u;
+    while (*s && pos + 1u < cap) dst[pos++] = *s++;
+    dst[pos] = '\0';
+    return pos;
+}
+
+static uint32_t beeper_msg_u32(char * dst, uint32_t cap, uint32_t pos, uint32_t v) {
+    if (!dst || cap == 0u) return 0u;
+    char tmp[12];
+    uint32_t n = 0u;
+    if (v == 0u) {
+        tmp[n++] = '0';
+    } else {
+        while (v > 0u && n < 12u) {
+            tmp[n++] = (char)('0' + (v % 10u));
+            v /= 10u;
+        }
+    }
+    while (n > 0u && pos + 1u < cap) dst[pos++] = tmp[--n];
+    dst[pos] = '\0';
+    return pos;
+}
+
+static void beeper_build_sbp1_ping(uint8_t out[8], uint32_t seq) {
+    out[0] = 0xBEu;
+    out[1] = 0x50u;
+    out[2] = 0x07u; /* MSG_PING */
+    out[3] = 0x00u;
+    out[4] = (uint8_t)(seq & 0xFFu);
+    out[5] = 0x00u; /* payload_len = 0 */
+    uint32_t crc = 0xFFFFu;
+    for (uint32_t i = 0u; i < 6u; i++) {
+        crc ^= ((uint32_t)out[i]) << 8;
+        for (uint32_t b = 0u; b < 8u; b++) {
+            crc = (crc & 0x8000u) ? (((crc << 1) ^ 0x1021u) & 0xFFFFu) : ((crc << 1) & 0xFFFFu);
+        }
+    }
+    out[6] = (uint8_t)(crc & 0xFFu);
+    out[7] = (uint8_t)((crc >> 8) & 0xFFu);
+}
+
+/* Unified Wi-Fi Beeper sync: try Mac UDP/5110 proxy ping-sync first (supports OAuth 2.0 PKCE),
+ * then fall back to direct HTTP :23373. Correctly treats negative return codes as errors. */
+static int beeper_wifi_sync_any(int * ui_need_redraw, char * out_msg, uint32_t out_cap) {
+    if (out_msg && out_cap > 0u) out_msg[0] = '\0';
+    if (!g_wifi_booted || !g_wifi_flow_created[0] || g_wifi_dhcp_ip == 0u) {
+        (void)beeper_msg_copy(out_msg, out_cap, 0u, "JOIN WI-FI FIRST");
+        return -1;
+    }
+    if (g_beeper_proxy_ip == 0u && g_beeper_direct_ip == 0u) {
+        uint8_t host_buf[64];
+        uint32_t hlen = secret_read_slot_plain(1u, host_buf, 48u);
+        if (hlen > 0u) {
+            uint32_t nip = 0u, nport = 0u;
+            if (parse_ipv4_port_ascii(host_buf, hlen, &nip, &nport)) {
+                g_beeper_direct_ip   = nip;
+                g_beeper_direct_port = nport;
+                g_beeper_proxy_ip    = nip;
+            }
+            silo_zero_volatile(host_buf, sizeof(host_buf));
+        }
+    }
+    uint32_t target_ip = g_beeper_proxy_ip ? g_beeper_proxy_ip : g_beeper_direct_ip;
+    if (target_ip == 0u) {
+        (void)beeper_msg_copy(out_msg, out_cap, 0u, "SET BEEPER HOST IP IN SETTINGS");
+        return -2;
+    }
+
+    /* Path A: Wi-Fi UDP/5110 SBP1 proxy ping -> push_sync(force_all=True) */
+    uint32_t pmhi = 0u, pmlo = 0u;
+    int arp_ok = wifi_resolve_lan_mac(target_ip, &pmhi, &pmlo);
+    if (arp_ok) {
+        g_beeper_proxy_ip     = target_ip;
+        g_beeper_proxy_mac_hi = pmhi;
+        g_beeper_proxy_mac_lo = pmlo;
+        uint32_t rx_before = g_beeper_proxy_rx_cnt;
+        uint32_t last_rx   = rx_before;
+        uint32_t idle_ms   = 0u;
+        uint8_t ping8[8];
+        beeper_build_sbp1_ping(ping8, g_beeper_tx_seq++);
+        beeper_wifi_send_sbp1(ping8, 8u);
+        for (uint32_t w = 0u; w < 240u; w++) {
+            wifi_poll_bg_udp_and_sip(ui_need_redraw);
+            if (g_beeper_proxy_rx_cnt != last_rx) {
+                last_rx = g_beeper_proxy_rx_cnt;
+                idle_ms = 0u;
+            } else if (last_rx > rx_before) {
+                idle_ms += 5u;
+                if (idle_ms >= 150u) break;
+            } else if (w == 80u) {
+                beeper_build_sbp1_ping(ping8, g_beeper_tx_seq++);
+                beeper_wifi_send_sbp1(ping8, 8u);
+            }
+            (void)el2_delay_ms(5ULL);
+        }
+        if (g_beeper_proxy_rx_cnt > rx_before) {
+            uint32_t cnt = 0u;
+            for (uint32_t i = 0u; i < 4u; i++) {
+                if (g_beeper_slots[i].present) cnt++;
+            }
+            uint32_t p = beeper_msg_copy(out_msg, out_cap, 0u, "BEEPER SYNCED: ");
+            p = beeper_msg_u32(out_msg, out_cap, p, cnt);
+            (void)beeper_msg_copy(out_msg, out_cap, p, " CHATS (PROXY)");
+            if (ui_need_redraw) *ui_need_redraw = 1;
+            return (int)cnt;
+        }
+    }
+
+    /* Path B: Direct HTTP :23373 fallback (requires valid Bearer token in Vault slot 0) */
+    if (g_beeper_direct_ip != 0u && g_beeper_direct_port != 0u) {
+        int rc = beeper_wifi_direct_sync(ui_need_redraw, 0);
+        if (rc >= 0) {
+            uint32_t p = beeper_msg_copy(out_msg, out_cap, 0u, "BEEPER DIRECT OK: ");
+            p = beeper_msg_u32(out_msg, out_cap, p, (uint32_t)rc);
+            (void)beeper_msg_copy(out_msg, out_cap, p, " CHATS");
+            return rc;
+        }
+        if (rc == -401) {
+            (void)beeper_msg_copy(out_msg, out_cap, 0u, "HTTP 401: RESTART BEEPER PROXY ON MAC");
+        } else if (rc == -3) {
+            (void)beeper_msg_copy(out_msg, out_cap, 0u, "ARP TIMEOUT (CHECK MAC IP)");
+        } else if (rc == -4) {
+            (void)beeper_msg_copy(out_msg, out_cap, 0u, "NO REPLY ON :5110 OR :23373");
+        } else {
+            uint32_t code = (uint32_t)(rc < 0 ? -rc : rc);
+            uint32_t p = beeper_msg_copy(out_msg, out_cap, 0u, "BEEPER ERR CODE ");
+            (void)beeper_msg_u32(out_msg, out_cap, p, code);
+        }
+        return rc;
+    }
+
+    if (!arp_ok) {
+        (void)beeper_msg_copy(out_msg, out_cap, 0u, "ARP TIMEOUT (CHECK MAC IP)");
+        return -3;
+    }
+    (void)beeper_msg_copy(out_msg, out_cap, 0u, "NO REPLY ON :5110 OR :23373");
+    return -4;
+}
+
 /* ============================================================================
  * Wave 9: Live Camera Subsystem (pd_ispfe + CSIS + S5KGNK/IMX858 + RAW10 OLED)
  * ============================================================================ */
-#define CAM_DMA_BASE 0x84600000ULL /* 4 MiB aligned, strictly disjoint from EL2/Wi-Fi/Modem/FB */
+#define CAM_DMA_BASE  0x84600000ULL /* 4 MiB aligned, strictly disjoint from EL2/Wi-Fi/Modem/FB */
+#define CAM_SNAP_BASE 0x84B00000ULL /* 3 MiB snapshot buffer [0x84B00000, 0x84E00000), strictly disjoint */
 
-static uint32_t g_cam_live_on    = 0u;
-static uint32_t g_cam_sensor_sel = 1u; /* 1 = Front 42MP Sony IMX858 (LIVE 180 FPS FRAME_COUNT!), 0 = Rear S5KGNK */
-static uint32_t g_cam_test_pat   = 0xB0u; /* 0xB0 = Golden 3T C-PHY AUTO 393M; low nibble 0=LIVE, 2=COLORBAR */
-static uint32_t g_cam_rot_mode   = 0u;    /* 0 = 270 MIRROR (upright front selfie), 1 = 270, 2 = 90, 3 = 0 RAW */
+static uint32_t g_cam_live_on       = 0u;
+static uint32_t g_cam_sensor_sel    = 1u; /* 1 = Front 42MP Sony IMX858 (LIVE 180 FPS FRAME_COUNT!), 0 = Rear S5KGNK */
+static uint32_t g_cam_test_pat      = 0xB0u; /* 0xB0 = Golden 3T C-PHY AUTO 393M; low nibble 0=LIVE, 2=COLORBAR */
+static uint32_t g_cam_rot_mode      = 0u;    /* 0 = 270 MIRROR (upright front selfie), 1 = 270, 2 = 90, 3 = 0 RAW */
+static uint32_t g_cam_ev_step       = 2u;    /* 0..4 => EV -2..+2 */
+static uint32_t g_cam_grid_on       = 0u;
+static uint32_t g_cam_review_mode   = 0u;
+static uint32_t g_cam_has_snap      = 0u;
+static uint32_t g_cam_snap_count    = 0u;
+static uint32_t g_cam_pspan_ema     = 144u;
+static uint32_t g_cam_fps_est       = 0u;
+static uint32_t g_cam_fps_frames    = 0u;
+static uint64_t g_cam_fps_t0        = 0ULL;
+static uint32_t g_cam_last_real_dma = 0xFFu;
 static uint32_t g_cam_csis_port  = 1u;
 static uint32_t g_cam_pmic_id    = 0u;
-static uint32_t g_cam_rear_id    = 0u;
-static uint32_t g_cam_front_id   = 0u;
+static __attribute__((unused)) uint32_t g_cam_rear_id  = 0u;
+static __attribute__((unused)) uint32_t g_cam_front_id = 0u;
 static uint32_t g_cam_csis_stat  = 0u;
 static uint32_t g_cam_frame_cnt  = 0u;
 static uint32_t g_cam_ae_word    = 0x0180u;
@@ -9719,6 +10241,332 @@ static int cam_blit_raw10_640x480_to_oled(uint64_t dma_phys, uint32_t src_w, uin
     return 1;
 }
 
+static void cam_apply_ev_step(uint32_t ev_step) {
+    if (ev_step > 4u) ev_step = 4u;
+    g_cam_ev_step = ev_step;
+    static const uint16_t ev_exp[5]  = { 0x0380u, 0x0700u, 0x0D80u, 0x0E00u, 0x0E10u };
+    static const uint16_t ev_gain[5] = { 0x0180u, 0x0280u, 0x0380u, 0x03C0u, 0x03D8u };
+    if (g_cam_live_on && !g_hw.is_qemu_virt && g_cam_sensor_sel == 1u) {
+        (void)silo_cam_sensor_write_reg(1u, 0x0202u, (uint32_t)ev_exp[ev_step], 2u);
+        (void)silo_cam_sensor_write_reg(1u, 0x0204u, (uint32_t)ev_gain[ev_step], 2u);
+    }
+}
+
+/* True 1:1 square-pixel 3:4 portrait blitter (x=42..1302, y=336..2016, 1260x1680 = 315x420 @ 4x4 px).
+ * Zero inner-loop divisions, inline MIPI RAW10 unpack, EMA exposure stretch, seam repair. */
+static int cam_blit_1080p_portrait_fast(uint64_t dma_phys, int show_grid) {
+    if (!g_hw.fb_base || g_hw.is_qemu_virt) return 0;
+    const uint64_t frame_bytes = 2592000ULL;
+    if (dma_phys == CAM_DMA_BASE) {
+        el2_dcache_civac_range(dma_phys, frame_bytes);
+    }
+    const uint8_t  * raw = (const uint8_t  *)(uintptr_t)dma_phys;
+    const uint32_t * w32 = (const uint32_t *)(uintptr_t)dma_phys;
+
+    if (!silo_cam_detect_nonzero_frame(w32[0], w32[80000], w32[160000], w32[240000],
+                                       w32[320000], w32[400000], w32[480000], w32[560000])) {
+        return 0;
+    }
+
+    /* Sparse 30x20 = 600-sample 64-bin histogram using MSB byte (b0 >> 2 == p10 >> 4) */
+    uint32_t hist[64];
+    for (uint32_t i = 0u; i < 64u; i++) hist[i] = 0u;
+    uint32_t total = 0u;
+    for (uint32_t r = 0u; r < 20u; r++) {
+        uint32_t sy = (r * 52u + 20u) & ~1u;
+        if (sy == 620u || sy == 622u) sy = 618u;
+        const uint8_t * row = raw + sy * 2400u;
+        for (uint32_t c = 0u; c < 30u; c++) {
+            uint32_t gx = c * 15u + 16u;
+            uint8_t msb = row[gx * 5u];
+            if (msb != 0u) {
+                hist[msb >> 2]++;
+                total++;
+            }
+        }
+    }
+    if (total > 0u) {
+        uint32_t target = (total * 98u) / 100u;
+        uint32_t acc = 0u;
+        uint32_t p98 = 176u;
+        for (uint32_t i = 0u; i < 64u; i++) {
+            acc += hist[i];
+            if (acc >= target) {
+                p98 = i * 16u + 16u;
+                break;
+            }
+        }
+        uint32_t pspan = (p98 > 64u) ? (p98 - 64u) : 64u;
+        if (pspan < 64u)  pspan = 64u;
+        if (pspan > 960u) pspan = 960u;
+        g_cam_pspan_ema = (g_cam_pspan_ema * 3u + pspan) >> 2;
+        if (g_cam_pspan_ema < 64u)  g_cam_pspan_ema = 64u;
+        if (g_cam_pspan_ema > 960u) g_cam_pspan_ema = 960u;
+    }
+
+    static const uint32_t ev_num[5] = { 140u, 195u, 255u, 340u, 440u };
+    uint32_t ev = (g_cam_ev_step <= 4u) ? g_cam_ev_step : 2u;
+    uint32_t base_q14 = (ev_num[ev] * 16384u) / g_cam_pspan_ema;
+    /* Sony IMX858 daylight WB: R * 2.0, G * 1.0 (from q01+q10), B * 1.5 */
+    uint32_t mul_r = base_q14 * 2u;
+    uint32_t mul_g = base_q14 >> 1;
+    uint32_t mul_b = (base_q14 * 3u) >> 1;
+
+    uint32_t * fb_base = (uint32_t *)(uintptr_t)g_hw.fb_base;
+    uint32_t fb_stride_px = g_hw.fb_stride >> 2;
+    const uint32_t rot = g_cam_rot_mode & 3u;
+    uint64_t sum_luma = 0ULL;
+    uint32_t samples  = 0u;
+
+    if (rot == 3u) {
+        /* 0 deg RAW landscape letterboxed cleanly inside 1260x1680 (177 blocks = 708 px tall) */
+        const uint32_t bar_rows_top = 484u;
+        const uint32_t bar_rows_bot = 488u;
+        for (uint32_t y = 0u; y < bar_rows_top; y++) {
+            uint32_t * dst = fb_base + (uint64_t)(336u + y) * fb_stride_px + 42u;
+            for (uint32_t x = 0u; x < 1260u; x++) dst[x] = 0xFF000000u;
+        }
+        uint32_t sx_boff[315];
+        uint8_t  sx_k[315];
+        for (uint32_t bx = 0u; bx < 315u; bx++) {
+            uint32_t sx = ((bx * 1916u) / 314u) & ~1u;
+            sx_boff[bx] = (sx >> 2) * 5u;
+            sx_k[bx]    = (uint8_t)((sx >> 1) & 1u);
+        }
+        for (uint32_t by = 0u; by < 177u; by++) {
+            uint32_t sy = ((by * 1078u) / 176u) & ~1u;
+            if (sy == 620u || sy == 622u) sy = 618u;
+            const uint8_t * row0 = raw + sy * 2400u;
+            const uint8_t * row1 = row0 + 2400u;
+            uint32_t dy = 336u + bar_rows_top + by * 4u;
+            uint32_t * fb_r0 = fb_base + (uint64_t)(dy + 0u) * fb_stride_px + 42u;
+            uint32_t * fb_r1 = fb_base + (uint64_t)(dy + 1u) * fb_stride_px + 42u;
+            uint32_t * fb_r2 = fb_base + (uint64_t)(dy + 2u) * fb_stride_px + 42u;
+            uint32_t * fb_r3 = fb_base + (uint64_t)(dy + 3u) * fb_stride_px + 42u;
+            for (uint32_t bx = 0u; bx < 315u; bx++) {
+                uint32_t boff = sx_boff[bx];
+                uint32_t k    = sx_k[bx];
+                uint32_t b4 = row0[boff + 4u];
+                uint32_t c4 = row1[boff + 4u];
+                uint32_t p00, p01, p10, p11;
+                if (k == 0u) {
+                    p00 = ((uint32_t)row0[boff + 0u] << 2) | (b4 & 3u);
+                    p01 = ((uint32_t)row0[boff + 1u] << 2) | ((b4 >> 2) & 3u);
+                    p10 = ((uint32_t)row1[boff + 0u] << 2) | (c4 & 3u);
+                    p11 = ((uint32_t)row1[boff + 1u] << 2) | ((c4 >> 2) & 3u);
+                } else {
+                    p00 = ((uint32_t)row0[boff + 2u] << 2) | ((b4 >> 4) & 3u);
+                    p01 = ((uint32_t)row0[boff + 3u] << 2) | ((b4 >> 6) & 3u);
+                    p10 = ((uint32_t)row1[boff + 2u] << 2) | ((c4 >> 4) & 3u);
+                    p11 = ((uint32_t)row1[boff + 3u] << 2) | ((c4 >> 6) & 3u);
+                }
+                if (p10 >= 800u && p11 >= 800u && p00 < 400u && p01 < 400u) {
+                    p10 = p01;
+                    p11 = p00;
+                }
+                uint32_t q00 = (p00 > 64u) ? (p00 - 64u) : 0u;
+                uint32_t q01 = (p01 > 64u) ? (p01 - 64u) : 0u;
+                uint32_t q10 = (p10 > 64u) ? (p10 - 64u) : 0u;
+                uint32_t q11 = (p11 > 64u) ? (p11 - 64u) : 0u;
+                uint32_t r = (q00 * mul_r) >> 14;
+                uint32_t g = ((q01 + q10) * mul_g) >> 14;
+                uint32_t b = (q11 * mul_b) >> 14;
+                if (r > 255u) r = 255u;
+                if (g > 255u) g = 255u;
+                if (b > 255u) b = 255u;
+                uint32_t argb = 0xFF000000u | (r << 16) | (g << 8) | b;
+                if (((by | bx) & 7u) == 0u) { sum_luma += (uint64_t)g; samples++; }
+                uint32_t xoff = bx * 4u;
+                fb_r0[xoff + 0u] = argb; fb_r0[xoff + 1u] = argb; fb_r0[xoff + 2u] = argb; fb_r0[xoff + 3u] = argb;
+                fb_r1[xoff + 0u] = argb; fb_r1[xoff + 1u] = argb; fb_r1[xoff + 2u] = argb; fb_r1[xoff + 3u] = argb;
+                fb_r2[xoff + 0u] = argb; fb_r2[xoff + 1u] = argb; fb_r2[xoff + 2u] = argb; fb_r2[xoff + 3u] = argb;
+                fb_r3[xoff + 0u] = argb; fb_r3[xoff + 1u] = argb; fb_r3[xoff + 2u] = argb; fb_r3[xoff + 3u] = argb;
+            }
+        }
+        uint32_t y_bot0 = 336u + bar_rows_top + 177u * 4u;
+        for (uint32_t y = 0u; y < bar_rows_bot; y++) {
+            uint32_t * dst = fb_base + (uint64_t)(y_bot0 + y) * fb_stride_px + 42u;
+            for (uint32_t x = 0u; x < 1260u; x++) dst[x] = 0xFF000000u;
+        }
+    } else {
+        /* Portrait 3:4 centered 1:1 crop: sy spans 0..1078, sx spans 240..1678 (1440 px) */
+        uint32_t sy_off[315];
+        for (uint32_t bx = 0u; bx < 315u; bx++) {
+            uint32_t sy;
+            if (rot == 1u) {
+                sy = ((bx * 1078u) / 314u) & ~1u;
+            } else {
+                sy = (((314u - bx) * 1078u) / 314u) & ~1u;
+            }
+            if (sy == 620u || sy == 622u) sy = 618u;
+            sy_off[bx] = sy * 2400u;
+        }
+        uint32_t sx_boff[420];
+        uint8_t  sx_k[420];
+        for (uint32_t by = 0u; by < 420u; by++) {
+            uint32_t sx;
+            if (rot == 2u) {
+                sx = (240u + ((by * 1438u) / 419u)) & ~1u;
+            } else {
+                sx = (240u + (((419u - by) * 1438u) / 419u)) & ~1u;
+            }
+            sx_boff[by] = (sx >> 2) * 5u;
+            sx_k[by]    = (uint8_t)((sx >> 1) & 1u);
+        }
+
+        for (uint32_t by = 0u; by < 420u; by++) {
+            uint32_t boff = sx_boff[by];
+            uint32_t k    = sx_k[by];
+            uint32_t dy   = 336u + by * 4u;
+            uint32_t * fb_r0 = fb_base + (uint64_t)(dy + 0u) * fb_stride_px + 42u;
+            uint32_t * fb_r1 = fb_base + (uint64_t)(dy + 1u) * fb_stride_px + 42u;
+            uint32_t * fb_r2 = fb_base + (uint64_t)(dy + 2u) * fb_stride_px + 42u;
+            uint32_t * fb_r3 = fb_base + (uint64_t)(dy + 3u) * fb_stride_px + 42u;
+
+            for (uint32_t bx = 0u; bx < 315u; bx++) {
+                const uint8_t * row0 = raw + sy_off[bx];
+                const uint8_t * row1 = row0 + 2400u;
+                uint32_t b4 = row0[boff + 4u];
+                uint32_t c4 = row1[boff + 4u];
+                uint32_t p00, p01, p10, p11;
+                if (k == 0u) {
+                    p00 = ((uint32_t)row0[boff + 0u] << 2) | (b4 & 3u);
+                    p01 = ((uint32_t)row0[boff + 1u] << 2) | ((b4 >> 2) & 3u);
+                    p10 = ((uint32_t)row1[boff + 0u] << 2) | (c4 & 3u);
+                    p11 = ((uint32_t)row1[boff + 1u] << 2) | ((c4 >> 2) & 3u);
+                } else {
+                    p00 = ((uint32_t)row0[boff + 2u] << 2) | ((b4 >> 4) & 3u);
+                    p01 = ((uint32_t)row0[boff + 3u] << 2) | ((b4 >> 6) & 3u);
+                    p10 = ((uint32_t)row1[boff + 2u] << 2) | ((c4 >> 4) & 3u);
+                    p11 = ((uint32_t)row1[boff + 3u] << 2) | ((c4 >> 6) & 3u);
+                }
+                if (p10 >= 800u && p11 >= 800u && p00 < 400u && p01 < 400u) {
+                    p10 = p01;
+                    p11 = p00;
+                }
+                uint32_t q00 = (p00 > 64u) ? (p00 - 64u) : 0u;
+                uint32_t q01 = (p01 > 64u) ? (p01 - 64u) : 0u;
+                uint32_t q10 = (p10 > 64u) ? (p10 - 64u) : 0u;
+                uint32_t q11 = (p11 > 64u) ? (p11 - 64u) : 0u;
+                uint32_t r = (q00 * mul_r) >> 14;
+                uint32_t g = ((q01 + q10) * mul_g) >> 14;
+                uint32_t b = (q11 * mul_b) >> 14;
+                if (r > 255u) r = 255u;
+                if (g > 255u) g = 255u;
+                if (b > 255u) b = 255u;
+                uint32_t argb = 0xFF000000u | (r << 16) | (g << 8) | b;
+                if (((by | bx) & 7u) == 0u) { sum_luma += (uint64_t)g; samples++; }
+                uint32_t xoff = bx * 4u;
+                fb_r0[xoff + 0u] = argb; fb_r0[xoff + 1u] = argb; fb_r0[xoff + 2u] = argb; fb_r0[xoff + 3u] = argb;
+                fb_r1[xoff + 0u] = argb; fb_r1[xoff + 1u] = argb; fb_r1[xoff + 2u] = argb; fb_r1[xoff + 3u] = argb;
+                fb_r2[xoff + 0u] = argb; fb_r2[xoff + 1u] = argb; fb_r2[xoff + 2u] = argb; fb_r2[xoff + 3u] = argb;
+                fb_r3[xoff + 0u] = argb; fb_r3[xoff + 1u] = argb; fb_r3[xoff + 2u] = argb; fb_r3[xoff + 3u] = argb;
+            }
+        }
+    }
+
+    if (show_grid) {
+        const uint32_t gc = 0xFF556880u;
+        fb_fill_rect(462u, 336u, 2u, 1680u, gc);
+        fb_fill_rect(882u, 336u, 2u, 1680u, gc);
+        fb_fill_rect(42u,  896u, 1260u, 2u, gc);
+        fb_fill_rect(42u, 1456u, 1260u, 2u, gc);
+    }
+    if (samples > 0u) {
+        g_cam_ae_word = silo_cam_compute_frame_luma(sum_luma, samples);
+    }
+    return 1;
+}
+
+static void cam_draw_pill(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                          const char * label, uint32_t scale,
+                          uint32_t bg, uint32_t fg, uint32_t border) {
+    fb_fill_rect(x, y, w, h, border);
+    fb_fill_rect(x + 3u, y + 3u, w - 6u, h - 6u, bg);
+    uint32_t len = 0u;
+    while (label[len] != '\0') len++;
+    uint32_t tw = len * 8u * scale;
+    uint32_t th = 8u * scale;
+    uint32_t tx = (w > tw) ? (x + ((w - tw) >> 1)) : (x + 6u);
+    uint32_t ty = (h > th) ? (y + ((h - th) >> 1)) : (y + 6u);
+    fb_draw_str_scaled(tx, ty, label, scale, fg, bg);
+}
+
+static void cam_draw_top_strip(int real_dma, int is_review) {
+    const uint32_t bg = 0xFF0A0E14u;
+    fb_fill_rect(40u, 276u, 1264u, 56u, bg);
+    const char * lens_lbl = g_cam_sensor_sel ? "FRONT 1080P" : "REAR 640P";
+    fb_draw_str_scaled(44u, 292u, lens_lbl, 3u, FB_WHITE, bg);
+
+    static const char * ev_lbls[5] = { "EV -2", "EV -1", "EV +0", "EV +1", "EV +2" };
+    uint32_t ev = (g_cam_ev_step <= 4u) ? g_cam_ev_step : 2u;
+    fb_draw_str_scaled(360u, 292u, ev_lbls[ev], 3u, FB_CYAN, bg);
+
+    const char * mode_lbl = is_review ? "REVIEW" : (real_dma ? "LIVE" : "WAIT");
+    uint32_t mode_fg = is_review ? FB_AMBER : (real_dma ? FB_GREEN : 0xFF7A8B9Fu);
+    fb_draw_str_scaled(540u, 292u, mode_lbl, 3u, mode_fg, bg);
+
+    if (!is_review && real_dma && g_cam_fps_est > 0u) {
+        char fbuf[12];
+        uint32_t p = beeper_msg_u32(fbuf, sizeof(fbuf), 0u, g_cam_fps_est);
+        (void)beeper_msg_copy(fbuf, sizeof(fbuf), p, "FPS");
+        fb_draw_str_scaled(732u, 292u, fbuf, 3u, 0xFF9FB2C9u, bg);
+    }
+
+    char sbuf[16];
+    uint32_t p = beeper_msg_copy(sbuf, sizeof(sbuf), 0u, "SHOTS:");
+    (void)beeper_msg_u32(sbuf, sizeof(sbuf), p, g_cam_snap_count);
+    fb_draw_str_scaled(1030u, 292u, sbuf, 3u, FB_WHITE, bg);
+}
+
+static void cam_draw_shutter_btn(int pressed) {
+    const uint32_t outer = g_cam_review_mode ? FB_AMBER : 0xFFFFFFFFu;
+    const uint32_t inner = pressed ? 0xFF9FB2C9u : (g_cam_review_mode ? 0xFF1F2937u : 0xFFF4F6F9u);
+    fb_fill_rect(522u, 2246u, 300u, 300u, outer);
+    fb_fill_rect(538u, 2262u, 268u, 268u, 0xFF05070Au);
+    fb_fill_rect(558u, 2282u, 228u, 228u, inner);
+    if (g_cam_review_mode) {
+        fb_draw_str_scaled(624u, 2384u, "LIVE", 3u, FB_WHITE, inner);
+    }
+}
+
+static void cam_draw_realistic_ui(void) {
+    fb_fill_rect(0u, 272u, g_hw.fb_width, 2464u, 0xFF05070Au);
+    cam_draw_top_strip(g_cam_last_real_dma == 1u, (int)g_cam_review_mode);
+
+    /* Crisp 2px viewfinder frame around x=42..1302, y=336..2016 */
+    const uint32_t bc = g_cam_review_mode ? FB_AMBER : 0xFF28364Au;
+    fb_fill_rect(40u, 334u, 1264u, 2u, bc);
+    fb_fill_rect(40u, 2016u, 1264u, 2u, bc);
+    fb_fill_rect(40u, 334u, 2u, 1684u, bc);
+    fb_fill_rect(1302u, 334u, 2u, 1684u, bc);
+
+    /* Row 1 pills (y = 2044..2132, h = 88) */
+    cam_draw_pill(42u,   2044u, 240u, 88u, "EV -",   3u, 0xFF111827u, FB_WHITE, 0xFF334155u);
+    cam_draw_pill(298u,  2044u, 240u, 88u, "EV +",   3u, 0xFF111827u, FB_WHITE, 0xFF334155u);
+    cam_draw_pill(554u,  2044u, 240u, 88u, "GRID",   3u,
+                  g_cam_grid_on ? 0xFF0D2E38u : 0xFF111827u,
+                  g_cam_grid_on ? FB_CYAN     : 0xFFCBD5E1u,
+                  g_cam_grid_on ? FB_CYAN     : 0xFF334155u);
+    cam_draw_pill(810u,  2044u, 240u, 88u, "ROTATE", 3u, 0xFF111827u, FB_WHITE, 0xFF334155u);
+    const int mirrored = ((g_cam_rot_mode & 3u) == 0u);
+    cam_draw_pill(1066u, 2044u, 236u, 88u, "MIRROR", 3u,
+                  mirrored ? 0xFF0D2E38u : 0xFF111827u,
+                  mirrored ? FB_CYAN     : 0xFFCBD5E1u,
+                  mirrored ? FB_CYAN     : 0xFF334155u);
+
+    /* Row 2 shutter deck: REVIEW/LIVE (84..364), SHUTTER (522..822), RELOCK (980..1260) */
+    if (g_cam_review_mode) {
+        cam_draw_pill(84u, 2316u, 280u, 160u, "LIVE", 3u, 0xFF0A3327u, FB_GREEN, FB_GREEN);
+    } else if (g_cam_has_snap) {
+        cam_draw_pill(84u, 2316u, 280u, 160u, "REVIEW", 3u, 0xFF2B220Au, FB_AMBER, FB_AMBER);
+    } else {
+        cam_draw_pill(84u, 2316u, 280u, 160u, "REVIEW", 3u, 0xFF0F172Au, 0xFF64748Bu, 0xFF273449u);
+    }
+    cam_draw_shutter_btn(0);
+    cam_draw_pill(980u, 2316u, 280u, 160u, "RELOCK", 3u, 0xFF0D2E38u, FB_CYAN, FB_CYAN);
+}
+
 static uint32_t cam_count_dma_nonzero(void) {
     if (g_hw.is_qemu_virt) return 0u;
     el2_dcache_civac_range(CAM_DMA_BASE, 4096ULL);
@@ -9810,6 +10658,7 @@ static void cam_live_enter(uint32_t sensor_sel, uint32_t test_pat, uint64_t * ca
     g_el2_safe_probe = 0u;
 
     g_cam_live_on = 1u;
+    cam_apply_ev_step(g_cam_ev_step);
     cam_stage_trace(9u);
 }
 
@@ -9830,37 +10679,63 @@ static void cam_live_leave(void) {
 }
 
 static void cam_live_render_frame(int do_flush) {
+    if (g_cam_review_mode != 0u) {
+        if (g_cam_has_snap != 0u) {
+            (void)cam_blit_1080p_portrait_fast(CAM_SNAP_BASE, (int)g_cam_grid_on);
+        } else {
+            fb_fill_rect(42u, 336u, 1260u, 1680u, 0xFF0B0F16u);
+            fb_draw_str_scaled(492u, 1164u, "NO SNAPSHOT YET", 3u, 0xFF6E829Bu, 0xFF0B0F16u);
+        }
+        cam_draw_top_strip(0, 1);
+        if (do_flush) fb_flush_rows(276u, 1740u);
+        return;
+    }
     if (!g_cam_live_on) return;
-    uint64_t sinfo = silo_cam_sensor_probe_info(g_cam_sensor_sel);
-    uint32_t hw_fc = (uint32_t)((sinfo >> 40) & 0xFFu);
+
     g_el2_safe_probe = 1u;
     uint64_t pf    = silo_cam_csis_poll_frame(g_cam_csis_port);
     g_cam_wdma_st  = silo_cam_csis_wdma_status(g_cam_csis_port);
     g_el2_safe_probe = 0u;
     (void)silo_usb_poll(); usb_tx_drain_chunk();
     g_cam_csis_stat = (uint32_t)((pf >> 32) & 0xFFFFFFFFu);
-    if (hw_fc != 0u) g_cam_frame_cnt = hw_fc;
-    else             g_cam_frame_cnt++;
+    g_cam_frame_cnt++;
 
     uint32_t gain_sh = (g_cam_ae_word >> 8) & 3u;
     uint32_t bayer   = g_cam_sensor_sel ? 0u : 2u; /* IMX858 RGGB / S5KGNK GBRG */
     uint32_t src_w   = (g_cam_sensor_sel && (g_cam_test_pat & 0x10u)) ? 1920u : 640u;
     uint32_t src_h   = (g_cam_sensor_sel && (g_cam_test_pat & 0x10u)) ? 1080u : 480u;
-    int real_dma = cam_blit_raw10_640x480_to_oled(CAM_DMA_BASE, src_w, src_h, bayer, gain_sh, &g_cam_ae_word);
+    int real_dma = (src_w == 1920u && src_h == 1080u)
+        ? cam_blit_1080p_portrait_fast(CAM_DMA_BASE, (int)g_cam_grid_on)
+        : cam_blit_raw10_640x480_to_oled(CAM_DMA_BASE, src_w, src_h, bayer, gain_sh, &g_cam_ae_word);
     if (!real_dma) {
-        (void)silo_cam_render_live_preview(640u, 480u, 64u, 472u, 1216u, 1216u,
-                                           bayer, gain_sh, g_cam_frame_cnt);
-        uint32_t luma = 96u + ((g_cam_frame_cnt * 7u) & 0x3Fu);
-        g_cam_ae_word = silo_cam_compute_frame_luma((uint64_t)luma * 64ULL, 64u);
+        fb_fill_rect(42u, 336u, 1260u, 1680u, 0xFF0B0F16u);
+        fb_draw_str_scaled(432u, 1164u, "WAITING FOR FRAME...", 3u, 0xFF6E829Bu, 0xFF0B0F16u);
     }
 
-    uint32_t hud_csis = (real_dma ? 0x80000000u : 0u) | ((g_cam_csis_port & 0xFu) << 24) |
-                        (g_cam_csis_stat & 0xFFFFu);
-    uint32_t mode_flags = (g_cam_sensor_sel ? 1u : 0u) | ((g_cam_test_pat & 0xFu) ? 2u : 0u) |
-                          (real_dma ? 8u : 0u);
-    (void)silo_cam_render_hud(g_cam_pmic_id, g_cam_rear_id, g_cam_front_id,
-                              hud_csis, g_cam_frame_cnt, g_cam_ae_word, mode_flags);
-    if (do_flush) fb_flush_rows(408u, 1504u);
+    int top_dirty = (!do_flush || g_cam_last_real_dma != (uint32_t)(real_dma ? 1u : 0u));
+    g_cam_last_real_dma = real_dma ? 1u : 0u;
+    if (real_dma) {
+        uint64_t now_cnt = 0ULL, frq = 24576000ULL;
+        __asm__ volatile("mrs %0, cntpct_el0" : "=r"(now_cnt));
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+        if (frq == 0ULL) frq = 24576000ULL;
+        g_cam_fps_frames++;
+        if (g_cam_fps_t0 == 0ULL) {
+            g_cam_fps_t0 = now_cnt;
+        } else if ((now_cnt - g_cam_fps_t0) >= frq) {
+            g_cam_fps_est = g_cam_fps_frames;
+            g_cam_fps_frames = 0u;
+            g_cam_fps_t0 = now_cnt;
+            top_dirty = 1;
+        }
+    }
+    if (top_dirty) {
+        cam_draw_top_strip(real_dma, 0);
+    }
+    if (do_flush) {
+        fb_flush_rows(336u, 1680u);
+        if (top_dirty) fb_flush_rows(276u, 56u);
+    }
     (void)silo_usb_poll(); usb_tx_drain_chunk();
 }
 
@@ -10515,6 +11390,327 @@ static void settings_draw_pill(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
     fb_draw_str_scaled(tx, ty, label, scale, fg, bg);
 }
 
+static int secret_put_slot_internal(uint32_t slot, const char * label,
+                                    const uint8_t * pt, uint32_t ptlen, int persist_ufs) {
+    if (!g_secret_unlocked || slot >= 8u || ptlen > 48u) return 0;
+    silo_zero_volatile(g_net_rx_buf, 64u);
+    uint32_t llen = 0u;
+    if (label) {
+        while (label[llen] != '\0' && llen < 16u) {
+            g_net_rx_buf[llen] = (uint8_t)label[llen];
+            llen++;
+        }
+    }
+    for (uint32_t i = 0u; i < ptlen; i++) g_net_rx_buf[16u + i] = pt ? pt[i] : 0u;
+    uint64_t cnt = 0ULL;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(cnt));
+    uint64_t nonce = (g_secret_nonce_ctr++) ^ (cnt << 16);
+    uint64_t sr = silo_secret_seal_slot(g_secret_pin_packed, g_secret_pin_len, slot, ptlen, nonce);
+    silo_zero_volatile(g_net_rx_buf, 64u);
+    if (!(sr >> 63)) {
+        (void)silo_secret_zeroize_buf(0u, 96u);
+        return 0;
+    }
+    for (uint32_t i = 0u; i < 92u; i++) g_secret_slots[slot][i] = g_net_tx_buf[i];
+    (void)silo_secret_zeroize_buf(0u, 96u);
+    g_secret_occ_mask |= (uint8_t)(1u << slot);
+    if (persist_ufs && g_ufs_store_ready && !g_hw.is_qemu_virt) {
+        (void)silo_ufs_store_save();
+    }
+    return 1;
+}
+
+static int secret_delete_slot_internal(uint32_t slot, int persist_ufs) {
+    if (slot >= 8u) return 0;
+    silo_zero_volatile(g_secret_slots[slot], 92u);
+    g_secret_occ_mask &= (uint8_t)~(1u << slot);
+    if (persist_ufs && g_ufs_store_ready && !g_hw.is_qemu_virt) {
+        (void)silo_ufs_store_save();
+    }
+    return 1;
+}
+
+static void settings_save_beeper_to_vault(uint32_t ip, uint32_t port) {
+    if (!g_secret_unlocked || ip == 0u) return;
+    char buf[32];
+    uint32_t p = vlt_append_ipv4(buf, sizeof(buf), 0u, ip);
+    p = vlt_copy_str(buf, sizeof(buf), p, ":");
+    p = vlt_append_u32(buf, sizeof(buf), p, port ? port : 23373u);
+    (void)secret_put_slot_internal(1u, "beeper_host", (const uint8_t *)buf, p, 1);
+    silo_zero_volatile((volatile uint8_t *)buf, sizeof(buf));
+}
+
+static void settings_save_wifi_to_vault(const char * ssid, uint32_t ssid_len,
+                                        const char * psk, uint32_t psk_len) {
+    if (!g_secret_unlocked || !ssid || ssid_len == 0u) return;
+    uint32_t sl = (ssid_len <= 32u) ? ssid_len : 32u;
+    (void)secret_put_slot_internal(2u, "wifi_ssid", (const uint8_t *)ssid, sl, 0);
+    for (uint32_t i = 0u; i < sl; i++) g_saved_wifi_ssid[i] = ssid[i];
+    g_saved_wifi_ssid[sl] = '\0';
+    g_saved_wifi_ssid_len = sl;
+    g_saved_wifi_ready    = 1u;
+    if (psk && psk_len > 0u) {
+        uint32_t pl = (psk_len <= 48u) ? psk_len : 48u;
+        (void)secret_put_slot_internal(3u, "wifi_psk", (const uint8_t *)psk, pl, 1);
+    } else {
+        (void)secret_delete_slot_internal(3u, 1);
+    }
+}
+
+static void settings_save_cam_to_vault(void) {
+    if (!g_secret_unlocked) return;
+    char buf[40];
+    uint32_t p = 0u;
+    p = vlt_copy_str(buf, sizeof(buf), p, "rot=");
+    p = vlt_append_u32(buf, sizeof(buf), p, g_cam_rot_mode & 3u);
+    p = vlt_copy_str(buf, sizeof(buf), p, " ev=");
+    p = vlt_append_u32(buf, sizeof(buf), p, (g_cam_ev_step <= 4u) ? g_cam_ev_step : 2u);
+    p = vlt_copy_str(buf, sizeof(buf), p, " grid=");
+    p = vlt_append_u32(buf, sizeof(buf), p, g_cam_grid_on ? 1u : 0u);
+    p = vlt_copy_str(buf, sizeof(buf), p, " sens=");
+    p = vlt_append_u32(buf, sizeof(buf), p, g_cam_sensor_sel ? 1u : 0u);
+    (void)secret_put_slot_internal(4u, "cam_cfg", (const uint8_t *)buf, p, 1);
+    silo_zero_volatile((volatile uint8_t *)buf, sizeof(buf));
+}
+
+static int vlt_parse_kv_digit(const uint8_t * s, uint32_t len, const char * key, uint32_t * out_val) {
+    uint32_t klen = 0u;
+    while (key[klen] != '\0') klen++;
+    for (uint32_t i = 0u; i + klen < len; i++) {
+        int match = 1;
+        for (uint32_t j = 0u; j < klen; j++) {
+            if ((char)s[i + j] != key[j]) { match = 0; break; }
+        }
+        if (match && s[i + klen] >= '0' && s[i + klen] <= '9') {
+            *out_val = (uint32_t)(s[i + klen] - '0');
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void vault_hydrate_settings_from_slots(void) {
+    if (!g_secret_unlocked) return;
+    uint32_t applied = 0u;
+    uint8_t tmp[52];
+
+    /* Slot 1: beeper_host (A.B.C.D:PORT) */
+    uint32_t n = secret_read_slot_plain(1u, tmp, 48u);
+    if (n > 0u) {
+        uint32_t nip = 0u, nport = 23373u;
+        if (parse_ipv4_port_ascii(tmp, n, &nip, &nport) && nip != 0u) {
+            g_beeper_direct_ip     = nip;
+            g_beeper_direct_port   = nport ? nport : 23373u;
+            g_beeper_proxy_ip      = nip;
+            g_beeper_direct_mac_hi = 0u;
+            g_beeper_direct_mac_lo = 0u;
+            g_beeper_proxy_mac_hi  = 0u;
+            g_beeper_proxy_mac_lo  = 0u;
+            applied++;
+        }
+        silo_zero_volatile(tmp, sizeof(tmp));
+    }
+
+    /* Slot 2: wifi_ssid (PSK in Slot 3 stays sealed until JOIN SAVED is tapped!) */
+    n = secret_read_slot_plain(2u, tmp, 32u);
+    if (n > 0u) {
+        for (uint32_t i = 0u; i < n; i++) g_saved_wifi_ssid[i] = (char)tmp[i];
+        g_saved_wifi_ssid[n]  = '\0';
+        g_saved_wifi_ssid_len = n;
+        g_saved_wifi_ready    = 1u;
+        applied++;
+        silo_zero_volatile(tmp, sizeof(tmp));
+    } else {
+        g_saved_wifi_ready    = 0u;
+        g_saved_wifi_ssid_len = 0u;
+        silo_zero_volatile((volatile uint8_t *)g_saved_wifi_ssid, sizeof(g_saved_wifi_ssid));
+    }
+
+    /* Slot 4: cam_cfg ("rot=R ev=E grid=G sens=S") */
+    n = secret_read_slot_plain(4u, tmp, 48u);
+    if (n > 0u) {
+        uint32_t v = 0u;
+        if (vlt_parse_kv_digit(tmp, n, "rot=", &v))  g_cam_rot_mode   = v & 3u;
+        if (vlt_parse_kv_digit(tmp, n, "ev=", &v) && v <= 4u) g_cam_ev_step = v;
+        if (vlt_parse_kv_digit(tmp, n, "grid=", &v)) g_cam_grid_on    = v ? 1u : 0u;
+        if (vlt_parse_kv_digit(tmp, n, "sens=", &v)) g_cam_sensor_sel = v ? 1u : 0u;
+        if (g_cam_live_on && !g_hw.is_qemu_virt && g_cam_sensor_sel == 1u) cam_apply_ev_step(g_cam_ev_step);
+        applied++;
+        silo_zero_volatile(tmp, sizeof(tmp));
+    }
+
+    /* Slot 5: sip_host (A.B.C.D[:PORT]) */
+    n = secret_read_slot_plain(5u, tmp, 48u);
+    if (n > 0u) {
+        uint32_t sip = 0u, sport = 5060u;
+        if (settings_parse_host_port((const char *)tmp, n, &sip, &sport) && sip != 0u) {
+            g_sip_server_ip     = sip;
+            g_sip_server_mac_hi = 0u;
+            g_sip_server_mac_lo = 0u;
+            applied++;
+        }
+        silo_zero_volatile(tmp, sizeof(tmp));
+    }
+
+    char m[64];
+    uint32_t p = vlt_copy_str(m, sizeof(m), 0u, "APPLIED ");
+    p = vlt_append_u32(m, sizeof(m), p, applied);
+    (void)vlt_copy_str(m, sizeof(m), p, " VAULT SETTING(S)");
+    vault_set_msg(m);
+}
+
+static void vault_draw_locked_ufs_badge(void) {
+    char b[28];
+    uint32_t cnt = 0u;
+    for (uint32_t s = 0u; s < 8u; s++) {
+        if (g_secret_occ_mask & (1u << s)) cnt++;
+    }
+    uint32_t p = vlt_copy_str(b, sizeof(b), 0u, "UFS:");
+    p = vlt_copy_str(b, sizeof(b), p, g_ufs_store_ready ? g_ufs_store_part : "RAM");
+    p = vlt_copy_str(b, sizeof(b), p, " ");
+    p = vlt_append_u32(b, sizeof(b), p, cnt);
+    (void)vlt_copy_str(b, sizeof(b), p, " SLOTS");
+    fb_draw_str_scaled(744u, 508u, b, 3u, g_ufs_store_loaded ? FB_GREEN : FB_CYAN, 0xFF10192Bu);
+}
+
+static void vault_draw_unlocked_ui(uint32_t kbd_mode, uint32_t prev_key) {
+    (void)silo_shell_draw_app_bg();
+
+    /* Top header card (x=40..1304, y=286..426) */
+    fb_fill_rect(40u, 286u, 1264u, 140u, FB_GREEN);
+    fb_fill_rect(43u, 289u, 1258u, 134u, 0xFF10192Bu);
+    fb_draw_str_scaled(60u, 300u, "VAULT UNLOCKED", 3u, FB_GREEN, 0xFF10192Bu);
+
+    char fpb[20];
+    uint32_t p = vlt_copy_str(fpb, sizeof(fpb), 0u, "FP:0x");
+    (void)vlt_append_hex32(fpb, sizeof(fpb), p, g_secret_fp32);
+    fb_draw_str_scaled(428u, 300u, fpb, 3u, FB_CYAN, 0xFF10192Bu);
+
+    char ufsb[28];
+    p = vlt_copy_str(ufsb, sizeof(ufsb), 0u, "UFS:");
+    if (g_ufs_store_ready) {
+        p = vlt_copy_str(ufsb, sizeof(ufsb), p, g_ufs_store_part);
+        p = vlt_copy_str(ufsb, sizeof(ufsb), p, " SEQ=");
+        (void)vlt_append_u32(ufsb, sizeof(ufsb), p, g_ufs_store_seq);
+    } else {
+        (void)vlt_copy_str(ufsb, sizeof(ufsb), p, "RAM ONLY");
+    }
+    fb_draw_str_scaled(804u, 300u, ufsb, 3u, g_ufs_store_ready ? FB_GREEN : FB_AMBER, 0xFF10192Bu);
+
+    char msg_short[38];
+    uint32_t ml = 0u;
+    while (g_vault_ui_msg[ml] != '\0' && ml < 36u) { msg_short[ml] = g_vault_ui_msg[ml]; ml++; }
+    msg_short[ml] = '\0';
+    fb_draw_str_scaled(60u, 368u, msg_short, 2u, 0xFF9FB2C9u, 0xFF10192Bu);
+
+    settings_draw_pill(688u,  344u, 224u, 68u, "SAVE UFS", 3u, 0xFF0A3327u, FB_GREEN, FB_GREEN);
+    settings_draw_pill(928u,  344u, 172u, 68u, "APPLY",    3u, 0xFF0D2E38u, FB_CYAN,  FB_CYAN);
+    settings_draw_pill(1116u, 344u, 168u, 68u, "LOCK",     3u, 0xFF381218u, FB_RED,   FB_RED);
+
+    /* 8 encrypted slot rows (y = 446 + s*144, h = 132) */
+    for (uint32_t s = 0u; s < 8u; s++) {
+        uint32_t ry = 446u + s * 144u;
+        int occ = (g_secret_occ_mask & (1u << s)) != 0u;
+        int rev = (g_vault_reveal_slot == s);
+        uint32_t bg = occ ? 0xFF152238u : 0xFF0D1422u;
+        uint32_t bd = rev ? FB_AMBER : (occ ? 0xFF2B4A6Fu : 0xFF1E2B40u);
+        fb_fill_rect(40u, ry, 1264u, 132u, bd);
+        fb_fill_rect(43u, ry + 3u, 1258u, 126u, bg);
+
+        char lbl[20];
+        uint32_t ll = 0u;
+        if (occ) {
+            for (uint32_t c = 0u; c < 16u; c++) {
+                uint8_t ch = g_secret_slots[s][12u + c];
+                if (ch == 0u) break;
+                lbl[ll++] = (ch >= 32u && ch <= 126u) ? (char)ch : '?';
+            }
+        }
+        if (ll == 0u) (void)vlt_copy_str(lbl, sizeof(lbl), 0u, vault_default_slot_label(s));
+        else lbl[ll] = '\0';
+
+        char top[28];
+        p = vlt_copy_str(top, sizeof(top), 0u, "S");
+        p = vlt_append_u32(top, sizeof(top), p, s);
+        p = vlt_copy_str(top, sizeof(top), p, " ");
+        (void)vlt_copy_str(top, sizeof(top), p, lbl);
+        fb_draw_str_scaled(60u, ry + 20u, top, 3u, occ ? FB_WHITE : 0xFF7D93B0u, bg);
+
+        if (rev) {
+            char val[44];
+            uint32_t vl = 0u;
+            while (g_vault_reveal_buf[vl] != '\0' && vl < 42u) { val[vl] = g_vault_reveal_buf[vl]; vl++; }
+            val[vl] = '\0';
+            fb_draw_str_scaled(60u, ry + 76u, val, 2u, FB_AMBER, bg);
+        } else if (occ) {
+            char sub[28];
+            uint32_t ptlen = g_secret_slots[s][3] & 0x3Fu;
+            p = vlt_copy_str(sub, sizeof(sub), 0u, "SEALED ");
+            p = vlt_append_u32(sub, sizeof(sub), p, ptlen);
+            (void)vlt_copy_str(sub, sizeof(sub), p, " B");
+            fb_draw_str_scaled(60u, ry + 76u, sub, 2u, FB_GREEN, bg);
+        } else {
+            fb_draw_str_scaled(60u, ry + 76u, "EMPTY", 2u, 0xFF566882u, bg);
+        }
+
+        settings_draw_pill(776u,  ry + 28u, 168u, 76u, rev ? "HIDE" : "VIEW", 3u,
+                           rev ? 0xFF33280Eu : (occ ? 0xFF0D2E38u : 0xFF0F172Au),
+                           rev ? FB_AMBER    : (occ ? FB_CYAN     : 0xFF475569u),
+                           rev ? FB_AMBER    : (occ ? FB_CYAN     : 0xFF273449u));
+        settings_draw_pill(960u,  ry + 28u, 168u, 76u, "EDIT", 3u, 0xFF0A3327u, FB_GREEN, FB_GREEN);
+        settings_draw_pill(1144u, ry + 28u, 140u, 76u, "DEL",  3u,
+                           occ ? 0xFF381218u : 0xFF0F172Au,
+                           occ ? FB_RED      : 0xFF475569u,
+                           occ ? FB_RED      : 0xFF273449u);
+    }
+
+    if (g_vault_edit_slot < 8u) {
+        fb_fill_rect(0u, 1650u, g_hw.fb_width, 2736u - 1650u, 0xFF0A101Du);
+        char ehdr[36];
+        p = vlt_copy_str(ehdr, sizeof(ehdr), 0u, "EDIT S");
+        p = vlt_append_u32(ehdr, sizeof(ehdr), p, g_vault_edit_slot);
+        p = vlt_copy_str(ehdr, sizeof(ehdr), p, " (");
+        p = vlt_copy_str(ehdr, sizeof(ehdr), p, vault_default_slot_label(g_vault_edit_slot));
+        (void)vlt_copy_str(ehdr, sizeof(ehdr), p, ")");
+        fb_draw_str_scaled(60u, 1678u, ehdr, 3u, FB_AMBER, 0xFF0A101Du);
+        settings_draw_pill(1084u, 1658u, 200u, 62u, "CANCEL", 3u, 0xFF381218u, FB_RED, FB_RED);
+
+        fb_fill_rect(40u, 1732u, 1264u, 112u, 0xFF10192Bu);
+        fb_fill_rect(40u, 1732u, 1264u, 3u, FB_GREEN);
+        fb_fill_rect(40u, 1841u, 1264u, 3u, FB_GREEN);
+        fb_fill_rect(40u, 1732u, 3u, 112u, FB_GREEN);
+        fb_fill_rect(1301u, 1732u, 3u, 112u, FB_GREEN);
+        char disp[56];
+        uint32_t sn = g_vault_edit_len;
+        if (sn > 46u) sn = 46u;
+        uint32_t st = (g_vault_edit_len > sn) ? (g_vault_edit_len - sn) : 0u;
+        for (uint32_t i = 0u; i < sn; i++) disp[i] = g_vault_edit_buf[st + i];
+        disp[sn] = '_';
+        disp[sn + 1u] = '\0';
+        fb_draw_str_scaled(64u, 1776u, disp, 3u, FB_WHITE, 0xFF10192Bu);
+        (void)silo_kbd_draw(kbd_mode, prev_key);
+    } else {
+        fb_fill_rect(40u, 1664u, 1264u, 168u, 0xFF10192Bu);
+        fb_fill_rect(40u, 1664u, 1264u, 3u, 0xFF23344Eu);
+        fb_fill_rect(40u, 1829u, 1264u, 3u, 0xFF23344Eu);
+        fb_draw_str_scaled(64u, 1692u, g_vault_ui_msg, 3u, FB_CYAN, 0xFF10192Bu);
+        char ub[64];
+        p = vlt_copy_str(ub, sizeof(ub), 0u, "STORE: ");
+        p = vlt_copy_str(ub, sizeof(ub), p, g_ufs_store_part);
+        if (g_ufs_store_ready) {
+            p = vlt_copy_str(ub, sizeof(ub), p, " LBA ");
+            p = vlt_append_u32(ub, sizeof(ub), p, (uint32_t)g_ufs_store_lba_a);
+            p = vlt_copy_str(ub, sizeof(ub), p, "/");
+            p = vlt_append_u32(ub, sizeof(ub), p, (uint32_t)g_ufs_store_lba_b);
+            p = vlt_copy_str(ub, sizeof(ub), p, " ERR=0x");
+            (void)vlt_append_hex32(ub, sizeof(ub), p, g_ufs_store_last_err);
+        } else {
+            (void)vlt_copy_str(ub, sizeof(ub), p, " (RAM ONLY - NO SAFE PART)");
+        }
+        fb_draw_str_scaled(64u, 1756u, ub, 2u, 0xFF9FB2C9u, 0xFF10192Bu);
+    }
+}
+
 static void settings_draw_input_bar(void) {
     if (g_settings_edit_mode == 0u) {
         fb_fill_rect(40u, 1732u, 1264u, 112u, 0xFF10192Bu);
@@ -10599,6 +11795,9 @@ static void settings_draw(uint32_t s2mpu_mode, uint64_t modem_word,
     if (g_wifi_gw_ip != 0u) p = settings_append_ipv4(line2, sizeof(line2), p, g_wifi_gw_ip);
     else p = settings_append_str(line2, sizeof(line2), p, "--");
     fb_draw_str_scaled(64u, 456u, line2, 3u, FB_WHITE, 0xFF10192Bu);
+    if (g_saved_wifi_ready != 0u) {
+        settings_draw_pill(960u, 408u, 324u, 72u, "JOIN SAVED", 3u, 0xFF0A3327u, FB_GREEN, FB_GREEN);
+    }
 
     /* Wi-Fi action buttons (y = 516..604) */
     settings_draw_pill(60u,  516u, 392u, 88u, "BOOT & SCAN", 3u, 0xFF0A3327u, FB_GREEN, FB_GREEN);
@@ -11245,6 +12444,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                 uint64_t gpt = silo_ufs_read_gpt((uint64_t)(uintptr_t)g_ufs_dma_buf);
                 if ((gpt >> 32) == 1ULL) {
                     ufs_gpt_ok = 1;
+                    g_ufs_gpt_ready = 1;
                     /* Hash live 4096-byte LUN 0 LBA 1 GPT block via pure-Lean BLAKE3 BEFORE LBA 2 overwrites DMA! */
                     g_vault_gpt_b3 = silo_vault_hash_ufs_dma(0x1000ULL);
                     con_puts_col(FB_GREEN, "UFS GPT LUN0 LBA1  : EFI PART OK! entries=");
@@ -11274,6 +12474,9 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                     probe_ufs_super_wifi_fw((uint64_t)(uintptr_t)g_ufs_dma_buf);
                     /* 100% Read-Only LUN 0..5 GPT + modem_a Samsung TOC scanner */
                     probe_ufs_modem_toc((uint64_t)(uintptr_t)g_ufs_dma_buf);
+                    /* Locate safe SILOVLT1 A/B container tail blocks & load encrypted slots (stays LOCKED) */
+                    ufs_gpt_audit_and_locate((uint64_t)(uintptr_t)g_ufs_dma_buf, 0);
+                    if (g_ufs_store_ready) silo_ufs_store_load();
                 } else {
                     con_puts_col(FB_AMBER, "UFS GPT READ ERR   : ");
                     con_puthex(gpt); con_puts("\n");
@@ -12283,6 +13486,8 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                         } else if (b == 'G') {
                             hw_probe_mic_live(1, 1);
                             if (active_app == 4u && sys_subtab == 2u) ui_need_redraw = 1;
+                        } else if (b == 'g') {
+                            ufs_gpt_audit_and_locate((uint64_t)(uintptr_t)g_ufs_dma_buf, 1);
                         } else if (b == 'J') {
                             /* Trigger live untethered Wi-Fi 7 SIP call to auto-learned SIP gateway */
                             uint64_t d911 = silo_ui_dial_step(silo_ui_dial_step(silo_ui_dial_step(0ULL, 5u), 5u), 5u);
@@ -12531,8 +13736,11 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                         prev_key = 0xFFu;
                                     } else if (btn == 10u) {
                                         if (g_wifi_dhcp_ip != 0u &&
-                                            (g_beeper_direct_ip != 0u || (g_secret_unlocked && (g_secret_occ_mask & 2u)))) {
-                                            (void)beeper_wifi_direct_sync(&ui_need_redraw, 0);
+                                            (g_beeper_proxy_ip != 0u || g_beeper_direct_ip != 0u ||
+                                             (g_secret_unlocked && (g_secret_occ_mask & 2u)))) {
+                                            char sync_msg[64];
+                                            (void)beeper_wifi_sync_any(&ui_need_redraw, sync_msg, sizeof(sync_msg));
+                                            settings_set_msg(sync_msg);
                                         } else {
                                             g_beeper_slots[g_beeper_sel_slot].unread = 0u;
                                             uint32_t sseq = g_beeper_tx_seq++;
@@ -12546,69 +13754,289 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                 }
                             }
                         } else if (active_app == 2u) {
-                            /* CAM (SiloCameraOps 6-button state machine: LENS, LIVE/BAR, EV+, SHUTTER, EV-, RE-LOCK CSIS6) */
-                            uint32_t ck = silo_camera_hit_test(tx, ty);
-                            if (ck <= 5u) {
-                                if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
-                                uint32_t old_sel = g_cam_sensor_sel;
-                                g_cam_ops = silo_cam_ops_step(g_cam_ops, ck);
-                                uint32_t ops_lens = silo_cam_ops_get_field(g_cam_ops, 0u);
-                                uint32_t ops_pat  = silo_cam_ops_get_field(g_cam_ops, 5u);
-                                uint32_t ops_act  = silo_cam_ops_get_field(g_cam_ops, 8u);
-                                g_cam_sensor_sel  = ops_lens ? 0u : 1u; /* ops 0=FRONT IMX858(1), 1=REAR S5KGNK(0) */
-                                g_cam_test_pat    = ops_pat;
-                                cam_mode          = (uint64_t)g_cam_sensor_sel;
-                                cam_shots         = (uint64_t)silo_cam_ops_get_field(g_cam_ops, 3u);
-                                if (ops_act & 0x04u) {
-                                    cam_dom = silo_camera_probe_domains();
-                                    cam_live_enter(g_cam_sensor_sel, g_cam_test_pat, &cam_sid);
-                                    g_cam_ops = silo_cam_ops_set_status(g_cam_ops, 1u, (g_cam_csis_stat & 0xFFu) ? 1u : 0u);
-                                } else if ((ops_act & 0x01u) && g_cam_live_on) {
-                                    if (old_sel != g_cam_sensor_sel) (void)silo_cam_sensor_stop_stream(old_sel);
-                                    g_cam_stream_res = silo_cam_sensor_start_stream(g_cam_sensor_sel, g_cam_test_pat);
-                                }
-                                if (ops_act & 0x02u) {
-                                    cam_shutter_down = 1;
-                                    fb_fill_rect(64u, 472u, 1216u, 1216u, FB_WHITE);
-                                    (void)silo_camera_draw_shutter(1ULL);
-                                    fb_flush_rows(472u, 2248u);
-                                } else {
+                            /* Realistic Portrait Camera controls: EV-/EV+/GRID/ROTATE/MIRROR + REVIEW/SHUTTER/RELOCK */
+                            if (ty >= 2044u && ty < 2132u) {
+                                if (tx >= 42u && tx < 282u) {
+                                    if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                    if (g_cam_ev_step > 0u) cam_apply_ev_step(g_cam_ev_step - 1u);
+                                    settings_save_cam_to_vault();
+                                    ui_need_redraw = 1;
+                                } else if (tx >= 298u && tx < 538u) {
+                                    if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                    if (g_cam_ev_step < 4u) cam_apply_ev_step(g_cam_ev_step + 1u);
+                                    settings_save_cam_to_vault();
+                                    ui_need_redraw = 1;
+                                } else if (tx >= 554u && tx < 794u) {
+                                    if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                    g_cam_grid_on ^= 1u;
+                                    cam_flags = (uint64_t)g_cam_grid_on;
+                                    settings_save_cam_to_vault();
+                                    ui_need_redraw = 1;
+                                } else if (tx >= 810u && tx < 1050u) {
+                                    if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                    uint32_t r = g_cam_rot_mode & 3u;
+                                    g_cam_rot_mode = (r <= 1u) ? 2u : (r == 2u ? 3u : 0u);
+                                    settings_save_cam_to_vault();
+                                    ui_need_redraw = 1;
+                                } else if (tx >= 1066u && tx < 1302u) {
+                                    if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                    g_cam_rot_mode = ((g_cam_rot_mode & 3u) == 0u) ? 1u : 0u;
+                                    settings_save_cam_to_vault();
                                     ui_need_redraw = 1;
                                 }
+                            } else if (tx >= 84u && tx < 364u && ty >= 2316u && ty < 2476u) {
+                                /* REVIEW / LIVE toggle */
+                                if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                if (g_cam_review_mode) {
+                                    g_cam_review_mode = 0u;
+                                    g_cam_last_real_dma = 0xFFu;
+                                } else if (g_cam_has_snap) {
+                                    g_cam_review_mode = 1u;
+                                }
+                                ui_need_redraw = 1;
+                            } else if (tx >= 522u && tx < 822u && ty >= 2246u && ty < 2546u) {
+                                /* Big white SHUTTER: copy live DMA -> CAM_SNAP_BASE & review, or exit REVIEW */
+                                if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                if (g_cam_review_mode) {
+                                    g_cam_review_mode = 0u;
+                                    g_cam_last_real_dma = 0xFFu;
+                                    ui_need_redraw = 1;
+                                } else {
+                                    cam_shutter_down = 1;
+                                    fb_fill_rect(42u, 336u, 1260u, 1680u, FB_WHITE);
+                                    cam_draw_shutter_btn(1);
+                                    fb_flush_rows(336u, 1680u);
+                                    fb_flush_rows(2246u, 300u);
+                                    if (!g_hw.is_qemu_virt && g_cam_live_on) {
+                                        el2_dcache_civac_range(CAM_DMA_BASE, 2592000ULL);
+                                        const uint32_t * src = (const uint32_t *)(uintptr_t)CAM_DMA_BASE;
+                                        uint32_t * dst = (uint32_t *)(uintptr_t)CAM_SNAP_BASE;
+                                        for (uint32_t i = 0u; i < 648000u; i++) dst[i] = src[i];
+                                        el2_dcache_clean_range(CAM_SNAP_BASE, 2592000ULL);
+                                        g_cam_has_snap = 1u;
+                                        g_cam_snap_count++;
+                                        cam_shots = (uint64_t)g_cam_snap_count;
+                                        g_cam_review_mode = 1u;
+                                    }
+                                    (void)cam_mode; (void)cam_dom; (void)cam_sid; (void)cam_shots; (void)cam_flags;
+                                }
+                            } else if (tx >= 980u && tx < 1260u && ty >= 2316u && ty < 2476u) {
+                                /* RELOCK CSIS6 */
+                                if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                cam_dom = silo_camera_probe_domains();
+                                g_cam_review_mode = 0u;
+                                g_cam_last_real_dma = 0xFFu;
+                                cam_live_enter(g_cam_sensor_sel, g_cam_test_pat, &cam_sid);
+                                g_cam_ops = silo_cam_ops_set_status(g_cam_ops, 1u, (g_cam_csis_stat & 0xFFu) ? 1u : 0u);
+                                ui_need_redraw = 1;
                             }
                         } else if (active_app == 3u) {
-                            /* VAULT (SiloVault @[secret] + @* BLAKE3 PIN & UFS GPT Hash) */
-                            uint32_t vk = silo_vault_hit_test(tx, ty);
-                            if (vk != 0xFFu) {
-                                if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
-                                if (vk <= 11u) {
-                                    vault_pin_state = silo_vault_pin_step(vault_pin_state, vk);
-                                } else if (vk == 12u) { /* VERIFY */
-                                    uint64_t vr = silo_vault_unlock_pin(
-                                        vault_pin_state & 0xFFFFFFFFULL,
-                                        (vault_pin_state >> 32) & 0xFULL);
-                                    vault_unlocked = (uint32_t)(vr >> 32);
-                                    vault_fp32     = (uint32_t)(vr & 0xFFFFFFFFULL);
-                                    vault_pin_state = 0ULL;
-                                    if (vault_unlocked && g_hapt_online && !g_hw.is_qemu_virt) {
-                                        (void)silo_audio_ringtone(1ULL);
-                                    }
-                                } else if (vk == 13u) { /* LOCK */
-                                    vault_unlocked = 0u;
-                                    vault_fp32     = 0u;
-                                    vault_pin_state = 0ULL;
-                                } else if (vk == 14u) { /* HASH-GPT */
-                                    if (ufs_gpt_ok) {
-                                        uint64_t g2 = silo_ufs_read_gpt((uint64_t)(uintptr_t)g_ufs_dma_buf);
-                                        if ((g2 >> 32) == 1ULL) {
-                                            g_vault_gpt_b3 = silo_vault_hash_ufs_dma(0x1000ULL);
+                            /* VAULT: Locked PIN keypad (SiloVault + SiloSecretStore) OR Unlocked 8-slot manager */
+                            if (g_secret_unlocked != 0u) {
+                                if (g_vault_edit_slot < 8u) {
+                                    if (tx >= 1084u && tx < 1284u && ty >= 1656u && ty < 1724u) {
+                                        if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                        g_vault_edit_slot = 0xFFu;
+                                        g_vault_edit_len  = 0u;
+                                        silo_zero_volatile((volatile uint8_t *)g_vault_edit_buf, sizeof(g_vault_edit_buf));
+                                        prev_key = 0xFFu;
+                                        vault_set_msg("EDIT CANCELED");
+                                        ui_need_redraw = 1;
+                                    } else if (ty >= 1860u) {
+                                        uint32_t k = silo_kbd_hit_test(tx, ty, kbd_mode);
+                                        if (k != 0xFFu) {
+                                            if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                            if (k == 0x0Fu) {
+                                                kbd_mode = (kbd_mode == 0u) ? 2u : ((kbd_mode == 2u) ? 1u : 0u);
+                                                prev_key = 0xFFu;
+                                                (void)silo_kbd_draw(kbd_mode, 0xFFu);
+                                                fb_flush_rows(1860u, 856u);
+                                            } else if (k == 0x08u) {
+                                                if (g_vault_edit_len > 0u) g_vault_edit_buf[--g_vault_edit_len] = '\0';
+                                                prev_key = k;
+                                                ui_need_redraw = 1;
+                                            } else if (k == 0x0Du) {
+                                                uint32_t es = g_vault_edit_slot;
+                                                uint32_t el = (g_vault_edit_len <= 48u) ? g_vault_edit_len : 48u;
+                                                char slbl[20];
+                                                uint32_t ll = 0u;
+                                                if (g_secret_occ_mask & (1u << es)) {
+                                                    for (uint32_t c = 0u; c < 16u; c++) {
+                                                        uint8_t ch = g_secret_slots[es][12u + c];
+                                                        if (ch == 0u) break;
+                                                        slbl[ll++] = (char)ch;
+                                                    }
+                                                    slbl[ll] = '\0';
+                                                }
+                                                if (ll == 0u) (void)vlt_copy_str(slbl, sizeof(slbl), 0u, vault_default_slot_label(es));
+                                                int ok = secret_put_slot_internal(es, slbl, (const uint8_t *)g_vault_edit_buf, el, 1);
+                                                silo_zero_volatile((volatile uint8_t *)g_vault_edit_buf, sizeof(g_vault_edit_buf));
+                                                g_vault_edit_len  = 0u;
+                                                g_vault_edit_slot = 0xFFu;
+                                                prev_key = 0xFFu;
+                                                if (g_vault_reveal_slot == es) {
+                                                    g_vault_reveal_slot = 0xFFu;
+                                                    silo_zero_volatile((volatile uint8_t *)g_vault_reveal_buf, sizeof(g_vault_reveal_buf));
+                                                }
+                                                if (ok) {
+                                                    vault_hydrate_settings_from_slots();
+                                                    if (!g_ufs_store_ready) vault_set_msg("SEALED IN RAM ONLY");
+                                                } else {
+                                                    vault_set_msg("SEAL FAILED");
+                                                }
+                                                ui_need_redraw = 1;
+                                            } else if (k >= 0x20u && k <= 0x7Eu) {
+                                                if (g_vault_edit_len < 48u) {
+                                                    g_vault_edit_buf[g_vault_edit_len++] = (char)k;
+                                                    g_vault_edit_buf[g_vault_edit_len] = '\0';
+                                                }
+                                                prev_key = k;
+                                                ui_need_redraw = 1;
+                                            }
                                         }
-                                    } else {
-                                        g_vault_gpt_b3 = silo_vault_hash_ufs_dma(0x1000ULL);
+                                    }
+                                } else if (ty >= 344u && ty < 412u) {
+                                    if (tx >= 688u && tx < 912u) {
+                                        if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                        if (!silo_ufs_store_save() && !g_ufs_store_ready) {
+                                            vault_set_msg("NO SAFE UFS PART (RAM ONLY)");
+                                        }
+                                        ui_need_redraw = 1;
+                                    } else if (tx >= 928u && tx < 1100u) {
+                                        if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                        vault_hydrate_settings_from_slots();
+                                        ui_need_redraw = 1;
+                                    } else if (tx >= 1116u && tx < 1284u) {
+                                        if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                        g_secret_pin_packed   = 0ULL;
+                                        g_secret_pin_len      = 0ULL;
+                                        g_secret_unlocked     = 0u;
+                                        g_secret_fp32         = 0u;
+                                        vault_unlocked        = 0u;
+                                        vault_fp32            = 0u;
+                                        vault_pin_state       = 0ULL;
+                                        g_saved_wifi_ready    = 0u;
+                                        g_saved_wifi_ssid_len = 0u;
+                                        silo_zero_volatile((volatile uint8_t *)g_saved_wifi_ssid, sizeof(g_saved_wifi_ssid));
+                                        g_vault_reveal_slot   = 0xFFu;
+                                        silo_zero_volatile((volatile uint8_t *)g_vault_reveal_buf, sizeof(g_vault_reveal_buf));
+                                        g_vault_edit_slot     = 0xFFu;
+                                        g_vault_edit_len      = 0u;
+                                        silo_zero_volatile((volatile uint8_t *)g_vault_edit_buf, sizeof(g_vault_edit_buf));
+                                        (void)silo_secret_zeroize_buf(0u, 512u);
+                                        vault_set_msg("LOCKED");
+                                        ui_need_redraw = 1;
+                                    }
+                                } else if (ty >= 446u && ty < 446u + 8u * 144u) {
+                                    uint32_t s = (ty - 446u) / 144u;
+                                    uint32_t ry = 446u + s * 144u;
+                                    if (s < 8u && ty >= ry + 28u && ty < ry + 104u) {
+                                        if (tx >= 776u && tx < 944u) {
+                                            if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                            if (g_vault_reveal_slot == s) {
+                                                g_vault_reveal_slot = 0xFFu;
+                                                silo_zero_volatile((volatile uint8_t *)g_vault_reveal_buf, sizeof(g_vault_reveal_buf));
+                                            } else if (g_secret_occ_mask & (1u << s)) {
+                                                uint8_t pt[52];
+                                                uint32_t pn = secret_read_slot_plain(s, pt, 48u);
+                                                silo_zero_volatile((volatile uint8_t *)g_vault_reveal_buf, sizeof(g_vault_reveal_buf));
+                                                for (uint32_t i = 0u; i < pn; i++) {
+                                                    uint8_t ch = pt[i];
+                                                    g_vault_reveal_buf[i] = (ch >= 32u && ch <= 126u) ? (char)ch : '?';
+                                                }
+                                                g_vault_reveal_buf[pn] = '\0';
+                                                silo_zero_volatile(pt, sizeof(pt));
+                                                g_vault_reveal_slot = (pn > 0u) ? s : 0xFFu;
+                                                if (pn == 0u) vault_set_msg("AUTH FAIL / WRONG PIN");
+                                            }
+                                            ui_need_redraw = 1;
+                                        } else if (tx >= 960u && tx < 1128u) {
+                                            if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                            silo_zero_volatile((volatile uint8_t *)g_vault_edit_buf, sizeof(g_vault_edit_buf));
+                                            g_vault_edit_len = 0u;
+                                            if (g_secret_occ_mask & (1u << s)) {
+                                                uint8_t pt[52];
+                                                uint32_t pn = secret_read_slot_plain(s, pt, 48u);
+                                                for (uint32_t i = 0u; i < pn && i < 48u; i++) {
+                                                    g_vault_edit_buf[i] = (char)pt[i];
+                                                    g_vault_edit_len++;
+                                                }
+                                                g_vault_edit_buf[g_vault_edit_len] = '\0';
+                                                silo_zero_volatile(pt, sizeof(pt));
+                                            }
+                                            g_vault_edit_slot = s;
+                                            kbd_mode = 2u;
+                                            prev_key = 0xFFu;
+                                            ui_need_redraw = 1;
+                                        } else if (tx >= 1144u && tx < 1284u) {
+                                            if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                            if (g_secret_occ_mask & (1u << s)) {
+                                                (void)secret_delete_slot_internal(s, 1);
+                                                if (g_vault_reveal_slot == s) {
+                                                    g_vault_reveal_slot = 0xFFu;
+                                                    silo_zero_volatile((volatile uint8_t *)g_vault_reveal_buf, sizeof(g_vault_reveal_buf));
+                                                }
+                                                if (s == 2u) {
+                                                    g_saved_wifi_ready    = 0u;
+                                                    g_saved_wifi_ssid_len = 0u;
+                                                    silo_zero_volatile((volatile uint8_t *)g_saved_wifi_ssid, sizeof(g_saved_wifi_ssid));
+                                                }
+                                                vault_set_msg("SLOT WIPED");
+                                            }
+                                            ui_need_redraw = 1;
+                                        }
                                     }
                                 }
-                                vault_pressed = vk;
-                                ui_need_redraw = 1;
+                            } else {
+                                uint32_t vk = silo_vault_hit_test(tx, ty);
+                                if (vk != 0xFFu) {
+                                    if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                    if (vk <= 11u) {
+                                        vault_pin_state = silo_vault_pin_step(vault_pin_state, vk);
+                                    } else if (vk == 12u) { /* VERIFY */
+                                        uint64_t pp = vault_pin_state & 0xFFFFFFFFULL;
+                                        uint64_t pl = (vault_pin_state >> 32) & 0xFULL;
+                                        uint64_t vr = silo_vault_unlock_pin(pp, pl);
+                                        vault_unlocked  = (uint32_t)(vr >> 32);
+                                        vault_fp32      = (uint32_t)(vr & 0xFFFFFFFFULL);
+                                        vault_pin_state = 0ULL;
+                                        if (vault_unlocked) {
+                                            uint64_t fp = silo_secret_kdf_fingerprint(pp, pl);
+                                            if ((fp >> 32) == 1ULL) {
+                                                g_secret_pin_packed = pp;
+                                                g_secret_pin_len    = pl;
+                                                g_secret_unlocked   = 1u;
+                                                g_secret_fp32       = (uint32_t)(fp & 0xFFFFFFFFULL);
+                                                vault_hydrate_settings_from_slots();
+                                            }
+                                            if (g_hapt_online && !g_hw.is_qemu_virt) {
+                                                (void)silo_audio_ringtone(1ULL);
+                                            }
+                                        }
+                                    } else if (vk == 13u) { /* LOCK */
+                                        g_secret_pin_packed   = 0ULL;
+                                        g_secret_pin_len      = 0ULL;
+                                        g_secret_unlocked     = 0u;
+                                        g_secret_fp32         = 0u;
+                                        vault_unlocked        = 0u;
+                                        vault_fp32            = 0u;
+                                        vault_pin_state       = 0ULL;
+                                        g_saved_wifi_ready    = 0u;
+                                        g_vault_reveal_slot   = 0xFFu;
+                                        silo_zero_volatile((volatile uint8_t *)g_vault_reveal_buf, sizeof(g_vault_reveal_buf));
+                                    } else if (vk == 14u) { /* HASH-GPT */
+                                        if (ufs_gpt_ok) {
+                                            uint64_t g2 = silo_ufs_read_gpt((uint64_t)(uintptr_t)g_ufs_dma_buf);
+                                            if ((g2 >> 32) == 1ULL) {
+                                                g_vault_gpt_b3 = silo_vault_hash_ufs_dma(0x1000ULL);
+                                            }
+                                        } else {
+                                            g_vault_gpt_b3 = silo_vault_hash_ufs_dma(0x1000ULL);
+                                        }
+                                    }
+                                    vault_pressed = vk;
+                                    ui_need_redraw = 1;
+                                }
                             }
                         } else if (active_app == 4u) {
                             /* SYS Tab: 4-Way Sub-Tab [0 = BOOT LOG | 1 = RADIO & NET | 2 = HW CHIPS | 3 = SETTINGS] */
@@ -12675,6 +14103,11 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                                     int ok = wifi_join_direct((const uint8_t *)g_settings_target_ssid,
                                                                               g_settings_target_ssid_len,
                                                                               psk_tmp, plen, &smask, &jst, &lst, &ferr);
+                                                    if (ok) {
+                                                        settings_save_wifi_to_vault(g_settings_target_ssid,
+                                                                                    g_settings_target_ssid_len,
+                                                                                    (const char *)psk_tmp, plen);
+                                                    }
                                                     volatile uint8_t * vp = psk_tmp;
                                                     for (uint32_t i = 0u; i < 64u; i++) vp[i] = 0u;
                                                     if (ok) {
@@ -12701,9 +14134,14 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                                     /* BEEPER HOST IP[:PORT] */
                                                     uint32_t nip = 0u, npt = 23373u;
                                                     if (settings_parse_host_port(g_settings_input, g_settings_input_len, &nip, &npt)) {
-                                                        g_beeper_direct_ip   = nip;
-                                                        g_beeper_direct_port = npt;
-                                                        g_beeper_proxy_ip    = nip;
+                                                        g_beeper_direct_ip     = nip;
+                                                        g_beeper_direct_port   = npt;
+                                                        g_beeper_proxy_ip      = nip;
+                                                        g_beeper_direct_mac_hi = 0u;
+                                                        g_beeper_direct_mac_lo = 0u;
+                                                        g_beeper_proxy_mac_hi  = 0u;
+                                                        g_beeper_proxy_mac_lo  = 0u;
+                                                        settings_save_beeper_to_vault(nip, npt);
                                                         char m[64];
                                                         uint32_t p = 0u;
                                                         p = settings_append_str(m, sizeof(m), p, "BEEPER SET ");
@@ -12739,6 +14177,38 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                 } else if (tx >= 960u && tx < 1304u && ty >= 286u && ty < 364u) {
                                     if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
                                     sys_subtab = 2u; prev_hwdash_btn = 0xFFu; ui_need_redraw = 1;
+                                } else if (g_saved_wifi_ready != 0u && tx >= 960u && tx < 1284u && ty >= 408u && ty < 480u) {
+                                    /* JOIN SAVED: decrypt Slot 3 PSK into local stack buffer, join, zeroize! */
+                                    if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
+                                    settings_set_msg("JOINING SAVED WI-FI...");
+                                    settings_draw_input_bar(); fb_flush_rows(1732u, 112u);
+                                    if (!g_wifi_booted) (void)wifi_boot_from_ufs(&wifi_word);
+                                    if (g_wifi_booted) {
+                                        uint8_t psk_tmp[64];
+                                        uint32_t plen = secret_read_slot_plain(3u, psk_tmp, 48u);
+                                        uint32_t smask = 0u, jst = 0u, lst = 0u; int32_t ferr = 0;
+                                        int ok = wifi_join_direct((const uint8_t *)g_saved_wifi_ssid,
+                                                                  g_saved_wifi_ssid_len,
+                                                                  plen ? psk_tmp : 0, plen,
+                                                                  &smask, &jst, &lst, &ferr);
+                                        silo_zero_volatile(psk_tmp, sizeof(psk_tmp));
+                                        if (ok) {
+                                            wifi_run_dhcp_and_ping();
+                                            char m[64];
+                                            uint32_t p = settings_append_str(m, sizeof(m), 0u, "JOINED ");
+                                            p = settings_append_str(m, sizeof(m), p, g_saved_wifi_ssid);
+                                            if (g_wifi_dhcp_ip) {
+                                                p = settings_append_str(m, sizeof(m), p, " ");
+                                                (void)settings_append_ipv4(m, sizeof(m), p, g_wifi_dhcp_ip);
+                                            }
+                                            settings_set_msg(m);
+                                        } else {
+                                            settings_set_msg("SAVED JOIN FAILED");
+                                        }
+                                    } else {
+                                        settings_set_msg("WIFI BOOT FAILED");
+                                    }
+                                    ui_need_redraw = 1;
                                 } else if (ty >= 516u && ty < 604u) {
                                     if (tx >= 60u && tx < 452u) {
                                         /* BOOT & SCAN */
@@ -12805,6 +14275,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                             uint32_t smask = 0u, jst = 0u, lst = 0u; int32_t ferr = 0;
                                             if (wifi_join_direct((const uint8_t *)g_settings_target_ssid, sl,
                                                                  0, 0u, &smask, &jst, &lst, &ferr)) {
+                                                settings_save_wifi_to_vault(g_settings_target_ssid, sl, 0, 0u);
                                                 wifi_run_dhcp_and_ping();
                                                 char m[64];
                                                 uint32_t p = settings_append_str(m, sizeof(m), 0u, "JOINED ");
@@ -12845,14 +14316,11 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                     } else if (tx >= 1032u && tx < 1284u) {
                                         /* BEEPER SYNC NOW */
                                         if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
-                                        if (g_wifi_dhcp_ip != 0u && g_beeper_direct_ip != 0u) {
-                                            settings_set_msg("SYNCING BEEPER OVER WI-FI...");
-                                            settings_draw_input_bar(); fb_flush_rows(1732u, 112u);
-                                            int ok = beeper_wifi_direct_sync(&ui_need_redraw, 0);
-                                            settings_set_msg(ok ? "BEEPER SYNC OK" : "BEEPER SYNC DONE/TIMEOUT");
-                                        } else {
-                                            settings_set_msg("JOIN WI-FI & SET BEEPER HOST FIRST");
-                                        }
+                                        settings_set_msg("SYNCING BEEPER OVER WI-FI...");
+                                        settings_draw_input_bar(); fb_flush_rows(1732u, 112u);
+                                        char sync_msg[64];
+                                        (void)beeper_wifi_sync_any(&ui_need_redraw, sync_msg, sizeof(sync_msg));
+                                        settings_set_msg(sync_msg);
                                         ui_need_redraw = 1;
                                     }
                                 } else if (ty >= 1436u && ty < 1520u) {
@@ -12877,6 +14345,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                     if (tx >= 760u && tx < 1016u) {
                                         if (g_hapt_online && !g_hw.is_qemu_virt) (void)silo_haptics_click();
                                         g_cam_rot_mode = (g_cam_rot_mode + 1u) & 3u;
+                                        settings_save_cam_to_vault();
                                         settings_set_msg("CAMERA ORIENTATION UPDATED");
                                         ui_need_redraw = 1;
                                     } else if (tx >= 1032u && tx < 1284u) {
@@ -12991,7 +14460,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                     }
                     if (active_app == 2u && cam_shutter_down) {
                         cam_shutter_down = 0;
-                        (void)silo_camera_draw_shutter(0ULL);
+                        cam_draw_shutter_btn(0);
                         ui_need_redraw = 1;
                     }
                     if (active_app == 3u && vault_pressed != 0xFFu) {
@@ -13023,9 +14492,19 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                     if (prev_active_app == 2u) {
                         cam_live_leave();
                     }
+                    if (prev_active_app == 3u) {
+                        g_vault_reveal_slot = 0xFFu;
+                        silo_zero_volatile((volatile uint8_t *)g_vault_reveal_buf, sizeof(g_vault_reveal_buf));
+                        g_vault_edit_slot   = 0xFFu;
+                        g_vault_edit_len    = 0u;
+                        silo_zero_volatile((volatile uint8_t *)g_vault_edit_buf, sizeof(g_vault_edit_buf));
+                    }
                     if (active_app == 1u && g_wifi_dhcp_ip != 0u &&
-                        (g_beeper_direct_ip != 0u || (g_secret_unlocked && (g_secret_occ_mask & 2u)))) {
-                        (void)beeper_wifi_direct_sync(&ui_need_redraw, 0);
+                        (g_beeper_proxy_ip != 0u || g_beeper_direct_ip != 0u ||
+                         (g_secret_unlocked && (g_secret_occ_mask & 2u)))) {
+                        char sync_msg[64];
+                        (void)beeper_wifi_sync_any(&ui_need_redraw, sync_msg, sizeof(sync_msg));
+                        settings_set_msg(sync_msg);
                     }
                     if (active_app == 2u) {
                         cam_mode = (uint64_t)g_cam_sensor_sel;
@@ -13040,6 +14519,11 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
 
                 /* 3c. Poll untethered Wi-Fi 7 background UDP/5110 Beeper & SIP/RTP frames */
                 wifi_poll_bg_udp_and_sip(&ui_need_redraw);
+                if (vault_unlocked != g_secret_unlocked) {
+                    vault_unlocked = g_secret_unlocked;
+                    vault_fp32     = g_secret_fp32;
+                    ui_need_redraw = 1;
+                }
 
                 /* 4. Full active-app redraw when needed (tab switch, state change, incoming SBP1/SNT1) */
                 if (ui_need_redraw) {
@@ -13066,16 +14550,19 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                             beeper_draw_compose_pill();
                         }
                     } else if (active_app == 2u) {
-                        (void)silo_shell_draw_app_bg();
-                        (void)silo_camera_draw_viewfinder(cam_mode, cam_dom, cam_sid,
-                                                          0ULL, cam_shots, cam_flags);
+                        cam_draw_realistic_ui();
                         cam_live_render_frame(0);
                     } else if (active_app == 3u) {
-                        (void)silo_shell_draw_app_bg();
-                        (void)silo_vault_draw(vault_unlocked,
-                                              (uint32_t)((vault_pin_state >> 32) & 0xFULL),
-                                              vault_fp32, g_vault_gpt_b3,
-                                              (uint32_t)total_secret_wipes, vault_pressed);
+                        if (g_secret_unlocked != 0u) {
+                            vault_draw_unlocked_ui(kbd_mode, prev_key);
+                        } else {
+                            (void)silo_shell_draw_app_bg();
+                            (void)silo_vault_draw(vault_unlocked,
+                                                  (uint32_t)((vault_pin_state >> 32) & 0xFULL),
+                                                  vault_fp32, g_vault_gpt_b3,
+                                                  (uint32_t)total_secret_wipes, vault_pressed);
+                            vault_draw_locked_ufs_badge();
+                        }
                     } else if (sys_subtab == 3u) {
                         /* Tab 4 (SETTINGS sub-tab): Standalone Wi-Fi 7, Beeper, 5G Modem & Camera Config */
                         settings_draw(s2mpu_mode, modem_word, kbd_mode, prev_key);
@@ -13152,8 +14639,8 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                     ui_need_redraw = 0;
                 }
 
-                    if (active_app == 2u && g_cam_live_on && !cam_shutter_down &&
-                        (now - last_cam_tick) >= (freq / 4ULL)) {
+                    if (active_app == 2u && g_cam_live_on && !g_cam_review_mode && !cam_shutter_down &&
+                        (now - last_cam_tick) >= (freq / 20ULL)) {
                         last_cam_tick = now;
                         cam_live_render_frame(1);
                     }

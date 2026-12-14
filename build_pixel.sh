@@ -6,7 +6,9 @@ mkdir -p build
 
 LEAN_BIN="${LEAN_BIN:-}"
 if [ -z "$LEAN_BIN" ]; then
-  if [ -x "$HOME/code/lean4-unified/build/release/stage1/bin/lean" ]; then
+  if [ -x "$HOME/.elan/toolchains/lean4-stack-v4/bin/lean" ]; then
+    LEAN_BIN="$HOME/.elan/toolchains/lean4-stack-v4/bin/lean"
+  elif [ -x "$HOME/code/lean4-unified/build/release/stage1/bin/lean" ]; then
     LEAN_BIN="$HOME/code/lean4-unified/build/release/stage1/bin/lean"
   elif command -v lean >/dev/null 2>&1; then
     LEAN_BIN="$(command -v lean)"
@@ -143,6 +145,11 @@ echo "3. Building position-independent ARM64 EL2 Silo Image..."
 
 echo "4. Packing Android Header v4 boot.img..."
 python3 mkbootv4.py build/silo-pixel.Image build/silo-pixel-boot.img
+
+if [ "${SILO_SKIP_QEMU:-0}" = "1" ]; then
+  echo "5. Skipping QEMU boot (SILO_SKIP_QEMU=1)."
+  exit 0
+fi
 
 echo "5. Pre-flight test: booting build/silo-pixel.Image in QEMU (with real FDT in x0)..."
 qemu-system-aarch64 \

@@ -4,9 +4,9 @@ import LeanNative.Journey.Trace
 
 Runs `./build.sh` (with `SILO_SKIP_QEMU=0` and a python3 timeout guard), runs the macOS host
 reference oracle (`build/fb_host_ref`), captures the full ARM64 EL2/EL1 UART transcript, checks
-all 7 live security & split-trust FramebufferShell parity tests plus summary/PSCI shutdown and
-zero unexpected exceptions, validates non-vacuity via `RunTrace.validate`, and writes
-`trace.json` and `trace.md`. -/
+all 8 live security, split-trust FramebufferShell parity, and Voice HVC contract tests plus
+summary/PSCI shutdown and zero unexpected exceptions, validates non-vacuity via `RunTrace.validate`,
+and writes `trace.json` and `trace.md`. -/
 
 open Lean LeanNative.Journey
 
@@ -194,18 +194,34 @@ private def buildTrace (t0 tDone : Nat) (rc : UInt32) (uart : String)
       (hostRc == 0 && hostOwnerHash?.isSome && el1OwnerHash? == hostOwnerHash?) relDone
     |>.finish relDone
 
-  -- Phase 6: shutdown-summary
+  -- Phase 6: voice-hvc-contract
+  let voiceDeniedCnt := extractNatAfter? uart "Voice HVC denied        :"
+  let voiceAcceptedCnt := extractNatAfter? uart "Voice HVC accepted      :"
+  let voiceDeniedLines := countOccurrences uart "[EL2/SILO] VOICE HVC DENIED (EPERM)"
+  let p6 := ({ tag := "voice-hvc-contract", startMs := relDone } : PhaseBuilder)
+    |>.check "test-8-voice-hvc-pass" "Test 8 PASS"
+      (toString (hasSubstr uart "Test 8 PASS"))
+      (hasSubstr uart "Test 8 PASS") relDone
+    |>.check "voice-hvc-denied-count" "summary=2, lines=2"
+      (s!"summary={voiceDeniedCnt.map toString |>.getD "missing"}, lines={voiceDeniedLines}")
+      (voiceDeniedCnt == some 2 && voiceDeniedLines == 2) relDone
+    |>.check "voice-hvc-accepted-count" "summary=1, uart=true"
+      (s!"summary={voiceAcceptedCnt.map toString |>.getD "missing"}, uart={hasSubstr uart "[EL2/SILO] VOICE HVC ACCEPTED"}")
+      (voiceAcceptedCnt == some 1 && hasSubstr uart "[EL2/SILO] VOICE HVC ACCEPTED") relDone
+    |>.finish relDone
+
+  -- Phase 7: shutdown-summary
   let guestPassed := extractNatAfter? uart "Lean HVC(BLOB_VM_DONE): guest reported "
-  let p6 := ({ tag := "shutdown-summary", startMs := relDone } : PhaseBuilder)
-    |>.check "guest-tests-passed" "7"
+  let p7 := ({ tag := "shutdown-summary", startMs := relDone } : PhaseBuilder)
+    |>.check "guest-tests-passed" "8"
       (guestPassed.map toString |>.getD "missing")
-      (guestPassed == some 7) relDone
+      (guestPassed == some 8) relDone
     |>.check "all-checks-psci-off" "ALL CHECKS PASSED -> PSCI SYSTEM_OFF"
       (toString (hasSubstr uart "ALL CHECKS PASSED -> PSCI SYSTEM_OFF"))
       (hasSubstr uart "ALL CHECKS PASSED -> PSCI SYSTEM_OFF") relDone
     |>.finish relDone
 
-  let phases := #[p1, p2, p3, p4, p5, p6]
+  let phases := #[p1, p2, p3, p4, p5, p6, p7]
   let allEvents := phases.foldl (fun acc p => acc ++ p.events) #[]
   let firstFail := phases.findSome? (·.failure)
   let passed := phases.all (·.passed)
@@ -267,5 +283,5 @@ def main (args : List String) : IO UInt32 := do
   if !trace.passed then
     IO.eprintln s!"ERROR: qemu-journey FAILED: {trace.failure.getD "unknown failure"}"
     return 1
-  IO.println "qemu-journey: ALL 7 QEMU EL2/EL1 CHECKS & HOST PARITY PASSED & RunTrace.validate OK"
+  IO.println "qemu-journey: ALL 8 QEMU EL2/EL1 CHECKS & HOST PARITY PASSED & RunTrace.validate OK"
   return 0

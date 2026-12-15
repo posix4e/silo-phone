@@ -359,6 +359,33 @@ void blob_vm_main(void) {
         }
     }
 
+    /* TEST 8: Voice HVC contract (AUTO-NET ordering + 160-sample 20 ms PCMU 8K frame) */
+    puts_el1("[EL1/BLOB-VM] Test 8: testing Voice HVC contract (AUTO-NET order, <=160 samples, ACK)...\n");
+    {
+        shm[48] = 0x564F49505F50434DULL; /* "VOIP_PCM" at offset 384 */
+        shm[49] = 0xA1B2C3D455667788ULL; /* frame checksum at offset 392 */
+        shm[50] = 0ULL;                  /* WIFI_SIP route at offset 400 */
+        shm[51] = 0ULL;                  /* auto_net_done = 0 at offset 408 */
+        shm[52] = 0ULL;                  /* ACK slot at offset 416 */
+        __asm__ __volatile__("dmb ish" ::: "memory");
+        uint64_t v_pre_net = call_hvc(6, 160, 0, 2);
+
+        shm[51] = 1ULL;
+        __asm__ __volatile__("dmb ish" ::: "memory");
+        uint64_t v_oversize = call_hvc(6, 512, 0, 2);
+        uint64_t v_ok = call_hvc(6, 160, 0, 2);
+
+        if (v_pre_net == 0xFFFFFFFFFFFFFFFFULL
+            && v_oversize == 0xFFFFFFFFFFFFFFFFULL
+            && v_ok == 1ULL
+            && shm[52] == (0xA1B2C3D455667788ULL ^ 0x564F4950ULL)) {
+            puts_el1("[EL1/BLOB-VM] Test 8 PASS: Voice HVC enforced AUTO-NET ordering + 160-sample (320 B) PCMU frame ACK!\n\n");
+            passed++;
+        } else {
+            puts_el1("[EL1/BLOB-VM] Test 8 FAIL: voice HVC contract mismatch!\n\n");
+        }
+    }
+
     /* Done: notify EL2 Silo to print summary & cleanly shut down QEMU */
     call_hvc(4, passed, 0, 0);
     for (;;) __asm__ __volatile__("wfe");

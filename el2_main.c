@@ -16,6 +16,9 @@
 #define BLOB_VM_STACK_TOP        0x45FC0000ULL
 #define SILO_TRUSTED_TOP_BAND_PX 170ULL
 #define SILO_HVC_FB_SUBMIT       5ULL
+#define SILO_HVC_VOICE_FRAME     6ULL
+#define SILO_VOIP_PCM_MAGIC      0x564F49505F50434DULL
+#define SILO_VOIP_MAX_SAMPLES    160ULL
 
 /* Lean 4 exported functions from SiloEl2.lean (compiled with lean4-secret) */
 extern uint64_t silo_stage2_policy(uint64_t blockIdx);
@@ -270,6 +273,8 @@ static uint64_t traps_hvc_cap_allowed = 0;
 static uint64_t traps_hvc_cap_denied = 0;
 static uint64_t traps_fb_submits_accepted = 0;
 static uint64_t traps_fb_band_denied = 0;
+static uint64_t traps_voice_accepted = 0;
+static uint64_t traps_voice_denied = 0;
 
 void el2_panic(uint64_t esr, uint64_t elr, uint64_t far) {
     uart_puts("[EL2/SILO] UNEXPECTED EXCEPTION! ESR=");
@@ -382,6 +387,40 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
             tf->x[0] = 1ULL;
             return;
         }
+        /* Voice HVC frame gate (op 6): enforces AUTO-NET ordering & <= 160-sample PCMU frame */
+        if (op == SILO_HVC_VOICE_FRAME) {
+            uint64_t sample_count = tf->x[1];
+            uint64_t route_mode = tf->x[2];
+            uint64_t magic = el2_device_copy_word(384);
+            uint64_t checksum = el2_device_copy_word(392);
+            uint64_t route_shm = el2_device_copy_word(400);
+            uint64_t auto_net_done = el2_device_copy_word(408);
+            if (auto_net_done != 1ULL || magic != SILO_VOIP_PCM_MAGIC ||
+                sample_count < 1ULL || sample_count > SILO_VOIP_MAX_SAMPLES ||
+                route_mode > 1ULL || route_mode != route_shm) {
+                traps_voice_denied++;
+                uart_puts("[EL2/SILO] VOICE HVC DENIED (EPERM): auto_net=");
+                uart_putdec(auto_net_done);
+                uart_puts(" samples=");
+                uart_putdec(sample_count);
+                uart_puts(" route=");
+                uart_putdec(route_mode);
+                uart_puts("\n");
+                tf->x[0] = 0xFFFFFFFFFFFFFFFFULL;
+                return;
+            }
+            el2_device_write_word(416, checksum ^ 0x564F4950ULL);
+            traps_voice_accepted++;
+            uart_puts("[EL2/SILO] VOICE HVC ACCEPTED: route=");
+            uart_puts(route_mode == 0ULL ? "WIFI_SIP" : "MODEM_SIT");
+            uart_puts(" samples=");
+            uart_putdec(sample_count);
+            uart_puts(" (");
+            uart_putdec(sample_count * 2ULL);
+            uart_puts(" B) codec=PCMU_8K\n");
+            tf->x[0] = 1ULL;
+            return;
+        }
         /* Legacy HVC doorbell from EL1 (ops 0..4) -> dispatch directly into compiled Lean 4! */
         traps_hvc_handled++;
         uint64_t res = silo_handle_hvc(tf->x[0], tf->x[1], tf->x[2], tf->x[3]);
@@ -394,6 +433,8 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
             uart_puts("  LeanNative HVC caps denied : "); uart_putdec(traps_hvc_cap_denied); uart_puts("\n");
             uart_puts("  Split-trust FB accepted : "); uart_putdec(traps_fb_submits_accepted); uart_puts("\n");
             uart_puts("  Split-trust band denied : "); uart_putdec(traps_fb_band_denied); uart_puts("\n");
+            uart_puts("  Voice HVC accepted      : "); uart_putdec(traps_voice_accepted); uart_puts("\n");
+            uart_puts("  Voice HVC denied        : "); uart_putdec(traps_voice_denied); uart_puts("\n");
             uart_puts("  @[secret] wipes executed: "); uart_putdec(total_secret_wipes);
             uart_puts(" ("); uart_putdec(total_secret_bytes_wiped); uart_puts(" bytes zeroed)\n");
             uart_puts("  Status                  : ALL CHECKS PASSED -> PSCI SYSTEM_OFF\n");

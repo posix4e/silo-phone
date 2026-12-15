@@ -5,6 +5,10 @@ defaultTargets = ["gen-hvc", "qemu-journey"]
 name = "leannative"
 path = "/Users/posix4e/code/leannative-journey-v2/framework/lean"
 
+[[require]]
+name = "silo-phone"
+path = "/Users/posix4e/code/leannative-journey-v2/examples/silo-phone"
+
 [[lean_lib]]
 name = "QemuJourney"
 

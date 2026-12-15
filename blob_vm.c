@@ -1,11 +1,67 @@
+#include <stddef.h>
 #include <stdint.h>
 #include "LNHvcCaps.h"
 #include "LNHvcDeniedOps.h"
+#include "ln_fb_core.h"
+#include "SiloPhoneWire.h"
 
 #define UART0_BASE          0x09000000ULL
 #define SILO_SECRET_ADDR    0x40800000ULL
 #define SILO_SECRET_CANARY  0xDEADBEEFCAFE5110ULL
 #define SHARED_REGION_BASE  0x42000000ULL
+#define FB_ARENA_BASE       0x43400000ULL
+#define FB_ARENA_LIMIT      0x45F00000ULL
+#define FB_STR_ARENA_CAP    65536
+
+extern uint8_t _vm_bss_start[];
+extern uint8_t _vm_bss_end[];
+
+void * memcpy(void * dst, const void * src, size_t n) {
+    uint8_t * d = (uint8_t *)dst;
+    const uint8_t * s = (const uint8_t *)src;
+    for (size_t i = 0; i < n; i++) d[i] = s[i];
+    return dst;
+}
+
+void * memset(void * dst, int c, size_t n) {
+    uint8_t * d = (uint8_t *)dst;
+    for (size_t i = 0; i < n; i++) d[i] = (uint8_t)c;
+    return dst;
+}
+
+void * memmove(void * dst, const void * src, size_t n) {
+    uint8_t * d = (uint8_t *)dst;
+    const uint8_t * s = (const uint8_t *)src;
+    if (d < s) {
+        for (size_t i = 0; i < n; i++) d[i] = s[i];
+    } else if (d > s) {
+        for (size_t i = n; i > 0; i--) d[i - 1] = s[i - 1];
+    }
+    return dst;
+}
+
+static int str_eq_el1(const char * a, const char * b) {
+    while (*a && *b) {
+        if (*a != *b) return 0;
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+static uintptr_t align16(uintptr_t addr) {
+    return (addr + (uintptr_t)15u) & ~(uintptr_t)15u;
+}
+
+static uint64_t fnv1a64(const void * data, size_t len) {
+    const uint8_t * p = (const uint8_t *)data;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
 
 static void putc_el1(char c) {
     volatile uint32_t * dr = (volatile uint32_t *)(uintptr_t)(UART0_BASE + 0x00);
@@ -19,6 +75,25 @@ static void puts_el1(const char * s) {
         if (*s == '\n') putc_el1('\r');
         putc_el1(*s++);
     }
+}
+
+static void puthex64_el1(uint64_t v) {
+    static const char hex[] = "0123456789abcdef";
+    puts_el1("0x");
+    for (int i = 60; i >= 0; i -= 4) {
+        putc_el1(hex[(v >> i) & 0xf]);
+    }
+}
+
+static void putdec_el1(uint64_t v) {
+    char buf[24];
+    int i = 0;
+    if (v == 0) { putc_el1('0'); return; }
+    while (v > 0) {
+        buf[i++] = (char)('0' + (v % 10));
+        v /= 10;
+    }
+    while (i > 0) putc_el1(buf[--i]);
 }
 
 static uint64_t call_hvc(uint64_t op, uint64_t a0, uint64_t a1, uint64_t a2) {
@@ -45,6 +120,9 @@ static uint64_t try_steal_silo_ram(uint64_t addr) {
 
 __attribute__((section(".text.entry")))
 void blob_vm_main(void) {
+    for (uint8_t * p = _vm_bss_start; p < _vm_bss_end; p++) {
+        *p = 0;
+    }
     uint64_t el = 0;
     __asm__ __volatile__("mrs %0, CurrentEL" : "=r"(el));
     el >>= 2;
@@ -140,6 +218,145 @@ void blob_vm_main(void) {
         passed++;
     } else {
         puts_el1("[EL1/BLOB-VM] Test 6 FAIL: HVC capability gate mismatch!\n\n");
+    }
+
+    /* TEST 7: Freestanding FramebufferShell 1344x2992@3 SiloPhone Settings + split-trust HVC gate */
+    puts_el1("[EL1/BLOB-VM] Test 7: rendering SiloPhone Settings (1344x2992@3 dark) in EL1 FramebufferShell...\n");
+    {
+        ln_fb_config_t cfg;
+        ln_fb_default_config(&cfg);
+        cfg.width_px = LN_SIM_FB_WIDTH_PX;
+        cfg.height_px = LN_SIM_FB_HEIGHT_PX;
+        cfg.scale = LN_SIM_FB_SCALE;
+        cfg.safe_top_px = LN_SIM_FB_SAFE_TOP_PX;
+        cfg.safe_bottom_px = LN_SIM_FB_SAFE_BOTTOM_PX;
+        cfg.dark = LN_SIM_FB_DARK;
+        cfg.text_scale = 1.0f;
+
+        size_t npx = (size_t)cfg.width_px * (size_t)cfg.height_px;
+        size_t fb_bytes = npx * sizeof(uint32_t);
+        size_t owner_bytes = npx * sizeof(uint16_t);
+        size_t glyphs_bytes = (size_t)LN_FB_MAX_GLYPHS * sizeof(ln_fb_glyph_t);
+        size_t nodes_bytes = (size_t)LN_FB_MAX_NODES * sizeof(ln_fb_node_t);
+        size_t jnodes_bytes = (size_t)LN_FB_MAX_JSON_NODES * sizeof(ln_fb_json_node_t);
+        size_t str_bytes = (size_t)FB_STR_ARENA_CAP;
+        size_t scratch_bytes = sizeof(ln_ttf_scratch_t);
+        size_t issues_bytes = (size_t)LN_FB_MAX_ISSUES * sizeof(ln_fb_issue_t);
+
+        uintptr_t cur = (uintptr_t)FB_ARENA_BASE;
+        uint32_t * fb = (uint32_t *)cur; cur = align16(cur + fb_bytes);
+        uint16_t * owner = (uint16_t *)cur; cur = align16(cur + owner_bytes);
+        ln_fb_glyph_t * glyphs = (ln_fb_glyph_t *)cur; cur = align16(cur + glyphs_bytes);
+        ln_fb_node_t * nodes = (ln_fb_node_t *)cur; cur = align16(cur + nodes_bytes);
+        ln_fb_json_node_t * json_nodes = (ln_fb_json_node_t *)cur; cur = align16(cur + jnodes_bytes);
+        char * str_arena = (char *)cur; cur = align16(cur + str_bytes);
+        ln_ttf_scratch_t * ttf_scratch = (ln_ttf_scratch_t *)cur; cur = align16(cur + scratch_bytes);
+        ln_fb_issue_t * issues = (ln_fb_issue_t *)cur; cur = align16(cur + issues_bytes);
+
+        int ok = (cur < (uintptr_t)FB_ARENA_LIMIT);
+        if (!ok) {
+            puts_el1("[EL1/BLOB-VM] Test 7 FAIL: arena exceeded FB_ARENA_LIMIT\n\n");
+        } else {
+            memset(fb, 0, fb_bytes);
+            memset(owner, 0, owner_bytes);
+            memset(glyphs, 0, glyphs_bytes);
+            memset(nodes, 0, nodes_bytes);
+            memset(json_nodes, 0, jnodes_bytes);
+            memset(str_arena, 0, str_bytes);
+            memset(ttf_scratch, 0, scratch_bytes);
+            memset(issues, 0, issues_bytes);
+
+            ln_fb_ctx_t ctx;
+            int init_rc = ln_fb_init(&ctx, &cfg, fb, owner,
+                                     glyphs, LN_FB_MAX_GLYPHS,
+                                     nodes, LN_FB_MAX_NODES,
+                                     json_nodes, LN_FB_MAX_JSON_NODES,
+                                     str_arena, FB_STR_ARENA_CAP,
+                                     ttf_scratch);
+            int render_rc = (init_rc == 0)
+                ? ln_fb_render_wire_json(&ctx, (const char *)kSiloPhoneSettingsWireBytes,
+                                         kSiloPhoneSettingsWireLen)
+                : -1;
+            int issue_cnt = -1;
+            int min_y = cfg.height_px;
+            int target_idx = -1;
+            int hit_idx = -1;
+            int cy = -1;
+            uint64_t fb_hash = 0;
+            uint64_t owner_hash = 0;
+            uint64_t bad_fb = 0;
+            uint64_t good_fb = 0;
+
+            if (render_rc == 0) {
+                ln_fb_audit_rules_t rules;
+                ln_fb_default_audit_rules(&ctx, &rules);
+                rules.min_contrast_x10 = 45;
+                issue_cnt = ln_fb_audit_visual(&ctx, &rules, issues, LN_FB_MAX_ISSUES);
+
+                for (int i = 0; i < ctx.node_count; i++) {
+                    const ln_fb_node_t * n = &ctx.nodes[i];
+                    if (!n->hidden && n->frame_px.h > 0 && n->frame_px.y < min_y) {
+                        min_y = n->frame_px.y;
+                    }
+                    if (n->is_interactive && str_eq_el1(n->label, "Lockdown (Shield)")) {
+                        target_idx = i;
+                    }
+                }
+                if (target_idx >= 0) {
+                    const ln_fb_node_t * t = &ctx.nodes[target_idx];
+                    int cx = t->frame_px.x + t->frame_px.w / 2;
+                    cy = t->frame_px.y + t->frame_px.h / 2;
+                    hit_idx = ln_fb_hit_test(&ctx, cx, cy);
+                }
+
+                fb_hash = fnv1a64(fb, fb_bytes);
+                owner_hash = fnv1a64(owner, owner_bytes);
+
+                uint64_t vp = ((uint64_t)LN_SIM_FB_WIDTH_PX << 16) | (uint64_t)LN_SIM_FB_HEIGHT_PX;
+                /* Negative check: claim min_y=40 inside EL2's trusted top band [0, 170) */
+                bad_fb = call_hvc(5, fb_hash, 40, vp);
+
+                /* Positive check: submit valid frame below safe_top_px */
+                shm[40] = owner_hash;
+                shm[41] = (uint64_t)(issue_cnt >= 0 ? issue_cnt : 999);
+                shm[42] = (uint64_t)ctx.node_count;
+                shm[43] = (uint64_t)ctx.glyph_count;
+                __asm__ __volatile__("dmb ish" ::: "memory");
+                good_fb = call_hvc(5, fb_hash, (uint64_t)min_y, vp);
+            }
+
+            if (init_rc == 0 && render_rc == 0 && issue_cnt == 0
+                && min_y >= LN_SIM_FB_SAFE_TOP_PX
+                && target_idx >= 0 && hit_idx == target_idx && cy >= LN_SIM_FB_SAFE_TOP_PX
+                && bad_fb == 0xFFFFFFFFFFFFFFFFULL && good_fb == 1ULL) {
+                puts_el1("[EL1/BLOB-VM] Test 7 PASS: EL1 FramebufferShell 1344x2992@3 rendered (issues=0, nodes=");
+                putdec_el1((uint64_t)ctx.node_count);
+                puts_el1(", glyphs=");
+                putdec_el1((uint64_t)ctx.glyph_count);
+                puts_el1(", hit=Lockdown (Shield), fb_hash=");
+                puthex64_el1(fb_hash);
+                puts_el1(", owner_hash=");
+                puthex64_el1(owner_hash);
+                puts_el1(")\n\n");
+                passed++;
+            } else {
+                puts_el1("[EL1/BLOB-VM] Test 7 FAIL (init=");
+                putdec_el1((uint64_t)(init_rc == 0));
+                puts_el1(" render=");
+                putdec_el1((uint64_t)(render_rc == 0));
+                puts_el1(" issues=");
+                putdec_el1((uint64_t)(issue_cnt >= 0 ? issue_cnt : 999));
+                puts_el1(" min_y=");
+                putdec_el1((uint64_t)(min_y >= 0 ? min_y : 0));
+                puts_el1(" hit_ok=");
+                putdec_el1((uint64_t)(target_idx >= 0 && hit_idx == target_idx));
+                puts_el1(" bad_fb=");
+                puthex64_el1(bad_fb);
+                puts_el1(" good_fb=");
+                puthex64_el1(good_fb);
+                puts_el1(")\n\n");
+            }
+        }
     }
 
     /* Done: notify EL2 Silo to print summary & cleanly shut down QEMU */

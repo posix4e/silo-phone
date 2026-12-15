@@ -12,8 +12,10 @@
 #define SILO_SECRET_CANARY  0xDEADBEEFCAFE5110ULL
 #define SHARED_REGION_BASE  0x42000000ULL  /* Block 16 (2 MiB, RW, XN) */
 #define SHARED_REGION_SIZE  0x00200000ULL
-#define BLOB_VM_BASE        0x43000000ULL  /* Blocks 24..47 (48 MiB, RWX) */
-#define BLOB_VM_STACK_TOP   0x43100000ULL
+#define BLOB_VM_BASE             0x43000000ULL  /* Blocks 24..47 (48 MiB, RWX) */
+#define BLOB_VM_STACK_TOP        0x45FC0000ULL
+#define SILO_TRUSTED_TOP_BAND_PX 170ULL
+#define SILO_HVC_FB_SUBMIT       5ULL
 
 /* Lean 4 exported functions from SiloEl2.lean (compiled with lean4-secret) */
 extern uint64_t silo_stage2_policy(uint64_t blockIdx);
@@ -266,6 +268,8 @@ static uint64_t traps_smc_blocked = 0;
 static uint64_t traps_hvc_handled = 0;
 static uint64_t traps_hvc_cap_allowed = 0;
 static uint64_t traps_hvc_cap_denied = 0;
+static uint64_t traps_fb_submits_accepted = 0;
+static uint64_t traps_fb_band_denied = 0;
 
 void el2_panic(uint64_t esr, uint64_t elr, uint64_t far) {
     uart_puts("[EL2/SILO] UNEXPECTED EXCEPTION! ESR=");
@@ -343,6 +347,41 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
             /* HVC ELR_EL2 already points to next instruction */
             return;
         }
+        /* Split-trust EL1 framebuffer submission gate (op 5) */
+        if (op == SILO_HVC_FB_SUBMIT) {
+            uint64_t fb_hash = tf->x[1];
+            uint64_t min_y_px = tf->x[2];
+            if (min_y_px < SILO_TRUSTED_TOP_BAND_PX) {
+                traps_fb_band_denied++;
+                uart_puts("[EL2/SILO] SPLIT-TRUST FB DENIED (EPERM): EL1 min_y=");
+                uart_putdec(min_y_px);
+                uart_puts(" intrudes into EL2 trusted band [0, 170)\n");
+                tf->x[0] = 0xFFFFFFFFFFFFFFFFULL;
+                return;
+            }
+            uint64_t owner_hash = el2_device_copy_word(320);
+            uint64_t issues = el2_device_copy_word(328);
+            uint64_t node_cnt = el2_device_copy_word(336);
+            uint64_t glyph_cnt = el2_device_copy_word(344);
+            if (fb_hash == 0 || owner_hash == 0 || issues != 0) {
+                tf->x[0] = 0xFFFFFFFFFFFFFFFFULL;
+                return;
+            }
+            traps_fb_submits_accepted++;
+            uart_puts("[EL2/SILO] SPLIT-TRUST FB ACCEPTED: min_y=");
+            uart_putdec(min_y_px);
+            uart_puts(" fb_hash=");
+            uart_puthex(fb_hash);
+            uart_puts(" owner_hash=");
+            uart_puthex(owner_hash);
+            uart_puts(" issues=0 nodes=");
+            uart_putdec(node_cnt);
+            uart_puts(" glyphs=");
+            uart_putdec(glyph_cnt);
+            uart_puts("\n");
+            tf->x[0] = 1ULL;
+            return;
+        }
         /* Legacy HVC doorbell from EL1 (ops 0..4) -> dispatch directly into compiled Lean 4! */
         traps_hvc_handled++;
         uint64_t res = silo_handle_hvc(tf->x[0], tf->x[1], tf->x[2], tf->x[3]);
@@ -353,6 +392,8 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
             uart_puts("  Lean HVC IPCs handled   : "); uart_putdec(traps_hvc_handled); uart_puts("\n");
             uart_puts("  LeanNative HVC caps allowed: "); uart_putdec(traps_hvc_cap_allowed); uart_puts("\n");
             uart_puts("  LeanNative HVC caps denied : "); uart_putdec(traps_hvc_cap_denied); uart_puts("\n");
+            uart_puts("  Split-trust FB accepted : "); uart_putdec(traps_fb_submits_accepted); uart_puts("\n");
+            uart_puts("  Split-trust band denied : "); uart_putdec(traps_fb_band_denied); uart_puts("\n");
             uart_puts("  @[secret] wipes executed: "); uart_putdec(total_secret_wipes);
             uart_puts(" ("); uart_putdec(total_secret_bytes_wiped); uart_puts(" bytes zeroed)\n");
             uart_puts("  Status                  : ALL CHECKS PASSED -> PSCI SYSTEM_OFF\n");

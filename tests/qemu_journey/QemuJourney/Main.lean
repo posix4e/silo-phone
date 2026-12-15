@@ -2,9 +2,10 @@ import LeanNative.Journey.Trace
 
 /-! # QemuJourney.Main: Journey v2 Unikernel System Journey for QEMU EL2 Silo
 
-Runs `./build.sh` (with `SILO_SKIP_QEMU=0` and a python3 timeout guard), captures the full
-ARM64 EL2/EL1 UART transcript, checks all 6 live security tests plus summary/PSCI shutdown
-and zero unexpected exceptions, validates non-vacuity via `RunTrace.validate`, and writes
+Runs `./build.sh` (with `SILO_SKIP_QEMU=0` and a python3 timeout guard), runs the macOS host
+reference oracle (`build/fb_host_ref`), captures the full ARM64 EL2/EL1 UART transcript, checks
+all 7 live security & split-trust FramebufferShell parity tests plus summary/PSCI shutdown and
+zero unexpected exceptions, validates non-vacuity via `RunTrace.validate`, and writes
 `trace.json` and `trace.md`. -/
 
 open Lean LeanNative.Journey
@@ -25,6 +26,26 @@ private def extractNatAfter? (text pfx : String) : Option Nat :=
     let digits := stripped.takeWhile Char.isDigit
     if digits.isEmpty then none else digits.toNat?
   | _ => none
+
+private def isHexChar (c : Char) : Bool :=
+  c.isDigit || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F')
+
+/-- Extract a lowercase 16-hex-digit value following `pfx` (e.g. `fb_hash=0x`). -/
+private def extractHex16After? (text pfx : String) : Option String :=
+  match text.splitOn pfx with
+  | _ :: rest :: _ =>
+    let hex := (rest.takeWhile isHexChar).toString.toLower
+    if hex.length == 16 then some s!"0x{hex}" else none
+  | _ => none
+
+private def runHostRef (repoRoot : System.FilePath) : IO (UInt32 × String) := do
+  let absRoot ← IO.FS.realPath repoRoot
+  let out ← IO.Process.output {
+    cmd := (absRoot / "build" / "fb_host_ref").toString
+    cwd := some absRoot
+  }
+  let combined := if out.stderr.isEmpty then out.stdout else out.stdout ++ "\n" ++ out.stderr
+  return (out.exitCode, combined)
 
 private def locateRepoRoot : IO System.FilePath := do
   if ← (System.FilePath.mk "build.sh").pathExists then
@@ -87,7 +108,8 @@ private def PhaseBuilder.finish (pb : PhaseBuilder) (endMs : Nat) : PhaseRecord 
     failure := pb.firstFailure
     events := (#[startEv] ++ pb.events).push endEv }
 
-private def buildTrace (t0 tDone : Nat) (rc : UInt32) (uart : String) : RunTrace :=
+private def buildTrace (t0 tDone : Nat) (rc : UInt32) (uart : String)
+    (hostRc : UInt32) (hostOut : String) : RunTrace :=
   let relDone := tDone - t0
 
   -- Phase 1: build-and-boot
@@ -147,18 +169,43 @@ private def buildTrace (t0 tDone : Nat) (rc : UInt32) (uart : String) : RunTrace
       (summaryDenied == some 3 && uartDeniedLines == 3) relDone
     |>.finish relDone
 
-  -- Phase 5: shutdown-summary
+  -- Phase 5: el1-framebuffer-parity
+  let hostFbHash? := extractHex16After? hostOut "HOST_FB_HASH=0x"
+  let hostOwnerHash? := extractHex16After? hostOut "HOST_OWNER_HASH=0x"
+  let el1FbHash? := extractHex16After? uart "fb_hash=0x"
+  let el1OwnerHash? := extractHex16After? uart "owner_hash=0x"
+  let bandDeniedCnt := extractNatAfter? uart "Split-trust band denied :"
+  let fbAcceptedCnt := extractNatAfter? uart "Split-trust FB accepted :"
+  let p5 := ({ tag := "el1-framebuffer-parity", startMs := relDone } : PhaseBuilder)
+    |>.check "test-7-el1-fb-pass" "Test 7 PASS"
+      (toString (hasSubstr uart "Test 7 PASS"))
+      (hasSubstr uart "Test 7 PASS") relDone
+    |>.check "split-trust-band-denied" "summary=1, uart=true"
+      (s!"summary={bandDeniedCnt.map toString |>.getD "missing"}, uart={hasSubstr uart "SPLIT-TRUST FB DENIED"}")
+      (bandDeniedCnt == some 1 && hasSubstr uart "SPLIT-TRUST FB DENIED") relDone
+    |>.check "split-trust-fb-accepted" "summary=1, uart=true"
+      (s!"summary={fbAcceptedCnt.map toString |>.getD "missing"}, uart={hasSubstr uart "SPLIT-TRUST FB ACCEPTED"}")
+      (fbAcceptedCnt == some 1 && hasSubstr uart "SPLIT-TRUST FB ACCEPTED") relDone
+    |>.check "host-el1-fb-hash-parity" (hostFbHash?.getD "missing")
+      (s!"hostRc={hostRc}, el1={el1FbHash?.getD "missing"}")
+      (hostRc == 0 && hostFbHash?.isSome && el1FbHash? == hostFbHash?) relDone
+    |>.check "host-el1-owner-hash-parity" (hostOwnerHash?.getD "missing")
+      (s!"hostRc={hostRc}, el1={el1OwnerHash?.getD "missing"}")
+      (hostRc == 0 && hostOwnerHash?.isSome && el1OwnerHash? == hostOwnerHash?) relDone
+    |>.finish relDone
+
+  -- Phase 6: shutdown-summary
   let guestPassed := extractNatAfter? uart "Lean HVC(BLOB_VM_DONE): guest reported "
-  let p5 := ({ tag := "shutdown-summary", startMs := relDone } : PhaseBuilder)
-    |>.check "guest-tests-passed" "6"
+  let p6 := ({ tag := "shutdown-summary", startMs := relDone } : PhaseBuilder)
+    |>.check "guest-tests-passed" "7"
       (guestPassed.map toString |>.getD "missing")
-      (guestPassed == some 6) relDone
+      (guestPassed == some 7) relDone
     |>.check "all-checks-psci-off" "ALL CHECKS PASSED -> PSCI SYSTEM_OFF"
       (toString (hasSubstr uart "ALL CHECKS PASSED -> PSCI SYSTEM_OFF"))
       (hasSubstr uart "ALL CHECKS PASSED -> PSCI SYSTEM_OFF") relDone
     |>.finish relDone
 
-  let phases := #[p1, p2, p3, p4, p5]
+  let phases := #[p1, p2, p3, p4, p5, p6]
   let allEvents := phases.foldl (fun acc p => acc ++ p.events) #[]
   let firstFail := phases.findSome? (·.failure)
   let passed := phases.all (·.passed)
@@ -186,9 +233,12 @@ def main (args : List String) : IO UInt32 := do
   IO.println s!"qemu-journey: running {repoRoot}/build.sh (timeout={timeoutSec}s)..."
   let t0 ← IO.monoMsNow
   let (rc, uart) ← QemuJourney.Main.runBuildAndQemu repoRoot timeoutSec
+  let (hostRc, hostOut) ←
+    if rc == 0 then QemuJourney.Main.runHostRef repoRoot
+    else pure (1, "skipped (build/QEMU failed)")
   let tDone ← IO.monoMsNow
 
-  let baseTrace := QemuJourney.Main.buildTrace t0 tDone rc uart
+  let baseTrace := QemuJourney.Main.buildTrace t0 tDone rc uart hostRc hostOut
   let (trace, validationErr?) :=
     match baseTrace.validate with
     | .ok () => (baseTrace, none)
@@ -204,6 +254,9 @@ def main (args : List String) : IO UInt32 := do
   IO.println "--- UART OUTPUT ---"
   IO.print uart
   if !uart.endsWith "\n" then IO.println ""
+  IO.println "--- HOST REFERENCE ORACLE ---"
+  IO.print hostOut
+  if !hostOut.endsWith "\n" then IO.println ""
   IO.println "-------------------"
   IO.print mdStr
   IO.println s!"qemu-journey: wrote {outDir / "trace.json"} and {outDir / "trace.md"}"
@@ -214,5 +267,5 @@ def main (args : List String) : IO UInt32 := do
   if !trace.passed then
     IO.eprintln s!"ERROR: qemu-journey FAILED: {trace.failure.getD "unknown failure"}"
     return 1
-  IO.println "qemu-journey: ALL 6 QEMU EL2/EL1 CHECKS PASSED & RunTrace.validate OK"
+  IO.println "qemu-journey: ALL 7 QEMU EL2/EL1 CHECKS & HOST PARITY PASSED & RunTrace.validate OK"
   return 0

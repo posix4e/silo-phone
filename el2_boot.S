@@ -74,6 +74,10 @@ el2_enter_el1:
     /* Do not trap FP/SIMD from EL1 */
     msr cptr_el2, xzr
 
+    /* Enable EL1 FP/SIMD (CPACR_EL1.FPEN bits [21:20] = 0b11) */
+    mov x2, #(3 << 20)
+    msr cpacr_el1, x2
+
     /* Clean EL1 control register (MMU off in EL1 initially; Stage-2 enforces isolation!) */
     ldr x2, =0x30d00800
     msr sctlr_el1, x2

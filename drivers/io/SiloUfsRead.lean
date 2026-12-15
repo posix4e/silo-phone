@@ -728,6 +728,76 @@ private partial def readBlockRetry (dmaPhysBase lun lba tries : UInt64) : BaseIO
 def readBlock (dmaPhysBase lun lba : UInt64) : BaseIO UInt64 :=
   readBlockRetry dmaPhysBase lun lba 6
 
+/-- Prepares and submits a multi-block (`1..16` × 4096-byte) SCSI `READ(10)` directly into
+    4 KiB-aligned `dataPhysBase` using a single zero-padded PRDT entry (`CRYPTO_ENABLE = 0`).
+    Caller MUST invalidate CPU cache for `[dataPhysBase, dataPhysBase + blocks * 4096)` around DMA. -/
+private def readBlocksOnce (dmaPhysBase dataPhysBase lun lba blocks : UInt64) : BaseIO UInt64 := do
+  if blocks == 0 || blocks > 16 || dataPhysBase == 0 || (dataPhysBase &&& 0xFFF) != 0 then
+    return ((0xE1 : UInt64) <<< 56) ||| (blocks &&& 0xFFFF)
+  let totalBytes : UInt64 := blocks * ufsBlockSize
+  dmaZeroWords dmaUtrdOff 8
+  dmaZeroWords dmaCmdUpiuOff 16
+  dmaZeroWords dmaRspUpiuOff 16
+  dmaZeroWords dmaPrdtOff 32
+
+  let ucdPhys := dmaPhysBase + dmaUcdOff
+  dmaWrite32 (dmaUtrdOff + 0x00) utrdDw0Read10
+  dmaWrite32 (dmaUtrdOff + 0x04) 0
+  dmaWrite32 (dmaUtrdOff + 0x08) utrdOcsInvalid
+  dmaWrite32 (dmaUtrdOff + 0x0C) 0
+  dmaWrite32 (dmaUtrdOff + 0x10) (ucdPhys &&& 0xFFFFFFFF).toUInt32
+  dmaWrite32 (dmaUtrdOff + 0x14) (ucdPhys >>> 32).toUInt32
+  dmaWrite32 (dmaUtrdOff + 0x18) utrdDw6Rsp
+  dmaWrite32 (dmaUtrdOff + 0x1C) utrdDw7Prdt1
+
+  dmaWrite32 (dmaCmdUpiuOff + 0x00) (cmdUpiuDw0 upiuTxnCommand upiuFlagsRead lun 0)
+  dmaWrite32 (dmaCmdUpiuOff + 0x04) 0
+  dmaWrite32 (dmaCmdUpiuOff + 0x08) 0
+  dmaWrite32 (dmaCmdUpiuOff + 0x0C) (bswap32 totalBytes)
+  dmaWrite32 (dmaCmdUpiuOff + 0x10) (read10CdbDw4 lba)
+  dmaWrite32 (dmaCmdUpiuOff + 0x14) (read10CdbDw5 lba blocks)
+  dmaWrite32 (dmaCmdUpiuOff + 0x18) (read10CdbDw6 blocks)
+  dmaWrite32 (dmaCmdUpiuOff + 0x1C) 0
+
+  dmaWrite32 (dmaPrdtOff + 0x00) (dataPhysBase &&& 0xFFFFFFFF).toUInt32
+  dmaWrite32 (dmaPrdtOff + 0x04) (dataPhysBase >>> 32).toUInt32
+  dmaWrite32 (dmaPrdtOff + 0x08) 0
+  dmaWrite32 (dmaPrdtOff + 0x0C) (totalBytes - 1).toUInt32
+
+  submitSlot0 dmaPhysBase true
+
+private partial def readBlocksRetry (dmaPhysBase dataPhysBase lun lba blocks tries : UInt64) : BaseIO UInt64 := do
+  let res ← readBlocksOnce dmaPhysBase dataPhysBase lun lba blocks
+  if (res >>> 32) != 1 then
+    return res
+  let txn  := (res >>> 24) &&& 0xFF
+  let rc   := (res >>> 16) &&& 0xFF
+  let stat := (res >>> 8) &&& 0xFF
+  if txn == upiuTxnResponse && rc == 0 && stat == 0 then
+    return res
+  if stat == 0x02 && tries > 1 then
+    delayMs 10
+    readBlocksRetry dmaPhysBase dataPhysBase lun lba blocks (tries - 1)
+  else
+    let wKey ← dmaRead32 (dmaRspUpiuOff + 0x24)
+    let wAsc ← dmaRead32 (dmaRspUpiuOff + 0x2C)
+    let hcs  ← hciRead32 regHcs
+    let senseKey := wKey.toUInt64 &&& 0x0F
+    let senseAsc := (wAsc.toUInt64 >>> 16) &&& 0xFF
+    return ((0xE7 : UInt64) <<< 56) |||
+           (senseAsc <<< 48) |||
+           (senseKey <<< 40) |||
+           (txn <<< 32) |||
+           (rc <<< 24) |||
+           (stat <<< 16) |||
+           ((hcs.toUInt64 &&& 0xFF) <<< 8) |||
+           (res &&& 0xFF)
+
+/-- Reads `1..16` contiguous 4096-byte blocks from `(lun, lba)` into 4 KiB-aligned `dataPhysBase`. -/
+@[export silo_ufs_read_blocks]
+def readBlocks (dmaPhysBase dataPhysBase lun lba blocks : UInt64) : BaseIO UInt64 :=
+  readBlocksRetry dmaPhysBase dataPhysBase lun lba blocks 4
+
 /-- Prepares and submits a single-block (4096-byte) SCSI `WRITE(10)` from `dmaPhysBase + 0x1000`.
     NEVER zeroes `dmaDataOff` (`0x1000`), preserving the caller's pre-filled 4096-byte payload. -/
 private def writeBlockOnce (dmaPhysBase lun lba : UInt64) : BaseIO UInt64 := do

@@ -355,6 +355,15 @@ def isSafeCs35VolCode (volRegCode : UInt64) : Bool :=
 def isValidCs35SlotWidth (bits : UInt64) : Bool :=
   bits == 16 || bits == 24 || bits == 32
 
+/-- Strict chime volume guard: `HPF_EN=1`, aligned `[2:0]==0`, and attenuated to **<= -24 dB**
+    (`0x4CF <= pcm <= 0x740`, i.e. `0xA678` mute through `0xBA00` `-24 dB`). Rejects `-12 dB`,
+    `-6 dB`, `0 dB`, and all positive gains! -/
+def isSafeChimeVolCode (volRegCode : UInt64) : Bool :=
+  if !isSafeCs35VolCode volRegCode then false
+  else
+    let pcm := (volRegCode >>> 3) &&& 0x7FF
+    pcm >= 0x4CF && pcm <= 0x740
+
 /-- Packs `(leftId32 <<< 32) | rightId32` for `silo_audio_probe_stereo_diag`. -/
 def stereoDiagPack (leftWord rightWord : UInt64) : UInt64 :=
   ((leftWord &&& 0xFFFFFFFF) <<< 32) ||| (rightWord &&& 0xFFFFFFFF)
@@ -420,6 +429,13 @@ theorem cs35_tdm_pll_vol_safety_verified :
     isSafeCs35VolCode 0x00000200 = false ∧ -- rejects HPF=0 +8 dB
     isSafeCs35VolCode 0x0000A679 = false ∧ -- rejects unaligned
     isSafeCs35VolCode 0x0001A678 = false ∧ -- rejects high bits
+    isSafeChimeVolCode cs35AmpDigVolMute = true ∧
+    isSafeChimeVolCode cs35AmpDigVolNeg24dB = true ∧
+    isSafeChimeVolCode cs35AmpDigVolNeg12dB = false ∧ -- rejects louder than -24 dB
+    isSafeChimeVolCode cs35AmpDigVolNeg6dB = false ∧
+    isSafeChimeVolCode cs35AmpDigVol0dB = false ∧
+    isSafeChimeVolCode 0x00008008 = false ∧
+    isSafeChimeVolCode 0x00000200 = false ∧
     isValidCs35SlotWidth 16 = true ∧
     isValidCs35SlotWidth 24 = true ∧
     isValidCs35SlotWidth 32 = true ∧
@@ -862,6 +878,29 @@ def audioSetPlaybackEnable (ampIdx enable volRegCode : UInt64) : BaseIO UInt64 :
   let wM ← cs35Write32 ampIdx cs35RegAmpOutMute 0
   if wV != 1 || wM != 1 then return 0
   return ((1 : UInt64) <<< 32) ||| (ampIdx <<< 16) ||| (volRegCode &&& 0xFFFF)
+
+/-- Safety-locked opt-in speaker chime window (boot default remains strictly MUTED `0xA678`):
+    - Hard-caps `durationMs ∈ [1, 500]` and `volRegCode <= -24 dB` (`0xBA00`).
+    - Requires CS35L41 PLL locked to live AoC BCLK (`0x0510` for 6.144 MHz / `0x0430` for 3.072 MHz).
+    - **Unconditionally auto-mutes** back to `0xA678` / `AMP_OUT_MUTE=0x10` / `ASP_ENABLES1=0` / `GLOBAL_EN=0`
+      before returning (even on mid-window error!) and verifies readback mute registers.
+    Returns `(1 <<< 32) | (durationMs <<< 16) | (volRegCode & 0xFFFF)` on clean play+re-mute, else `0`. -/
+@[export silo_audio_play_chime_window]
+def audioPlayChimeWindow (ampIdx durationMs volRegCode : UInt64) : BaseIO UInt64 := do
+  if ampIdx > 1 || durationMs == 0 || durationMs > 500 then return 0
+  let v := if volRegCode == 0 then cs35AmpDigVolNeg24dB else volRegCode
+  if !isSafeChimeVolCode v then return 0
+  let en ← audioSetPlaybackEnable ampIdx 1 v
+  if (en >>> 32) == 1 then
+    delayMs durationMs
+  let mutOk ← audioSetPlaybackEnable ampIdx 0 0
+  if (en >>> 32) != 1 || (mutOk >>> 32) != 1 then return 0
+  let rbV ← cs35Read32 ampIdx cs35RegAmpDigVol
+  let rbM ← cs35Read32 ampIdx cs35RegAmpOutMute
+  if (rbV >>> 32) != 1 || (rbV &&& 0xFFFF) != cs35AmpDigVolMute ||
+     (rbM >>> 32) != 1 || (rbM &&& cs35AmpOutMuteBit) == 0 then
+    return 0
+  return ((1 : UInt64) <<< 32) ||| (durationMs <<< 16) ||| (v &&& 0xFFFF)
 
 /-! ## 7. Zero-AoC Acoustic DTMF & Ringtone Engine (CS40L26A ROM DSP over `hsi2c_9@10C90000`) -/
 

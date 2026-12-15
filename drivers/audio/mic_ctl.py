@@ -242,6 +242,63 @@ def is_safe_cs35_vol_code(code: int) -> bool:
     return pcm == 0x000 or (0x4CF <= pcm <= 0x7FF)
 
 
+def is_safe_chime_vol_code(code: int) -> bool:
+    """Mirror of `SiloAudio.isSafeChimeVolCode` (strictly muted 0xA678 through -24 dB 0xBA00)."""
+    if not is_safe_cs35_vol_code(code):
+        return False
+    pcm = (code >> 3) & 0x7FF
+    return 0x4CF <= pcm <= 0x740
+
+
+# Verified verbatim from live FDT aoc@17000000 mboxes (384 B, 48 pairs) + mailbox-wc.ko:
+AOC_MBOX_INST0_BASE = 0x15200000  # irq_index 0..15 (control/debug iq=0, logging iq=10)
+AOC_MBOX_INST1_BASE = 0x15220000  # irq_index 16..31 (audio_output/input_control iq=16, rtp_tx iq=30)
+AOC_MBOX_INST2_BASE = 0x15240000  # irq_index 32..47 (unused)
+AOC_MBOX_INTGR0_OFF = 0x20
+AOC_MBOX_INTCR1_OFF = 0x44
+AOC_MBOX_INTSR1_OFF = 0x4C
+
+
+def aoc_mbox_base_for_irq(irq_idx: int) -> int:
+    """Mirror of `SiloMic.aocMboxBaseForIrqPure` (verbatim FDT `aoc@17000000`)."""
+    if 0 <= irq_idx < 16:
+        return AOC_MBOX_INST0_BASE
+    if 16 <= irq_idx < 32:
+        return AOC_MBOX_INST1_BASE
+    if 32 <= irq_idx < 48:
+        return AOC_MBOX_INST2_BASE
+    return 0
+
+
+def aoc_needs_doorbell(flags: int) -> bool:
+    """Mirror of `SiloMic.aocNeedsDoorbellPure` (`aoc_core.ko:0x8f78..0x8fa4`)."""
+    return (flags & 0x01070000) != 0x00010000
+
+
+def build_aoc_cmd_hdr(seq: int, total_sz: int, cmd_id: int) -> bytes:
+    return struct.pack("<BBHI", 0, seq & 0xFF, total_sz & 0xFFFF, cmd_id & 0xFFFFFFFF)
+
+
+def build_aoc_pb_set_params1(seq: int, ref_rate_hz: int, ch: int, bits: int, rate_code: int, stream_id: int, fmt_extra: int = 0) -> bytes:
+    bd = {8: 0, 16: 1, 24: 2, 32: 3}[bits]
+    return build_aoc_cmd_hdr(seq, 28, 0x00CE) + struct.pack(
+        "<IIIBBBBBBBB", 0, ref_rate_hz or 48000, 0, ch, bd, rate_code, 1, 0, stream_id, 1, fmt_extra
+    )
+
+
+def build_aoc_cap_set_params1(seq: int, ch: int, bits: int, rate_code: int, mic_mask: int, packed_mics: int, proc_flag: int = 0) -> bytes:
+    if not (1 <= ch <= 4):
+        raise ValueError(f"invalid capture channels: {ch}")
+    bd = {8: 0, 16: 1, 24: 3, 32: 3}[bits]  # differs from playback for 24-bit!
+    return build_aoc_cmd_hdr(seq, 22, 0x00E0) + struct.pack(
+        "<BBBBBBHIBB", ch, bd, rate_code, 1, 0, mic_mask, 0x040A, packed_mics & 0xFFFFFFFF, rate_code, proc_flag
+    )
+
+
+def build_aoc_path_bind(seq: int, src_id: int, sink_id: int, enable: int) -> bytes:
+    return build_aoc_cmd_hdr(seq, 11, 0x010F) + struct.pack("<BBB", src_id, sink_id, 1 if enable else 0)
+
+
 def build_hwmgr_msg(state_cmd: int) -> int:
     """Verbatim gsa.ko:0x14b0 8-byte LE struct {u32 msg_cmd=1, u32 aoc_cmd} packed as u64."""
     sc = state_cmd & 0xFFFFFFFF
@@ -503,7 +560,7 @@ def run_self_test() -> int:
     # 1. CRC-16-CCITT canonical vector & protocol magic disjointness
     assert crc16_ccitt(b"123456789") == 0x29B1
     assert SMIC_MAGIC not in OTHER_MAGICS
-    print("  [PASS 1/14] SMIC CRC-16-CCITT ('123456789'==0x29B1) & magic 'MC' disjointness")
+    print("  [PASS 1/17] SMIC CRC-16-CCITT ('123456789'==0x29B1) & magic 'MC' disjointness")
 
     # 2. SMIC framing round-trip & 1-bit CRC rejection
     pkt = smic_encode(MC_CMD_CAPTURE_PCM, 42, struct.pack("<I", 160))
@@ -512,7 +569,7 @@ def run_self_test() -> int:
     bad = bytearray(pkt)
     bad[-1] ^= 1
     assert smic_decode(bytes(bad)) is None
-    print("  [PASS 2/14] SMIC framing encode/decode & 1-bit CRC corruption rejection")
+    print("  [PASS 2/17] SMIC framing encode/decode & 1-bit CRC corruption rejection")
 
     # 3. 3rd-order CIC PDM-to-PCM decimator parity with SiloMic.lean
     pcm_sil, _ = cic_decimate_word(0xAAAAAAAA, 0)
@@ -525,19 +582,19 @@ def run_self_test() -> int:
     for _ in range(3):
         pcm_neg, st = cic_decimate_word(0x00000000, st)
     assert pcm_neg == -32256
-    print("  [PASS 3/14] 3rd-order CIC PDM decimator parity (silence=0, +FS=32256, -FS=-32256)")
+    print("  [PASS 3/17] 3rd-order CIC PDM decimator parity (silence=0, +FS=32256, -FS=-32256)")
 
     # 4. VU meter & ITU-T G.711 u-law parity with SiloMic.lean
     assert pcm_peak_to_vu(0) == 0 and pcm_peak_to_vu(4000) == 7 and pcm_peak_to_vu(32767) == 15
     assert pcm16_to_ulaw(0) == 0xFF and pcm16_to_ulaw(32767) == 0x80 and pcm16_to_ulaw(-32768) == 0x00
-    print("  [PASS 4/14] Audio VU bar (0..15) & ITU-T G.711 u-law bit-exact parity")
+    print("  [PASS 4/17] Audio VU bar (0..15) & ITU-T G.711 u-law bit-exact parity")
 
     # 5. Probe ACK decoder (DMIC1/2/3 PMIC rails + pd_aoc status)
     rails_w = (1 << 63) | (7 << 56) | (0x15 << 48) | (0xEE << 16) | (0xEE << 8) | 0xEE
     aoc_w = (0 << 63) | (0x0001 << 40) | (0x00 << 32)
     info = decode_probe_ack(struct.pack("<QQ", rails_w, aoc_w))
     assert info["rails_ok"] == 1 and info["en_mask"] == 7 and info["pd_aoc_on"] == 0
-    print("  [PASS 5/14] DMIC1/2/3 rail + pd_aoc probe ACK decoding")
+    print("  [PASS 5/17] DMIC1/2/3 rail + pd_aoc probe ACK decoding")
 
     # 6. 16-bit mono PCM WAV writer round-trip
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
@@ -551,7 +608,7 @@ def run_self_test() -> int:
     finally:
         if os.path.exists(wav_path):
             os.remove(wav_path)
-    print("  [PASS 6/14] 16-bit mono 16 kHz PCM WAV export round-trip")
+    print("  [PASS 6/17] 16-bit mono 16 kHz PCM WAV export round-trip")
 
     # 7. aoc_reserve firmware bounds & 4 KiB alignment checks
     assert is_valid_aoc_fw_image(0x94000000, 0x1020)
@@ -565,7 +622,7 @@ def run_self_test() -> int:
     assert not is_valid_aoc_fw_image(0x93FFF000, 0x2000)
     assert not is_valid_aoc_fw_image(0x97000000, 0x2000)
     assert not is_valid_aoc_fw_image(0xFFFFFFFFFFFFF000, 0x2000)
-    print("  [PASS 7/14] aoc_reserve firmware bounds, 4 KiB alignment & wrap rejection")
+    print("  [PASS 7/17] aoc_reserve firmware bounds, 4 KiB alignment & wrap rejection")
 
     # 8. GSA AoC command safety allowlist & structured return encoding
     for bad_cmd in (60, 61, 70, 92, 3, 0):
@@ -577,7 +634,7 @@ def run_self_test() -> int:
     err_w = pack_gsa_aoc_ret(False, 0x07, 0x8000005A, 0x0006)
     assert err_w == 0x00078000005A0006
     assert unpack_gsa_aoc_ret(err_w) == {"ok": 0, "err": 7, "rsp_cmd": 0x8000005A, "reason": 6}
-    print("  [PASS 8/14] GSA AoC command allowlist (blocks 60/61/70/92) & return word pack/unpack")
+    print("  [PASS 8/17] GSA AoC command allowlist (blocks 60/61/70/92) & return word pack/unpack")
 
     # 9. Verbatim gsa.ko Trusty hwmgr command/response encoding
     assert build_hwmgr_msg(AOC_CMD_START) == 0x0000000100000001
@@ -591,7 +648,7 @@ def run_self_test() -> int:
     assert parse_hwmgr_unload_rsp(struct.pack("<II", 0x80000002, 0))
     assert not parse_hwmgr_unload_rsp(struct.pack("<II", 0x80000002, 5))
     assert not parse_hwmgr_unload_rsp(struct.pack("<II", 0x80000001, 0))
-    print("  [PASS 9/14] Verbatim gsa.ko Trusty hwmgr START/SHUTDOWN/UNLOAD codec")
+    print("  [PASS 9/17] Verbatim gsa.ko Trusty hwmgr START/SHUTDOWN/UNLOAD codec")
 
     # 10. PCM16 triangle tone generator clamping & ring write bounds/RMW lane merge
     assert pcm16_tone_sample(0, 4096) == 0
@@ -616,7 +673,7 @@ def run_self_test() -> int:
     assert not is_valid_pcm_ring_slot(0x94000002, 0)
     assert merge_pcm16_lane(0x12345678, 0, 0xABCD) == 0x1234ABCD
     assert merge_pcm16_lane(0x12345678, 1, 0xABCD) == 0xABCD5678
-    print("  [PASS 10/14] PCM16 triangle tone clamping & aoc_reserve ring RMW helpers")
+    print("  [PASS 10/17] PCM16 triangle tone clamping & aoc_reserve ring RMW helpers")
 
     # 11. aoc.bin superbin header parser (synthetic + matches komodo 15231849-polygon layout)
     syn = bytearray(0x1100)
@@ -626,7 +683,7 @@ def run_self_test() -> int:
     sb = parse_aoc_superbin_info(bytes(syn))
     assert sb["ver"] == 1 and sb["dram_size"] == 0x01C00000 and sb["info_off"] == 0xC000
     assert sb["packed"] == 0x810001C00000C000
-    print("  [PASS 11/14] aoc.bin auth+superbin header parsing & bounds check")
+    print("  [PASS 11/17] aoc.bin auth+superbin header parsing & bounds check")
 
     # 12. Verified snd-soc-cs35l41.ko clock & safe volume guard parity
     assert CS35_GLOBAL_FS[48000] == 0x03 and CS35_GLOBAL_FS[16000] == 0x12 and CS35_GLOBAL_FS[8000] == 0x11
@@ -635,7 +692,7 @@ def run_self_test() -> int:
         assert is_safe_cs35_vol_code(ok_v)
     for bad_v in (0x8008, 0x0200, 0xA679, 0x1A678, 0x0000):
         assert not is_safe_cs35_vol_code(bad_v)
-    print("  [PASS 12/14] CS35L41 GLOBAL_FS/PLL/safe-volume guard parity")
+    print("  [PASS 12/17] CS35L41 GLOBAL_FS/PLL/safe-volume guard parity")
 
     # 13. Verbatim 22-entry aoc_pass_fw_information TLV table & DMA-buf heap VA layout
     assert aoc_heap_va(0x94000000, 0x03000000, 0) == 0x9AC00000
@@ -654,7 +711,7 @@ def run_self_test() -> int:
     assert entries[9][2] == 0x9ABEC000 and entries[10][2] == 0x00010000
     assert entries[11][2] == 1 and entries[15][2] == AOC_DEFAULT_RAND_SEED
     assert 0x1004 not in AOC_TLV22_KEYS
-    print("  [PASS 13/14] Verbatim aoc_core.ko 22-TLV table (276 B) & heap VA layout")
+    print("  [PASS 13/17] Verbatim aoc_core.ko 22-TLV table (276 B) & heap VA layout")
 
     # 14. Verbatim aoc_control_block parser (synthetic + ready magic 0xA0C00A0C)
     cb = bytearray(0xC0 + 2 * 0x5C)
@@ -666,8 +723,32 @@ def run_self_test() -> int:
     parsed = parse_aoc_control_block(bytes(cb))
     assert parsed["ready"] and parsed["service_count"] == 2 and parsed["services"][1]["name"] == "audio_playback0"
     assert parsed["services"][1]["d1"][0] == 0x15C000 and parsed["services"][1]["d1"][1] == 0x3C00
-    print("  [PASS 14/14] Verbatim aoc_control_block (0xA0C00A0C) & service descriptor parser")
-    print("ALL 14/14 Silo Mic mic_ctl.py self-tests PASSED!")
+    print("  [PASS 14/17] Verbatim aoc_control_block (0xA0C00A0C) & service descriptor parser")
+
+    # 15. Wave 4 CS35L41 chime volume cap (<= -24 dB 0xBA00) & doorbell rule
+    assert is_safe_chime_vol_code(CS35_VOL_MUTE) and is_safe_chime_vol_code(CS35_VOL_NEG24DB)
+    for loud in (CS35_VOL_NEG12DB, CS35_VOL_NEG6DB, CS35_VOL_0DB, 0x8008, 0x0200):
+        assert not is_safe_chime_vol_code(loud)
+    assert aoc_needs_doorbell(0x00000000) and aoc_needs_doorbell(0x00800000) and aoc_needs_doorbell(0x01F10000)
+    assert not aoc_needs_doorbell(0x00A10000) and not aoc_needs_doorbell(0x00B10000)
+    print("  [PASS 15/17] CS35L41 chime <= -24 dB guard & AoC doorbell mask rule")
+
+    # 16. Wave 4 ALSA command wire parity (0x00CE vs 0x00E0 24-bit code diff, 0x010F bind)
+    pb1 = build_aoc_pb_set_params1(7, 48000, 2, 24, 5, 0)
+    assert len(pb1) == 28 and pb1[21] == 2 and struct.unpack_from("<I", pb1, 4)[0] == 0x00CE
+    cap1 = build_aoc_cap_set_params1(9, 2, 24, 5, 0x07, 0xFF020100)
+    assert len(cap1) == 22 and cap1[9] == 3 and struct.unpack_from("<HI", cap1, 14) == (0x040A, 0xFF020100)
+    pb_bind = build_aoc_path_bind(2, 1, 0, 1)
+    assert len(pb_bind) == 11 and pb_bind[8:] == b"\x01\x00\x01"
+    print("  [PASS 16/17] Verbatim AOC_IPC_SPEC.md ALSA cmd wire builders (0x00CE/0x00E0/0x010F)")
+
+    # 17. Wave 5 FDT-verified mailbox-wc controller mapping (0x15200000/0x15220000/0x15240000)
+    assert aoc_mbox_base_for_irq(0) == 0x15200000 and aoc_mbox_base_for_irq(15) == 0x15200000
+    assert aoc_mbox_base_for_irq(16) == 0x15220000 and aoc_mbox_base_for_irq(30) == 0x15220000
+    assert aoc_mbox_base_for_irq(32) == 0x15240000 and aoc_mbox_base_for_irq(48) == 0
+    assert aoc_mbox_base_for_irq(16) != 0x154B0000  # aoc_req is NOT a mailbox controller
+    print("  [PASS 17/17] FDT-verified mailbox-wc base mapping (iq 0..47 -> 0x1520/22/240000)")
+    print("ALL 17/17 Silo Mic mic_ctl.py self-tests PASSED!")
     return 0
 
 

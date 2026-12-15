@@ -2,9 +2,9 @@
 
 **Files owned by `@audio-aoc`:**
 - `drivers/security/SiloTrustyTipc.lean` (`19` exports, `+silo_trusty_tipc_call_hwmgr`)
-- `drivers/audio/SiloAudio.lean` (`12` exports, `+3` opt-in CS35L41 TDM/volume/playback APIs; boot default stays muted)
-- `drivers/audio/SiloMic.lean` (`31` exports, verbatim `gsa.ko`+`aoc_core.ko` `hwmgr.aoc` codec + split load + 22-TLV + `aoc_control_block` service discovery & circular ring R/W helpers)
-- `drivers/audio/mic_ctl.py` (`14/14` offline self-tests + `--superbin-info` + `--ipc-info` + `build_aoc_param_tlv22`)
+- `drivers/audio/SiloAudio.lean` (`13` exports, `+3` opt-in CS35L41 TDM/volume/playback APIs + `silo_audio_play_chime_window` <= `-24 dB` / `<= 500 ms` auto-mute; boot default stays muted)
+- `drivers/audio/SiloMic.lean` (`54` exports, verbatim `gsa.ko`+`aoc_core.ko` `hwmgr.aoc` codec + split load + 22-TLV + `aoc_control_block` discovery + Wave 4/5 `AOC_IPC_SPEC.md` FDT `mailbox-wc` doorbell/ack/`aoc_req`/queue/ring/overflow-drop/log-drain + 13 ALSA cmd builders)
+- `drivers/audio/mic_ctl.py` (`17/17` offline self-tests + `--superbin-info` + `--ipc-info` + `build_aoc_param_tlv22` + ALSA cmd encoders + FDT `mailbox-wc` mapping)
 - `drivers/audio/AOC_BRINGUP_NOTES.md` (this file)
 
 ---
@@ -107,6 +107,16 @@ Unpacked from `vendor_kernel_boot_a` (`/tmp/silo_aoc_ext/vkb/lib/modules/{gsa.ko
   - `[73] audio_rtp_rx` (`R`, `iq=0`): `d0=(0xf81000, 0x1000)` (`0x96B81000`, 4 KiB)
 - Note: `HDR[0]` stayed `0` (not `0xA0C00A0C`) and all `bw/br/wo/ro` stayed `0`, so `silo_aoc_wait_control_ready` and `silo_aoc_ring_write_bytes`/`read_bytes` **fail closed** until `0xA0C00A0C` appears, while `silo_aoc_describe_service`/`read_service_name`/`find_audio_service` safely support read-only inspection (`bit62=0` when `HDR[0]==0`).
 
+### F. Wave 4 Live Boot-Log Proof & Protocol Implementation (`#82`, `#84`, `#85`)
+- All 3 AoC cores (`H1 [4]`, `H0 [3]`, `F1 [2]`) booted FreeRTOS 10.4.5 at `786 MHz` (`KM4 0x40802/0x10000`, zero panics/TLV rejects) — `[15] logging` (`256/256` slots) and `[16] debug` (`32/32` slots) both filled completely with `br=0`!
+- Slot `[42]` confirmed `audio_rtp_tx core 3 ch 14` (`irq_index=30 -> inst=1, ch=14`).
+- Slot `[44]` confirmed `MMAP supported base 0xba17c000 (sz:8388608)`.
+- Slot `[255]` ended on `AudOutCtrlH0 cmd ID: 0x0136, tag: 0x10, rc: 0` right as `logging` hit `256/256`.
+- Wave 4 adds `silo_aoc_drain_log_queue(ctrlPhys, 15/16)` so Phase B can drain `[15]`/`[16]` post-`START` and check if `HDR[0]` advances to `0xA0C00A0C`, **without ever spoofing `0xA0C00A0C`**.
+- Note: `AOC_IPC_SPEC.md` §4.4 confirmed `TDM_0_RX` uses `4 x S32_LE x 48 kHz = 6.144 MHz` (`CS35L41 PLL_CLK_CTRL 0x2C04 = 0x0510`, already supported by `silo_audio_set_tdm_config`).
+- Note: `AOC_IPC_SPEC.md` §1.3 prose had a minor off-by-1 on TLV keys `0x1011..0x1017`; `SiloMic.lean` keeps the verbatim `aoc_core.ko:0x28bc..0x28ec` order (`0x1011=seed, 0x1012=socRev, 0x1013=socType, 0x1014=gnssType, 0x1015=0, 0x1016=socProdId, 0x1017=wifiChip`).
+- See [AOC_IPC_SPEC.md](AOC_IPC_SPEC.md) for full `mailbox-wc` doorbell map, queue/ring framing, and ALSA command byte layouts.
+
 ---
 
 ## 3. Exact C Prototypes (New + Preserved Exports)
@@ -130,14 +140,39 @@ extern uint64_t silo_trusty_tipc_call_hwmgr(uint64_t shmPhys, uint32_t shmSize,
  *   +0x901C rspPayLen, +0x9020 rspSrc, +0x9024 rspDst, +0x9028 rspTruncated,
  *   +0x9050 lastRxId, +0x9054 lastRxLen (pollDataRspLoopV5 accepts src==expectRemote || src==0) */
 
-/* SiloAudio.lean (12 exports total — boot default stays MUTED; 3 NEW opt-in APIs): */
+/* SiloAudio.lean (13 exports total — boot default stays MUTED; 4 opt-in APIs): */
 extern uint64_t silo_audio_set_tdm_config(uint64_t ampIdx, uint64_t sampleRateHz,
                                           uint64_t bclkHz, uint64_t slotWidthBits, uint64_t rxSlot);
 extern uint64_t silo_audio_set_volume(uint64_t ampIdx, uint64_t volRegCode);
 extern uint64_t silo_audio_set_playback_enable(uint64_t ampIdx, uint64_t enable, uint64_t volRegCode);
+extern uint64_t silo_audio_play_chime_window(uint64_t ampIdx, uint64_t durationMs, uint64_t volRegCode); /* <=500 ms, <= -24 dB (0xBA00), unconditional auto-mute + readback verify */
 
-/* SiloMic.lean (31 exports total — verbatim gsa.ko + aoc_core.ko hwmgr/split-load/22-TLV/control-block/rings): */
+/* SiloMic.lean (54 exports total — verbatim gsa.ko + aoc_core.ko + AOC_IPC_SPEC.md Wave 4/5): */
 extern uint64_t silo_aoc_parse_superbin_info(uint64_t imgPhys, uint32_t imgSize);
+extern uint64_t silo_aoc_mbox_base_for_irq(uint32_t irqIdx); /* iq 0..15->0x15200000, 16..31->0x15220000, 32..47->0x15240000 */
+extern uint32_t silo_aoc_set_request(uint32_t enable); /* writes 1 pre-START / 0 post-0xA0C00A0C to 0x154B0000 */
+extern uint32_t silo_aoc_doorbell_ring_irq(uint32_t irqIdx); /* resolves exact FDT mailbox-wc instance */
+extern uint32_t silo_aoc_ack_mbox_irq(uint64_t mboxBase, uint32_t irqIdx); /* INTSR1(+0x4C) -> INTCR1(+0x44); 1=idle, 3=cleared */
+extern uint64_t silo_aoc_probe_build1050_hdr(uint64_t ctrlPhys); /* non-spoofing: bit63=1 | bit62=magicReady | cnt8<<48 | sz16<<32 | off16<<16 | hwVer16 */
+extern uint32_t silo_aoc_needs_doorbell(uint32_t flags); /* 1 iff (flags & 0x01070000) != 0x00010000 */
+extern uint32_t silo_aoc_doorbell_ring(uint64_t mboxBase, uint32_t irqIdx); /* writes 1u<<(irq&0xF) to mboxBase+0x20; gated on pd_aoc ON */
+extern uint64_t silo_aoc_queue_write_bytes(uint64_t ctrlPhys, uint32_t svcIdx, uint32_t dir, uint32_t numBytes); /* bw%n_slots, 8B hdr, gated on 0xA0C00A0C */
+extern uint64_t silo_aoc_queue_read_bytes(uint64_t ctrlPhys, uint32_t svcIdx, uint32_t dir, uint32_t maxBytes); /* br%n_slots, gated on 0xA0C00A0C */
+extern uint64_t silo_aoc_drain_log_queue(uint64_t ctrlPhys, uint32_t svcIdx); /* HDR[0]==0 restricted to 15/16 */
+/* Pure ALSA queue command builders (write LE bytes into tx_buf, return byte length or 0): */
+extern uint32_t silo_aoc_build_pb_set_params1(uint32_t seq, uint32_t refRateHz, uint32_t ch, uint32_t bits, uint32_t rateCode, uint32_t streamId, uint32_t fmtExtra); /* 0x00CE, 28B */
+extern uint32_t silo_aoc_build_pb_set_params2(uint32_t seq, uint32_t streamId, uint32_t periodBytes, uint32_t bufferBytes, uint32_t arg); /* 0x012A, 18B */
+extern uint32_t silo_aoc_build_path_bind(uint32_t seq, uint32_t srcId, uint32_t sinkId, uint32_t enable); /* 0x010F, 11B */
+extern uint32_t silo_aoc_build_sink_mode(uint32_t seq, uint32_t sinkId, uint32_t mode); /* 0x010E, 11B */
+extern uint32_t silo_aoc_build_pb_volume(uint32_t seq, uint32_t targetId, uint32_t streamId, uint32_t volume); /* 0x00D1, 18B (rejects VoIP stream 10) */
+extern uint32_t silo_aoc_build_pb_start_stop(uint32_t seq, uint32_t streamId, uint32_t enable); /* 0x00C9, 10B */
+extern uint32_t silo_aoc_build_voip_lifecycle(uint32_t seq, uint32_t enable); /* 0x0102/0x0103, 8B */
+extern uint32_t silo_aoc_build_cap_set_params1(uint32_t seq, uint32_t ch, uint32_t bits, uint32_t rateCode, uint32_t micMask, uint32_t packedMics, uint32_t procFlag); /* 0x00E0, 22B (24b->3) */
+extern uint32_t silo_aoc_build_cap_set_params2(uint32_t seq, uint32_t pcmDevId, uint32_t periodBytes, uint32_t bufferBytes); /* 0x0167, 17B */
+extern uint32_t silo_aoc_build_mic_mask_set(uint32_t seq, uint32_t key, uint32_t packedMics); /* 0x00E9, 18B */
+extern uint32_t silo_aoc_build_cap_mic_prepare(uint32_t seq, uint32_t micMode); /* 0x00D0, 9B */
+extern uint32_t silo_aoc_build_cap_proc_mode(uint32_t seq, uint32_t mode); /* 0x013F, 9B */
+extern uint32_t silo_aoc_build_cap_trigger(uint32_t seq, uint32_t start); /* 0x0125/0x00D1, 8B */
 extern uint64_t silo_aoc_wait_control_ready(uint64_t ctrlPhys, uint32_t timeoutMs); /* 0xA0C00A0C -> 0x805E005C000000C0, else 0xE5<<48 | lastMagic */
 extern uint64_t silo_aoc_describe_service(uint64_t ctrlPhys, uint32_t svcIdx, uint32_t dir); /* bit63=1|bit62=magicReady|(flg16<<56)|(sz24<<32)|off32 */
 extern uint64_t silo_aoc_read_service_name(uint64_t ctrlPhys, uint32_t svcIdx); /* writes NUL-term name to tx_buf */
@@ -189,10 +224,10 @@ extern uint64_t silo_mic_pcm_ring_write_frame(uint64_t ringPhys, uint32_t numSam
 | Target | Exports | `.o` Size | Stripped PIE `.elf` Size | `UNDEF` | Bad RT Syms |
 |---|---:|---:|---:|---:|---|
 | `SiloTrustyTipc.lean` | 19 | 189,000 B | 22,600 B (`-s`, `37,176 B` unstripped) | `0` | `NONE` |
-| `SiloAudio.lean` | 12 | 73,912 B | 11,376 B | `0` | `NONE` |
-| `SiloMic.lean` | 31 | 141,272 B | 14,912 B (`-s`, `23,512 B` unstripped) | `0` | `NONE` |
+| `SiloAudio.lean` | 13 | 75,832 B | 7,688 B (`-s`, `11,720 B` unstripped) | `0` | `NONE` |
+| `SiloMic.lean` | 54 | 178,304 B | 20,080 B (`-s`, `31,184 B` unstripped) | `0` | `NONE` |
 
-- Lean 4 compiler (`lean4-stack-v4 -c`): **0 errors, 0 warnings**; all kernel-checked `decide` proof bundles PASS (including `aoc_control_ring_verified`, `aoc_tlv22_heap_layout_verified`, `hwmgr` slice bounds/packing proofs, `cs35_tdm_pll_vol_safety_verified`, and `packAocSuperbinInfo`/`isValidPcmFrameRange` proofs).
-- Host C smoke test (`/tmp/silo_aoc_build/host_smoke`, `-Wall -Wextra -Werror`, trapping `initialize_Init`/`lean_alloc_ctor`/`lean_dec_ref`): **`AOC_TRUSTY_AUDIO_HOST_SMOKE_ALL_PASS`** (including real `aoc_bin_head4k.bin` + `aoc_bin_mid4k.bin`, real `/tmp/aoc_ipc_live.bin` 94-service table, fail-closed `HDR[0]==0` gating, simulated `0xA0C00A0C` wraparound ring R/W, and `6a_src0` Trusty `src=0` reply).
-- `python3 drivers/audio/mic_ctl.py --self-test`: **14/14 PASS**.
+- Lean 4 compiler (`lean4-stack-v4 -c`): **0 errors, 0 warnings**; all kernel-checked `decide` proof bundles PASS (including `aoc_ipc_spec_v4_verified` with FDT `mailbox-wc` mapping, `aoc_control_ring_verified`, `aoc_tlv22_heap_layout_verified`, `hwmgr` slice bounds/packing proofs, `cs35_tdm_pll_vol_safety_verified` with `isSafeChimeVolCode`, and `packAocSuperbinInfo`/`isValidPcmFrameRange` proofs).
+- Host C smoke test (`/tmp/silo_aoc_build/host_smoke`, `-Wall -Wextra -Werror`, trapping `initialize_Init`/`lean_alloc_ctor`/`lean_dec_ref`): **`AOC_TRUSTY_AUDIO_HOST_SMOKE_ALL_PASS`** (tests `1..9`: adds FDT `0x15200000`/`0x15220000`/`0x15240000` doorbell/ack, rejects `0x154B0000` & instance mismatch, `aoc_req` set/clear).
+- `python3 drivers/audio/mic_ctl.py --self-test`: **`17/17 PASS`**.
 - Zero edits to `pixel_main.c`, `build_pixel.sh`, or git state; zero USB-C calls by `@audio-aoc`.

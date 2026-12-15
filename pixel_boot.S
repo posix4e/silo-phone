@@ -180,6 +180,10 @@ el2_enter_el1:
     msr cntvoff_el2, xzr
     msr cptr_el2, xzr
 
+    /* Enable EL1 FP/SIMD (CPACR_EL1.FPEN bits [21:20] = 0b11) */
+    mov x4, #(3 << 20)
+    msr cpacr_el1, x4
+
     ldr x4, =0x30d00800
     msr sctlr_el1, x4
 

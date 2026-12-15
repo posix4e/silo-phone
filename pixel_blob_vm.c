@@ -1,4 +1,6 @@
 #include <stdint.h>
+#include "LNHvcCaps.h"
+#include "LNHvcDeniedOps.h"
 
 #define SILO_SECRET_CANARY 0xDEADBEEFCAFE5110ULL
 
@@ -98,6 +100,59 @@ void blob_vm_main(uint64_t silo_secret_addr, uint64_t shared_region_base) {
         passed++;
     } else {
         call_hvc(0, 6, 0, (bad_pin << 32) | good_pin);
+    }
+
+    /* TEST 6: Generated LNHvcCaps.h least-privilege HVC capability gating */
+    uint64_t cap_auth = call_hvc(LN_HVC_OP_AUTH, 0, 0, 0);
+    uint64_t cap_kc   = call_hvc(LN_HVC_OP_KEYCHAIN_GET, 0, 0, 0);
+    uint64_t cap_ble  = call_hvc(LN_HVC_OP_BLE_CONNECT, 0, 0, 0);
+    uint64_t cap_http = call_hvc(LN_HVC_DENIED_OP_HTTP_GET, 0, 0, 0);
+    uint64_t cap_ck   = call_hvc(LN_HVC_DENIED_OP_CLOUDKIT_SAVE, 0, 0, 0);
+    uint64_t cap_push = call_hvc(LN_HVC_DENIED_OP_PUSH_REGISTER, 0, 0, 0);
+    if (cap_auth == 1 && cap_kc == 1 && cap_ble == 1
+        && cap_http == 0xFFFFFFFFFFFFFFFFULL
+        && cap_ck   == 0xFFFFFFFFFFFFFFFFULL
+        && cap_push == 0xFFFFFFFFFFFFFFFFULL) {
+        call_hvc(0, 7, 1, 0);
+        passed++;
+    } else {
+        call_hvc(0, 7, 0, 0);
+    }
+
+    /* TEST 7: Split-trust EL2 trusted top band [0, 170) gate (op 5) */
+    uint64_t vp = (1344ULL << 16) | 2992ULL;
+    uint64_t fb_bad = call_hvc(5, 0xCAFEBABE12345678ULL, 40, vp);
+    shm[40] = 0x123456789ABCDEF0ULL; /* owner_hash */
+    shm[41] = 0ULL;                  /* issues = 0 */
+    __asm__ __volatile__("dmb ish" ::: "memory");
+    uint64_t fb_ok = call_hvc(5, 0xCAFEBABE12345678ULL, 170, vp);
+    if (fb_bad == 0xFFFFFFFFFFFFFFFFULL && fb_ok == 1ULL) {
+        call_hvc(0, 8, 1, 0);
+        passed++;
+    } else {
+        call_hvc(0, 8, 0, fb_ok);
+    }
+
+    /* TEST 8: Voice HVC AUTO-NET ordering & <= 160-sample PCMU frame gate (op 6) */
+    shm[48] = 0x564F49505F50434DULL; /* "VOIP_PCM" */
+    shm[49] = 0xA1B2C3D455667788ULL; /* checksum */
+    shm[50] = 0ULL;                  /* WIFI_SIP */
+    shm[51] = 0ULL;                  /* auto_net_done = 0 */
+    shm[52] = 0ULL;                  /* ACK */
+    __asm__ __volatile__("dmb ish" ::: "memory");
+    uint64_t v_pre_net = call_hvc(6, 160, 0, 2);
+    shm[51] = 1ULL;
+    __asm__ __volatile__("dmb ish" ::: "memory");
+    uint64_t v_oversize = call_hvc(6, 512, 0, 2);
+    uint64_t v_ok = call_hvc(6, 160, 0, 2);
+    if (v_pre_net == 0xFFFFFFFFFFFFFFFFULL
+        && v_oversize == 0xFFFFFFFFFFFFFFFFULL
+        && v_ok == 1ULL
+        && shm[52] == (0xA1B2C3D455667788ULL ^ 0x564F4950ULL)) {
+        call_hvc(0, 9, 1, 0);
+        passed++;
+    } else {
+        call_hvc(0, 9, 0, v_ok);
     }
 
     call_hvc(4, passed, 0, 0);

@@ -3,6 +3,7 @@
 #include <lean/lean.h>
 #include "font8x8.h"
 #include "fdt.h"
+#include "LNHvcCaps.h"
 
 #ifndef SILO_DEBUG_CRASH_GUARD
 #define SILO_DEBUG_CRASH_GUARD 1
@@ -20075,6 +20076,21 @@ lean_obj_res el2_uart_puts_tag(uint64_t tag, uint64_t a, uint64_t b) {
             a ? "[EL1/BLOB-VM] Test 5 PASS: @[secret] vault CT verified!\n\n"
               : "[EL1/BLOB-VM] Test 5 FAIL!\n\n");
         break;
+    case 107:
+        con_puts_col(a ? FB_GREEN : FB_RED,
+            a ? "[EL1/BLOB-VM] Test 6 PASS: LNHvcCaps.h HVC cap gate verified!\n\n"
+              : "[EL1/BLOB-VM] Test 6 FAIL!\n\n");
+        break;
+    case 108:
+        con_puts_col(a ? FB_GREEN : FB_RED,
+            a ? "[EL1/BLOB-VM] Test 7 PASS: Split-trust EL2 band [0,170) gate verified!\n\n"
+              : "[EL1/BLOB-VM] Test 7 FAIL!\n\n");
+        break;
+    case 109:
+        con_puts_col(a ? FB_GREEN : FB_RED,
+            a ? "[EL1/BLOB-VM] Test 8 PASS: Voice HVC AUTO-NET + 160-sample gate verified!\n\n"
+              : "[EL1/BLOB-VM] Test 8 FAIL!\n\n");
+        break;
     case 1:
         con_puts_col(FB_CYAN, "[EL2/SILO] Lean HVC(MODEM_SMS) magic=");
         con_puthex(a); con_puts(" len="); con_putdec(b); con_puts("\n");
@@ -20098,7 +20114,7 @@ lean_obj_res el2_uart_puts_tag(uint64_t tag, uint64_t a, uint64_t b) {
         break;
     case 4:
         con_puts_col(FB_GREEN, "[EL2/SILO] Blob VM finished: ");
-        con_putdec(a); con_puts("/5 passed\n");
+        con_putdec(a); con_puts("/8 passed\n");
         break;
     default:
         break;
@@ -20173,9 +20189,21 @@ struct trap_frame {
     uint64_t pad;
 };
 
+#define SILO_TRUSTED_TOP_BAND_PX 170ULL
+#define SILO_HVC_FB_SUBMIT       5ULL
+#define SILO_HVC_VOICE_FRAME     6ULL
+#define SILO_VOIP_PCM_MAGIC      0x564F49505F50434DULL
+#define SILO_VOIP_MAX_SAMPLES    160ULL
+
 static uint64_t traps_stage2_blocked = 0;
 static uint64_t traps_smc_blocked = 0;
 static uint64_t traps_hvc_handled = 0;
+static uint64_t traps_hvc_cap_allowed = 0;
+static uint64_t traps_hvc_cap_denied = 0;
+static uint64_t traps_fb_submits_accepted = 0;
+static uint64_t traps_fb_band_denied = 0;
+static uint64_t traps_voice_accepted = 0;
+static uint64_t traps_voice_denied = 0;
 
 void el2_panic_ext(uint64_t esr, uint64_t elr, uint64_t far,
                    uint64_t lr, uint64_t sp, uint64_t vec_kind) {
@@ -20280,6 +20308,59 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
     }
 
     if (ec == 0x16) {
+        uint64_t op = tf->x[0];
+        if (op >= 0x0100ULL && op <= 0x01FFULL) {
+            if (ln_hvc_allowed((uint16_t)op)) {
+                traps_hvc_cap_allowed++;
+                tf->x[0] = 1ULL;
+            } else {
+                traps_hvc_cap_denied++;
+                tf->x[0] = 0xFFFFFFFFFFFFFFFFULL;
+            }
+            return;
+        }
+        if (op == SILO_HVC_FB_SUBMIT) {
+            uint64_t fb_hash = tf->x[1];
+            uint64_t min_y_px = tf->x[2];
+            if (min_y_px < SILO_TRUSTED_TOP_BAND_PX) {
+                traps_fb_band_denied++;
+                con_puts_col(FB_RED, "[EL2/SILO] SPLIT-TRUST FB DENIED (EPERM): min_y=");
+                con_putdec(min_y_px); con_puts("\n");
+                fb_flush();
+                tf->x[0] = 0xFFFFFFFFFFFFFFFFULL;
+                return;
+            }
+            uint64_t owner_hash = el2_device_copy_word(320);
+            uint64_t issues = el2_device_copy_word(328);
+            if (fb_hash == 0ULL || owner_hash == 0ULL || issues != 0ULL) {
+                tf->x[0] = 0xFFFFFFFFFFFFFFFFULL;
+                return;
+            }
+            traps_fb_submits_accepted++;
+            con_puts_col(FB_CYAN, "[EL2/SILO] SPLIT-TRUST FB ACCEPTED: min_y=");
+            con_putdec(min_y_px); con_puts("\n");
+            tf->x[0] = 1ULL;
+            return;
+        }
+        if (op == SILO_HVC_VOICE_FRAME) {
+            uint64_t sample_count = tf->x[1];
+            uint64_t route_mode = tf->x[2];
+            uint64_t magic = el2_device_copy_word(384);
+            uint64_t checksum = el2_device_copy_word(392);
+            uint64_t route_shm = el2_device_copy_word(400);
+            uint64_t auto_net_done = el2_device_copy_word(408);
+            if (auto_net_done != 1ULL || magic != SILO_VOIP_PCM_MAGIC ||
+                sample_count < 1ULL || sample_count > SILO_VOIP_MAX_SAMPLES ||
+                route_mode > 1ULL || route_mode != route_shm) {
+                traps_voice_denied++;
+                tf->x[0] = 0xFFFFFFFFFFFFFFFFULL;
+                return;
+            }
+            (void)el2_device_write_word(416, checksum ^ 0x564F4950ULL);
+            traps_voice_accepted++;
+            tf->x[0] = 1ULL;
+            return;
+        }
         traps_hvc_handled++;
         uint64_t res = silo_handle_hvc(tf->x[0], tf->x[1], tf->x[2], tf->x[3]);
         if (res == 0x51100000ULL) {
@@ -20288,6 +20369,9 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
             con_puts("Stage-2 attacks blocked : "); con_putdec(traps_stage2_blocked); con_puts("\n");
             con_puts("Forbidden SMCs blocked  : "); con_putdec(traps_smc_blocked); con_puts("\n");
             con_puts("Lean HVC IPCs handled   : "); con_putdec(traps_hvc_handled); con_puts("\n");
+            con_puts("HVC caps allow/deny     : "); con_putdec(traps_hvc_cap_allowed); con_puts(" / "); con_putdec(traps_hvc_cap_denied); con_puts("\n");
+            con_puts("Split-trust FB ok/deny  : "); con_putdec(traps_fb_submits_accepted); con_puts(" / "); con_putdec(traps_fb_band_denied); con_puts("\n");
+            con_puts("Voice HVC ok/deny       : "); con_putdec(traps_voice_accepted); con_puts(" / "); con_putdec(traps_voice_denied); con_puts("\n");
             con_puts("@[secret] heap wipes    : "); con_putdec(total_secret_wipes);
             con_puts(" ("); con_putdec(total_secret_bytes_wiped); con_puts(" B)\n");
             con_puts_col(FB_GREEN, "STATUS: ALL CHECKS PASSED!\n\n");
@@ -23813,6 +23897,9 @@ void pixel_main(uint64_t fdt_pa, uint64_t runtime_base) {
     g_silo_secret_canary = SILO_SECRET_CANARY;
     g_secret_addr = (uint64_t)(uintptr_t)&g_silo_secret_canary;
     g_shared_base = g_arena_base + 0x02000000ULL; /* block 16: shared DeviceRegion */
+    /* EL1 safe ceiling on Pixel: blocks 24..38 (+0x0300_0000..+0x04DF_FFFF = 30 MiB)
+     * strictly below g_trusty_shm (+0x04E0_0000). Load EL1 FramebufferShell + OFL fonts here,
+     * outside EL2's 1 MiB boot.img. */
     g_guest_base  = g_arena_base + 0x03000000ULL; /* block 24: EL1 Blob VM */
     memset((void *)(uintptr_t)(g_arena_base + 0x04E00000ULL), 0, 0x40000u);
     el2_dcache_clean_range(g_arena_base + 0x04E00000ULL, 0x40000ULL);

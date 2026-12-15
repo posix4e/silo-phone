@@ -29,15 +29,21 @@ CFLAGS=(
   -isystem "$TOOLCHAIN/include/clang"
   -Os -fno-stack-protector -fpie
   -DSILO_DEBUG_CRASH_GUARD=${SILO_DEBUG_CRASH_GUARD:-1}
-  -mstrict-align -fdata-sections -ffunction-sections
+  -mstrict-align -mgeneral-regs-only -fdata-sections -ffunction-sections
 )
+
+echo "0. Checking generated LeanNative HVC capability header..."
+if [ "${SILO_REGEN_HVC:-0}" = "1" ] || [ ! -f build/LNHvcCaps.h ] || [ ! -f build/LNHvcDeniedOps.h ]; then
+  echo "   Generating build/LNHvcCaps.h (+ LNHvcDeniedOps.h) from LeanNativeShell.HvcTable..."
+  (cd tests/qemu_journey && lake exe gen-hvc ../../build/LNHvcCaps.h)
+fi
 
 echo "1. Compiling Pure-Lean 4 drivers with lean4-secret-handles (52 drivers: incremental, set FORCE_CLEAN=1 to rebuild all)..."
 compile_lean() {
   local mod="$1" src="$2"
   if [ "${FORCE_CLEAN:-0}" = "1" ] || [ ! -f "build/${mod}.o" ] || [ "$src" -nt "build/${mod}.o" ] || [ "include/lean/lean.h" -nt "build/${mod}.o" ]; then
     echo "   [lean] ${mod}"
-    "$LEAN_UNIFIED" -c "build/${mod}.c" "$src"
+    env -u LEAN_PATH -u LEAN_SRC_PATH -u LEAN_SYSROOT "$LEAN_UNIFIED" -c "build/${mod}.c" "$src"
     "$CC" -c "${CFLAGS[@]}" -I include -DNDEBUG -w -o "build/${mod}.o" "build/${mod}.c"
   fi
 }
@@ -96,13 +102,13 @@ compile_lean SiloModemControl drivers/modem/SiloModemControl.lean
 compile_lean SiloModemPktProc drivers/modem/SiloModemPktProc.lean
 
 echo "2. Building position-independent EL1 Blob VM..."
-"$CC" -c "${CFLAGS[@]}" -Wall -Wextra -Werror -o build/pixel_blob_vm.o pixel_blob_vm.c
+"$CC" -c "${CFLAGS[@]}" -I build -Wall -Wextra -Werror -o build/pixel_blob_vm.o pixel_blob_vm.c
 "$LD" -static -nostdlib --gc-sections --oformat binary -T pixel_blob_vm.ld -o build/blob_vm.bin build/pixel_blob_vm.o
 
 echo "3. Building position-independent ARM64 EL2 Silo Image..."
 "$CC" -c "${CFLAGS[@]}" -o build/pixel_boot.o pixel_boot.S
 "$CC" -c "${CFLAGS[@]}" -Wall -Wextra -Werror -o build/fdt.o fdt.c
-"$CC" -c "${CFLAGS[@]}" -I include -Wall -Wextra -Werror -o build/pixel_main.o pixel_main.c
+"$CC" -c "${CFLAGS[@]}" -I include -I build -Wall -Wextra -Werror -o build/pixel_main.o pixel_main.c
 "$CC" -c "${CFLAGS[@]}" -o build/blob_vm_embed.o blob_vm_embed.S
 
 "$LD" -pie -nostdlib --no-dynamic-linker --gc-sections --oformat binary -T pixel.ld \
@@ -123,12 +129,25 @@ if [ "${SILO_SKIP_QEMU:-0}" = "1" ]; then
   exit 0
 fi
 
-echo "5. Pre-flight test: booting build/silo-pixel.Image in QEMU (with real FDT in x0)..."
-qemu-system-aarch64 \
-  -M virt,virtualization=on,gic-version=3 \
-  -cpu max \
-  -smp 1 \
-  -m 256M \
-  -nographic \
-  -serial mon:stdio \
-  -kernel build/silo-pixel.Image
+PIXEL_QEMU_TIMEOUT="${SILO_QEMU_TIMEOUT:-60}"
+echo "5. Pre-flight test: booting build/silo-pixel.Image in QEMU (with real FDT in x0, timeout=${PIXEL_QEMU_TIMEOUT}s)..."
+python3 - "$PIXEL_QEMU_TIMEOUT" <<'PY'
+import subprocess, sys
+timeout_s = float(sys.argv[1])
+cmd = [
+    "qemu-system-aarch64",
+    "-M", "virt,virtualization=on,gic-version=3",
+    "-cpu", "max",
+    "-smp", "1",
+    "-m", "256M",
+    "-nographic",
+    "-serial", "mon:stdio",
+    "-kernel", "build/silo-pixel.Image",
+]
+try:
+    rc = subprocess.run(cmd, timeout=timeout_s).returncode
+except subprocess.TimeoutExpired:
+    sys.stderr.write(f"ERROR: Pixel QEMU pre-flight timed out after {timeout_s}s\n")
+    sys.exit(124)
+sys.exit(rc)
+PY

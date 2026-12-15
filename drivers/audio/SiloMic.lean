@@ -928,6 +928,25 @@ def aocPatchHeaderFull (ipcPhysBase : UInt64)
   if !(← writeAocTlvEntry (ipcPhysBase + 264) kAocWifiChip     wifiChip)   then return 0xE2
   return okBit ||| (aocParamCount22.toUInt64 <<< 32) ||| aocParamTotal276
 
+/-- Pure decoder for Tensor G4 `google,zuma-chipid` (`gs-chipid.ko` `.rodata+0x4f4`):
+    takes ONLY masked `r00` (`0x10000000`) and `r10` (`0x10000010`) — **never** reads `0x10000004` (`lot_id`).
+    Returns `(prodId32 <<< 32) | (pkgVer2 <<< 16) | (socType8 <<< 8) | rev8`. -/
+def decodeZumaChipIdPure (r00 r10 : UInt32) : UInt64 :=
+  let v0 := r00.toUInt64
+  let v1 := r10.toUInt64
+  let prodId := v0 &&& (0xFFFFF000 : UInt64)
+  let baseType := v0 &&& (0xFF : UInt64)
+  let socType := if prodId == 0x09855000 then baseType ||| ((v1 >>> 20) &&& (0x0F : UInt64)) else baseType
+  let mainRev := v0 &&& (0x0F : UInt64)
+  let subRev := (v1 >>> 16) &&& (0x0F : UInt64)
+  let rev := (mainRev <<< 4) ||| subRev
+  let pkgVer := (v1 >>> 24) &&& (0x03 : UInt64)
+  (prodId <<< 32) ||| (pkgVer <<< 16) ||| (socType <<< 8) ||| rev
+
+@[export silo_aoc_decode_chipid]
+def aocDecodeChipId (r00 r10 : UInt32) : UInt64 :=
+  decodeZumaChipIdPure r00 r10
+
 /-- ABI-compatible 5-arg wrapper delegating to `silo_aoc_patch_header_full` with verbatim
     `aoc_core.ko` defaults (`forceVnom=1` per `0x269c`, deterministic seed `0x5110A0C1`, zero SoC/DT IDs).
     Returns `(1 <<< 63) | (22 <<< 32) | 276` (`0x8000001600000114`) on OK, or `0xE1`/`0xE2`. -/
@@ -1650,6 +1669,304 @@ def aocRingReadBytes (ctrlPhys : UInt64) (svcIdx dir maxBytes : UInt32) : BaseIO
   if e0 != 0 || e1 != 0 then return 0
   return okBit ||| take
 
+/-! ### 5b. Full 20 ms VoIP / Audio PCM16 Ring Frame Hooks (`1..256` samples = `2..512 B`) -/
+
+def pcm16AbsMag (s16 : UInt64) : UInt64 :=
+  let s := s16 &&& (0xFFFF : UInt64)
+  if (s &&& (0x8000 : UInt64)) != 0 then ((0x10000 : UInt64) - s) &&& (0xFFFF : UInt64) else s
+
+def packPcm16FrameRet (samples peak : UInt64) : UInt64 :=
+  let clampedPeak := if peak > 32767 then (32767 : UInt64) else peak
+  let vu := (pcmPeakToVu clampedPeak.toUInt32).toUInt64
+  let bytes := (samples &&& (0xFFFF : UInt64)) <<< 1
+  okBit ||| (vu <<< 48) ||| (clampedPeak <<< 32) ||| (bytes <<< 16) ||| (samples &&& (0xFFFF : UInt64))
+
+def alignDropEven (diff ringSz : UInt64) : UInt64 :=
+  if diff > ringSz then
+    let rawDrop := diff - ringSz
+    if (rawDrop &&& (1 : UInt64)) != 0 then rawDrop + 1 else rawDrop
+  else 0
+
+private partial def ringWritePcm16Loop (ringBase ringSz wrOff idx count peak : UInt64) : BaseIO UInt64 := do
+  if idx >= count then return okBit ||| peak
+  let lo := (← rxRead8 (idx <<< 1).toUInt32).toUInt64 &&& (0xFF : UInt64)
+  let hi := (← rxRead8 ((idx <<< 1) + 1).toUInt32).toUInt64 &&& (0xFF : UInt64)
+  let ok0 ← probeWrite8Aligned (ringBase + wrOff) lo
+  let ok1 ← probeWrite8Aligned (ringBase + aocRingWrapAdd wrOff 1 ringSz) hi
+  if !ok0 || !ok1 then return 0
+  let mag := pcm16AbsMag (lo ||| (hi <<< 8))
+  let nextPeak := if mag > peak then mag else peak
+  ringWritePcm16Loop ringBase ringSz (aocRingWrapAdd wrOff 2 ringSz) (idx + 1) count nextPeak
+
+/-- Atomically writes `1..256` little-endian PCM16 samples (`2..512 B`, e.g. full 20 ms / 160-sample
+    8 kHz VoIP frame = `320 B`) from `rx_buf[0 .. 2*numSamples-1]` into a verified AoC circular **ring**
+    service (`type == 1`, e.g. `audio_voip_rx` `[40]` `dir=1` or `audio_playback0` `[26]` `dir=1`).
+    Strictly gated on `HDR[0] == 0xA0C00A0C`, even `ring_size >= 2`, and all-or-nothing free space
+    (`avail >= 2*numSamples`). Caller must `dc cvac` + `dsb sy` after return (no doorbell for non-push rings).
+    Returns `(1 <<< 63) | (vu4 <<< 48) | (peak16 <<< 32) | (bytes16 <<< 16) | samples16`, or `0`. -/
+@[export silo_aoc_ring_write_pcm16_frame]
+def aocRingWritePcm16Frame (ctrlPhys : UInt64) (svcIdx dir numSamples : UInt32) : BaseIO UInt64 := do
+  let nSamples := numSamples.toUInt64
+  if nSamples == 0 || nSamples > 256 || dir.toUInt64 > 1 || !isValidAocDramRange ctrlPhys 0x40 then return 0
+  let nBytes := nSamples <<< 1
+  let magic ← probeRead32 ctrlPhys
+  let cnt   ← probeRead32 (ctrlPhys + aocCtrlOffSvcCnt)
+  let sz    ← probeRead32 (ctrlPhys + aocCtrlOffSvcSize)
+  let off   ← probeRead32 (ctrlPhys + aocCtrlOffSvcOff)
+  if magic == faultSentinel || cnt == faultSentinel || sz == faultSentinel || off == faultSentinel then return 0
+  if !isValidAocCtrlHdr magic cnt sz off false || svcIdx.toUInt64 >= cnt.toUInt64 then return 0
+  let svcPa := aocSvcAddr ctrlPhys off.toUInt64 svcIdx.toUInt64 sz.toUInt64
+  if !isValidAocDramRange svcPa sz.toUInt64 then return 0
+  let flags ← probeRead32 (svcPa + aocSvcOffFlags)
+  if flags == faultSentinel || (flags.toUInt64 &&& aocSvcTypeMask) != aocSvcTypeRing then return 0
+  let dirPa := svcPa + (if dir.toUInt64 == 0 then 0 else aocSvcDirStride)
+  let rOff  ← probeRead32 (dirPa + aocSvcOffRingBase)
+  let rSz   ← probeRead32 (dirPa + aocSvcOffRingSize)
+  let bw    ← probeRead32 (dirPa + aocSvcOffBytesWr)
+  let br    ← probeRead32 (dirPa + aocSvcOffBytesRd)
+  let wo    ← probeRead32 (dirPa + aocSvcOffWrOff)
+  if rOff == faultSentinel || rSz == faultSentinel || bw == faultSentinel || br == faultSentinel || wo == faultSentinel then return 0
+  let ringBase := ctrlPhys + rOff.toUInt64
+  let ringSz := rSz.toUInt64
+  if ringSz < 2 || (ringSz &&& (1 : UInt64)) != 0 || wo.toUInt64 >= ringSz || !isValidAocDramRange ringBase ringSz then return 0
+  if aocRingAvailToWrite ringSz bw.toUInt64 br.toUInt64 < nBytes then return 0
+  let res ← ringWritePcm16Loop ringBase ringSz wo.toUInt64 0 nSamples 0
+  if (res &&& okBit) == 0 then return 0
+  let peak := res &&& (0xFFFF : UInt64)
+  let newBw := (bw.toUInt64 + nBytes) &&& (0xFFFFFFFF : UInt64)
+  let newWo := aocRingWrapAdd wo.toUInt64 nBytes ringSz
+  let e0 ← probeWrite32 (dirPa + aocSvcOffBytesWr) newBw.toUInt32
+  let e1 ← probeWrite32 (dirPa + aocSvcOffWrOff) newWo.toUInt32
+  if e0 != 0 || e1 != 0 then return 0
+  return packPcm16FrameRet nSamples peak
+
+private partial def ringReadPcm16Loop (ringBase ringSz rdOff idx count peak : UInt64) : BaseIO UInt64 := do
+  if idx >= count then return okBit ||| peak
+  let lo ← probeRead8Aligned (ringBase + rdOff)
+  let hi ← probeRead8Aligned (ringBase + aocRingWrapAdd rdOff 1 ringSz)
+  if lo > 0xFF || hi > 0xFF then return 0
+  txWrite8 (idx <<< 1).toUInt32 lo.toUInt32
+  txWrite8 ((idx <<< 1) + 1).toUInt32 hi.toUInt32
+  let mag := pcm16AbsMag (lo ||| (hi <<< 8))
+  let nextPeak := if mag > peak then mag else peak
+  ringReadPcm16Loop ringBase ringSz (aocRingWrapAdd rdOff 2 ringSz) (idx + 1) count nextPeak
+
+/-- Reads up to `maxSamples` (`1..256`, e.g. full 20 ms / 160-sample 8 kHz VoIP frame = `320 B`)
+    from a verified AoC circular **ring** service (`type == 1`, e.g. `audio_voip_tx` `[59]` `dir=0`
+    or `audio_capture0` `[54]` `dir=0`) into `tx_buf[0 .. 2*samplesRead-1]`.
+    Enforces whole-sample (2 B) reads and sample-aligned overflow drop (`aoc_core.ko:0x75c8..0x7654`).
+    Strictly gated on `HDR[0] == 0xA0C00A0C`. Caller must `dc civac` before read and `dc cvac` + `dsb sy` after.
+    Returns `(1 <<< 63) | (vu4 <<< 48) | (peak16 <<< 32) | (bytes16 <<< 16) | samplesRead`, or `0`. -/
+@[export silo_aoc_ring_read_pcm16_frame]
+def aocRingReadPcm16Frame (ctrlPhys : UInt64) (svcIdx dir maxSamples : UInt32) : BaseIO UInt64 := do
+  let capSamples := maxSamples.toUInt64
+  if capSamples == 0 || capSamples > 256 || dir.toUInt64 > 1 || !isValidAocDramRange ctrlPhys 0x40 then return 0
+  let magic ← probeRead32 ctrlPhys
+  let cnt   ← probeRead32 (ctrlPhys + aocCtrlOffSvcCnt)
+  let sz    ← probeRead32 (ctrlPhys + aocCtrlOffSvcSize)
+  let off   ← probeRead32 (ctrlPhys + aocCtrlOffSvcOff)
+  if magic == faultSentinel || cnt == faultSentinel || sz == faultSentinel || off == faultSentinel then return 0
+  if !isValidAocCtrlHdr magic cnt sz off false || svcIdx.toUInt64 >= cnt.toUInt64 then return 0
+  let svcPa := aocSvcAddr ctrlPhys off.toUInt64 svcIdx.toUInt64 sz.toUInt64
+  if !isValidAocDramRange svcPa sz.toUInt64 then return 0
+  let flags ← probeRead32 (svcPa + aocSvcOffFlags)
+  if flags == faultSentinel || (flags.toUInt64 &&& aocSvcTypeMask) != aocSvcTypeRing then return 0
+  let dirPa := svcPa + (if dir.toUInt64 == 0 then 0 else aocSvcDirStride)
+  let rOff  ← probeRead32 (dirPa + aocSvcOffRingBase)
+  let rSz   ← probeRead32 (dirPa + aocSvcOffRingSize)
+  let bw    ← probeRead32 (dirPa + aocSvcOffBytesWr)
+  let br    ← probeRead32 (dirPa + aocSvcOffBytesRd)
+  let ro    ← probeRead32 (dirPa + aocSvcOffRdOff)
+  if rOff == faultSentinel || rSz == faultSentinel || bw == faultSentinel || br == faultSentinel || ro == faultSentinel then return 0
+  let ringBase := ctrlPhys + rOff.toUInt64
+  let ringSz := rSz.toUInt64
+  if ringSz < 2 || (ringSz &&& (1 : UInt64)) != 0 || ro.toUInt64 >= ringSz || !isValidAocDramRange ringBase ringSz then return 0
+  let diff := (bw.toUInt64 - br.toUInt64) &&& (0xFFFFFFFF : UInt64)
+  let drop := alignDropEven diff ringSz
+  let curBr := (br.toUInt64 + drop) &&& (0xFFFFFFFF : UInt64)
+  let curRo :=
+    if drop != 0 then modU32NoHelper ((ro.toUInt64 + drop) &&& (0xFFFFFFFF : UInt64)) ringSz
+    else ro.toUInt64
+  let availBytes := aocRingAvailToRead ringSz bw.toUInt64 curBr
+  let availSamples := availBytes >>> 1
+  let takeSamples := if availSamples > capSamples then capSamples else availSamples
+  if takeSamples == 0 then
+    if drop != 0 then
+      let _ ← probeWrite32 (dirPa + aocSvcOffBytesRd) curBr.toUInt32
+      let _ ← probeWrite32 (dirPa + aocSvcOffRdOff) curRo.toUInt32
+    return okBit
+  let takeBytes := takeSamples <<< 1
+  let res ← ringReadPcm16Loop ringBase ringSz curRo 0 takeSamples 0
+  if (res &&& okBit) == 0 then return 0
+  let peak := res &&& (0xFFFF : UInt64)
+  let newBr := (curBr + takeBytes) &&& (0xFFFFFFFF : UInt64)
+  let newRo := aocRingWrapAdd curRo takeBytes ringSz
+  let e0 ← probeWrite32 (dirPa + aocSvcOffBytesRd) newBr.toUInt32
+  let e1 ← probeWrite32 (dirPa + aocSvcOffRdOff) newRo.toUInt32
+  if e0 != 0 || e1 != 0 then return 0
+  return packPcm16FrameRet takeSamples peak
+
+/-- Flushes stale bytes in an AoC->AP (`dir0`) circular **ring** service (`type == 1`, e.g.
+    `audio_capture0` `[54]` before `0x0125`, `audio_voip_tx` `[59]` at call start) by advancing
+    `bytes_read = bytes_written` and `read_offset = bw % ring_size`.
+    Strictly gated on `HDR[0] == 0xA0C00A0C` and `dir == 0`. Returns `(1 <<< 63) | droppedBytes`, or `0`. -/
+@[export silo_aoc_ring_flush_read]
+def aocRingFlushRead (ctrlPhys : UInt64) (svcIdx dir : UInt32) : BaseIO UInt64 := do
+  if dir.toUInt64 != 0 || !isValidAocDramRange ctrlPhys 0x40 then return 0
+  let magic ← probeRead32 ctrlPhys
+  let cnt   ← probeRead32 (ctrlPhys + aocCtrlOffSvcCnt)
+  let sz    ← probeRead32 (ctrlPhys + aocCtrlOffSvcSize)
+  let off   ← probeRead32 (ctrlPhys + aocCtrlOffSvcOff)
+  if magic == faultSentinel || cnt == faultSentinel || sz == faultSentinel || off == faultSentinel then return 0
+  if !isValidAocCtrlHdr magic cnt sz off false || svcIdx.toUInt64 >= cnt.toUInt64 then return 0
+  let svcPa := aocSvcAddr ctrlPhys off.toUInt64 svcIdx.toUInt64 sz.toUInt64
+  if !isValidAocDramRange svcPa sz.toUInt64 then return 0
+  let flags ← probeRead32 (svcPa + aocSvcOffFlags)
+  if flags == faultSentinel || (flags.toUInt64 &&& aocSvcTypeMask) != aocSvcTypeRing then return 0
+  let rOff  ← probeRead32 (svcPa + aocSvcOffRingBase)
+  let rSz   ← probeRead32 (svcPa + aocSvcOffRingSize)
+  let bw    ← probeRead32 (svcPa + aocSvcOffBytesWr)
+  let br    ← probeRead32 (svcPa + aocSvcOffBytesRd)
+  if rOff == faultSentinel || rSz == faultSentinel || bw == faultSentinel || br == faultSentinel then return 0
+  let ringBase := ctrlPhys + rOff.toUInt64
+  let ringSz := rSz.toUInt64
+  if ringSz == 0 || !isValidAocDramRange ringBase ringSz then return 0
+  let dropped := (bw.toUInt64 - br.toUInt64) &&& (0xFFFFFFFF : UInt64)
+  let newRo := modU32NoHelper bw.toUInt64 ringSz
+  let e0 ← probeWrite32 (svcPa + aocSvcOffBytesRd) bw
+  let e1 ← probeWrite32 (svcPa + aocSvcOffRdOff) newRo.toUInt32
+  if e0 != 0 || e1 != 0 then return 0
+  return okBit ||| dropped
+
+def signExtS16 (s16 : UInt64) : UInt64 :=
+  let s := s16 &&& (0xFFFF : UInt64)
+  if (s &&& (0x8000 : UInt64)) != 0 then s ||| (0xFFFFFFFFFFFF0000 : UInt64) else s
+
+-- Exact signed divide-by-6 over [-196608, +196602] using shift-add multiply by 10923 (0x2AAB) >> 16.
+-- Zero `lean_uint64_mul` or `lean_uint64_div`; satisfies `div6S16Pure (6 * x) = x` for all `s16`.
+def div6S16Pure (sum6 : UInt64) : UInt64 :=
+  let neg := (sum6 &&& ((1 : UInt64) <<< 63)) != 0
+  let mag := if neg then (0 : UInt64) - sum6 else sum6
+  let q := ((mag <<< 13) + (mag <<< 11) + (mag <<< 9) + (mag <<< 7) + (mag <<< 5) + (mag <<< 3) + (mag <<< 1) + mag) >>> 16
+  let signed := if neg then (0 : UInt64) - q else q
+  clampS16 signed
+
+private def rxReadS16Le (sampleIdx : UInt64) : BaseIO UInt64 := do
+  let lo := (← rxRead8 (sampleIdx <<< 1).toUInt32).toUInt64 &&& (0xFF : UInt64)
+  let hi := (← rxRead8 ((sampleIdx <<< 1) + 1).toUInt32).toUInt64 &&& (0xFF : UInt64)
+  return signExtS16 (lo ||| (hi <<< 8))
+
+private def txWriteS16Le (sampleIdx val : UInt64) : BaseIO Unit := do
+  txWrite8 (sampleIdx <<< 1).toUInt32 (val &&& (0xFF : UInt64)).toUInt32
+  txWrite8 ((sampleIdx <<< 1) + 1).toUInt32 ((val >>> 8) &&& (0xFF : UInt64)).toUInt32
+
+private partial def decimate48kTo8kLoop (idx count : UInt64) : BaseIO Unit := do
+  if idx >= count then return ()
+  let b := (idx <<< 2) + (idx <<< 1) -- idx * 6 (zero mul helper)
+  let s0 ← rxReadS16Le b
+  let s1 ← rxReadS16Le (b + 1)
+  let s2 ← rxReadS16Le (b + 2)
+  let s3 ← rxReadS16Le (b + 3)
+  let s4 ← rxReadS16Le (b + 4)
+  let s5 ← rxReadS16Le (b + 5)
+  let avg := div6S16Pure (s0 + s1 + s2 + s3 + s4 + s5)
+  txWriteS16Le idx avg
+  decimate48kTo8kLoop (idx + 1) count
+
+/-- 6:1 boxcar-averaged PCM16 decimator (`48 kHz -> 8 kHz`): reads `6 * outSamples` LE PCM16
+    samples from `rx_buf[0 .. 12*outSamples-1]` (`<= 960 B`) and writes `outSamples` (`1..80`)
+    LE PCM16 samples to `tx_buf[0 .. 2*outSamples-1]` (keeps `tx_buf[1024..1423]` SIP ctx intact!).
+    Returns `outSamples`, or `0` if `outSamples == 0 || outSamples > 80`. -/
+@[export silo_aoc_pcm16_decimate_48k_to_8k]
+def aocPcm16Decimate48kTo8k (outSamples : UInt32) : BaseIO UInt32 := do
+  let n := outSamples.toUInt64
+  if n == 0 || n > 80 then return 0
+  decimate48kTo8kLoop 0 n
+  return outSamples
+
+private partial def upsample8kTo48kLoop (idx count : UInt64) : BaseIO Unit := do
+  if idx >= count then return ()
+  let s ← rxReadS16Le idx
+  let b := (idx <<< 2) + (idx <<< 1) -- idx * 6
+  txWriteS16Le b       s
+  txWriteS16Le (b + 1) s
+  txWriteS16Le (b + 2) s
+  txWriteS16Le (b + 3) s
+  txWriteS16Le (b + 4) s
+  txWriteS16Le (b + 5) s
+  upsample8kTo48kLoop (idx + 1) count
+
+/-- 1:6 PCM16 upsampler (`8 kHz -> 48 kHz`, zero-order hold): reads `inSamples` (`1..80`)
+    LE PCM16 samples from `rx_buf[0 .. 2*inSamples-1]` and writes `6 * inSamples` (`<= 480`, `<= 960 B`)
+    LE PCM16 samples to `tx_buf[0 .. 12*inSamples-1]` (keeps `tx_buf[1024..1423]` SIP ctx intact!).
+    Pair `inSamples=40` (`-> 240` samples, `480 B`) with `silo_aoc_ring_write_pcm16_frame(..., 240)`.
+    Returns `6 * inSamples`, or `0` if `inSamples == 0 || inSamples > 80`. -/
+@[export silo_aoc_pcm16_upsample_8k_to_48k]
+def aocPcm16Upsample8kTo48k (inSamples : UInt32) : BaseIO UInt32 := do
+  let n := inSamples.toUInt64
+  if n == 0 || n > 80 then return 0
+  upsample8kTo48kLoop 0 n
+  return (((n <<< 2) + (n <<< 1)) &&& (0xFFFFFFFF : UInt64)).toUInt32
+
+-- Exact signed divide-by-6 over [-524287, +524287] using shift-add multiply by 0x2AAAB (174763) >>> 20.
+-- Since 0x2AAAB * 6 = 2^20 + 2, `(mag * 0x2AAAB) >>> 20 = trunc(mag / 6)` for all `mag < 524288`
+-- (covers full `|(cur - prev) * 6| <= 65535 * 6 = 393210`). Zero `lean_uint64_mul` or `lean_uint64_div`.
+def div6ExactS16Pure (num : UInt64) : UInt64 :=
+  let neg := (num &&& ((1 : UInt64) <<< 63)) != 0
+  let mag := if neg then (0 : UInt64) - num else num
+  let t1 := mag + (mag <<< 2)                  -- * 5
+  let t2 := t1 + (t1 <<< 4)                    -- * 0x55
+  let t3 := t2 + (t2 <<< 8)                    -- * 0x5555
+  let t4 := (t3 <<< 1) + (mag <<< 17) + mag    -- * 0x2AAAB
+  let q := t4 >>> 20
+  if neg then (0 : UInt64) - q else q
+
+/-- Linear interpolation step `k ∈ 0..5` from signed `prev` to signed `cur`:
+    `y = prev + ((cur - prev) * (k + 1)) / 6` (exact trunc-toward-zero), clamped to signed 16-bit. -/
+def interp6S16Pure (prev cur k : UInt64) : UInt64 :=
+  let p := signExtS16 prev
+  let c := signExtS16 cur
+  let d := c - p
+  let prod :=
+    if k == 0 then d
+    else if k == 1 then d <<< 1
+    else if k == 2 then (d <<< 1) + d
+    else if k == 3 then d <<< 2
+    else if k == 4 then (d <<< 2) + d
+    else (d <<< 2) + (d <<< 1)
+  clampS16 (p + div6ExactS16Pure prod)
+
+private partial def upsample8kMonoTo48kStereoLoop (idx count prev : UInt64) : BaseIO Unit := do
+  if idx >= count then return ()
+  let cur ← rxReadS16Le idx
+  let y0 := interp6S16Pure prev cur 0
+  let y1 := interp6S16Pure prev cur 1
+  let y2 := interp6S16Pure prev cur 2
+  let y3 := interp6S16Pure prev cur 3
+  let y4 := interp6S16Pure prev cur 4
+  let y5 := interp6S16Pure prev cur 5
+  let sBase := ((idx <<< 2) + (idx <<< 1)) <<< 1 -- idx * 12 int16 samples (6 stereo L=R frames)
+  txWriteS16Le sBase        y0; txWriteS16Le (sBase + 1)  y0
+  txWriteS16Le (sBase + 2)  y1; txWriteS16Le (sBase + 3)  y1
+  txWriteS16Le (sBase + 4)  y2; txWriteS16Le (sBase + 5)  y2
+  txWriteS16Le (sBase + 6)  y3; txWriteS16Le (sBase + 7)  y3
+  txWriteS16Le (sBase + 8)  y4; txWriteS16Le (sBase + 9)  y4
+  txWriteS16Le (sBase + 10) y5; txWriteS16Le (sBase + 11) y5
+  upsample8kMonoTo48kStereoLoop (idx + 1) count cur
+
+/-- 1:6 linear-interpolating mono->stereo PCM16 upsampler (`8 kHz mono -> 48 kHz 2-ch stereo`):
+    reads `inSamples ∈ 1..40` signed LE PCM16 mono samples from `rx_buf[0 .. 2*inSamples-1]`,
+    interpolates 6 stereo L=R frames per input sample starting from `prevSample` (masked/sign-extended `s16`)
+    using `y = prev + ((cur - prev) * (k + 1)) / 6`, and writes `12 * inSamples` int16 samples
+    (`<= 480` int16 = `<= 960 B`) to `tx_buf[0 .. 24*inSamples-1]` (keeps `tx_buf[1024..1423]` SIP ctx intact!).
+    Returns `12 * inSamples`, or `0` if `inSamples == 0 || inSamples > 40`. -/
+@[export silo_aoc_pcm16_upsample_8k_mono_to_48k_stereo]
+def aocPcm16Upsample8kMonoTo48kStereo (inSamples prevSample : UInt32) : BaseIO UInt32 := do
+  let n := inSamples.toUInt64
+  if n == 0 || n > 40 then return 0
+  upsample8kMonoTo48kStereoLoop 0 n (signExtS16 prevSample.toUInt64)
+  return (((n <<< 3) + (n <<< 2)) &&& (0xFFFFFFFF : UInt64)).toUInt32
+
 /-! ## 6. Wave 4 `AOC_IPC_SPEC.md` Doorbell, Queue (`Q`) Transport & Verbatim ALSA Cmd Builders -/
 
 def aocNeedsDoorbellPure (flags : UInt32) : Bool :=
@@ -2044,6 +2361,141 @@ def aocBuildCapTrigger (seq start : UInt32) : BaseIO UInt32 := do
   txWriteAocCmdHdr seq.toUInt64 8 (if start != 0 then 0x0125 else 0x00D1)
   return 8
 
+/-- Encodes `0x0144` (`10 B`) `VOIP TX` mic-input open (`aoc_audio_modem_mic_input:0x1102c`;
+    pass `micInput=1, mappedInput=1` for built-in DMICs on `audio_input_control [11]`). -/
+@[export silo_aoc_build_voip_mic_open]
+def aocBuildVoipMicOpen (seq micInput mappedInput : UInt32) : BaseIO UInt32 := do
+  txWriteAocCmdHdr seq.toUInt64 10 0x0144
+  txWrite8 8 (micInput.toUInt64 &&& (0xFF : UInt64)).toUInt32
+  txWrite8 9 (mappedInput.toUInt64 &&& (0xFF : UInt64)).toUInt32
+  return 10
+
+/-- Encodes `0x00D3` (`8 B`) `VOIP TX` telephony mic close (`audio_input_control [11]`). -/
+@[export silo_aoc_build_voip_mic_close]
+def aocBuildVoipMicClose (seq : UInt32) : BaseIO UInt32 := do
+  txWriteAocCmdHdr seq.toUInt64 8 0x00D3
+  return 8
+
+-- Clamps two's-complement 32-bit signed `v` to `[-minMag, +maxPos]` without `Int` or signed helpers.
+def clampI32Pure (v minMag maxPos : UInt64) : UInt64 :=
+  let x := v &&& (0xFFFFFFFF : UInt64)
+  if (x &&& (0x80000000 : UInt64)) != 0 then
+    let negMag := ((0x100000000 : UInt64) - x) &&& (0xFFFFFFFF : UInt64)
+    if negMag > minMag then ((0x100000000 : UInt64) - minMag) &&& (0xFFFFFFFF : UInt64) else x
+  else
+    if x > maxPos then maxPos else x
+
+/-- Encodes `0x00FD` (normal) / `0x00FE` (`lowPower != 0`) (`12 B`, `[11] audio_input_control`)
+    `MIC HW Gain (cB)` (`aoc_mic_hw_gain_set:0xd8fc..0xd984`, `mic_hw_gain_set:0x90f0..0x9104`).
+    Clamps signed `gainCb` to verbatim `[-720, +240]` cB (`-72.0..+24.0 dB`, `1 cB = 0.1 dB`). -/
+@[export silo_aoc_build_mic_hw_gain]
+def aocBuildMicHwGain (seq lowPower gainCb : UInt32) : BaseIO UInt32 := do
+  let cmd : UInt64 := if lowPower != 0 then 0x00FE else 0x00FD
+  let g := clampI32Pure gainCb.toUInt64 720 240
+  txWriteAocCmdHdr seq.toUInt64 12 cmd
+  txWriteLe32 8 g
+  return 12
+
+/-- Encodes `0x00FC` (`9 B`, `[11] audio_input_control`) `MIC DC Blocker`
+    (`aoc_mic_dc_blocker_set:0xdb00..0xdb78`; `enable=1` matches `mixer_paths.xml`). -/
+@[export silo_aoc_build_mic_dc_blocker]
+def aocBuildMicDcBlocker (seq enable : UInt32) : BaseIO UInt32 := do
+  txWriteAocCmdHdr seq.toUInt64 9 0x00FC
+  txWrite8 8 (if enable != 0 then 1 else 0)
+  return 9
+
+/-- Encodes `0x00D1` (`18 B`, `[9] audio_output_control`) `Incall Mic Gain (dB)`
+    (`aoc_incall_mic_gain_set:0x11e2c..0x11ec8`; `target=0x13, param=enable?0x1E:0x00, stream=0x10`).
+    Clamps signed `gainDb` to verbatim `[-300, +30]` dB (`.data..compoundliteral.131`). -/
+@[export silo_aoc_build_incall_mic_gain]
+def aocBuildIncallMicGain (seq enable gainDb : UInt32) : BaseIO UInt32 := do
+  let g := clampI32Pure gainDb.toUInt64 300 30
+  txWriteAocCmdHdr seq.toUInt64 18 0x00D1
+  txWrite8 8 0x13
+  txWrite8 9 (if enable != 0 then 0x1E else 0x00)
+  txWriteLe32 10 0x10
+  txWriteLe32 14 g
+  return 18
+
+/-- Encodes `0x00EA` (`10 B`, `[9] audio_output_control`) sink processing mode query
+    (`sinkId ∈ 0..4`; reply byte `[9]` is `0=Idle, 1=Active, 2=Bypass`). -/
+@[export silo_aoc_build_sink_mode_get]
+def aocBuildSinkModeGet (seq sinkId : UInt32) : BaseIO UInt32 := do
+  if sinkId.toUInt64 > 4 then return 0
+  txWriteAocCmdHdr seq.toUInt64 10 0x00EA
+  txWrite8 8 (sinkId.toUInt64 &&& (0xFF : UInt64)).toUInt32
+  txWrite8 9 0
+  return 10
+
+/-- Encodes `0x00CD` (`10 B`, `[11] audio_input_control`) built-in mic power query
+    (`aoc_get_builtin_mic_power_state:0xd5fc`; `micId ∈ 0..3`; reply byte `[9]`). -/
+@[export silo_aoc_build_mic_power_get]
+def aocBuildMicPowerGet (seq micId : UInt32) : BaseIO UInt32 := do
+  if micId.toUInt64 > 3 then return 0
+  txWriteAocCmdHdr seq.toUInt64 10 0x00CD
+  txWrite8 8 (micId.toUInt64 &&& (0xFF : UInt64)).toUInt32
+  txWrite8 9 0
+  return 10
+
+/-- Encodes `0x00CB` (`enable!=0`, ON) or `0x00CC` (`enable==0`, OFF) (`9 B`, `[11] audio_input_control`)
+    built-in mic power control (`aoc_set_builtin_mic_power_state:0xd494`; `micId ∈ 0..3`). -/
+@[export silo_aoc_build_mic_power_set]
+def aocBuildMicPowerSet (seq micId enable : UInt32) : BaseIO UInt32 := do
+  if micId.toUInt64 > 3 then return 0
+  let cmd : UInt64 := if enable != 0 then 0x00CB else 0x00CC
+  txWriteAocCmdHdr seq.toUInt64 9 cmd
+  txWrite8 8 (micId.toUInt64 &&& (0xFF : UInt64)).toUInt32
+  return 9
+
+/-- Encodes `0x00F5` (`18 B`, `[9] audio_output_control`) sink channel bitmap query
+    (`aoc_get_sink_channel_bitmap:0xf248`; reply `u16 LE[5]` at `[8..17]`, `[8..9]` = Sink 0). -/
+@[export silo_aoc_build_sink_ch_bitmap_get]
+def aocBuildSinkChBitmapGet (seq : UInt32) : BaseIO UInt32 := do
+  txWriteAocCmdHdr seq.toUInt64 18 0x00F5
+  txWriteLe32 8 0
+  txWriteLe32 12 0
+  txWriteLe16 16 0
+  return 18
+
+/-- Encodes `0x00D8` (`9 B`, `[9] audio_output_control`) sink resync command
+    (`dis_dram.s:0x78023850`; `sinkId ∈ 0..4`). -/
+@[export silo_aoc_build_sink_resync]
+def aocBuildSinkResync (seq sinkId : UInt32) : BaseIO UInt32 := do
+  if sinkId.toUInt64 > 4 then return 0
+  txWriteAocCmdHdr seq.toUInt64 9 0x00D8
+  txWrite8 8 (sinkId.toUInt64 &&& (0xFF : UInt64)).toUInt32
+  return 9
+
+/-- Encodes `0x00CC` (`12 B`, `[9] audio_output_control`) Audio Output Set Gain Cmd
+    (`dis_dram.s:0x78022b60`; `sinkId ∈ 0..4`, `ch`, raw `u16 LE` gain at `[10..11]`).
+    NOTE: Distinct from `[11]` `0x00CC` (`9 B` mic power off). Exact unit/scale is unverified
+    on host disk (`aoc_sram.elf` logs `'Sink:%d, Channel:%d, Gain:%d'`). Do not blast `0xFFFF` blindly! -/
+@[export silo_aoc_build_output_gain_set]
+def aocBuildOutputGainSet (seq sinkId ch gainU16 : UInt32) : BaseIO UInt32 := do
+  if sinkId.toUInt64 > 4 then return 0
+  txWriteAocCmdHdr seq.toUInt64 12 0x00CC
+  txWrite8 8 (sinkId.toUInt64 &&& (0xFF : UInt64)).toUInt32
+  txWrite8 9 (ch.toUInt64 &&& (0xFF : UInt64)).toUInt32
+  txWriteLe16 10 (gainU16.toUInt64 &&& (0xFFFF : UInt64))
+  return 12
+
+/-- Encodes `0x00F8` (HP, `lowPower==0`) or `0x00F9` (LP, `lowPower!=0`) (`12 B`, `[11] audio_input_control`)
+    `MIC HW Gain Get` (`aoc_mic_hw_gain_get:0xd7f0`; reply `i32 LE` at `[8..11]`). -/
+@[export silo_aoc_build_mic_hw_gain_get]
+def aocBuildMicHwGainGet (seq lowPower : UInt32) : BaseIO UInt32 := do
+  let cmd : UInt64 := if lowPower != 0 then 0x00F9 else 0x00F8
+  txWriteAocCmdHdr seq.toUInt64 12 cmd
+  txWriteLe32 8 0
+  return 12
+
+/-- Encodes `0x00F7` (`12 B`, `[11] audio_input_control`) `MIC Clock Rate Get`
+    (`aoc_mic_clock_rate_get:0xd6fc`; reply `u32 LE` at `[8..11]`). -/
+@[export silo_aoc_build_mic_clk_rate_get]
+def aocBuildMicClkRateGet (seq : UInt32) : BaseIO UInt32 := do
+  txWriteAocCmdHdr seq.toUInt64 12 0x00F7
+  txWriteLe32 8 0
+  return 12
+
 theorem aoc_ipc_spec_v4_verified :
     aocNeedsDoorbellPure 0x00000000 = true ∧  -- control (Q, iq=0)
     aocNeedsDoorbellPure 0x00800000 = true ∧  -- audio_output_control / input_control (Q, iq=16)
@@ -2092,6 +2544,62 @@ theorem aoc_control_ring_verified :
     aocTargetNameLen 8 = 7  ∧ aocTargetByte 8 0 = 0x63 ∧ aocTargetByte 8 6 = 0x6C ∧
     aocTargetNameLen 9 = 18 ∧ aocTargetByte 9 0 = 0x75 ∧ aocTargetByte 9 17 = 0x65 ∧
     aocTargetNameLen 13 = 12 ∧ aocTargetByte 13 10 = 0x74 ∧ aocTargetByte 14 10 = 0x72 := by
+  decide
+
+theorem pcm16_voip_frame_helpers_verified :
+    pcm16AbsMag 0 = 0 ∧
+    pcm16AbsMag 0x7FFF = 32767 ∧
+    pcm16AbsMag 0x8000 = 32768 ∧
+    pcm16AbsMag 0xFFFF = 1 ∧
+    pcm16AbsMag 0x00018000 = 32768 ∧
+    alignDropEven 100 1024 = 0 ∧
+    alignDropEven 1024 1024 = 0 ∧
+    alignDropEven 1025 1024 = 2 ∧   -- odd overflow rounded up to preserve 2-byte PCM16 alignment
+    alignDropEven 1026 1024 = 2 ∧
+    alignDropEven 1027 1024 = 4 ∧
+    packPcm16FrameRet 160 0 = 0x80000000014000A0 ∧
+    packPcm16FrameRet 160 32768 = 0x800F7FFF014000A0 ∧
+    decodeZumaChipIdPure 0x09855012 0x01230000 = 0x0985500000011223 ∧
+    decodeZumaChipIdPure 0x09875021 0x02F40000 = 0x0987500000022114 ∧
+    div6S16Pure 0 = 0 ∧
+    div6S16Pure 6 = 1 ∧
+    div6S16Pure 6000 = 1000 ∧
+    div6S16Pure 196602 = 0x7FFF ∧
+    div6S16Pure ((0 : UInt64) - 196608) = 0x8000 ∧
+    div6S16Pure ((0 : UInt64) - 6) = 0xFFFF ∧
+    clampI32Pure 180 720 240 = 180 ∧
+    clampI32Pure 1800 720 240 = 240 ∧                -- +1800 clamped to +240 cB (+24.0 dB)
+    clampI32Pure 0xFFFFFD30 720 240 = 0xFFFFFD30 ∧   -- -720 cB (-72.0 dB)
+    clampI32Pure 0xFFFFF6A0 720 240 = 0xFFFFFD30 ∧   -- -2400 clamped to -720 cB
+    clampI32Pure 0xFFFFFED4 300 30 = 0xFFFFFED4 ∧    -- -300 dB
+    clampI32Pure 0xFFFFFE0C 300 30 = 0xFFFFFED4 ∧    -- -500 clamped to -300 dB
+    clampI32Pure 12 300 30 = 12 ∧
+    clampI32Pure 40 300 30 = 30 ∧
+    pcm16ToneSamplePure 27 601 = 32454 ∧         -- 440.2 Hz @ 48 kHz quarter-wave near +FS
+    pcm16ToneSamplePure 0 1024 = 0 ∧             -- 750.0 Hz @ 48 kHz (64-sample period)
+    pcm16ToneSamplePure 16 1024 = 0x7FFE ∧
+    pcm16ToneSamplePure 32 1024 = 0 ∧
+    pcm16ToneSamplePure 48 1024 = 0x8002 ∧
+    pcm16ToneSamplePure 64 1024 = 0 ∧
+    div6ExactS16Pure 393210 = 65535 ∧
+    div6ExactS16Pure ((0 : UInt64) - 393210) = (0 : UInt64) - 65535 ∧
+    interp6S16Pure 0 600 0 = 100 ∧
+    interp6S16Pure 0 600 1 = 200 ∧
+    interp6S16Pure 0 600 2 = 300 ∧
+    interp6S16Pure 0 600 3 = 400 ∧
+    interp6S16Pure 0 600 4 = 500 ∧
+    interp6S16Pure 0 600 5 = 600 ∧
+    interp6S16Pure 0xFDA8 600 0 = 0xFE70 ∧     -- -600 -> +600: -400
+    interp6S16Pure 0xFDA8 600 1 = 0xFF38 ∧     -- -200
+    interp6S16Pure 0xFDA8 600 2 = 0 ∧
+    interp6S16Pure 0xFDA8 600 3 = 200 ∧
+    interp6S16Pure 0xFDA8 600 4 = 400 ∧
+    interp6S16Pure 0xFDA8 600 5 = 600 ∧
+    interp6S16Pure 0x8000 0x7FFF 5 = 0x7FFF ∧  -- full-scale swing -32768 -> +32767
+    interp6S16Pure 0x7FFF 0x8000 5 = 0x8000 ∧  -- full-scale swing +32767 -> -32768
+    interp6S16Pure 0 10 3 = 6 ∧                -- non-multiple-of-6 trunc-toward-zero
+    interp6S16Pure 0x8000 0x7FFF 0 = 0xAAAA ∧  -- -32768 + 10922 = -21846
+    (40 * 12 * 2 < 1024) := by
   decide
 
 end SiloMic

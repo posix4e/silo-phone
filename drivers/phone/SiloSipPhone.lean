@@ -33,7 +33,20 @@ Freestanding ARM64 EL2 invariants:
        - `silo_sip_build_register` & `silo_sip_build_invite_auth`: full `REGISTER` and authenticated
          `INVITE` builders supporting custom username, domain, port, and `Authorization:` /
          `Proxy-Authorization:` headers.
-  - 8 kernel-checked `decide` proof bundles (including `MD5("")`, `MD5("abc")`, and RFC 2617 Digest!).
+  - 5. **Incoming SIP Request Parser, Reply Builder & Live PCM16 RTP Frame Helpers** (4 new exports,
+       zero `.bss` bloat, zero heap allocs, zero new C externs):
+       - `silo_sip_parse_incoming`: parses incoming `INVITE` (`1`), `CANCEL` (`2`), `BYE` (`3`), `ACK` (`4`)
+         into `tx_buf[1024..1423]` (raw `Via`/`From`/`To`/`Call-ID`, packed BCD caller digits matching
+         `SiloCallUi`, `CSeq`, src IP/port, SDP `m=audio <rtpPort>`, `callId32`).
+       - `silo_sip_build_incoming_reply`: builds `180 Ringing`, `200 OK` (+ SDP for `INVITE`),
+         `486 Busy Here`, `487 Request Terminated`, or `603 Decline` in `tx_buf[0..1023]`, echoing exact
+         `Via`/`From`/`To` (+tag)/`Call-ID`/`CSeq` without overwriting `tx_buf[1024..1423]`.
+       - `silo_sip_build_rtp_pcm_buf`: encodes 160 signed 16-bit LE PCM samples from `rx_buf[0..319]`
+         into a `214 B` RFC 3550 RTP G.711 µ-law PCMU frame in `tx_buf[0..213]`.
+       - `silo_sip_decode_rtp_pcm_buf`: decodes incoming RTP PCMU payload in `rx_buf` into signed
+         16-bit LE PCM samples in `tx_buf[0..319]` (returns sample count `0..160`).
+  - 9 kernel-checked `decide` proof bundles (including `MD5("")`, `MD5("abc")`, RFC 2617 Digest,
+    and incoming SIP context layout / BCD packing!).
 -/
 
 namespace SiloSipPhone
@@ -1708,7 +1721,639 @@ def buildSipInviteAuth
     srcMacHi16.toUInt64 srcMacLo32.toUInt64 dstMacHi16.toUInt64 dstMacLo32.toUInt64
     sip dip sipPortDefault dport (branchId &&& 0xFFFF) p
 
-/-! ## 7. Kernel-Checked `decide` Proof Bundles (8 Suites) -/
+/-! ## 6c. Incoming SIP Request Parser, Reply Builder & Live PCM16 RTP Buffers -/
+
+-- Fixed incoming SIP context layout inside `g_net_tx_buf[1024..1423]` (400 B total):
+--   Strictly disjoint from reply output `tx_buf[0..1023]` and Digest scratch `tx_buf[1424..1599]`.
+--   [1024..1119] Via header value      (max 96 B)
+--   [1120..1215] From header value     (max 96 B)
+--   [1216..1311] To header value       (max 96 B)
+--   [1312..1375] Call-ID header value  (max 64 B)
+--   [1376..1383] Caller packed BCD     (BE uint64_t, matches SiloCallUi dialBuf)
+--   [1384..1399] Caller digits ASCII   (0-padded, max 15 chars)
+--   [1400..1403] CSeq number           (BE uint32_t)
+--   [1404..1407] Source IPv4           (BE uint32_t)
+--   [1408..1409] Source UDP port       (BE uint16_t)
+--   [1410..1411] SDP m=audio port      (BE uint16_t, 0 if absent)
+--   [1412..1415] callId32              (BE uint32_t: leading 8 hex chars or XOR-rot hash)
+--   [1416]       viaLen                (0..96)
+--   [1417]       fromLen               (0..96)
+--   [1418]       toLen                 (0..96)
+--   [1419]       callIdLen             (0..64)
+--   [1420]       callerDigitsLen       (0..15, matches SiloCallUi dialLen)
+--   [1421]       methodKind            (1=INVITE, 2=CANCEL, 3=BYE, 4=ACK)
+--   [1422]       flags                 (bit0=fromHasPlus, bit1=toHasTag, bit2=hasSdp)
+--   [1423]       reserved              (0)
+def sipIncFrameMax  : UInt64 := 1024
+def sipIncCtxOff    : UInt64 := 1024
+def sipIncViaOff    : UInt64 := 1024
+def sipIncViaMax    : UInt64 := 96
+def sipIncFromOff   : UInt64 := 1120
+def sipIncFromMax   : UInt64 := 96
+def sipIncToOff     : UInt64 := 1216
+def sipIncToMax     : UInt64 := 96
+def sipIncCidOff    : UInt64 := 1312
+def sipIncCidMax    : UInt64 := 64
+def sipIncBcdOff    : UInt64 := 1376
+def sipIncDigAscOff : UInt64 := 1384
+def sipIncDigMax    : UInt64 := 15
+def sipIncCseqOff   : UInt64 := 1400
+def sipIncSrcIpOff  : UInt64 := 1404
+def sipIncSrcPtOff  : UInt64 := 1408
+def sipIncRtpPtOff  : UInt64 := 1410
+def sipIncCid32Off  : UInt64 := 1412
+def sipIncViaLenOff : UInt64 := 1416
+def sipIncFrmLenOff : UInt64 := 1417
+def sipIncToLenOff  : UInt64 := 1418
+def sipIncCidLenOff : UInt64 := 1419
+def sipIncDigLenOff : UInt64 := 1420
+def sipIncMethodOff : UInt64 := 1421
+def sipIncFlagsOff  : UInt64 := 1422
+def sipIncCtxEnd    : UInt64 := 1424
+
+def sipIncMethodInvite : UInt64 := 1
+def sipIncMethodCancel : UInt64 := 2
+def sipIncMethodBye    : UInt64 := 3
+def sipIncMethodAck    : UInt64 := 4
+
+def isValidSipHdrChar (b : UInt64) : Bool :=
+  b >= 0x20 && b <= 0x7E
+
+def hexNibbleVal (b : UInt64) : UInt64 :=
+  if b >= 0x30 && b <= 0x39 then b - 0x30
+  else if b >= 0x41 && b <= 0x46 then b - 0x41 + 10
+  else if b >= 0x61 && b <= 0x66 then b - 0x61 + 10
+  else 0xFF
+
+def asciiToBcdNibble (b : UInt64) : UInt64 :=
+  if b >= 0x30 && b <= 0x39 then b - 0x30
+  else if b == 0x2A then 10 -- '*'
+  else if b == 0x23 then 11 -- '#'
+  else 0xFF
+
+/-- Pack `silo_sip_parse_incoming` return value:
+    `(1 <<< 63) | (methodKind <<< 56) | (callerDigitsLen <<< 48) | (cseqLo16 <<< 32) | (sdpRtpPort <<< 16) | srcUdpPort`. -/
+def packIncomingResult (methodKind callerDigitsLen cseqLo16 sdpRtpPort srcUdpPort : UInt64) : UInt64 :=
+  okBit |||
+  ((methodKind &&& 0x7F) <<< 56) |||
+  ((callerDigitsLen &&& 0xFF) <<< 48) |||
+  ((cseqLo16 &&& 0xFFFF) <<< 32) |||
+  ((sdpRtpPort &&& 0xFFFF) <<< 16) |||
+  (srcUdpPort &&& 0xFFFF)
+
+private def txWriteU64BE (off val : UInt64) : BaseIO Unit := do
+  txWriteU32BE off (val >>> 32)
+  txWriteU32BE (off + 4) (val &&& 0xFFFFFFFF)
+
+private def txReadU16BE (off : UInt64) : BaseIO UInt64 := do
+  let b0 ← txReadByte off; let b1 ← txReadByte (off + 1)
+  return (b0 <<< 8) ||| b1
+
+private def txReadU32BE (off : UInt64) : BaseIO UInt64 := do
+  let hi ← txReadU16BE off; let lo ← txReadU16BE (off + 2)
+  return (hi <<< 16) ||| lo
+
+private partial def skipSpacesRx (pos limit : UInt64) : BaseIO UInt64 := do
+  if pos >= limit then return pos
+  let b ← rxByte pos
+  if b == 0x20 || b == 0x09 then skipSpacesRx (pos + 1) limit else return pos
+
+private partial def trimRightRx (pos start : UInt64) : BaseIO UInt64 := do
+  if pos <= start then return start
+  let b ← rxByte (pos - 1)
+  if b == 0x20 || b == 0x09 then trimRightRx (pos - 1) start else return pos
+
+private partial def nextLineOff (eol limit : UInt64) : BaseIO UInt64 := do
+  if eol >= limit then return limit
+  let b ← rxByte eol
+  if b == 0x0D && eol + 1 < limit then
+    let b2 ← rxByte (eol + 1)
+    return if b2 == 0x0A then eol + 2 else eol + 1
+  return eol + 1
+
+private partial def copyHdrValRxToTx (src stop dst maxLen written : UInt64) : BaseIO UInt64 := do
+  if src >= stop then return written
+  if written >= maxLen then return 0xFFFF -- overflow sentinel: refuse truncation
+  let b ← rxByte src
+  let c := if isValidSipHdrChar b then b else 0x20
+  txByte (dst + written) c
+  copyHdrValRxToTx (src + 1) stop dst maxLen (written + 1)
+
+private def matchHdrNameVia (pos limit : UInt64) : BaseIO UInt64 := do
+  if pos + 4 <= limit then
+    let b0 ← rxByte pos; let b1 ← rxByte (pos+1); let b2 ← rxByte (pos+2); let b3 ← rxByte (pos+3)
+    if asciiLower b0 == 0x76 && asciiLower b1 == 0x69 && asciiLower b2 == 0x61 && b3 == 0x3A then
+      return pos + 4
+  return 0
+
+private def matchHdrNameFrom (pos limit : UInt64) : BaseIO UInt64 := do
+  if pos + 5 <= limit then
+    let b0 ← rxByte pos; let b1 ← rxByte (pos+1); let b2 ← rxByte (pos+2)
+    let b3 ← rxByte (pos+3); let b4 ← rxByte (pos+4)
+    if asciiLower b0 == 0x66 && asciiLower b1 == 0x72 && asciiLower b2 == 0x6F &&
+       asciiLower b3 == 0x6D && b4 == 0x3A then
+      return pos + 5
+  return 0
+
+private def matchHdrNameTo (pos limit : UInt64) : BaseIO UInt64 := do
+  if pos + 3 <= limit then
+    let b0 ← rxByte pos; let b1 ← rxByte (pos+1); let b2 ← rxByte (pos+2)
+    if asciiLower b0 == 0x74 && asciiLower b1 == 0x6F && b2 == 0x3A then
+      return pos + 3
+  return 0
+
+private def matchHdrNameCallId (pos limit : UInt64) : BaseIO UInt64 := do
+  if pos + 8 <= limit then
+    let b0 ← rxByte pos; let b1 ← rxByte (pos+1); let b2 ← rxByte (pos+2); let b3 ← rxByte (pos+3)
+    let b4 ← rxByte (pos+4); let b5 ← rxByte (pos+5); let b6 ← rxByte (pos+6); let b7 ← rxByte (pos+7)
+    if asciiLower b0 == 0x63 && asciiLower b1 == 0x61 && asciiLower b2 == 0x6C && asciiLower b3 == 0x6C &&
+       b4 == 0x2D && asciiLower b5 == 0x69 && asciiLower b6 == 0x64 && b7 == 0x3A then
+      return pos + 8
+  return 0
+
+private def matchHdrNameCseq (pos limit : UInt64) : BaseIO UInt64 := do
+  if pos + 5 <= limit then
+    let b0 ← rxByte pos; let b1 ← rxByte (pos+1); let b2 ← rxByte (pos+2)
+    let b3 ← rxByte (pos+3); let b4 ← rxByte (pos+4)
+    if asciiLower b0 == 0x63 && asciiLower b1 == 0x73 && asciiLower b2 == 0x65 &&
+       asciiLower b3 == 0x71 && b4 == 0x3A then
+      return pos + 5
+  return 0
+
+private partial def parseDecU32Loop (pos limit acc digits : UInt64) : BaseIO UInt64 := do
+  if pos >= limit || digits >= 9 then return acc
+  let b ← rxByte pos
+  if b >= 0x30 && b <= 0x39 then
+    let nxt := ((acc <<< 3) + (acc <<< 1)) + (b - 0x30)
+    parseDecU32Loop (pos + 1) limit nxt (digits + 1)
+  else return acc
+
+private partial def scanToHasTagLoop (pos stop : UInt64) : BaseIO Bool := do
+  if pos + 5 > stop then return false
+  let b0 ← txReadByte pos; let b1 ← txReadByte (pos+1); let b2 ← txReadByte (pos+2)
+  let b3 ← txReadByte (pos+3); let b4 ← txReadByte (pos+4)
+  if b0 == 0x3B && asciiLower b1 == 0x74 && asciiLower b2 == 0x61 &&
+     asciiLower b3 == 0x67 && b4 == 0x3D then
+    return true
+  scanToHasTagLoop (pos + 1) stop
+
+private partial def findSipColonInTx (pos stop : UInt64) : BaseIO UInt64 := do
+  if pos + 4 > stop then return 0
+  let b0 ← txReadByte pos; let b1 ← txReadByte (pos+1)
+  let b2 ← txReadByte (pos+2); let b3 ← txReadByte (pos+3)
+  if asciiLower b0 == 0x73 && asciiLower b1 == 0x69 && asciiLower b2 == 0x70 && b3 == 0x3A then
+    return pos + 4
+  findSipColonInTx (pos + 1) stop
+
+private partial def extractCallerDigitsLoop (pos stop bcd cnt : UInt64) : BaseIO UInt64 := do
+  -- Returns packed (bcd <<< 8) | cnt; wait caller reads bcd directly from tx[sipIncBcdOff]
+  if pos >= stop || cnt >= sipIncDigMax then
+    txWriteU64BE sipIncBcdOff bcd
+    return cnt
+  let b ← txReadByte pos
+  if b == 0x40 || b == 0x3B || b == 0x3E || b == 0x20 then
+    txWriteU64BE sipIncBcdOff bcd
+    return cnt
+  let nib := asciiToBcdNibble b
+  if nib != 0xFF then
+    txByte (sipIncDigAscOff + cnt) b
+    extractCallerDigitsLoop (pos + 1) stop ((bcd <<< 4) ||| nib) (cnt + 1)
+  else
+    extractCallerDigitsLoop (pos + 1) stop bcd cnt
+
+private partial def parseLeadingHex8Loop (pos stop idx acc : UInt64) : BaseIO UInt64 := do
+  if idx >= 8 then return acc
+  if pos + idx >= stop then return 0xFFFFFFFF00000000 -- sentinel: fewer than 8 hex chars
+  let b ← txReadByte (pos + idx)
+  let v := hexNibbleVal b
+  if v == 0xFF then return 0xFFFFFFFF00000000
+  parseLeadingHex8Loop pos stop (idx + 1) ((acc <<< 4) ||| v)
+
+private partial def hashTxRangeLoop (pos stop acc : UInt64) : BaseIO UInt64 := do
+  if pos >= stop then return acc &&& 0xFFFFFFFF
+  let b ← txReadByte pos
+  let rot := ((acc <<< 5) ||| (acc >>> 27)) &&& 0xFFFFFFFF
+  hashTxRangeLoop (pos + 1) stop ((rot ^^^ b) &&& 0xFFFFFFFF)
+
+private partial def parseIncomingHdrsLoop (pos limit bodyStart : UInt64) : BaseIO UInt64 := do
+  if pos >= limit then return bodyStart
+  let eol ← findLineEnd pos limit
+  if eol == pos then
+    let bs ← nextLineOff eol limit
+    return bs
+  let nxt ← nextLineOff eol limit
+  let vVia ← matchHdrNameVia pos eol
+  if vVia != 0 then
+    let s ← skipSpacesRx vVia eol
+    let e ← trimRightRx eol s
+    let n ← copyHdrValRxToTx s e sipIncViaOff sipIncViaMax 0
+    if n == 0xFFFF then return 0
+    txByte sipIncViaLenOff n
+    return ← parseIncomingHdrsLoop nxt limit bodyStart
+  let vFrom ← matchHdrNameFrom pos eol
+  if vFrom != 0 then
+    let s ← skipSpacesRx vFrom eol
+    let e ← trimRightRx eol s
+    let n ← copyHdrValRxToTx s e sipIncFromOff sipIncFromMax 0
+    if n == 0xFFFF then return 0
+    txByte sipIncFrmLenOff n
+    return ← parseIncomingHdrsLoop nxt limit bodyStart
+  let vTo ← matchHdrNameTo pos eol
+  if vTo != 0 then
+    let s ← skipSpacesRx vTo eol
+    let e ← trimRightRx eol s
+    let n ← copyHdrValRxToTx s e sipIncToOff sipIncToMax 0
+    if n == 0xFFFF then return 0
+    txByte sipIncToLenOff n
+    return ← parseIncomingHdrsLoop nxt limit bodyStart
+  let vCid ← matchHdrNameCallId pos eol
+  if vCid != 0 then
+    let s ← skipSpacesRx vCid eol
+    let e ← trimRightRx eol s
+    let n ← copyHdrValRxToTx s e sipIncCidOff sipIncCidMax 0
+    if n == 0xFFFF then return 0
+    txByte sipIncCidLenOff n
+    return ← parseIncomingHdrsLoop nxt limit bodyStart
+  let vCs ← matchHdrNameCseq pos eol
+  if vCs != 0 then
+    let s ← skipSpacesRx vCs eol
+    let cseq ← parseDecU32Loop s eol 0 0
+    txWriteU32BE sipIncCseqOff cseq
+    return ← parseIncomingHdrsLoop nxt limit bodyStart
+  parseIncomingHdrsLoop nxt limit bodyStart
+
+private def classifySipMethod (b0 b1 b2 b3 b4 b5 b6 : UInt64) : UInt64 :=
+  if b0 == 0x49 then -- "INVITE "
+    if b1 == 0x4E && b2 == 0x56 && b3 == 0x49 && b4 == 0x54 && b5 == 0x45 && b6 == 0x20 then
+      sipIncMethodInvite
+    else 0
+  else if b0 == 0x43 then -- "CANCEL "
+    if b1 == 0x41 && b2 == 0x4E && b3 == 0x43 && b4 == 0x45 && b5 == 0x4C && b6 == 0x20 then
+      sipIncMethodCancel
+    else 0
+  else if b0 == 0x42 then -- "BYE "
+    if b1 == 0x59 && b2 == 0x45 && b3 == 0x20 then sipIncMethodBye else 0
+  else if b0 == 0x41 then -- "ACK "
+    if b1 == 0x43 && b2 == 0x4B && b3 == 0x20 then sipIncMethodAck else 0
+  else 0
+
+/-- Parse an incoming 802.3 + IPv4 + UDP SIP request (`INVITE`/`CANCEL`/`BYE`/`ACK`) in
+    `rx_buf[0..ethLen-1]`. Validates IPv4+UDP checksums and writes parsed headers/caller BCD/metadata
+    into `tx_buf[1024..1423]` (zero `.bss`, zero heap allocs).
+    Returns `(1 <<< 63) | (methodKind <<< 56) | (callerDigitsLen <<< 48) | (cseqLo16 <<< 32) | (sdpRtpPort <<< 16) | srcUdpPort`
+    or `0` if invalid/unsupported/header-overflow. -/
+@[export silo_sip_parse_incoming]
+def parseSipIncoming (ethLen32 : UInt32) : BaseIO UInt64 := do
+  let rlen := ethLen32.toUInt64
+  if rlen < ethIpUdpLen + 12 || rlen > ethMaxFrameLen then return 0
+  let etype ← rxReadU16BE 12
+  if etype != ethTypeIpv4 then return 0
+  let verIhl ← rxByte 14
+  if (verIhl >>> 4) != 4 then return 0
+  let ihl := verIhl &&& 0xF
+  if ihl < 5 then return 0
+  let ipHdrLen := ihl <<< 2
+  let ipTotalLen ← rxReadU16BE 16
+  if ipTotalLen < ipHdrLen + udpHdrLen + 12 || ethHdrLen + ipTotalLen > rlen then return 0
+  let proto ← rxByte 23
+  if proto != ipv4ProtoUdp then return 0
+  let ipAcc ← csumRxRangeLoop ethHdrLen (ethHdrLen + ipHdrLen) 0
+  if foldCsum16 ipAcc != 0 then return 0
+  let udpOff := ethHdrLen + ipHdrLen
+  let sport ← rxReadU16BE udpOff
+  let dport ← rxReadU16BE (udpOff + 2)
+  if sport != sipPortDefault && dport != sipPortDefault then return 0
+  let udpLen ← rxReadU16BE (udpOff + 4)
+  if udpLen < udpHdrLen + 12 || udpOff + udpLen > ethHdrLen + ipTotalLen then return 0
+  let srcIp ← rxReadU32BE 26
+  let udpCsum ← rxReadU16BE (udpOff + 6)
+  if udpCsum != 0 then
+    let dstIp ← rxReadU32BE 30
+    let pseudo := csumAddIp32 (csumAddIp32 0 srcIp) dstIp + ipv4ProtoUdp + udpLen
+    let uAcc ← csumRxRangeLoop udpOff (udpOff + udpLen) pseudo
+    if foldCsum16 uAcc != 0 then return 0
+  let sipOff := udpOff + udpHdrLen
+  let sipEnd := udpOff + udpLen
+  let b0 ← rxByte sipOff; let b1 ← rxByte (sipOff+1); let b2 ← rxByte (sipOff+2); let b3 ← rxByte (sipOff+3)
+  let b4 ← rxByte (sipOff+4); let b5 ← rxByte (sipOff+5); let b6 ← rxByte (sipOff+6)
+  let methodKind := classifySipMethod b0 b1 b2 b3 b4 b5 b6
+  if methodKind == 0 then return 0
+  zeroTxRangeLoop sipIncCtxOff sipIncCtxEnd
+  let lineEnd0 ← findLineEnd sipOff sipEnd
+  let hdrStart ← nextLineOff lineEnd0 sipEnd
+  let bodyStart ← parseIncomingHdrsLoop hdrStart sipEnd sipEnd
+  if bodyStart == 0 then return 0
+  let viaLen ← txReadByte sipIncViaLenOff
+  let frmLen ← txReadByte sipIncFrmLenOff
+  let toLen  ← txReadByte sipIncToLenOff
+  let cidLen ← txReadByte sipIncCidLenOff
+  if viaLen == 0 || frmLen == 0 || toLen == 0 || cidLen == 0 then return 0
+  let cseq ← txReadU32BE sipIncCseqOff
+  if cseq == 0 then return 0
+  let mut flags : UInt64 := 0
+  let sipPos ← findSipColonInTx sipIncFromOff (sipIncFromOff + frmLen)
+  let mut digLen : UInt64 := 0
+  if sipPos != 0 then
+    let mut startDig := sipPos
+    if startDig < sipIncFromOff + frmLen then
+      let ch0 ← txReadByte startDig
+      if ch0 == 0x2B then -- '+'
+        flags := flags ||| 1
+        startDig := startDig + 1
+    digLen ← extractCallerDigitsLoop startDig (sipIncFromOff + frmLen) 0 0
+  let hasTag ← scanToHasTagLoop sipIncToOff (sipIncToOff + toLen)
+  if hasTag then flags := flags ||| 2
+  let rtpPort : UInt64 ←
+    if methodKind == sipIncMethodInvite && bodyStart < sipEnd then
+      findSdpAudioPortLoop bodyStart sipEnd
+    else pure 0
+  if rtpPort > 0 then flags := flags ||| 4
+  let hexCid ← parseLeadingHex8Loop sipIncCidOff (sipIncCidOff + cidLen) 0 0
+  let cid32 : UInt64 ←
+    if (hexCid >>> 32) == 0 then pure (hexCid &&& 0xFFFFFFFF)
+    else hashTxRangeLoop sipIncCidOff (sipIncCidOff + cidLen) 0x5110C1D0
+  txWriteU32BE sipIncSrcIpOff srcIp
+  txWriteU16BE sipIncSrcPtOff sport
+  txWriteU16BE sipIncRtpPtOff rtpPort
+  txWriteU32BE sipIncCid32Off cid32
+  txByte sipIncDigLenOff digLen
+  txByte sipIncMethodOff methodKind
+  txByte sipIncFlagsOff flags
+  return packIncomingResult methodKind digLen (cseq &&& 0xFFFF) rtpPort sport
+
+private def txWriteMethodWord (off mk : UInt64) : BaseIO UInt64 := do
+  if mk == sipIncMethodInvite then
+    txByte off 0x49; txByte (off+1) 0x4E; txByte (off+2) 0x56
+    txByte (off+3) 0x49; txByte (off+4) 0x54; txByte (off+5) 0x45
+    return off + 6
+  else if mk == sipIncMethodCancel then
+    txByte off 0x43; txByte (off+1) 0x41; txByte (off+2) 0x4E
+    txByte (off+3) 0x43; txByte (off+4) 0x45; txByte (off+5) 0x4C
+    return off + 6
+  else if mk == sipIncMethodBye then
+    txByte off 0x42; txByte (off+1) 0x59; txByte (off+2) 0x45
+    return off + 3
+  else
+    txByte off 0x41; txByte (off+1) 0x43; txByte (off+2) 0x4B
+    return off + 3
+
+/-- Build an RFC 3261 reply (`180 Ringing`, `200 OK` + SDP for `INVITE`, `486 Busy Here`,
+    `487 Request Terminated`, `603 Decline`, or `200 OK` to `CANCEL`/`BYE`) in `tx_buf[0..1023]`
+    using the parsed headers preserved in `tx_buf[1024..1423]` (never mutates `1024..1423`).
+    If `dstIp32 == 0` / `dstPort32 == 0`, uses saved source IPv4 / UDP port from context.
+    Returns total Ethernet frame length (`<= 1024 B`), or `0` on invalid code/context/overflow. -/
+@[export silo_sip_build_incoming_reply]
+def buildSipIncomingReply
+    (replyCode32 srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp32 dstIp32 dstPort32 toTag16 : UInt32)
+    : BaseIO UInt64 := do
+  let code := replyCode32.toUInt64
+  if code != 180 && code != 200 && code != 486 && code != 487 && code != 603 then return 0
+  let viaLen ← txReadByte sipIncViaLenOff
+  let frmLen ← txReadByte sipIncFrmLenOff
+  let toLen  ← txReadByte sipIncToLenOff
+  let cidLen ← txReadByte sipIncCidLenOff
+  let mk     ← txReadByte sipIncMethodOff
+  let flags  ← txReadByte sipIncFlagsOff
+  if viaLen == 0 || viaLen > sipIncViaMax || frmLen == 0 || frmLen > sipIncFromMax ||
+     toLen == 0 || toLen > sipIncToMax || cidLen == 0 || cidLen > sipIncCidMax || mk == 0 then
+    return 0
+  let cseq ← txReadU32BE sipIncCseqOff
+  if cseq == 0 then return 0
+  let sip := srcIp32.toUInt64
+  let savedDip ← txReadU32BE sipIncSrcIpOff
+  let savedDpt ← txReadU16BE sipIncSrcPtOff
+  let dip := if dstIp32 != 0 then dstIp32.toUInt64 else savedDip
+  let dport := if dstPort32 != 0 then (dstPort32.toUInt64 &&& 0xFFFF) else (if savedDpt != 0 then savedDpt else sipPortDefault)
+  let cseqMk : UInt64 := if code == 487 then sipIncMethodInvite else mk
+  let withSdp := (code == 200) && (mk == sipIncMethodInvite)
+  let withContact := withSdp
+  let mut p : UInt64 := ethIpUdpLen
+  -- "SIP/2.0 <code> <reason>\r\n"
+  txByte p 0x53; txByte (p+1) 0x49; txByte (p+2) 0x50; txByte (p+3) 0x2F
+  txByte (p+4) 0x32; txByte (p+5) 0x2E; txByte (p+6) 0x30; txByte (p+7) 0x20
+  p ← txWriteDecU16 (p + 8) code
+  txByte p 0x20; p := p + 1
+  if code == 180 then -- "Ringing"
+    txByte p 0x52; txByte (p+1) 0x69; txByte (p+2) 0x6E; txByte (p+3) 0x67
+    txByte (p+4) 0x69; txByte (p+5) 0x6E; txByte (p+6) 0x67; p := p + 7
+  else if code == 200 then -- "OK"
+    txByte p 0x4F; txByte (p+1) 0x4B; p := p + 2
+  else if code == 486 then -- "Busy Here"
+    txByte p 0x42; txByte (p+1) 0x75; txByte (p+2) 0x73; txByte (p+3) 0x79; txByte (p+4) 0x20
+    txByte (p+5) 0x48; txByte (p+6) 0x65; txByte (p+7) 0x72; txByte (p+8) 0x65; p := p + 9
+  else if code == 487 then -- "Request Terminated"
+    txByte p 0x52; txByte (p+1) 0x65; txByte (p+2) 0x71; txByte (p+3) 0x75; txByte (p+4) 0x65
+    txByte (p+5) 0x73; txByte (p+6) 0x74; txByte (p+7) 0x20; txByte (p+8) 0x54; txByte (p+9) 0x65
+    txByte (p+10) 0x72; txByte (p+11) 0x6D; txByte (p+12) 0x69; txByte (p+13) 0x6E; txByte (p+14) 0x61
+    txByte (p+15) 0x74; txByte (p+16) 0x65; txByte (p+17) 0x64; p := p + 18
+  else -- "Decline"
+    txByte p 0x44; txByte (p+1) 0x65; txByte (p+2) 0x63; txByte (p+3) 0x6C
+    txByte (p+4) 0x69; txByte (p+5) 0x6E; txByte (p+6) 0x65; p := p + 7
+  p ← txWriteCrlf p
+  -- Via:
+  txByte p 0x56; txByte (p+1) 0x69; txByte (p+2) 0x61; txByte (p+3) 0x3A; txByte (p+4) 0x20
+  p ← txCopyTxRangeLoop (p + 5) sipIncViaOff viaLen
+  p ← txWriteCrlf p
+  -- From:
+  txByte p 0x46; txByte (p+1) 0x72; txByte (p+2) 0x6F; txByte (p+3) 0x6D; txByte (p+4) 0x3A; txByte (p+5) 0x20
+  p ← txCopyTxRangeLoop (p + 6) sipIncFromOff frmLen
+  p ← txWriteCrlf p
+  -- To: (+ ;tag=xxxx if absent)
+  txByte p 0x54; txByte (p+1) 0x6F; txByte (p+2) 0x3A; txByte (p+3) 0x20
+  p ← txCopyTxRangeLoop (p + 4) sipIncToOff toLen
+  if (flags &&& 2) == 0 then
+    txByte p 0x3B; txByte (p+1) 0x74; txByte (p+2) 0x61; txByte (p+3) 0x67; txByte (p+4) 0x3D
+    let tagVal := if toTag16 != 0 then (toTag16.toUInt64 &&& 0xFFFF) else 0x5110
+    p ← txWriteHex16 (p + 5) tagVal
+  p ← txWriteCrlf p
+  -- Call-ID:
+  txByte p 0x43; txByte (p+1) 0x61; txByte (p+2) 0x6C; txByte (p+3) 0x6C; txByte (p+4) 0x2D
+  txByte (p+5) 0x49; txByte (p+6) 0x44; txByte (p+7) 0x3A; txByte (p+8) 0x20
+  p ← txCopyTxRangeLoop (p + 9) sipIncCidOff cidLen
+  p ← txWriteCrlf p
+  -- CSeq:
+  txByte p 0x43; txByte (p+1) 0x53; txByte (p+2) 0x65; txByte (p+3) 0x71; txByte (p+4) 0x3A; txByte (p+5) 0x20
+  p ← txWriteDecU16 (p + 6) (cseq &&& 0xFFFF)
+  txByte p 0x20
+  p ← txWriteMethodWord (p + 1) cseqMk
+  p ← txWriteCrlf p
+  if withContact then
+    p ← txWriteContactUserLine p sip 0
+  if withSdp then
+    txByte p 0x43; txByte (p+1) 0x6F; txByte (p+2) 0x6E; txByte (p+3) 0x74; txByte (p+4) 0x65
+    txByte (p+5) 0x6E; txByte (p+6) 0x74; txByte (p+7) 0x2D; txByte (p+8) 0x54; txByte (p+9) 0x79
+    txByte (p+10) 0x70; txByte (p+11) 0x65; txByte (p+12) 0x3A; txByte (p+13) 0x20
+    txByte (p+14) 0x61; txByte (p+15) 0x70; txByte (p+16) 0x70; txByte (p+17) 0x6C
+    txByte (p+18) 0x69; txByte (p+19) 0x63; txByte (p+20) 0x61; txByte (p+21) 0x74
+    txByte (p+22) 0x69; txByte (p+23) 0x6F; txByte (p+24) 0x6E; txByte (p+25) 0x2F
+    txByte (p+26) 0x73; txByte (p+27) 0x64; txByte (p+28) 0x70
+    p ← txWriteCrlf (p + 29)
+    txByte p 0x43; txByte (p+1) 0x6F; txByte (p+2) 0x6E; txByte (p+3) 0x74; txByte (p+4) 0x65
+    txByte (p+5) 0x6E; txByte (p+6) 0x74; txByte (p+7) 0x2D; txByte (p+8) 0x4C; txByte (p+9) 0x65
+    txByte (p+10) 0x6E; txByte (p+11) 0x67; txByte (p+12) 0x74; txByte (p+13) 0x68
+    txByte (p+14) 0x3A; txByte (p+15) 0x20
+    p ← txWriteDecU16 (p + 16) (sdpBodyLenPure sip)
+    p ← txWriteCrlf p
+    p ← txWriteCrlf p
+    p ← txWriteSdpBody p sip
+  else
+    txByte p 0x43; txByte (p+1) 0x6F; txByte (p+2) 0x6E; txByte (p+3) 0x74; txByte (p+4) 0x65
+    txByte (p+5) 0x6E; txByte (p+6) 0x74; txByte (p+7) 0x2D; txByte (p+8) 0x4C; txByte (p+9) 0x65
+    txByte (p+10) 0x6E; txByte (p+11) 0x67; txByte (p+12) 0x74; txByte (p+13) 0x68
+    txByte (p+14) 0x3A; txByte (p+15) 0x20; txByte (p+16) 0x30
+    p ← txWriteCrlf (p + 17)
+    p ← txWriteCrlf p
+  if p > sipIncFrameMax then return 0
+  finalizeEthIpv4Udp
+    srcMacHi16.toUInt64 srcMacLo32.toUInt64 dstMacHi16.toUInt64 dstMacLo32.toUInt64
+    sip dip sipPortDefault dport ((cseq ^^^ code) &&& 0xFFFF) p
+
+/-- Build an RFC 3261 §12.2.1.1 in-dialog `BYE` for an answered incoming call using the
+    saved `INVITE` headers preserved in `tx_buf[1024..1423]` (never mutates `1024..1423`).
+    Swaps `From`/`To` (appending `;tag=<toTag16>` to `From` when saved `To` lacked `;tag=`),
+    echoes the exact incoming `Call-ID`, and sets `CSeq: <useCseq> BYE` (`cseq32 == 0` uses
+    `savedCseq + 1`). If `dstIp32 == 0` / `dstPort32 == 0`, falls back to saved source IP/port.
+    Returns total Ethernet frame length (`<= 1024 B`), or `0` on invalid context/overflow. -/
+@[export silo_sip_build_incoming_bye]
+def buildSipIncomingBye
+    (srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp32 dstIp32 dstPort32 toTag16 cseq32 : UInt32)
+    : BaseIO UInt64 := do
+  let frmLen ← txReadByte sipIncFrmLenOff
+  let toLen  ← txReadByte sipIncToLenOff
+  let cidLen ← txReadByte sipIncCidLenOff
+  let flags  ← txReadByte sipIncFlagsOff
+  if frmLen == 0 || frmLen > sipIncFromMax ||
+     toLen == 0 || toLen > sipIncToMax ||
+     cidLen == 0 || cidLen > sipIncCidMax then
+    return 0
+  let savedCseq ← txReadU32BE sipIncCseqOff
+  if savedCseq == 0 then return 0
+  let sip := srcIp32.toUInt64
+  let savedDip ← txReadU32BE sipIncSrcIpOff
+  let savedDpt ← txReadU16BE sipIncSrcPtOff
+  let dip := if dstIp32 != 0 then dstIp32.toUInt64 else savedDip
+  if dip == 0 then return 0
+  let dport := normalizeSipPort (if dstPort32 != 0 then dstPort32.toUInt64 else savedDpt)
+  let tagVal := if toTag16 != 0 then (toTag16.toUInt64 &&& 0xFFFF) else 0x5110
+  let useCseq := if cseq32 != 0 then cseq32.toUInt64 else (savedCseq + 1)
+  let branchId := (useCseq ^^^ tagVal) &&& 0xFFFF
+  let mut p : UInt64 := ethIpUdpLen
+  -- "BYE sip:gw@<dip>[:<dport>] SIP/2.0\r\n"
+  txByte p 0x42; txByte (p+1) 0x59; txByte (p+2) 0x45; txByte (p+3) 0x20
+  p ← txWriteSipColon (p + 4)
+  txByte p 0x67; txByte (p+1) 0x77; txByte (p+2) 0x40 -- "gw@"
+  p ← txWriteIpDotted (p + 3) dip
+  p ← txWriteDstPortIfCustom p dport
+  p ← txWriteSip20Crlf p
+  -- "Via: SIP/2.0/UDP <sip>:5060;branch=z9hG4bKib<hex16>\r\n"
+  txByte p 0x56; txByte (p+1) 0x69; txByte (p+2) 0x61; txByte (p+3) 0x3A; txByte (p+4) 0x20
+  txByte (p+5) 0x53; txByte (p+6) 0x49; txByte (p+7) 0x50; txByte (p+8) 0x2F; txByte (p+9) 0x32
+  txByte (p+10) 0x2E; txByte (p+11) 0x30; txByte (p+12) 0x2F; txByte (p+13) 0x55; txByte (p+14) 0x44
+  txByte (p+15) 0x50; txByte (p+16) 0x20
+  p ← txWriteIpDotted (p + 17) sip
+  p ← txWritePort5060 p
+  txByte p 0x3B; txByte (p+1) 0x62; txByte (p+2) 0x72; txByte (p+3) 0x61; txByte (p+4) 0x6E
+  txByte (p+5) 0x63; txByte (p+6) 0x68; txByte (p+7) 0x3D; txByte (p+8) 0x7A; txByte (p+9) 0x39
+  txByte (p+10) 0x68; txByte (p+11) 0x47; txByte (p+12) 0x34; txByte (p+13) 0x62; txByte (p+14) 0x4B
+  txByte (p+15) 0x69; txByte (p+16) 0x62 -- "ib"
+  p ← txWriteHex16 (p + 17) branchId
+  p ← txWriteCrlf p
+  -- "From: <saved To>[;tag=<tagVal>]\r\n"
+  txByte p 0x46; txByte (p+1) 0x72; txByte (p+2) 0x6F; txByte (p+3) 0x6D; txByte (p+4) 0x3A; txByte (p+5) 0x20
+  p ← txCopyTxRangeLoop (p + 6) sipIncToOff toLen
+  if (flags &&& 2) == 0 then
+    txByte p 0x3B; txByte (p+1) 0x74; txByte (p+2) 0x61; txByte (p+3) 0x67; txByte (p+4) 0x3D
+    p ← txWriteHex16 (p + 5) tagVal
+  p ← txWriteCrlf p
+  -- "To: <saved From>\r\n"
+  txByte p 0x54; txByte (p+1) 0x6F; txByte (p+2) 0x3A; txByte (p+3) 0x20
+  p ← txCopyTxRangeLoop (p + 4) sipIncFromOff frmLen
+  p ← txWriteCrlf p
+  -- "Call-ID: <saved Call-ID>\r\n"
+  txByte p 0x43; txByte (p+1) 0x61; txByte (p+2) 0x6C; txByte (p+3) 0x6C; txByte (p+4) 0x2D
+  txByte (p+5) 0x49; txByte (p+6) 0x44; txByte (p+7) 0x3A; txByte (p+8) 0x20
+  p ← txCopyTxRangeLoop (p + 9) sipIncCidOff cidLen
+  p ← txWriteCrlf p
+  -- "CSeq: <useCseq> BYE\r\n"
+  txByte p 0x43; txByte (p+1) 0x53; txByte (p+2) 0x65; txByte (p+3) 0x71; txByte (p+4) 0x3A; txByte (p+5) 0x20
+  p ← txWriteDecU16 (p + 6) (useCseq &&& 0xFFFF)
+  txByte p 0x20
+  p ← txWriteMethodWord (p + 1) sipIncMethodBye
+  p ← txWriteCrlf p
+  p ← txWriteMaxForwards p
+  -- "Content-Length: 0\r\n\r\n"
+  txByte p 0x43; txByte (p+1) 0x6F; txByte (p+2) 0x6E; txByte (p+3) 0x74; txByte (p+4) 0x65
+  txByte (p+5) 0x6E; txByte (p+6) 0x74; txByte (p+7) 0x2D; txByte (p+8) 0x4C; txByte (p+9) 0x65
+  txByte (p+10) 0x6E; txByte (p+11) 0x67; txByte (p+12) 0x74; txByte (p+13) 0x68
+  txByte (p+14) 0x3A; txByte (p+15) 0x20; txByte (p+16) 0x30
+  p ← txWriteCrlf (p + 17)
+  p ← txWriteCrlf p
+  if p > sipIncFrameMax then return 0
+  finalizeEthIpv4Udp
+    srcMacHi16.toUInt64 srcMacLo32.toUInt64 dstMacHi16.toUInt64 dstMacLo32.toUInt64
+    sip dip sipPortDefault dport branchId p
+
+private partial def encodePcmBufToRtpLoop (idx n : UInt64) : BaseIO Unit := do
+  if idx >= rtpPcmuSamples then return ()
+  let u : UInt64 ←
+    if idx < n then do
+      let lo ← rxByte (idx <<< 1)
+      let hi ← rxByte ((idx <<< 1) + 1)
+      pure (ulawEncodePure (lo ||| (hi <<< 8)))
+    else pure ulawSilence
+  txByte (54 + idx) u
+  encodePcmBufToRtpLoop (idx + 1) n
+
+/-- Build a complete `214 B` RFC 3550 RTP G.711 µ-law PCMU frame in `tx_buf[0..213]`
+    from up to 160 signed 16-bit little-endian PCM samples staged in `rx_buf[0..sampleCount*2-1]`.
+    `sampleCount == 0` defaults to `160`; shorter buffers are padded with µ-law silence (`0xFF`).
+    Never touches `tx_buf[1024..1599]`. Returns `214`. -/
+@[export silo_sip_build_rtp_pcm_buf]
+def buildRtpPcmBuf
+    (srcMacHi16 srcMacLo32 dstMacHi16 dstMacLo32 srcIp32 dstIp32 dstPort32
+     seq32 ts32 ssrc32 sampleCount32 : UInt32) : BaseIO UInt64 := do
+  let n0 := sampleCount32.toUInt64
+  let n := if n0 == 0 || n0 > rtpPcmuSamples then rtpPcmuSamples else n0
+  let sip := srcIp32.toUInt64; let dip := dstIp32.toUInt64
+  let dport := dstPort32.toUInt64 &&& 0xFFFF
+  let seq := seq32.toUInt64 &&& 0xFFFF
+  txByte 42 rtpVer2Byte
+  txByte 43 rtpPtPcmu
+  txWriteU16BE 44 seq
+  txWriteU32BE 46 ts32.toUInt64
+  txWriteU32BE 50 ssrc32.toUInt64
+  encodePcmBufToRtpLoop 0 n
+  finalizeEthIpv4Udp
+    srcMacHi16.toUInt64 srcMacLo32.toUInt64 dstMacHi16.toUInt64 dstMacLo32.toUInt64
+    sip dip rtpPortDefault dport seq rtpPcmuFrameLen
+
+private partial def decodeRtpToPcmBufLoop (idx payOff n : UInt64) : BaseIO Unit := do
+  if idx >= n then return ()
+  let u ← rxByte (payOff + idx)
+  let s16 := ulawDecodePure u
+  txByte (idx <<< 1) (s16 &&& 0xFF)
+  txByte ((idx <<< 1) + 1) ((s16 >>> 8) &&& 0xFF)
+  decodeRtpToPcmBufLoop (idx + 1) payOff n
+
+/-- Decode incoming RTP G.711 µ-law PCMU payload in `rx_buf[0..ethLen-1]` into up to 160
+    signed 16-bit little-endian PCM samples written to `tx_buf[0..count*2-1]`.
+    Never touches `tx_buf[1024..1599]`. Returns decoded sample count (`0` on invalid frame). -/
+@[export silo_sip_decode_rtp_pcm_buf]
+def decodeRtpPcmBuf (ethLen32 : UInt32) : BaseIO UInt32 := do
+  let rlen := ethLen32.toUInt64
+  let payOff ← rtpResolvePayloadOff rlen
+  if payOff == 0 then return 0
+  let ipHdrLen := ((← rxByte 14) &&& 0xF) <<< 2
+  let udpOff := ethHdrLen + ipHdrLen
+  let udpLen ← rxReadU16BE (udpOff + 4)
+  let rtpEnd := udpOff + udpLen
+  if payOff >= rtpEnd then return 0
+  let rawLen := rtpEnd - payOff
+  let n := if rawLen > rtpPcmuSamples then rtpPcmuSamples else rawLen
+  decodeRtpToPcmBufLoop 0 payOff n
+  return n.toUInt32
+
+/-! ## 7. Kernel-Checked `decide` Proof Bundles (9 Suites) -/
 
 set_option maxRecDepth 16384
 
@@ -1865,6 +2510,32 @@ theorem sip_auth_packing_and_sanitizers_verified :
     isValidAuthQuotedChar 0x20 && !isValidAuthQuotedChar 0x22 && !isValidAuthQuotedChar 0x0A &&
     sipTxFrameMax < sipTxHa1HexOff && sipTxRespHexOff + 32 == md5StateOff &&
     md5BlockOff + 64 == sipScratchEnd := by
+  decide
+
+/-- Proof 9: Incoming SIP context layout (zero overlap with reply frame `0..1023` or Digest scratch
+    `1424..1599`), `packIncomingResult` bit packing, header sanitizer, and BCD/hex converters. -/
+theorem sip_incoming_packing_and_bcd_verified :
+    let inc := packIncomingResult sipIncMethodInvite 11 42 5062 49152
+    sipIncFrameMax == sipIncCtxOff &&
+    sipIncViaOff + sipIncViaMax == sipIncFromOff &&
+    sipIncFromOff + sipIncFromMax == sipIncToOff &&
+    sipIncToOff + sipIncToMax == sipIncCidOff &&
+    sipIncCidOff + sipIncCidMax == sipIncBcdOff &&
+    sipIncBcdOff + 8 == sipIncDigAscOff &&
+    sipIncDigAscOff + 16 == sipIncCseqOff &&
+    sipIncCtxEnd == sipTxHa1HexOff &&
+    (inc &&& okBit) != 0 &&
+    ((inc >>> 56) &&& 0x7F) == sipIncMethodInvite &&
+    ((inc >>> 48) &&& 0xFF) == 11 &&
+    ((inc >>> 32) &&& 0xFFFF) == 42 &&
+    ((inc >>> 16) &&& 0xFFFF) == 5062 &&
+    (inc &&& 0xFFFF) == 49152 &&
+    isValidSipHdrChar 0x20 && isValidSipHdrChar 0x7E &&
+    !isValidSipHdrChar 0x0D && !isValidSipHdrChar 0x0A &&
+    asciiToBcdNibble 0x35 == 5 && asciiToBcdNibble 0x2A == 10 && asciiToBcdNibble 0x23 == 11 &&
+    asciiToBcdNibble 0x41 == 0xFF &&
+    hexNibbleVal 0x30 == 0 && hexNibbleVal 0x61 == 10 && hexNibbleVal 0x46 == 15 &&
+    hexNibbleVal 0x7A == 0xFF := by
   decide
 
 end SiloSipPhone

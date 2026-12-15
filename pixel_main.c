@@ -41,6 +41,7 @@ extern uint64_t silo_touch_attn_active(void);
 extern uint64_t silo_touch_poll(void);
 extern uint64_t silo_touch_poll_v2(uint64_t seqBit);
 extern uint64_t silo_acpm_probe_chipid(void);
+extern uint64_t silo_acpm_mfd_read(uint64_t pmicCh, uint64_t slaveType, uint64_t reg);
 extern uint64_t silo_acpm_power_on_touch(void);
 extern uint64_t silo_acpm_rtc_read(void);
 extern uint64_t silo_usb_probe(void);
@@ -176,11 +177,16 @@ extern uint64_t silo_audio_set_tdm_config(uint64_t ampIdx, uint64_t sampleRateHz
 extern uint64_t silo_audio_set_volume(uint64_t ampIdx, uint64_t volRegCode);
 extern uint64_t silo_audio_reg_read(uint64_t ampIdx, uint64_t reg);
 extern uint64_t silo_audio_set_playback_enable(uint64_t ampIdx, uint64_t enable, uint64_t volRegCode);
+extern uint64_t silo_audio_diag_regs(uint64_t ampIdx);
 extern uint64_t silo_audio_play_chime_window(uint64_t ampIdx, uint64_t durationMs, uint64_t volRegCode);
 /* Pure-Lean 4 Onboard DMIC Rails, SError-Safe AoC Probe & Audio DSP (drivers/audio/SiloMic.lean) */
 extern uint64_t silo_mic_probe_rails(void);
 extern uint64_t silo_mic_enable_rails(uint32_t enable);
 extern uint64_t silo_aoc_power_probe(void);
+extern uint64_t silo_aoc_patch_header_full(uint64_t ipcPhysBase, uint32_t boardId, uint32_t boardRev,
+                                             uint32_t carveoutAddr, uint32_t carveoutSize, uint32_t randSeed,
+                                             uint32_t socRev, uint32_t socType, uint32_t socProdId,
+                                             uint32_t gnssType, uint32_t wifiChip, uint32_t forceVnom);
 extern uint64_t silo_aoc_patch_header(uint64_t ipcPhysBase, uint32_t boardId, uint32_t boardRev,
                                       uint32_t carveoutAddr, uint32_t carveoutSize);
 extern uint64_t silo_aoc_boot_from_dram(uint64_t dramBase, uint32_t ipcOff);
@@ -213,6 +219,13 @@ extern uint64_t silo_aoc_queue_write_bytes(uint64_t ctrlPhys, uint32_t svcIdx, u
 extern uint64_t silo_aoc_queue_read_bytes(uint64_t ctrlPhys, uint32_t svcIdx, uint32_t dir, uint32_t maxBytes);
 extern uint64_t silo_aoc_ring_write_bytes(uint64_t ctrlPhys, uint32_t svcIdx, uint32_t dir, uint32_t numBytes);
 extern uint64_t silo_aoc_ring_read_bytes(uint64_t ctrlPhys, uint32_t svcIdx, uint32_t dir, uint32_t maxBytes);
+extern uint64_t silo_aoc_ring_write_pcm16_frame(uint64_t ctrlPhys, uint32_t svcIdx, uint32_t dir, uint32_t numSamples);
+extern uint64_t silo_aoc_ring_read_pcm16_frame(uint64_t ctrlPhys, uint32_t svcIdx, uint32_t dir, uint32_t maxSamples);
+extern uint64_t silo_aoc_ring_flush_read(uint64_t ctrlPhys, uint32_t svcIdx, uint32_t dir);
+extern uint32_t silo_aoc_pcm16_decimate_48k_to_8k(uint32_t outSamples);
+extern uint32_t silo_aoc_pcm16_upsample_8k_to_48k(uint32_t inSamples);
+extern uint32_t silo_aoc_pcm16_upsample_8k_mono_to_48k_stereo(uint32_t inSamples, uint32_t prevSample);
+extern uint64_t silo_aoc_decode_chipid(uint32_t r00, uint32_t r10);
 extern uint32_t silo_aoc_build_pb_set_params1(uint32_t seq, uint32_t refRateHz, uint32_t ch, uint32_t bits,
                                               uint32_t rateCode, uint32_t streamId, uint32_t fmtExtra);
 extern uint32_t silo_aoc_build_pb_set_params2(uint32_t seq, uint32_t streamId, uint32_t periodBytes,
@@ -229,6 +242,19 @@ extern uint32_t silo_aoc_build_mic_mask_set(uint32_t seq, uint32_t key, uint32_t
 extern uint32_t silo_aoc_build_cap_mic_prepare(uint32_t seq, uint32_t micMode);
 extern uint32_t silo_aoc_build_cap_proc_mode(uint32_t seq, uint32_t mode);
 extern uint32_t silo_aoc_build_cap_trigger(uint32_t seq, uint32_t start);
+extern uint32_t silo_aoc_build_voip_mic_open(uint32_t seq, uint32_t micInput, uint32_t mappedInput);
+extern uint32_t silo_aoc_build_voip_mic_close(uint32_t seq);
+extern uint32_t silo_aoc_build_mic_hw_gain(uint32_t seq, uint32_t lowPower, uint32_t gainCb);
+extern uint32_t silo_aoc_build_mic_dc_blocker(uint32_t seq, uint32_t enable);
+extern uint32_t silo_aoc_build_incall_mic_gain(uint32_t seq, uint32_t enable, uint32_t gainDb);
+extern uint32_t silo_aoc_build_sink_mode_get(uint32_t seq, uint32_t sinkId);
+extern uint32_t silo_aoc_build_mic_power_get(uint32_t seq, uint32_t micId);
+extern uint32_t silo_aoc_build_mic_power_set(uint32_t seq, uint32_t micId, uint32_t enable);
+extern uint32_t silo_aoc_build_sink_ch_bitmap_get(uint32_t seq);
+extern uint32_t silo_aoc_build_sink_resync(uint32_t seq, uint32_t sinkId);
+extern uint32_t silo_aoc_build_output_gain_set(uint32_t seq, uint32_t sinkId, uint32_t ch, uint32_t gainU16);
+extern uint32_t silo_aoc_build_mic_hw_gain_get(uint32_t seq, uint32_t lowPower);
+extern uint32_t silo_aoc_build_mic_clk_rate_get(uint32_t seq);
 extern uint64_t silo_mic_pcm_ring_read_sample(uint64_t ringPhys, uint32_t idx);
 extern uint64_t silo_mic_pcm_ring_write_frame(uint64_t ringPhys, uint32_t numSamples);
 extern uint32_t silo_audio_pcm16_tone_sample(uint32_t phaseIdx, uint32_t freqStep);
@@ -788,6 +814,22 @@ extern uint64_t silo_sip_build_invite_auth(uint32_t srcMacHi16, uint32_t srcMacL
                                            uint32_t dstMacHi16, uint32_t dstMacLo32,
                                            uint32_t srcIp, uint32_t dstIp, uint32_t dstPort,
                                            uint32_t callId, uint32_t cseq, uint64_t lens64);
+extern uint64_t silo_sip_parse_incoming(uint32_t ethLen);
+extern uint64_t silo_sip_build_incoming_reply(uint32_t replyCode,
+                                              uint32_t srcMacHi16, uint32_t srcMacLo32,
+                                              uint32_t dstMacHi16, uint32_t dstMacLo32,
+                                              uint32_t srcIp, uint32_t dstIp,
+                                              uint32_t dstPort, uint32_t toTag16);
+extern uint64_t silo_sip_build_incoming_bye(uint32_t srcMacHi16, uint32_t srcMacLo32,
+                                            uint32_t dstMacHi16, uint32_t dstMacLo32,
+                                            uint32_t srcIp, uint32_t dstIp,
+                                            uint32_t dstPort, uint32_t toTag16, uint32_t cseq32);
+extern uint64_t silo_sip_build_rtp_pcm_buf(uint32_t srcMacHi16, uint32_t srcMacLo32,
+                                           uint32_t dstMacHi16, uint32_t dstMacLo32,
+                                           uint32_t srcIp, uint32_t dstIp, uint32_t dstPort,
+                                           uint32_t seq, uint32_t ts, uint32_t ssrc,
+                                           uint32_t sampleCount);
+extern uint32_t silo_sip_decode_rtp_pcm_buf(uint32_t ethLen);
 /* Pure-Lean 4 Camera Operations State Machine & Live In-Call OLED UI */
 extern uint64_t silo_cam_ops_init(void);
 extern uint64_t silo_cam_ops_step(uint64_t state, uint32_t btnId);
@@ -795,6 +837,7 @@ extern uint64_t silo_cam_ops_set_status(uint64_t state, uint32_t streamActive, u
 extern uint32_t silo_cam_ops_get_field(uint64_t state, uint32_t fieldId);
 extern uint64_t silo_cam_snap_pack_meta(uint32_t width, uint32_t height, uint32_t sensorId, uint32_t awbGainsLo);
 extern uint32_t silo_call_ui_hit_test(uint32_t x, uint32_t y);
+extern uint32_t silo_call_ui_hit_test_state(uint32_t callState, uint32_t x, uint32_t y);
 extern uint64_t silo_call_ui_btn_bounds(uint32_t btnId);
 extern lean_obj_res silo_call_ui_draw_btn(uint32_t btnId, uint32_t pressed, uint32_t active);
 extern lean_obj_res silo_call_ui_draw(uint32_t callState, uint32_t routeMode,
@@ -1788,6 +1831,20 @@ static uint32_t g_sip_reg_state        = 0u; /* 0=IDLE, 1=REGISTERING, 2=REGISTE
 static uint32_t g_sip_reg_cid          = 0x5110F000u;
 static uint32_t g_sip_reg_cseq         = 0u;
 static uint32_t g_sip_call_cseq        = 1u;
+#define SIP_INC_CTX_PA 0x84E85000ULL /* 400 B incoming SIP ctx in EL2 Arena, zero .bss */
+static uint32_t g_sip_inc_active       = 0u;
+static uint32_t g_sip_inc_to_tag       = 0x5110u;
+static uint64_t g_sip_inc_caller_bcd   = 0ULL;
+static uint32_t g_sip_inc_caller_len   = 0u;
+static uint32_t g_sip_inc_src_ip       = 0u;
+static uint32_t g_sip_inc_src_port     = 0u;
+static uint32_t g_sip_inc_mac_hi       = 0u;
+static uint32_t g_sip_inc_mac_lo       = 0u;
+static uint64_t g_sip_last_reg_cnt     = 0ULL;
+static uint64_t g_sip_reg_start_cnt    = 0ULL;
+static uint64_t g_sip_last_ring_hap    = 0ULL;
+static uint64_t g_sip_last_ring_draw   = 0ULL;
+static uint32_t g_sip_auto_switch_phone = 0u;
 static uint32_t g_wifi_join_ev[8]      = { 0 };
 static uint32_t g_wifi_join_ev_cnt     = 0u;
 static uint32_t g_wifi_cons_addr       = 0u;
@@ -3951,7 +4008,7 @@ static int mmio_window_allowed(uint64_t addr) {
     if (addr >= 0x10CA0000ULL && addr <= 0x10CA0FFCULL) return 1; /* hsi2c_10 (RA9530 WLC + m24c08 EEPROM) */
     if (addr >= 0x111B0000ULL && addr <= 0x111B0FFCULL) return 1; /* spi_18 (Qorvo QM35 UWB, pd_hsi0-guarded) */
     if (addr == 0x15462280ULL || addr == 0x15462284ULL) return 1; /* PMU_ALIVE pd_aoc CFG/STATUS (read-only) */
-    if (addr == 0x15463AC0ULL || addr == 0x15463AC4ULL) return 1; /* PMU_ALIVE custom_out/custom_in (read-only) */
+    if (addr == 0x15460800ULL || addr == 0x15463AC0ULL || addr == 0x15463AC4ULL) return 1; /* PMU_ALIVE cpupm0800/custom_out/custom_in (RO) */
     /* Microphone / AoC Safe Probe (SiloMic.lean): BLK_ALIVE aoc_req, mailbox-wc inst 0..2, aoc_reserve DRAM */
     if (addr >= 0x154B0000ULL && addr <= 0x154B0FFCULL) return 1; /* BLK_ALIVE aoc_req */
     if (addr >= 0x15200000ULL && addr <= 0x15200FFCULL) return 1; /* mbox@15200000 (inst 0, iq 0..15) */
@@ -10175,6 +10232,32 @@ static void modem_smd1_handle_complete(uint32_t flen, uint32_t * s2mpu_mode_out,
                     }
                 }
             }
+        } else if (target == 13u) { /* Read-only non-secure APM SRAM peek (0x15705000..0x15758000) */
+            if (!g_hw.is_qemu_virt && off >= 0x5000u && req_len > 0u &&
+                (uint64_t)off + (uint64_t)req_len <= 0x58000ULL) {
+                struct el2_guard_ctx pctx;
+                g_guard_subsys = 7u; g_guard_op = 21u;
+                if (el2_guard_enter(&pctx) == 0) {
+                    uint64_t base = 0x15700000ULL + (uint64_t)off;
+                    if ((off & 3u) == 0u && (req_len & 3u) == 0u) {
+                        for (uint32_t i = 0u; i < req_len; i += 4u) {
+                            uint32_t w = *(const volatile uint32_t *)(uintptr_t)(base + (uint64_t)i);
+                            g_peek_tx_buf[i + 0u] = (uint8_t)(w & 0xFFu);
+                            g_peek_tx_buf[i + 1u] = (uint8_t)((w >> 8) & 0xFFu);
+                            g_peek_tx_buf[i + 2u] = (uint8_t)((w >> 16) & 0xFFu);
+                            g_peek_tx_buf[i + 3u] = (uint8_t)((w >> 24) & 0xFFu);
+                        }
+                    } else {
+                        for (uint32_t i = 0u; i < req_len; i++) {
+                            g_peek_tx_buf[i] = *(const volatile uint8_t *)(uintptr_t)(base + (uint64_t)i);
+                        }
+                    }
+                    el2_guard_leave(&pctx);
+                    actual_len = req_len;
+                } else {
+                    silo_fault_record((uint32_t)pctx.vec_kind, 7u, 21u, pctx.esr, pctx.elr, pctx.far, pctx.fault_lr, pctx.fault_sp, 0x15700000ULL + (uint64_t)off);
+                }
+            }
         } else if (target == 3u) {
             uint32_t meta[8];
             memset(meta, 0, sizeof(meta));
@@ -13473,6 +13556,229 @@ static void fdt_scan_mbox_wc(int log_usb) {
     usb_push_str("AOC FDT: hits="); usb_push_dec((uint64_t)hits); usb_push_str("\n");
 }
 
+static int fdt_prop_starts(const uint8_t * pname, uint32_t pmax, const char * pfx) {
+    uint32_t i = 0u;
+    while (pfx[i]) {
+        if (i >= pmax || pname[i] != (uint8_t)pfx[i]) return 0;
+        i++;
+    }
+    return 1;
+}
+
+static int fdt_prop_ends(const uint8_t * pname, uint32_t pmax, const char * sfx) {
+    uint32_t plen = 0u, slen = 0u;
+    while (plen < pmax && pname[plen] != 0u) plen++;
+    while (sfx[slen]) slen++;
+    if (plen < slen) return 0;
+    for (uint32_t i = 0u; i < slen; i++) {
+        if (pname[plen - slen + i] != (uint8_t)sfx[i]) return 0;
+    }
+    return 1;
+}
+
+static void fdt_push_cstr(const uint8_t * p, uint32_t pmax) {
+    for (uint32_t i = 0u; i < pmax && p[i] != 0u && i < 40u; i++) {
+        uint8_t c = p[i];
+        usb_ring_push((c >= 32u && c <= 126u) ? (char)c : '?');
+    }
+}
+
+static void fdt_push_prop_val(const uint8_t * val, uint32_t plen) {
+    if (plen == 0u) { usb_push_str("<bool>"); return; }
+    uint32_t print_n = 0u, nul_n = 0u;
+    for (uint32_t i = 0u; i < plen; i++) {
+        uint8_t c = val[i];
+        if (c >= 32u && c <= 126u) print_n++;
+        else if (c == 0u) nul_n++;
+    }
+    if (val[plen - 1u] == 0u && print_n > 0u && (print_n + nul_n) == plen) {
+        fdt_push_strlist(val, (plen > 96u) ? 96u : plen);
+    } else if ((plen & 3u) == 0u) {
+        uint32_t cp = (plen > 48u) ? 48u : plen;
+        usb_ring_push('[');
+        fdt_push_hex_bytes(val, cp);
+        if (plen > 48u) usb_push_str("..");
+        usb_ring_push(']');
+    } else {
+        uint32_t cp = (plen > 24u) ? 24u : plen;
+        usb_ring_push('[');
+        for (uint32_t i = 0u; i < cp; i++) {
+            static const char hx[] = "0123456789abcdef";
+            usb_ring_push(hx[val[i] >> 4]); usb_ring_push(hx[val[i] & 0xFu]);
+        }
+        if (plen > 24u) usb_push_str("..");
+        usb_ring_push(']');
+    }
+}
+
+static int fdt_is_w8_aoc_prop(const uint8_t * pname, uint32_t pmax) {
+    if (fdt_bytes_contains(pname, (pmax > 40u) ? 40u : pmax, "serial") ||
+        fdt_bytes_contains(pname, (pmax > 40u) ? 40u : pmax, "imei") ||
+        fdt_bytes_contains(pname, (pmax > 40u) ? 40u : pmax, "mac-addr") ||
+        fdt_bytes_contains(pname, (pmax > 40u) ? 40u : pmax, "local-mac")) return 0;
+    return fdt_prop_starts(pname, pmax, "sensor") ||
+           fdt_prop_starts(pname, pmax, "dmic") ||
+           fdt_prop_ends(pname, pmax, "-supply") ||
+           fdt_prop_eq(pname, pmax, "clocks") ||
+           fdt_prop_eq(pname, pmax, "clock-names") ||
+           fdt_prop_eq(pname, pmax, "iommus") ||
+           fdt_prop_eq(pname, pmax, "force-vnom") ||
+           fdt_prop_eq(pname, pmax, "gnss-type") ||
+           fdt_prop_eq(pname, pmax, "wifi-chip") ||
+           fdt_prop_starts(pname, pmax, "mbox") ||
+           fdt_prop_eq(pname, pmax, "reg") ||
+           fdt_prop_eq(pname, pmax, "status") ||
+           fdt_prop_eq(pname, pmax, "compatible") ||
+           fdt_prop_eq(pname, pmax, "power-domains") ||
+           fdt_prop_starts(pname, pmax, "aoc-") ||
+           fdt_prop_starts(pname, pmax, "reset") ||
+           fdt_prop_starts(pname, pmax, "gpio") ||
+           fdt_prop_starts(pname, pmax, "cirrus,") ||
+           fdt_prop_starts(pname, pmax, "cs35l41");
+}
+
+static void fdt_dump_aoc_audio_nodes(void) {
+    if (g_hw.is_qemu_virt || g_hw.fdt_base == 0ULL) return;
+    const uint8_t * fdt = (const uint8_t *)(uintptr_t)g_hw.fdt_base;
+    if (fdt_be32(fdt) != 0xD00DFEEDu) return;
+    uint32_t total = fdt_be32(fdt + 4u), off_s = fdt_be32(fdt + 8u), off_t = fdt_be32(fdt + 12u);
+    uint32_t sz_t = fdt_be32(fdt + 32u), sz_s = fdt_be32(fdt + 36u);
+    if (total < 40u || total > 0x01000000u || off_s >= total || off_t >= total ||
+        off_s + sz_s > total || off_t + sz_t > total) return;
+
+    uint32_t sup_ph[32], sup_n = 0u;
+    uint32_t pos = off_s, end = off_s + sz_s;
+    int depth = 0, skip_depth = -1, aoc_depth = -1, hits = 0;
+    uint8_t match_d[16];
+    char dname[16][40];
+    for (int k = 0; k < 16; k++) { match_d[k] = 0u; dname[k][0] = '\0'; }
+    while (pos + 4u <= end) {
+        uint32_t tok = fdt_be32(fdt + pos); pos += 4u;
+        if (tok == 1u) {
+            uint32_t ns = pos; while (pos < end && fdt[pos] != 0u) pos++;
+            uint32_t nl = pos - ns; if (pos < end) pos++; pos = (pos + 3u) & ~3u;
+            depth++; if (skip_depth >= 0) continue;
+            if (depth == 2 && (fdt_prop_eq(fdt + ns, nl + 1u, "chosen") || fdt_prop_eq(fdt + ns, nl + 1u, "cfg"))) {
+                skip_depth = depth; continue;
+            }
+            if (depth < 16) {
+                uint32_t cp = (nl >= 39u) ? 39u : nl;
+                for (uint32_t i = 0u; i < cp; i++) dname[depth][i] = (char)fdt[ns + i];
+                dname[depth][cp] = '\0';
+                int is_aoc = fdt_prop_eq(fdt + ns, nl + 1u, "aoc@17000000") || fdt_prop_eq(fdt + ns, nl + 1u, "aoc");
+                int is_aud = fdt_bytes_contains(fdt + ns, nl, "cs35l41") || fdt_bytes_contains(fdt + ns, nl, "dmic");
+                if (is_aoc) aoc_depth = depth;
+                match_d[depth] = (uint8_t)((is_aoc || is_aud || (aoc_depth > 0 && depth > aoc_depth)) ? 1u : 0u);
+                if (match_d[depth] && hits < 24) {
+                    usb_push_str("W8 FDT NODE: "); usb_push_str(dname[depth]);
+                    usb_push_str(" d="); usb_push_dec((uint64_t)depth); usb_push_str("\n");
+                    usb_flush_tx_ms(6u);
+                    hits++;
+                }
+            }
+        } else if (tok == 2u) {
+            if (skip_depth >= 0) { if (depth == skip_depth) skip_depth = -1; if (depth > 0) depth--; continue; }
+            if (depth == aoc_depth) aoc_depth = -1;
+            if (depth < 16) match_d[depth] = 0u;
+            if (depth > 0) depth--;
+        } else if (tok == 3u) {
+            if (pos + 8u > end) break;
+            uint32_t plen = fdt_be32(fdt + pos), noff = fdt_be32(fdt + pos + 4u); pos += 8u;
+            if (pos + plen > end) break;
+            if (skip_depth < 0 && depth < 16 && noff < sz_t) {
+                const uint8_t * pname = fdt + off_t + noff; uint32_t pmax = sz_t - noff;
+                if (!match_d[depth] && fdt_prop_eq(pname, pmax, "compatible") &&
+                    (fdt_bytes_contains(fdt + pos, plen, "google,aoc") ||
+                     fdt_bytes_contains(fdt + pos, plen, "cs35l41") ||
+                     fdt_bytes_contains(fdt + pos, plen, "dmic"))) {
+                    match_d[depth] = 1u;
+                    usb_push_str("W8 FDT NODE(compat): "); usb_push_str(dname[depth]); usb_push_str("\n");
+                    usb_flush_tx_ms(6u);
+                }
+                if (match_d[depth] && fdt_is_w8_aoc_prop(pname, pmax)) {
+                    usb_push_str("  "); usb_push_str(dname[depth]); usb_ring_push('.');
+                    fdt_push_cstr(pname, pmax); usb_ring_push('=');
+                    fdt_push_prop_val(fdt + pos, plen); usb_push_str("\n");
+                    usb_flush_tx_ms(6u);
+                    if (fdt_prop_ends(pname, pmax, "-supply") && plen == 4u && sup_n < 32u) {
+                        uint32_t ph = fdt_be32(fdt + pos);
+                        int dup = 0;
+                        for (uint32_t k = 0u; k < sup_n; k++) if (sup_ph[k] == ph) { dup = 1; break; }
+                        if (!dup && ph != 0u) sup_ph[sup_n++] = ph;
+                    }
+                }
+            }
+            pos = (pos + plen + 3u) & ~3u;
+        } else if (tok == 4u) { continue; } else { break; }
+    }
+
+    /* Pass 2: resolve collected *-supply phandles to regulator name/reg/uV (skipping /chosen and /cfg) */
+    if (sup_n > 0u) {
+        pos = off_s; depth = 0; skip_depth = -1;
+        uint32_t rph = 0u, rmin = 0u, rmax = 0u;
+        uint8_t rname[36]; uint32_t rnlen = 0u;
+        uint8_t rreg[16]; uint32_t rrlen = 0u;
+        char rn[16][32]; for (int k = 0; k < 16; k++) rn[k][0] = '\0';
+        while (pos + 4u <= end) {
+            uint32_t tok = fdt_be32(fdt + pos); pos += 4u;
+            if (tok == 1u) {
+                uint32_t ns = pos; while (pos < end && fdt[pos] != 0u) pos++;
+                uint32_t nl = pos - ns; if (pos < end) pos++; pos = (pos + 3u) & ~3u;
+                depth++; if (skip_depth >= 0) continue;
+                if (depth == 2 && (fdt_prop_eq(fdt + ns, nl + 1u, "chosen") || fdt_prop_eq(fdt + ns, nl + 1u, "cfg"))) {
+                    skip_depth = depth; continue;
+                }
+                if (depth < 16) {
+                    uint32_t cp = (nl >= 31u) ? 31u : nl;
+                    for (uint32_t i = 0u; i < cp; i++) rn[depth][i] = (char)fdt[ns + i];
+                    rn[depth][cp] = '\0';
+                }
+                rph = rmin = rmax = rnlen = rrlen = 0u;
+            } else if (tok == 2u) {
+                if (skip_depth >= 0) { if (depth == skip_depth) skip_depth = -1; if (depth > 0) depth--; continue; }
+                if (rph != 0u && depth < 16) {
+                    for (uint32_t k = 0u; k < sup_n; k++) {
+                        if (sup_ph[k] == rph) {
+                            usb_push_str("W8 SUP ph=0x"); usb_push_hex64((uint64_t)rph);
+                            usb_push_str(" node="); usb_push_str(rn[depth]);
+                            if (rnlen) { usb_push_str(" name="); fdt_push_strlist(rname, rnlen); }
+                            if (rrlen) { usb_push_str(" reg=["); fdt_push_hex_bytes(rreg, rrlen); usb_ring_push(']'); }
+                            if (rmin || rmax) {
+                                usb_push_str(" uv="); usb_push_dec((uint64_t)rmin);
+                                usb_push_str(".."); usb_push_dec((uint64_t)rmax);
+                            }
+                            usb_push_str("\n"); usb_flush_tx_ms(6u);
+                            break;
+                        }
+                    }
+                }
+                rph = rmin = rmax = rnlen = rrlen = 0u;
+                if (depth > 0) depth--;
+            } else if (tok == 3u) {
+                if (pos + 8u > end) break;
+                uint32_t plen = fdt_be32(fdt + pos), noff = fdt_be32(fdt + pos + 4u); pos += 8u;
+                if (pos + plen > end) break;
+                if (skip_depth < 0 && noff < sz_t) {
+                    const uint8_t * pname = fdt + off_t + noff; uint32_t pmax = sz_t - noff;
+                    if (fdt_prop_eq(pname, pmax, "phandle") && plen == 4u) rph = fdt_be32(fdt + pos);
+                    else if (fdt_prop_eq(pname, pmax, "regulator-name") && plen > 0u) {
+                        rnlen = (plen > 36u) ? 36u : plen;
+                        for (uint32_t i = 0u; i < rnlen; i++) rname[i] = fdt[pos + i];
+                    } else if (fdt_prop_eq(pname, pmax, "reg") && plen > 0u) {
+                        rrlen = (plen > 16u) ? 16u : plen;
+                        for (uint32_t i = 0u; i < rrlen; i++) rreg[i] = fdt[pos + i];
+                    } else if (fdt_prop_eq(pname, pmax, "regulator-min-microvolt") && plen == 4u) rmin = fdt_be32(fdt + pos);
+                    else if (fdt_prop_eq(pname, pmax, "regulator-max-microvolt") && plen == 4u) rmax = fdt_be32(fdt + pos);
+                }
+                pos = (pos + plen + 3u) & ~3u;
+            } else if (tok == 4u) { continue; } else { break; }
+        }
+    }
+    usb_push_str("W8 FDT DONE: hits="); usb_push_dec((uint64_t)hits);
+    usb_push_str(" supplies="); usb_push_dec((uint64_t)sup_n); usb_push_str("\n");
+    usb_flush_tx_ms(6u);
+}
+
 static uint32_t aoc_next_seq(void) {
     uint32_t s = g_aoc_cmd_seq++;
     if (g_aoc_cmd_seq == 0u || g_aoc_cmd_seq > 255u) g_aoc_cmd_seq = 1u;
@@ -13488,7 +13794,7 @@ static uint32_t aoc_svc_dir_pa(uint32_t svcIdx, uint32_t dir) {
     if (cnt == 0u || cnt > 256u || svcIdx >= cnt || sz < 0x40u || sz > 0x200u || off < 0x24u || off > 0x1000u || (off & 3u) != 0u) return 0u;
     uint64_t svc_pa = ctrl + (uint64_t)off + (uint64_t)svcIdx * (uint64_t)sz;
     if (svc_pa + (uint64_t)sz > 0x97000000ULL) return 0u;
-    return (uint32_t)(svc_pa + (dir ? 0x20ULL : 0ULL));
+    return (uint32_t)(svc_pa + (dir ? 0x1CULL : 0ULL));
 }
 
 static void aoc_peek_last_log_line(void) {
@@ -13541,7 +13847,7 @@ static void aoc_peek_last_log_line(void) {
     }
 }
 
-static uint32_t aoc_capture_new_logs(char cap[24][96], uint32_t * cap_n, uint32_t * cap_start_bw) {
+static uint32_t aoc_capture_new_logs(char cap[96][96], uint32_t * cap_idx, uint32_t * cap_n, uint32_t * cap_start_bw) {
     const uint64_t ctrl = 0x95C00000ULL;
     uint32_t dir_pa = aoc_svc_dir_pa(15u, 0u);
     if (dir_pa == 0u) return 0u;
@@ -13582,8 +13888,9 @@ static uint32_t aoc_capture_new_logs(char cap[24][96], uint32_t * cap_n, uint32_
         }
         if (nonsp >= 4u) {
             for (uint32_t k = 0u; k <= out; k++) g_aoc_last_log[k] = tmp[k];
-            if (cap && cap_n && abs_i >= 245u && *cap_n < 24u) {
+            if (cap && cap_n && abs_i >= 245u && *cap_n < 96u) {
                 if (*cap_n == 0u && cap_start_bw) *cap_start_bw = abs_i;
+                if (cap_idx) cap_idx[*cap_n] = abs_i;
                 uint32_t cp = (out > 95u) ? 95u : out;
                 for (uint32_t k = 0u; k < cp; k++) cap[*cap_n][k] = tmp[k];
                 cap[*cap_n][cp] = '\0';
@@ -13659,13 +13966,18 @@ static void aoc_flush_ring_rd(uint32_t svcIdx, uint32_t dir) {
 static uint32_t aoc_send_ctrl_cmd(uint32_t svcIdx, uint32_t msgLen, uint32_t * outRspLen) {
     if (outRspLen) *outRspLen = 0u;
     if (!g_aoc_ready_for_audio || msgLen == 0u || msgLen > 256u) return 0u;
+    uint32_t cmd_id = (msgLen >= 8u) ? le32_read(g_net_tx_buf + 4u) : 0u;
     for (uint32_t i = 0u; i < msgLen; i++) g_net_rx_buf[i] = g_net_tx_buf[i];
     el2_dcache_civac_range(0x95C00000ULL, 0x3000ULL);
     aoc_civac_svc_ring(svcIdx, 0u);
     (void)silo_aoc_drain_log_queue(0x95C00000ULL, svcIdx);
     aoc_civac_svc_ring(svcIdx, 1u);
     uint64_t wr = silo_aoc_queue_write_bytes(0x95C00000ULL, svcIdx, 1u, msgLen);
-    if (!(wr >> 63)) return 0u;
+    if (!(wr >> 63)) {
+        usb_push_str("AOC CMD("); usb_push_dec((uint64_t)svcIdx);
+        usb_push_str(") WR_FAIL="); usb_push_hex64(wr); usb_push_str("\n");
+        return 0u;
+    }
     aoc_civac_svc_ring(svcIdx, 1u);
     __asm__ __volatile__("dsb sy" ::: "memory");
     uint32_t irq = (uint32_t)((wr >> 32) & 0x1Fu);
@@ -13680,12 +13992,18 @@ static uint32_t aoc_send_ctrl_cmd(uint32_t svcIdx, uint32_t msgLen, uint32_t * o
                           silo_aoc_mbox_base_for_irq(irq));
         return 0u;
     }
-    if (!db_ok) return 0u;
+    if (!db_ok) {
+        usb_push_str("AOC CMD("); usb_push_dec((uint64_t)svcIdx);
+        usb_push_str(") DB_FAIL irq="); usb_push_dec((uint64_t)irq); usb_push_str("\n");
+        return 0u;
+    }
     for (uint32_t wi = 0u; wi < 50u; wi++) {
         aoc_civac_svc_ring(svcIdx, 0u);
         uint64_t rr = silo_aoc_queue_read_bytes(0x95C00000ULL, svcIdx, 0u, 256u);
         if ((rr >> 63) && (rr & 0xFFFFULL) > 0ULL) {
-            if (outRspLen) *outRspLen = (uint32_t)(rr & 0xFFFFULL);
+            uint32_t rln = (uint32_t)(rr & 0xFFFFULL);
+            uint32_t ecode = (rln == 4u) ? le32_read(g_net_tx_buf) : 0u;
+            if (outRspLen) *outRspLen = rln;
             uint64_t mbase = silo_aoc_mbox_base_for_irq(irq);
             g_guard_subsys = 7u; g_guard_op = 13u;
             if (el2_guard_enter(&actx) == 0) {
@@ -13694,22 +14012,176 @@ static uint32_t aoc_send_ctrl_cmd(uint32_t svcIdx, uint32_t msgLen, uint32_t * o
             } else {
                 silo_fault_record((uint32_t)actx.vec_kind, 7u, 13u, actx.esr, actx.elr, actx.far, actx.fault_lr, actx.fault_sp, mbase);
             }
+            if (rln == 4u && ecode != 0u) {
+                usb_push_str("AOC CTRL ERR: svc="); usb_push_dec((uint64_t)svcIdx);
+                usb_push_str(" cmd="); usb_push_hex64((uint64_t)cmd_id);
+                usb_push_str(" err="); usb_push_hex64((uint64_t)ecode);
+                usb_push_str("\n");
+                return 0u;
+            }
             return 1u;
         }
         (void)el2_delay_ms(5ULL);
     }
+    usb_push_str("AOC CMD("); usb_push_dec((uint64_t)svcIdx);
+    usb_push_str(") TIMEOUT irq="); usb_push_dec((uint64_t)irq);
+    usb_push_str(" wr="); usb_push_hex64(wr); usb_push_str("\n");
     return 0u;
 }
 
-static uint32_t aoc_fill_pb0_tone(uint32_t totalBytes, uint32_t phaseStart) {
-    uint32_t written = 0u, ph = phaseStart;
+static void aoc_dump_new_log15(const char * tag) {
+    const uint64_t ctrl = 0x95C00000ULL;
+    uint32_t dir_pa = aoc_svc_dir_pa(15u, 0u);
+    if (dir_pa != 0u) {
+        uint64_t svc_pa = (uint64_t)dir_pa;
+        el2_dcache_civac_range(svc_pa & ~63ULL, 0x100ULL);
+        uint32_t flags  = le32_read((const uint8_t *)(uintptr_t)(svc_pa + 0x20ULL));
+        uint32_t r_off  = le32_read((const uint8_t *)(uintptr_t)(svc_pa + 0x24ULL));
+        uint32_t slotSz = le32_read((const uint8_t *)(uintptr_t)(svc_pa + 0x28ULL));
+        uint32_t nSlots = le32_read((const uint8_t *)(uintptr_t)(svc_pa + 0x2CULL));
+        uint32_t bw     = le32_read((const uint8_t *)(uintptr_t)(svc_pa + 0x30ULL));
+        uint32_t br     = le32_read((const uint8_t *)(uintptr_t)(svc_pa + 0x34ULL));
+        if ((flags & 0x70000u) == 0u && nSlots > 0u && nSlots <= 1024u && slotSz >= 12u && slotSz <= 1024u) {
+            uint64_t total = (uint64_t)nSlots * (uint64_t)slotSz;
+            if (r_off != 0u && ctrl + (uint64_t)r_off + total <= 0x97000000ULL && bw > br) {
+                uint32_t diff = bw - br;
+                if (diff > nSlots) { br = bw - nSlots; diff = nSlots; }
+                if (diff > 24u) { br = bw - 24u; diff = 24u; }
+                uint64_t q_pa = ctrl + (uint64_t)r_off;
+                el2_dcache_civac_range(q_pa & ~63ULL, (total + 127ULL) & ~63ULL);
+                for (uint32_t i = 0u; i < diff; i++) {
+                    uint32_t slot = (br + i) % nSlots;
+                    const uint8_t * sp = (const uint8_t *)(uintptr_t)(q_pa + (uint64_t)slot * (uint64_t)slotSz);
+                    uint32_t mlen = le32_read(sp) & 0xFFFFu;
+                    if (mlen > slotSz - 8u) mlen = slotSz - 8u;
+                    char tmp[112];
+                    uint32_t out = 0u;
+                    for (uint32_t j = 0u; j < mlen && out < 111u; j++) {
+                        uint8_t c = sp[8u + j];
+                        if (c >= 0x20u && c <= 0x7Eu) tmp[out++] = (char)c;
+                        else if (c == '\t') tmp[out++] = ' ';
+                    }
+                    tmp[out] = '\0';
+                    if (out >= 4u) {
+                        usb_push_str("AOC15["); usb_push_str(tag); usb_push_str("]: ");
+                        usb_push_str(tmp); usb_push_str("\n");
+                    }
+                }
+            }
+        }
+    }
+    (void)silo_aoc_drain_log_queue(ctrl, 15u);
+    (void)silo_aoc_drain_log_queue(ctrl, 16u);
+}
+
+static uint32_t aoc_set_sink_mode_checked(const char * tag, uint32_t mode) {
+    uint32_t rlen = 0u, l, pre = 0xFFu, pst = 0xFFu, ok;
+    l = silo_aoc_build_sink_mode_get(aoc_next_seq(), 0u);
+    if (aoc_send_ctrl_cmd(9u, l, &rlen) && rlen >= 10u) pre = (uint32_t)g_net_tx_buf[9];
+    l = silo_aoc_build_sink_mode(aoc_next_seq(), 0u, mode);
+    ok = aoc_send_ctrl_cmd(9u, l, &rlen);
+    l = silo_aoc_build_sink_mode_get(aoc_next_seq(), 0u);
+    if (aoc_send_ctrl_cmd(9u, l, &rlen) && rlen >= 10u) pst = (uint32_t)g_net_tx_buf[9];
+    usb_push_str("AOC SINK("); usb_push_str(tag);
+    usb_push_str("): pre="); usb_push_dec((uint64_t)pre);
+    usb_push_str(" req="); usb_push_dec((uint64_t)mode);
+    usb_push_str(" ok="); usb_push_dec((uint64_t)ok);
+    usb_push_str(" pst="); usb_push_dec((uint64_t)pst);
+    usb_push_str("\n");
+    return ok;
+}
+
+static void aoc_ensure_mics_powered(const char * tag) {
+    usb_push_str("AOC MICPWR("); usb_push_str(tag); usb_push_str("):");
+    for (uint32_t m = 0u; m < 3u; m++) { /* komodo has 3 built-in DMICs (m0..m2); skip nonexistent m3 */
+        uint32_t rlen = 0u, l, st = 0xFFu, on = 0u, pst = 0xFFu;
+        l = silo_aoc_build_mic_power_get(aoc_next_seq(), m);
+        if (aoc_send_ctrl_cmd(11u, l, &rlen) && rlen >= 10u) st = (uint32_t)g_net_tx_buf[9];
+        if (st == 0u || st == 0xFFu) {
+            l = silo_aoc_build_mic_power_set(aoc_next_seq(), m, 1u);
+            on = aoc_send_ctrl_cmd(11u, l, &rlen);
+            l = silo_aoc_build_mic_power_get(aoc_next_seq(), m);
+            if (aoc_send_ctrl_cmd(11u, l, &rlen) && rlen >= 10u) pst = (uint32_t)g_net_tx_buf[9];
+        }
+        usb_push_str(" m"); usb_push_dec((uint64_t)m); usb_push_str("=");
+        usb_push_dec((uint64_t)st);
+        if (st == 0u || st == 0xFFu) {
+            usb_push_str("->ok"); usb_push_dec((uint64_t)on);
+            usb_push_str("/"); usb_push_dec((uint64_t)pst);
+        }
+    }
+    usb_push_str("\n");
+}
+
+static void aoc_log_mic_hw_and_clk(const char * tag) {
+    uint32_t rlen = 0u, l;
+    int32_t hp = 0, lp = 0;
+    int hp_ok = 0, lp_ok = 0, clk_ok = 0;
+    uint32_t clk = 0u;
+    l = silo_aoc_build_mic_hw_gain_get(aoc_next_seq(), 0u);
+    if (aoc_send_ctrl_cmd(11u, l, &rlen) && rlen >= 12u) { hp = (int32_t)le32_read(g_net_tx_buf + 8u); hp_ok = 1; }
+    l = silo_aoc_build_mic_hw_gain_get(aoc_next_seq(), 1u);
+    if (aoc_send_ctrl_cmd(11u, l, &rlen) && rlen >= 12u) { lp = (int32_t)le32_read(g_net_tx_buf + 8u); lp_ok = 1; }
+    l = silo_aoc_build_mic_clk_rate_get(aoc_next_seq());
+    if (aoc_send_ctrl_cmd(11u, l, &rlen) && rlen >= 12u) { clk = le32_read(g_net_tx_buf + 8u); clk_ok = 1; }
+    usb_push_str("AOC MICDBG("); usb_push_str(tag); usb_push_str("): hp=");
+    if (!hp_ok) usb_push_str("ERR");
+    else if (hp < 0) { usb_push_str("-"); usb_push_dec((uint64_t)(-(int64_t)hp)); }
+    else usb_push_dec((uint64_t)hp);
+    usb_push_str(" lp=");
+    if (!lp_ok) usb_push_str("ERR");
+    else if (lp < 0) { usb_push_str("-"); usb_push_dec((uint64_t)(-(int64_t)lp)); }
+    else usb_push_dec((uint64_t)lp);
+    usb_push_str(" clk=");
+    if (!clk_ok) usb_push_str("ERR"); else usb_push_dec((uint64_t)clk);
+    usb_push_str("\n");
+}
+
+static uint32_t aoc_query_sink_bm0(const char * tag) {
+    uint32_t rlen = 0u, l, bm0 = 0xFFFFu;
+    int ok = 0;
+    l = silo_aoc_build_sink_ch_bitmap_get(aoc_next_seq());
+    if (aoc_send_ctrl_cmd(9u, l, &rlen) && rlen >= 10u) {
+        bm0 = (uint32_t)g_net_tx_buf[8] | ((uint32_t)g_net_tx_buf[9] << 8);
+        ok = 1;
+    }
+    usb_push_str("AOC BM0("); usb_push_str(tag); usb_push_str("): ok=");
+    usb_push_dec((uint64_t)ok); usb_push_str(" bm0="); usb_push_hex64((uint64_t)bm0);
+    usb_push_str("\n");
+    return bm0;
+}
+
+static void usb_push_hex_compact(uint32_t v) {
+    static const char hx[] = "0123456789abcdef";
+    usb_push_str("0x");
+    if (v == 0u) { usb_ring_push('0'); return; }
+    int started = 0;
+    for (int s = 28; s >= 0; s -= 4) {
+        uint32_t d = (v >> s) & 0xFu;
+        if (d || started) { usb_ring_push(hx[d]); started = 1; }
+    }
+}
+
+static uint64_t audio_isqrt64(uint64_t x) {
+    uint64_t r = 0ULL, bit = 1ULL << 62;
+    while (bit > x) bit >>= 2;
+    while (bit != 0ULL) {
+        if (x >= r + bit) { x -= r + bit; r = (r >> 1) + bit; }
+        else r >>= 1;
+        bit >>= 2;
+    }
+    return r;
+}
+
+static uint32_t aoc_fill_pb0_tone_step(uint32_t totalBytes, uint32_t * ph_io, uint32_t freq_step) {
+    uint32_t written = 0u, ph = ph_io ? *ph_io : 0u;
     while (written < totalBytes) {
         uint32_t chunk = totalBytes - written;
         if (chunk > 256u) chunk = 256u;
         chunk &= ~3u;
         if (chunk == 0u) break;
         for (uint32_t i = 0u; i < chunk; i += 4u) {
-            int16_t s = (int16_t)((((int32_t)(int16_t)silo_audio_pcm16_tone_sample(ph++, 4u)) * 3) / 8);
+            int16_t s = (int16_t)((((int32_t)(int16_t)silo_audio_pcm16_tone_sample(ph++, freq_step)) * 3) / 8);
             uint16_t u = (uint16_t)s;
             g_net_rx_buf[i]      = (uint8_t)(u & 0xFFu);
             g_net_rx_buf[i + 1u] = (uint8_t)((u >> 8) & 0xFFu);
@@ -13723,7 +14195,14 @@ static uint32_t aoc_fill_pb0_tone(uint32_t totalBytes, uint32_t phaseStart) {
     }
     aoc_civac_svc_ring(26u, 1u);
     __asm__ __volatile__("dsb sy" ::: "memory");
+    if (ph_io) *ph_io = ph;
     return written;
+}
+
+static uint32_t aoc_fill_pb0_tone(uint32_t totalBytes, uint32_t phaseStart) {
+    /* freqStep=601 -> 440.2 Hz at 48 kHz (prior 4u was subsonic 2.93 Hz DC ramp!) */
+    uint32_t ph = phaseStart;
+    return aoc_fill_pb0_tone_step(totalBytes, &ph, 601u);
 }
 
 static void aoc_probe_dmic_and_drain(int log_usb) {
@@ -13740,6 +14219,7 @@ static void aoc_probe_dmic_and_drain(int log_usb) {
     g_aoc_ready_for_audio = ((hdr0 == 0xA0C00A0Cu) && ((b1050 >> 62) & 1ULL)) ? 1u : 0u;
     uint64_t cap0_desc = silo_aoc_describe_service(0x95C00000ULL, 54u, 0u);
     uint32_t nz = 0u, peak = 0u, vu = 0u, total_samp = 0u, cap_ok = 0u;
+    uint32_t dmic_dc_ok = 0u, dmic_hwg_ok = 0u;
     if (g_aoc_ready_for_audio) {
         uint32_t rlen = 0u, l;
         l = silo_aoc_build_cap_set_params1(aoc_next_seq(), 1u, 16u, 5u, 0x07u, 0xFF020100u, 0u);
@@ -13748,6 +14228,16 @@ static void aoc_probe_dmic_and_drain(int log_usb) {
         cap_ok += aoc_send_ctrl_cmd(11u, l, &rlen);
         l = silo_aoc_build_mic_mask_set(aoc_next_seq(), 0u, 0xFF020100u);
         cap_ok += aoc_send_ctrl_cmd(11u, l, &rlen);
+        l = silo_aoc_build_mic_dc_blocker(aoc_next_seq(), 1u);
+        dmic_dc_ok = aoc_send_ctrl_cmd(11u, l, &rlen);
+        cap_ok += dmic_dc_ok;
+        l = silo_aoc_build_mic_hw_gain(aoc_next_seq(), 0u, 240u); /* +24.0 dB HP max legal ([-720, +240] cB) */
+        dmic_hwg_ok = aoc_send_ctrl_cmd(11u, l, &rlen);
+        cap_ok += dmic_hwg_ok;
+        l = silo_aoc_build_mic_hw_gain(aoc_next_seq(), 1u, 240u); /* +24.0 dB LP max legal */
+        (void)aoc_send_ctrl_cmd(11u, l, &rlen);
+        aoc_ensure_mics_powered("DMIC");
+        aoc_log_mic_hw_and_clk("DMIC");
         l = silo_aoc_build_cap_mic_prepare(aoc_next_seq(), 1u);
         cap_ok += aoc_send_ctrl_cmd(11u, l, &rlen);
         aoc_flush_ring_rd(54u, 0u);
@@ -13804,6 +14294,8 @@ static void aoc_probe_dmic_and_drain(int log_usb) {
         usb_push_str("\n");
         usb_push_str("AOC DMIC: cap0="); usb_push_hex64(cap0_desc);
         usb_push_str(" cmdOk="); usb_push_dec((uint64_t)cap_ok);
+        usb_push_str(" dc="); usb_push_dec((uint64_t)dmic_dc_ok);
+        usb_push_str(" hwg="); usb_push_dec((uint64_t)dmic_hwg_ok);
         usb_push_str(" nz="); usb_push_dec((uint64_t)nz);
         usb_push_str("/"); usb_push_dec((uint64_t)total_samp);
         usb_push_str(" peak="); usb_push_dec((uint64_t)peak);
@@ -13976,6 +14468,411 @@ static void fdt_scan_slc_acpm_dvfs(void) {
 
 static int acpm_sram_ok(uint64_t addr, uint64_t len) {
     return (addr >= 0x15705000ULL && addr + len <= 0x15758000ULL && (addr & 3ULL) == 0ULL);
+}
+
+static int acpm_sram_bytes_ok(uint64_t addr, uint64_t len) {
+    return (addr >= 0x15705000ULL && addr + len <= 0x15758000ULL && len <= 0x53000ULL);
+}
+
+static uint64_t acpm_sram_read64(uint64_t addr) {
+    uint32_t lo = *(volatile uint32_t *)(uintptr_t)addr;
+    uint32_t hi = *(volatile uint32_t *)(uintptr_t)(addr + 4ULL);
+    return (uint64_t)lo | ((uint64_t)hi << 32);
+}
+
+static int acpm_streq(const char * a, const char * b) {
+    uint32_t i = 0u;
+    while (a[i] && b[i]) {
+        if (a[i] != b[i]) return 0;
+        i++;
+    }
+    return a[i] == b[i];
+}
+
+static void acpm_xray_dump_nonzero_u32(const char * tag, const char * label,
+                                       uint64_t pa, uint32_t sz, uint32_t max_words) {
+    if (pa == 0ULL || sz < 4u) return;
+    uint32_t nwords = sz >> 2;
+    if (nwords > 256u) nwords = 256u;
+    if (!acpm_sram_ok(pa, (uint64_t)nwords * 4ULL)) return;
+    usb_push_str("W7 XRAY("); usb_push_str(tag); usb_push_str(") "); usb_push_str(label);
+    usb_ring_push(':');
+    uint32_t printed = 0u;
+    for (uint32_t i = 0u; i < nwords && printed < max_words; i++) {
+        uint32_t v = *(volatile uint32_t *)(uintptr_t)(pa + (uint64_t)i * 4ULL);
+        if (v == 0u) continue;
+        usb_ring_push(' ');
+        usb_push_hex64((uint64_t)(i * 4u));
+        usb_ring_push('=');
+        usb_push_hex64((uint64_t)v);
+        printed++;
+    }
+    if (printed == 0u) usb_push_str(" (all-zero)");
+    usb_push_str("\n"); usb_flush_tx_ms(8u);
+}
+
+static void acpm_xray_dump_log_ring(const char * tag, const char * label, const char * pfx,
+                                    uint64_t sram, uint64_t rear_desc_off, uint64_t front_desc_off,
+                                    uint64_t base_desc_off, uint64_t len_desc_off, uint32_t esz,
+                                    uint32_t * prev_front, uint32_t max_entries) {
+    uint32_t rear_off  = *(volatile uint32_t *)(uintptr_t)(sram + rear_desc_off);
+    uint32_t front_off = *(volatile uint32_t *)(uintptr_t)(sram + front_desc_off);
+    uint32_t base_off  = *(volatile uint32_t *)(uintptr_t)(sram + base_desc_off);
+    uint32_t len       = *(volatile uint32_t *)(uintptr_t)(sram + len_desc_off);
+    if (esz != 16u || len == 0u || len > 4096u) {
+        usb_push_str("W7 XRAY("); usb_push_str(tag); usb_push_str(") "); usb_push_str(label);
+        usb_push_str(": skip esz="); usb_push_dec(esz); usb_push_str(" len="); usb_push_dec(len);
+        usb_push_str("\n"); usb_flush_tx_ms(4u);
+        return;
+    }
+    if (!acpm_sram_ok(sram + (uint64_t)rear_off, 4u) ||
+        !acpm_sram_ok(sram + (uint64_t)front_off, 4u) ||
+        !acpm_sram_ok(sram + (uint64_t)base_off, (uint64_t)len * 16ULL)) {
+        usb_push_str("W7 XRAY("); usb_push_str(tag); usb_push_str(") "); usb_push_str(label);
+        usb_push_str(": bad_bounds\n"); usb_flush_tx_ms(4u);
+        return;
+    }
+    uint32_t front = *(volatile uint32_t *)(uintptr_t)(sram + (uint64_t)front_off);
+    uint32_t rear  = *(volatile uint32_t *)(uintptr_t)(sram + (uint64_t)rear_off);
+    uint32_t pf = prev_front ? *prev_front : 0u;
+    uint32_t delta = (front >= pf) ? (front - pf) : front;
+    if (delta > len) delta = len;
+    if (delta > max_entries) delta = max_entries;
+    if (prev_front) *prev_front = front;
+    usb_push_str("W7 XRAY("); usb_push_str(tag); usb_push_str(") "); usb_push_str(label);
+    usb_push_str(": front="); usb_push_dec(front);
+    usb_push_str(" rear="); usb_push_dec(rear);
+    usb_push_str(" len="); usb_push_dec(len);
+    usb_push_str(" delta="); usb_push_dec(delta);
+    usb_push_str(" base="); usb_push_hex64(sram + (uint64_t)base_off);
+    usb_push_str("\n"); usb_flush_tx_ms(8u);
+
+    uint32_t printed = 0u;
+    for (uint32_t k = 0u; k < delta; k++) {
+        uint32_t idx = (front - delta + k) % len;
+        uint64_t slot = sram + (uint64_t)base_off + (uint64_t)idx * 16ULL;
+        uint32_t w0 = *(volatile uint32_t *)(uintptr_t)(slot + 0x00ULL);
+        uint32_t w1 = *(volatile uint32_t *)(uintptr_t)(slot + 0x04ULL);
+        uint32_t w2 = *(volatile uint32_t *)(uintptr_t)(slot + 0x08ULL);
+        uint32_t w3 = *(volatile uint32_t *)(uintptr_t)(slot + 0x0CULL);
+        if ((w0 | w1 | w2 | w3) == 0u) continue;
+        char tagstr[33];
+        if (w2 >= 0x5000u && w2 < 0x58000u && acpm_sram_bytes_ok(sram + (uint64_t)w2, 1ULL)) {
+            uint32_t c = 0u;
+            for (; c < 32u; c++) {
+                uint64_t p = sram + (uint64_t)w2 + (uint64_t)c;
+                if (!acpm_sram_bytes_ok(p, 1ULL)) break;
+                uint8_t ch = *(volatile uint8_t *)(uintptr_t)p;
+                if (ch == 0u) break;
+                tagstr[c] = (ch >= 0x20u && ch <= 0x7Eu) ? (char)ch : '.';
+            }
+            tagstr[c] = '\0';
+        } else {
+            tagstr[0] = '<'; tagstr[1] = 'o'; tagstr[2] = 'o'; tagstr[3] = 'b'; tagstr[4] = '>'; tagstr[5] = '\0';
+        }
+        usb_push_str(pfx); usb_push_dec(idx); usb_push_str("]: \""); usb_push_str(tagstr);
+        usb_push_str("\" id="); usb_push_dec((uint64_t)(w0 >> 28));
+        usb_push_str(" ts="); usb_push_hex64((uint64_t)w1);
+        usb_ring_push(':'); usb_push_hex64((uint64_t)(w0 & 0x0FFFFFFFu));
+        usb_push_str(" w2="); usb_push_hex64((uint64_t)w2);
+        usb_push_str(" w3="); usb_push_hex64((uint64_t)w3);
+        usb_push_str("\n");
+        printed++;
+        if ((printed & 3u) == 0u) usb_flush_tx_ms(12u);
+    }
+    if ((printed & 3u) != 0u) usb_flush_tx_ms(12u);
+}
+
+static uint32_t s_acpm_prev_log_front = 0u;
+static uint32_t s_acpm_prev_err_front = 0u;
+
+static int acpm_xray_read32_ro(uint64_t pa, uint32_t op, uint32_t * out, uint64_t * out_esr) {
+    struct el2_guard_ctx gctx;
+    g_guard_subsys = 7u;
+    g_guard_op = op;
+    if (el2_guard_enter(&gctx) == 0) {
+        uint32_t v = *(const volatile uint32_t *)(uintptr_t)pa;
+        __asm__ __volatile__("dsb sy; isb" ::: "memory");
+        el2_guard_leave(&gctx);
+        if (out) *out = v;
+        if (out_esr) *out_esr = 0ULL;
+        return 1;
+    }
+    if (out) *out = 0u;
+    if (out_esr) *out_esr = gctx.esr;
+    return 0;
+}
+
+static void acpm_xray_push_ro32(const char * name, uint64_t pa, uint32_t op) {
+    uint32_t v = 0u;
+    uint64_t esr = 0ULL;
+    usb_push_str(" "); usb_push_str(name); usb_push_str("=");
+    if (acpm_xray_read32_ro(pa, op, &v, &esr)) {
+        usb_push_hex64((uint64_t)v);
+    } else {
+        usb_push_str("<FLT:"); usb_push_hex64(esr); usb_push_str(">");
+    }
+}
+
+static uint32_t s_w7_pre_ack28 = 0u, s_w7_pre_g1p = 0u, s_w7_pre_g3p = 0u, s_w7_pre_g3m = 0u;
+static uint32_t s_w7_pre_valid = 0u;
+
+static void acpm_xray_dump_log_filter(const char * tag, uint64_t sram,
+                                      uint64_t base_desc_off, uint64_t len_desc_off,
+                                      uint32_t max_idx) {
+    uint32_t base_off = *(volatile uint32_t *)(uintptr_t)(sram + base_desc_off);
+    uint32_t len      = *(volatile uint32_t *)(uintptr_t)(sram + len_desc_off);
+    if (len == 0u || len > 4096u || !acpm_sram_ok(sram + (uint64_t)base_off, (uint64_t)len * 16ULL)) return;
+    if (max_idx > len) max_idx = len;
+    uint32_t printed = 0u;
+    for (uint32_t idx = 0u; idx < max_idx && printed < 48u; idx++) {
+        uint64_t slot = sram + (uint64_t)base_off + (uint64_t)idx * 16ULL;
+        uint32_t w0 = *(volatile uint32_t *)(uintptr_t)(slot + 0x00ULL);
+        uint32_t w1 = *(volatile uint32_t *)(uintptr_t)(slot + 0x04ULL);
+        uint32_t w2 = *(volatile uint32_t *)(uintptr_t)(slot + 0x08ULL);
+        uint32_t w3 = *(volatile uint32_t *)(uintptr_t)(slot + 0x0CULL);
+        if ((w0 | w1 | w2 | w3) == 0u) continue;
+        if (w2 < 0x5000u || w2 >= 0x58000u || !acpm_sram_bytes_ok(sram + (uint64_t)w2, 1ULL)) continue;
+        char tagstr[33];
+        uint32_t c = 0u;
+        for (; c < 32u; c++) {
+            uint64_t p = sram + (uint64_t)w2 + (uint64_t)c;
+            if (!acpm_sram_bytes_ok(p, 1ULL)) break;
+            uint8_t ch = *(volatile uint8_t *)(uintptr_t)p;
+            if (ch == 0u) break;
+            tagstr[c] = (ch >= 0x20u && ch <= 0x7Eu) ? (char)ch : '.';
+        }
+        tagstr[c] = '\0';
+        if (fdt_bytes_contains((const uint8_t *)tagstr, c, "slc") ||
+            fdt_bytes_contains((const uint8_t *)tagstr, c, "SLC")) {
+            usb_push_str("W7 SLCLOG("); usb_push_str(tag); usb_push_str(")[");
+            usb_push_dec(idx); usb_push_str("]: \""); usb_push_str(tagstr);
+            usb_push_str("\" id="); usb_push_dec((uint64_t)(w0 >> 28));
+            usb_push_str(" w3="); usb_push_hex64((uint64_t)w3);
+            usb_push_str(" ts="); usb_push_hex64((uint64_t)w1);
+            usb_ring_push(':'); usb_push_hex64((uint64_t)(w0 & 0x0FFFFFFFu));
+            usb_push_str("\n");
+            printed++;
+            if ((printed & 3u) == 0u) usb_flush_tx_ms(10u);
+        }
+    }
+    if ((printed & 3u) != 0u) usb_flush_tx_ms(10u);
+}
+
+static void acpm_xray_dump(const char * tag, int list_bufs) {
+    if (g_hw.is_qemu_virt) return;
+    const uint64_t sram = 0x15700000ULL;
+    uint32_t pd = 0u, p0800 = 0u, out_r = 0u, in_r = 0u;
+    struct el2_guard_ctx xctx;
+    g_guard_subsys = 7u; g_guard_op = 20u;
+    if (el2_guard_enter(&xctx) == 0) {
+        pd    = el2_hw_read32(0x15462284ULL);
+        p0800 = el2_hw_read32(0x15460800ULL);
+        out_r = el2_hw_read32(0x15463AC0ULL);
+        in_r  = el2_hw_read32(0x15463AC4ULL);
+        el2_guard_leave(&xctx);
+    } else {
+        silo_fault_record((uint32_t)xctx.vec_kind, 7u, 20u, xctx.esr, xctx.elr, xctx.far, xctx.fault_lr, xctx.fault_sp, 0x15462284ULL);
+    }
+    usb_push_str("W7 XRAY("); usb_push_str(tag); usb_push_str(") PMU: pd="); usb_push_hex64(pd);
+    usb_push_str(" p0800="); usb_push_hex64(p0800);
+    usb_push_str(" out="); usb_push_hex64(out_r);
+    usb_push_str(" in="); usb_push_hex64(in_r);
+    usb_push_str("\n"); usb_flush_tx_ms(4u);
+
+    /* Strictly read-only FlexPMU interrupt & ACK registers (each individually guarded) */
+    uint32_t v_g1p = 0u, v_g3p = 0u, v_g3m = 0u, v_ack28 = 0u;
+    usb_push_str("W7 XRAY("); usb_push_str(tag); usb_push_str(") FLXP_IRQ:");
+    acpm_xray_push_ro32("top0",    0x15470000ULL, 22u);
+    acpm_xray_push_ro32("top4",    0x15470004ULL, 22u);
+    acpm_xray_push_ro32("top8",    0x15470008ULL, 22u);
+    acpm_xray_push_ro32("g1_en",   0x15470100ULL, 22u);
+    acpm_xray_push_ro32("g1_pend", 0x15470104ULL, 22u);
+    acpm_xray_push_ro32("g1_mask", 0x15470108ULL, 22u);
+    acpm_xray_push_ro32("g3_en",   0x15470300ULL, 22u);
+    acpm_xray_push_ro32("g3_pend", 0x15470304ULL, 22u);
+    acpm_xray_push_ro32("g3_mask", 0x15470308ULL, 22u);
+    acpm_xray_push_ro32("ack20",   0x15463820ULL, 22u);
+    acpm_xray_push_ro32("ack24",   0x15463824ULL, 22u);
+    acpm_xray_push_ro32("ack28",   0x15463828ULL, 22u);
+    acpm_xray_push_ro32("areq",    0x154B0000ULL, 22u);
+    acpm_xray_push_ro32("astat",   0x154B0040ULL, 22u);
+    usb_push_str("\n"); usb_flush_tx_ms(4u);
+    (void)acpm_xray_read32_ro(0x15470104ULL, 22u, &v_g1p, NULL);
+    (void)acpm_xray_read32_ro(0x15470304ULL, 22u, &v_g3p, NULL);
+    (void)acpm_xray_read32_ro(0x15470308ULL, 22u, &v_g3m, NULL);
+    (void)acpm_xray_read32_ro(0x15463828ULL, 22u, &v_ack28, NULL);
+    if (tag[0] == 'a' && tag[1] == 'o' && tag[2] == 'c' && tag[3] == '-' && tag[4] == 'p' && tag[5] == 'r') {
+        s_w7_pre_ack28 = v_ack28; s_w7_pre_g1p = v_g1p; s_w7_pre_g3p = v_g3p; s_w7_pre_g3m = v_g3m;
+        s_w7_pre_valid = 1u;
+    } else if (tag[0] == 'a' && tag[1] == 'o' && tag[2] == 'c' && tag[3] == '-' && tag[4] == 'p' && tag[5] == 'o' && s_w7_pre_valid) {
+        usb_push_str("W7 XRAY(aoc-post) DELTA: preAck28="); usb_push_hex64((uint64_t)s_w7_pre_ack28);
+        usb_push_str(" postAck28="); usb_push_hex64((uint64_t)v_ack28);
+        usb_push_str(" xor="); usb_push_hex64((uint64_t)(s_w7_pre_ack28 ^ v_ack28));
+        usb_push_str(" dG1p="); usb_push_hex64((uint64_t)(s_w7_pre_g1p ^ v_g1p));
+        usb_push_str(" dG3p="); usb_push_hex64((uint64_t)(s_w7_pre_g3p ^ v_g3p));
+        usb_push_str(" dG3m="); usb_push_hex64((uint64_t)(s_w7_pre_g3m ^ v_g3m));
+        usb_push_str("\n"); usb_flush_tx_ms(4u);
+    }
+
+    /* Strictly read-only NS APM SRAM FlexPMU/SLC flags */
+    usb_push_str("W7 XRAY("); usb_push_str(tag); usb_push_str(") APM_FLAGS:");
+    acpm_xray_push_ro32("flxpEn", 0x15729940ULL, 23u);
+    acpm_xray_push_ro32("slcFlg", 0x15729990ULL, 23u);
+    acpm_xray_push_ro32("sav300", 0x1572FB58ULL, 23u);
+    acpm_xray_push_ro32("c168",   0x1572A090ULL, 23u);
+    acpm_xray_push_ro32("c178",   0x1572A0A0ULL, 23u);
+    acpm_xray_push_ro32("c17c",   0x1572A0A4ULL, 23u);
+    acpm_xray_push_ro32("c180",   0x1572A0A8ULL, 23u);
+    acpm_xray_push_ro32("c184",   0x1572A0ACULL, 23u);
+    acpm_xray_push_ro32("c188",   0x1572A0B0ULL, 23u);
+    acpm_xray_push_ro32("c18c",   0x1572A0B4ULL, 23u);
+    acpm_xray_push_ro32("c190",   0x1572A0B8ULL, 23u);
+    usb_push_str("\n"); usb_flush_tx_ms(4u);
+
+    /* Skip BLK_AOC 0x1700_0000 / 0x1840_0000 probes under signed GSA mode (return 0x96000010). */
+    int is_aoc_post = (tag[0] == 'a' && tag[1] == 'o' && tag[2] == 'c' &&
+                       tag[3] == '-' && tag[4] == 'p');
+    if ((pd & 1u) != 0u && is_aoc_post) {
+        usb_push_str("W7 XRAY(aoc-post) AOC_SYSREG: SKIPPED (0x1700_0000/0x1840_0000, AoC VA 0x8140_9000 -> 0x96000010 under signed GSA)\n");
+        usb_flush_tx_ms(6u);
+    }
+
+    g_guard_subsys = 7u; g_guard_op = 20u;
+    if (el2_guard_enter(&xctx) == 0) {
+
+        uint64_t soc_pa = 0ULL, flex_pa = 0ULL, pmu_pa = 0ULL;
+        uint64_t ver_pa = 0ULL, slcp_pa = 0ULL, pmud_pa = 0ULL;
+        uint32_t soc_sz = 0u,   flex_sz = 0u,   pmu_sz = 0u;
+        uint32_t ver_sz = 0u,   slcp_sz = 0u,   pmud_sz = 0u;
+        uint32_t pl_off = *(volatile uint32_t *)(uintptr_t)(sram + 0xA000ULL);
+        uint32_t n_pl   = *(volatile uint32_t *)(uintptr_t)(sram + 0xA004ULL);
+        if (n_pl > 32u) n_pl = 32u;
+        for (uint32_t i = 0u; i < n_pl; i++) {
+            uint64_t pl = sram + (uint64_t)pl_off + (uint64_t)i * 0x30ULL;
+            if (!acpm_sram_ok(pl, 0x30ULL)) break;
+            uint32_t ops_off = *(volatile uint32_t *)(uintptr_t)(pl + 0x0CULL);
+            if (ops_off == 0u) continue;
+            uint64_t ops = sram + (uint64_t)ops_off;
+            if (!acpm_sram_ok(ops, 0x48ULL)) continue;
+            if (!acpm_sram_bytes_ok(ops + 0x3FULL, 2u)) continue;
+            uint8_t skip_f = *(volatile uint8_t *)(uintptr_t)(ops + 0x3FULL);
+            uint8_t en_f   = *(volatile uint8_t *)(uintptr_t)(ops + 0x40ULL);
+            uint32_t buf_off = *(volatile uint32_t *)(uintptr_t)(ops + 0x44ULL);
+            if (skip_f != 0u || en_f == 0u || buf_off == 0u) continue;
+            for (uint32_t hop = 0u; hop < 16u && buf_off != 0u; hop++) {
+                uint64_t b = sram + (uint64_t)buf_off;
+                if (!acpm_sram_ok(b, 0x18ULL) || !acpm_sram_bytes_ok(b + 0x0CULL, 12u)) break;
+                uint32_t bsz       = *(volatile uint32_t *)(uintptr_t)(b + 0x00ULL);
+                uint32_t baddr_off = *(volatile uint32_t *)(uintptr_t)(b + 0x04ULL);
+                uint32_t bnext_off = *(volatile uint32_t *)(uintptr_t)(b + 0x08ULL);
+                char nm[13];
+                uint32_t nlen = 0u;
+                for (uint32_t c = 0u; c < 12u; c++) {
+                    uint8_t ch = *(volatile uint8_t *)(uintptr_t)(b + 0x0CULL + (uint64_t)c);
+                    if (ch == 0u) break;
+                    nm[nlen++] = (ch >= 32u && ch < 127u) ? (char)ch : '?';
+                }
+                nm[nlen] = '\0';
+                uint64_t bpa = sram + (uint64_t)baddr_off;
+                if (acpm_streq(nm, "SOC_STATS"))   { soc_pa = bpa; soc_sz = bsz; }
+                if (acpm_streq(nm, "FLEXPMU_DBG")) { flex_pa = bpa; flex_sz = bsz; }
+                if (acpm_streq(nm, "PMU_STATS"))   { pmu_pa = bpa; pmu_sz = bsz; }
+                if (acpm_streq(nm, "ACPM_VER"))    { ver_pa = bpa; ver_sz = bsz; }
+                if (acpm_streq(nm, "SLC_PMON"))    { slcp_pa = bpa; slcp_sz = bsz; }
+                if (acpm_streq(nm, "PMUDBG"))      { pmud_pa = bpa; pmud_sz = bsz; }
+                if (list_bufs) {
+                    usb_push_str("W7 BUF: "); usb_push_str(nm);
+                    usb_push_str(" pa="); usb_push_hex64(bpa);
+                    usb_push_str(" sz="); usb_push_dec(bsz);
+                    usb_push_str("\n"); usb_flush_tx_ms(4u);
+                }
+                buf_off = bnext_off;
+            }
+        }
+        if (list_bufs && ver_pa != 0ULL && ver_sz > 0u && acpm_sram_bytes_ok(ver_pa, 1ULL)) {
+            char vbuf[97];
+            uint32_t vn = 0u, vmax = (ver_sz < 96u) ? ver_sz : 96u;
+            for (uint32_t c = 0u; c < vmax; c++) {
+                uint64_t p = ver_pa + (uint64_t)c;
+                if (!acpm_sram_bytes_ok(p, 1ULL)) break;
+                uint8_t ch = *(volatile uint8_t *)(uintptr_t)p;
+                if (ch == 0u) break;
+                vbuf[vn++] = (ch >= 0x20u && ch <= 0x7Eu) ? (char)ch : '.';
+            }
+            vbuf[vn] = '\0';
+            usb_push_str("W7 XRAY("); usb_push_str(tag); usb_push_str(") ACPM_VER: \"");
+            usb_push_str(vbuf); usb_push_str("\"\n"); usb_flush_tx_ms(8u);
+        }
+
+        if (soc_pa != 0ULL && soc_sz == 0x2D0u && acpm_sram_ok(soc_pa, 0x2D0ULL)) {
+            uint64_t ma_cnt = acpm_sram_read64(soc_pa + 0x190ULL);
+            uint64_t ma_tot = acpm_sram_read64(soc_pa + 0x198ULL);
+            uint64_t ma_up  = acpm_sram_read64(soc_pa + 0x1A0ULL);
+            uint64_t ma_dn  = acpm_sram_read64(soc_pa + 0x1A8ULL);
+            uint64_t mg_cnt = acpm_sram_read64(soc_pa + 0x1B0ULL);
+            uint64_t mg_up  = acpm_sram_read64(soc_pa + 0x1C0ULL);
+            uint64_t mg_dn  = acpm_sram_read64(soc_pa + 0x1C8ULL);
+            uint64_t sa_cnt = acpm_sram_read64(soc_pa + 0x2B0ULL);
+            uint64_t sa_tot = acpm_sram_read64(soc_pa + 0x2B8ULL);
+            uint64_t sa_up  = acpm_sram_read64(soc_pa + 0x2C0ULL);
+            uint64_t sa_dn  = acpm_sram_read64(soc_pa + 0x2C8ULL);
+            usb_push_str("W7 XRAY("); usb_push_str(tag); usb_push_str(") SOC_MIF_AOC: cnt="); usb_push_dec(ma_cnt);
+            usb_push_str(" tot="); usb_push_dec(ma_tot);
+            usb_push_str(" up="); usb_push_dec(ma_up);
+            usb_push_str(" dn="); usb_push_dec(ma_dn);
+            usb_push_str(" GSA: cnt="); usb_push_dec(mg_cnt);
+            usb_push_str(" up="); usb_push_dec(mg_up);
+            usb_push_str(" dn="); usb_push_dec(mg_dn);
+            usb_push_str("\n");
+            usb_push_str("W7 XRAY("); usb_push_str(tag); usb_push_str(") SOC_SLC_AOC: cnt="); usb_push_dec(sa_cnt);
+            usb_push_str(" tot="); usb_push_dec(sa_tot);
+            usb_push_str(" up="); usb_push_dec(sa_up);
+            usb_push_str(" dn="); usb_push_dec(sa_dn);
+            usb_push_str("\n");
+            usb_push_str("W7 XRAY("); usb_push_str(tag); usb_push_str(") SOC_DN: mif=[");
+            for (uint32_t j = 0u; j < 5u; j++) {
+                if (j) usb_ring_push(',');
+                usb_push_dec(acpm_sram_read64(soc_pa + 0x0F0ULL + (uint64_t)j * 0x20ULL));
+            }
+            usb_push_str("] slc=[");
+            for (uint32_t j = 0u; j < 5u; j++) {
+                if (j) usb_ring_push(',');
+                usb_push_dec(acpm_sram_read64(soc_pa + 0x210ULL + (uint64_t)j * 0x20ULL));
+            }
+            usb_push_str("]\n"); usb_flush_tx_ms(6u);
+        }
+
+        if (flex_pa != 0ULL && flex_sz >= 0x170u && acpm_sram_ok(flex_pa, 0x170ULL)) {
+            uint32_t wAC  = *(volatile uint32_t *)(uintptr_t)(flex_pa + 0xACULL);
+            uint32_t wA8  = *(volatile uint32_t *)(uintptr_t)(flex_pa + 0xA8ULL);
+            uint32_t s2a  = *(volatile uint32_t *)(uintptr_t)(flex_pa + 0x10ULL);
+            uint32_t s2b  = *(volatile uint32_t *)(uintptr_t)(flex_pa + 0x14ULL);
+            uint32_t s3a  = *(volatile uint32_t *)(uintptr_t)(flex_pa + 0x18ULL);
+            uint32_t s3b  = *(volatile uint32_t *)(uintptr_t)(flex_pa + 0x1CULL);
+            uint32_t w168 = *(volatile uint32_t *)(uintptr_t)(flex_pa + 0x168ULL);
+            usb_push_str("W7 XRAY("); usb_push_str(tag); usb_push_str(") FLEX: wAC="); usb_push_hex64(wAC);
+            usb_push_str(" mifMst="); usb_push_hex64((wAC >> 16) & 0xFFu);
+            usb_push_str(" wA8="); usb_push_hex64(wA8);
+            usb_push_str(" s2="); usb_push_hex64(s2a); usb_push_str("/"); usb_push_hex64(s2b);
+            usb_push_str(" s3="); usb_push_hex64(s3a); usb_push_str("/"); usb_push_hex64(s3b);
+            usb_push_str(" ew="); usb_push_hex64(w168);
+            usb_push_str("\n"); usb_flush_tx_ms(4u);
+        }
+
+        acpm_xray_dump_nonzero_u32(tag, "PMU_STATS", pmu_pa, pmu_sz, 8u);
+        acpm_xray_dump_nonzero_u32(tag, "SLC_PMON",  slcp_pa, slcp_sz, 16u);
+        acpm_xray_dump_nonzero_u32(tag, "PMUDBG",    pmud_pa, pmud_sz, 24u);
+
+        uint32_t log_esz = *(volatile uint32_t *)(uintptr_t)(sram + 0xA040ULL);
+        uint32_t log_max = is_aoc_post ? 64u : 200u;
+        acpm_xray_dump_log_ring(tag, "LOG",    "W7 LOG[", sram, 0xA034ULL, 0xA038ULL, 0xA03CULL, 0xA044ULL, log_esz, &s_acpm_prev_log_front, log_max);
+        if (is_aoc_post) acpm_xray_dump_log_filter(tag, sram, 0xA03CULL, 0xA044ULL, 141u);
+        acpm_xray_dump_log_ring(tag, "ERRLOG", "W7 ERR[", sram, 0xA0A8ULL, 0xA0ACULL, 0xA0B0ULL, 0xA0B4ULL, log_esz, &s_acpm_prev_err_front, 64u);
+        el2_guard_leave(&xctx);
+    } else {
+        silo_fault_record((uint32_t)xctx.vec_kind, 7u, 20u, xctx.esr, xctx.elr, xctx.far, xctx.fault_lr, xctx.fault_sp, 0x1570A000ULL);
+    }
 }
 
 static uint64_t acpm_slc_ro_cmd(uint32_t chId, uint32_t cmd2) {
@@ -14151,6 +15048,7 @@ static void acpm_diag_dump_channels_and_slc_probe(void) {
             usb_push_str("\n");
         }
         el2_guard_leave(&actx);
+        acpm_xray_dump("p", 1);
     } else {
         silo_fault_record((uint32_t)actx.vec_kind, 7u, 19u, actx.esr, actx.elr, actx.far, actx.fault_lr, actx.fault_sp, 0x1570A000ULL);
     }
@@ -14224,9 +15122,51 @@ static void aoc_bringup_run(int log_usb) {
             silo_fault_record((uint32_t)actx.vec_kind, 7u, 10u, actx.esr, actx.elr, actx.far, actx.fault_lr, actx.fault_sp, 0x16490000ULL);
         }
         if (g_aoc_gsa_load_res >> 63) {
-            patch_res = silo_aoc_patch_header(0x95C00000ULL, 0x40802u, 0x10000u, 0x94000000u, 0x03000000u);
+            uint32_t cid_rev = 0x01u, cid_type = 0x00u, cid_prod = 0x09875000u;
+            if (!g_hw.is_qemu_virt) {
+                /* Strictly NEVER read +0x04/+0x08 (lot_id/lot_id2). */
+                uint32_t r00 = 0u, r10 = 0u; uint64_t e0 = 0ULL, e1 = 0ULL;
+                if (acpm_xray_read32_ro(0x10000000ULL, 26u, &r00, &e0) &&
+                    acpm_xray_read32_ro(0x10000010ULL, 26u, &r10, &e1)) {
+                    uint64_t cid = silo_aoc_decode_chipid(r00, r10);
+                    uint32_t p = (uint32_t)(cid >> 32);
+                    if (p != 0u) {
+                        cid_prod = p;
+                        cid_type = (uint32_t)((cid >> 8) & 0xFFu);
+                        cid_rev  = (uint32_t)(cid & 0xFFu);
+                    }
+                }
+            }
+            patch_res = silo_aoc_patch_header_full(
+                0x95C00000ULL, 0x40802u, 0x10000u, 0x94000000u, 0x03000000u,
+                0u, cid_rev, cid_type, cid_prod, 2u, 0u, 0u);
             el2_dcache_civac_range(0x95C00000ULL, 0x1000ULL);
+            if (log_usb && !g_hw.is_qemu_virt) {
+                /* Strictly read-only ACPM PMIC rail snapshot (ZERO writes!). */
+                struct { const char * n; uint64_t ch; uint64_t reg; } rails[] = {
+                    { "s15_LDO5S(0x33)",  1ULL, 0x33ULL },
+                    { "s15_LDO7S(0x35)",  1ULL, 0x35ULL },
+                    { "s15_BUCKAe(0x29)", 1ULL, 0x29ULL },
+                    { "s15_BUCKAv(0x2A)", 1ULL, 0x2AULL },
+                    { "s15_LDO19S(0x41)", 1ULL, 0x41ULL },
+                    { "s15_LDO20S(0x42)", 1ULL, 0x42ULL },
+                    { "s14_LDO20M(0x3E)", 0ULL, 0x3EULL },
+                };
+                usb_push_str("W8 PMIC RO:");
+                for (uint32_t ri = 0u; ri < 7u; ri++) {
+                    uint64_t rv = silo_acpm_mfd_read(rails[ri].ch, 1ULL, rails[ri].reg);
+                    usb_ring_push(' '); usb_push_str(rails[ri].n); usb_ring_push('=');
+                    if ((rv >> 32) == 1ULL) usb_push_hex64(rv & 0xFFULL);
+                    else { usb_push_str("ERR:"); usb_push_hex64(rv); }
+                }
+                usb_push_str("\n"); usb_flush_tx_ms(8u);
+                usb_push_str("W8 TLV: prod="); usb_push_hex64((uint64_t)cid_prod);
+                usb_push_str(" type="); usb_push_hex64((uint64_t)cid_type);
+                usb_push_str(" rev="); usb_push_hex64((uint64_t)cid_rev);
+                usb_push_str(" gnss=2 fVnom=0\n"); usb_flush_tx_ms(6u);
+            }
             /* Wave 5: assert aoc_req (0x154B0000=1) before GSA_AOC_START per aoc_core.ko:0x2a78/0xa36c */
+            if (log_usb) acpm_xray_dump("aoc-pre", 0);
             g_guard_subsys = 7u; g_guard_op = 14u;
             if (el2_guard_enter(&actx) == 0) {
                 req_on = silo_aoc_set_request(1u);
@@ -14258,17 +15198,19 @@ static void aoc_bringup_run(int log_usb) {
     uint64_t ctrl_res = 0ULL;
     g_aoc_saw_hwmon = 0u;
     g_aoc_last_log[0] = '\0';
-    static char s_aoc_cap[24][96];
-    char (*d16_tail)[96] = (char (*)[96])(uintptr_t)0x84E70000ULL; /* Arena, 3 KiB, zero .bss */
-    uint32_t d16_wr = 0u, d16_cnt = 0u;
+    char (*s_aoc_cap)[96] = (char (*)[96])(uintptr_t)0x84E82000ULL; /* Arena 9 KiB, disjoint from UFS_MULTI_REF */
+    uint32_t * s_aoc_cap_idx = (uint32_t *)(uintptr_t)0x84E84800ULL; /* Arena 384 B, zero .bss */
+    char (*d16_tail)[96] = (char (*)[96])(uintptr_t)0x84E86000ULL; /* Arena 6 KiB (64 x 96), zero .bss */
+    uint32_t * d16_idx = (uint32_t *)(uintptr_t)0x84E87800ULL; /* Arena 256 B, zero .bss */
+    uint32_t d16_wr = 0u, d16_cnt = 0u, d16_total_ns = 0u;
     uint32_t cap_n = 0u, cap_start_bw = 0u, pre_drained15 = 0u, pre_drained16 = 0u;
     if (hw_res >> 63) {
         if (log_usb) aoc_push_alive_diag("post-start");
-        /* Continuous 5 ms pre-drain for first 2.0 s (400 steps), then 50 ms up to 10.0 s (160 steps) */
-        for (uint32_t wi = 0u; wi < 560u; wi++) {
+        /* Continuous 5 ms pre-drain for first 2.0 s (400 steps), then 50 ms up to 20.0 s (360 steps) */
+        for (uint32_t wi = 0u; wi < 760u; wi++) {
             uint32_t step_ms = (wi < 400u) ? 5u : 50u;
             el2_dcache_civac_range(0x95C00000ULL, 0x3000ULL);
-            uint32_t got15 = aoc_capture_new_logs(s_aoc_cap, &cap_n, &cap_start_bw);
+            uint32_t got15 = aoc_capture_new_logs(s_aoc_cap, s_aoc_cap_idx, &cap_n, &cap_start_bw);
             if (got15 > 0u) {
                 uint64_t d15 = silo_aoc_drain_log_queue(0x95C00000ULL, 15u);
                 if (d15 >> 63) pre_drained15 += (uint32_t)(d15 & 0xFFFFULL);
@@ -14294,7 +15236,7 @@ static void aoc_bringup_run(int log_usb) {
                             const uint8_t * sp = (const uint8_t *)(uintptr_t)(qp + (uint64_t)((br + di) % nsl) * ssz);
                             uint32_t mlen = le32_read(sp) & 0xFFFFu;
                             if (mlen > ssz - 8u) mlen = ssz - 8u;
-                            char * dst = d16_tail[d16_wr & 31u];
+                            char * dst = d16_tail[d16_wr & 63u];
                             uint32_t o = 0u, ns = 0u;
                             for (uint32_t j = 0u; j < mlen && o < 95u; j++) {
                                 uint8_t c = sp[8u + j];
@@ -14302,7 +15244,12 @@ static void aoc_bringup_run(int log_usb) {
                                 else if (c == '\t') dst[o++] = ' ';
                             }
                             dst[o] = '\0';
-                            if (ns >= 3u) { d16_wr++; if (d16_cnt < 32u) d16_cnt++; }
+                            if (ns >= 3u) {
+                                d16_idx[d16_wr & 63u] = br + di;
+                                d16_wr++;
+                                d16_total_ns++;
+                                if (d16_cnt < 64u) d16_cnt++;
+                            }
                         }
                     }
                 }
@@ -14314,7 +15261,8 @@ static void aoc_bringup_run(int log_usb) {
             }
             ctrl_res = silo_aoc_wait_control_ready(0x95C00000ULL, 0u);
             poll_ms += step_ms;
-            if (log_usb && (poll_ms == 1000u || poll_ms == 2000u || poll_ms == 5000u || poll_ms == 10000u)) {
+            if (log_usb && (poll_ms == 1000u || poll_ms == 2000u || poll_ms == 5000u ||
+                            poll_ms == 10000u || poll_ms == 15000u || poll_ms == 20000u)) {
                 uint32_t ms0 = 0u, ms1 = 0u, hdr_now = le32_read((const uint8_t *)(uintptr_t)0x95C00000ULL);
                 struct el2_guard_ctx tctx;
                 g_guard_subsys = 7u; g_guard_op = 18u;
@@ -14369,19 +15317,156 @@ static void aoc_bringup_run(int log_usb) {
         usb_push_str(" startBw="); usb_push_dec((uint64_t)cap_start_bw);
         usb_push_str("\n");
         for (uint32_t ci = 0u; ci < cap_n; ci++) {
-            usb_push_str("AOC LOG+: "); usb_push_str(s_aoc_cap[ci]); usb_push_str("\n");
-            usb_flush_tx_ms(4u);
+            usb_push_str("AOC LOG["); usb_push_dec((uint64_t)s_aoc_cap_idx[ci]);
+            usb_push_str("]: "); usb_push_str(s_aoc_cap[ci]); usb_push_str("\n");
+            if (((ci + 1u) & 3u) == 0u) usb_flush_tx_ms(12u);
         }
-        if (pre_drained16 > 124u && d16_cnt > 0u) {
-            uint32_t start = (d16_wr >= d16_cnt) ? (d16_wr - d16_cnt) : 0u;
-            for (uint32_t di = 0u; di < d16_cnt; di++) {
-                usb_push_str("AOC D16+: "); usb_push_str(d16_tail[(start + di) & 31u]); usb_push_str("\n");
-                usb_flush_tx_ms(4u);
+        if ((cap_n & 3u) != 0u) usb_flush_tx_ms(12u);
+        /* Temporary Phase 1 FDT gs-chipid read (strictly masks out lot_id/wafer/serial!) */
+        if (!g_hw.is_qemu_virt && g_hw.fdt_base != 0ULL) {
+            const uint8_t * fdt = (const uint8_t *)(uintptr_t)g_hw.fdt_base;
+            if (fdt_be32(fdt) == 0xD00DFEEDu) {
+                uint32_t total = fdt_be32(fdt + 4u), off_s = fdt_be32(fdt + 8u), off_t = fdt_be32(fdt + 12u);
+                uint32_t sz_t = fdt_be32(fdt + 32u), sz_s = fdt_be32(fdt + 36u);
+                if (total >= 40u && total <= 0x01000000u && off_s < total && off_t < total &&
+                    off_s + sz_s <= total && off_t + sz_t <= total) {
+                    uint32_t pos = off_s, end = off_s + sz_s;
+                    int depth = 0, skip_depth = -1, hit = 0;
+                    uint8_t cm[80], rg[24]; uint32_t cl = 0u, rl = 0u; char nm[40]; nm[0] = '\0';
+                    while (pos + 4u <= end) {
+                        uint32_t tok = fdt_be32(fdt + pos); pos += 4u;
+                        if (tok == 1u) {
+                            uint32_t ns = pos; while (pos < end && fdt[pos] != 0u) pos++;
+                            uint32_t nl = pos - ns; if (pos < end) pos++; pos = (pos + 3u) & ~3u;
+                            depth++; if (skip_depth >= 0) continue;
+                            if (depth == 2 && (fdt_prop_eq(fdt + ns, nl + 1u, "chosen") || fdt_prop_eq(fdt + ns, nl + 1u, "cfg"))) {
+                                skip_depth = depth; continue;
+                            }
+                            uint32_t cp = (nl >= 39u) ? 39u : nl;
+                            for (uint32_t q = 0u; q < cp; q++) nm[q] = (char)fdt[ns + q];
+                            nm[cp] = '\0'; cl = rl = 0u; hit = fdt_bytes_contains(fdt + ns, nl, "chipid");
+                        } else if (tok == 2u) {
+                            if (skip_depth >= 0) { if (depth == skip_depth) skip_depth = -1; if (depth > 0) depth--; continue; }
+                            if (hit && rl >= 8u) {
+                                uint64_t cbase = (rl >= 12u)
+                                    ? (((uint64_t)fdt_be32(rg) << 32) | (uint64_t)fdt_be32(rg + 4u))
+                                    : (uint64_t)fdt_be32(rg);
+                                usb_push_str("W7 CHIPID FDT: node="); usb_push_str(nm);
+                                if (cl) { usb_push_str(" compat="); fdt_push_strlist(cm, cl); }
+                                usb_push_str(" base="); usb_push_hex64(cbase);
+                                if (cbase >= 0x10000000ULL && cbase < 0x20000000ULL && (cbase & 0xFFFULL) == 0ULL) {
+                                    uint32_t r00 = 0u, r10 = 0u; uint64_t e0 = 0ULL, e1 = 0ULL;
+                                    int ok0 = acpm_xray_read32_ro(cbase + 0x00ULL, 26u, &r00, &e0);
+                                    int ok1 = acpm_xray_read32_ro(cbase + 0x10ULL, 26u, &r10, &e1);
+                                    /* Strictly NEVER read +0x04/+0x08 (lot_id/lot_id2); mask out all non-ID/non-rev bits. */
+                                    if (ok0 && ok1) {
+                                        uint64_t cid = silo_aoc_decode_chipid(r00, r10);
+                                        uint32_t prod = (uint32_t)(cid >> 32);
+                                        uint32_t pkg_v = (uint32_t)((cid >> 16) & 0x3u);
+                                        uint32_t stype = (uint32_t)((cid >> 8) & 0xFFu);
+                                        uint32_t rev = (uint32_t)(cid & 0xFFu);
+                                        usb_push_str(" prodId="); usb_push_hex64((uint64_t)prod);
+                                        usb_push_str(" type="); usb_push_hex64((uint64_t)stype);
+                                        usb_push_str(" rev="); usb_push_hex64((uint64_t)rev);
+                                        usb_push_str(" pkgVer="); usb_push_hex64((uint64_t)pkg_v);
+                                        usb_push_str(" r10_revBits="); usb_push_hex64((uint64_t)(r10 & 0x03FF0000u));
+                                    } else {
+                                        usb_push_str(" FLT="); usb_push_hex64(ok0 ? e1 : e0);
+                                    }
+                                }
+                                usb_push_str("\n"); usb_flush_tx_ms(10u);
+                                break;
+                            }
+                            if (depth > 0) depth--;
+                        } else if (tok == 3u) {
+                            if (pos + 8u > end) break;
+                            uint32_t plen = fdt_be32(fdt + pos), noff = fdt_be32(fdt + pos + 4u); pos += 8u;
+                            if (pos + plen > end) break;
+                            if (skip_depth < 0 && noff < sz_t) {
+                                const uint8_t * pname = fdt + off_t + noff; uint32_t pmax = sz_t - noff;
+                                if (fdt_prop_eq(pname, pmax, "compatible")) {
+                                    cl = (plen > 80u) ? 80u : plen;
+                                    for (uint32_t q = 0u; q < cl; q++) cm[q] = fdt[pos + q];
+                                    if (fdt_bytes_contains(fdt + pos, plen, "chipid")) hit = 1;
+                                } else if (fdt_prop_eq(pname, pmax, "reg")) {
+                                    rl = (plen > 24u) ? 24u : plen;
+                                    for (uint32_t q = 0u; q < rl; q++) rg[q] = fdt[pos + q];
+                                }
+                            }
+                            pos = (pos + plen + 3u) & ~3u;
+                        } else if (tok == 4u) { continue; } else { break; }
+                    }
+                }
             }
         }
+        if (d16_cnt > 0u) {
+            uint32_t start = (d16_wr >= d16_cnt) ? (d16_wr - d16_cnt) : 0u;
+            usb_push_str("AOC D16 SUMMARY: total_ns="); usb_push_dec((uint64_t)d16_total_ns);
+            usb_push_str(" shown="); usb_push_dec((uint64_t)d16_cnt); usb_push_str("\n");
+            usb_flush_tx_ms(8u);
+            for (uint32_t di = 0u; di < d16_cnt; di++) {
+                uint32_t slot = (start + di) & 63u;
+                usb_push_str("AOC D16["); usb_push_dec((uint64_t)d16_idx[slot]);
+                usb_push_str("]: "); usb_push_str(d16_tail[slot]); usb_push_str("\n");
+                if (((di + 1u) & 3u) == 0u) usb_flush_tx_ms(10u);
+            }
+            if ((d16_cnt & 3u) != 0u) usb_flush_tx_ms(10u);
+        }
+        /* Wave 8 RO dump: hdr[0..15] + all AoC services 0..93 with non-zero bw/br */
+        {
+            el2_dcache_civac_range(0x95C00000ULL, 0x40ULL);
+            usb_push_str("AOC HDR[0..15]:");
+            for (uint32_t hi = 0u; hi < 16u; hi++) {
+                usb_ring_push(' ');
+                usb_push_hex64((uint64_t)le32_read((const uint8_t *)(uintptr_t)(0x95C00000ULL + (uint64_t)hi * 4ULL)));
+            }
+            usb_push_str("\n"); usb_flush_tx_ms(8u);
+            uint32_t scnt = le32_read((const uint8_t *)(uintptr_t)0x95C00018ULL);
+            if (scnt > 94u) scnt = 94u;
+            uint32_t act_svcs = 0u;
+            for (uint32_t si = 0u; si < scnt; si++) {
+                uint32_t bpa = aoc_svc_dir_pa(si, 0u);
+                if (bpa == 0u) continue;
+                el2_dcache_civac_range((uint64_t)bpa & ~63ULL, 0x80ULL);
+                uint32_t fl = le32_read((const uint8_t *)(uintptr_t)(bpa + 0x20u));
+                for (uint32_t di = 0u; di < 2u; di++) {
+                    uint32_t dpa = aoc_svc_dir_pa(si, di);
+                    if (dpa == 0u) continue;
+                    uint32_t rof = le32_read((const uint8_t *)(uintptr_t)(dpa + 0x24u));
+                    uint32_t ssz = le32_read((const uint8_t *)(uintptr_t)(dpa + 0x28u));
+                    uint32_t nsl = le32_read((const uint8_t *)(uintptr_t)(dpa + 0x2Cu));
+                    uint32_t bw  = le32_read((const uint8_t *)(uintptr_t)(dpa + 0x30u));
+                    uint32_t br  = le32_read((const uint8_t *)(uintptr_t)(dpa + 0x34u));
+                    if ((bw | br) == 0u) continue;
+                    char snm[25]; uint32_t sn = 0u;
+                    for (uint32_t c = 0u; c < 24u; c++) {
+                        uint8_t ch = *(const uint8_t *)(uintptr_t)(bpa + c);
+                        if (ch == 0u) break;
+                        if (ch >= 32u && ch <= 126u) snm[sn++] = (char)ch;
+                    }
+                    snm[sn] = '\0';
+                    usb_push_str("AOC SVC "); usb_push_dec((uint64_t)si);
+                    usb_push_str(" d="); usb_push_dec((uint64_t)di);
+                    if (sn >= 2u) { usb_push_str(" n="); usb_push_str(snm); }
+                    usb_push_str(" fl="); usb_push_hex64((uint64_t)fl);
+                    usb_push_str(" bw="); usb_push_dec((uint64_t)bw);
+                    usb_push_str(" br="); usb_push_dec((uint64_t)br);
+                    usb_push_str(" sz="); usb_push_dec((uint64_t)ssz);
+                    usb_push_str(" ns="); usb_push_dec((uint64_t)nsl);
+                    usb_push_str(" rof="); usb_push_hex64((uint64_t)rof);
+                    usb_push_str("\n");
+                    act_svcs++;
+                    if ((act_svcs & 3u) == 0u) usb_flush_tx_ms(10u);
+                }
+            }
+            usb_push_str("AOC SVC ACTIVE: "); usb_push_dec((uint64_t)act_svcs);
+            usb_push_str(" / cnt="); usb_push_dec((uint64_t)scnt); usb_push_str("\n");
+            usb_flush_tx_ms(8u);
+        }
+        fdt_dump_aoc_audio_nodes();
         usb_push_str("AOC BRINGUP: sz="); usb_push_dec((uint64_t)s_aoc_sz);
-        usb_push_str(" pmuOut=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x15463AC0ULL));
-        usb_push_str(" pmuIn=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x15463AC4ULL));
+        usb_push_str(" pmuOut="); usb_push_hex64((uint64_t)el2_hw_read32(0x15463AC0ULL));
+        usb_push_str(" pmuIn="); usb_push_hex64((uint64_t)el2_hw_read32(0x15463AC4ULL));
         usb_push_str(" bsz="); usb_push_dec((uint64_t)s_aoc_body_sz);
         usb_push_str(" sup="); usb_push_hex64(s_aoc_sup);
         usb_push_str(" load="); usb_push_hex64(g_aoc_gsa_load_res);
@@ -14409,6 +15494,7 @@ static void aoc_bringup_run(int log_usb) {
         usb_push_str("->"); usb_push_dec((uint64_t)le32_read(&g_trusty_shm[0x903Cu]));
         usb_push_str(":"); usb_push_hex64((uint64_t)le32_read(&g_trusty_shm[0x9040u]));
         usb_push_str("\n");
+        acpm_xray_dump("aoc-post", 0);
     }
     if (hw_res >> 63) {
         if (log_usb) {
@@ -14433,6 +15519,467 @@ static void aoc_bringup_run(int log_usb) {
     }
 }
 
+static void cs35_dump_regs(const char * tag, uint64_t amp) {
+    static const uint32_t regs[27] = {
+        0x6C04u, 0x6000u, 0x4220u, 0x4800u, 0x4804u, 0x4808u,
+        0x480Cu, 0x4810u, 0x4820u, 0x4830u, 0x4C00u, 0x3800u,
+        0x3804u, 0x2C04u, 0x2C08u, 0x2C0Cu, 0x2D10u, 0x2014u,
+        0x2018u, 0x201Cu, 0x2024u, 0x10000u, 0x10004u, 0x10008u,
+        0x1000Cu, 0x10010u, 0x10014u
+    };
+    usb_push_str("CS35 "); usb_push_str(tag); usb_push_str(" a="); usb_push_dec(amp);
+    for (uint32_t i = 0u; i < 27u; i++) {
+        uint64_t v = silo_audio_reg_read(amp, (uint64_t)regs[i]);
+        usb_push_str(" ");
+        static const char hex[] = "0123456789abcdef";
+        for (int s = 16; s >= 0; s -= 4) {
+            if (s == 16 && ((regs[i] >> 16) == 0u)) continue;
+            usb_ring_push(hex[(regs[i] >> s) & 0xFu]);
+        }
+        usb_push_str("=");
+        if (!(v >> 32)) {
+            usb_push_str("ERR");
+        } else {
+            uint32_t w = (uint32_t)(v & 0xFFFFFFFFULL);
+            for (int s = 28; s >= 0; s -= 4) usb_ring_push(hex[(w >> s) & 0xFu]);
+        }
+    }
+    usb_push_str("\n");
+}
+
+static int cs35_diag_has_fault(uint64_t diag) {
+    /* IRQ1_STATUS1 (0x10010) real fault bits from snd-soc-cs35l41.ko:cs35l41_irq (0x13bc..0x13d0):
+     * bit31=AMP_SHORT_ERR, bit17, bit15, bits8/7/6 (boost fault shutdown).
+     * Bits 24/23/22 (PUP_DONE/PDN_DONE/status) are normal, NOT faults. */
+    if (diag == 0xFFFFFFFFFFFFFFFFULL) return 1;
+    uint32_t irq1 = (uint32_t)(diag >> 32);
+    return (irq1 & 0x800281C0u) != 0u;
+}
+
+static uint32_t aoc_svc_bw(uint32_t svcIdx, uint32_t dir) {
+    uint32_t dpa = aoc_svc_dir_pa(svcIdx, dir);
+    if (dpa == 0u) return 0u;
+    el2_dcache_civac_range((uint64_t)dpa & ~63ULL, 0x80ULL);
+    return le32_read((const uint8_t *)(uintptr_t)((uint64_t)dpa + 0x30ULL));
+}
+
+static uint32_t aoc_svc_br(uint32_t svcIdx, uint32_t dir) {
+    uint32_t dpa = aoc_svc_dir_pa(svcIdx, dir);
+    if (dpa == 0u) return 0u;
+    el2_dcache_civac_range((uint64_t)dpa & ~63ULL, 0x80ULL);
+    return le32_read((const uint8_t *)(uintptr_t)((uint64_t)dpa + 0x34ULL));
+}
+
+/* 48 kHz mono TX FIFO placed in EL2 Arena (0x84E88000..0x84E88FFF, 2048 x int16 = 4 KiB; ZERO .bss!) */
+#define TX48_FIFO_PA   0x84E88000ULL
+#define TX48_FIFO_CAP  2048u
+static uint32_t g_tx48_rd                = 0u;
+static uint32_t g_tx48_wr                = 0u;
+static uint32_t g_tx48_cnt               = 0u;
+static uint32_t g_aoc_voip_rx_prev       = 0u;
+static uint32_t g_aoc_voip_mic144_on     = 0u;
+static uint32_t g_aoc_voip_br40_start    = 0u;
+static uint32_t g_aoc_voip_bw40_start    = 0u;
+static uint32_t g_aoc_voip_bw54_start    = 0u;
+
+static uint32_t g_aoc_voip_mic_svc       = 54u;
+static uint32_t g_aoc_voip_cap0_on       = 0u;
+static uint32_t g_aoc_voip_bw59_start    = 0u;
+
+static void tx48_fifo_reset(void) {
+    g_tx48_rd  = 0u;
+    g_tx48_wr  = 0u;
+    g_tx48_cnt = 0u;
+}
+
+static void tx48_fifo_drain_cap0(void) {
+    int16_t * fifo = (int16_t *)(uintptr_t)TX48_FIFO_PA;
+    for (int it = 0; it < 16; it++) {
+        aoc_civac_svc_ring(54u, 0u);
+        uint64_t rr = silo_aoc_ring_read_pcm16_frame(0x95C00000ULL, 54u, 0u, 240u);
+        if (!(rr >> 63)) break;
+        uint32_t ns = (uint32_t)(rr & 0xFFFFULL);
+        if (ns == 0u) break;
+        if (ns > 240u) ns = 240u;
+        for (uint32_t i = 0u; i < ns; i++) {
+            int16_t sp = (int16_t)((uint16_t)g_net_tx_buf[i * 2u] | ((uint16_t)g_net_tx_buf[i * 2u + 1u] << 8));
+            if (g_tx48_cnt >= TX48_FIFO_CAP) {
+                g_tx48_rd = (g_tx48_rd + 1u) & (TX48_FIFO_CAP - 1u);
+                g_tx48_cnt--;
+            }
+            fifo[g_tx48_wr] = sp;
+            g_tx48_wr = (g_tx48_wr + 1u) & (TX48_FIFO_CAP - 1u);
+            g_tx48_cnt++;
+        }
+        if (ns < 240u) break;
+    }
+    /* Keep latency <= 20 ms: if > 1920 samples (40 ms) queued, drop oldest down to 960 (20 ms) */
+    if (g_tx48_cnt > 1920u) {
+        uint32_t drop = g_tx48_cnt - 960u;
+        g_tx48_rd = (g_tx48_rd + drop) & (TX48_FIFO_CAP - 1u);
+        g_tx48_cnt -= drop;
+    }
+}
+static uint64_t g_aoc_voip_rate_cnt     = 0ULL;
+static uint32_t g_aoc_voip_rate_logged  = 0u;
+static uint32_t g_aoc_voip_tx_nz        = 0u;
+static uint32_t g_aoc_voip_tx_tot       = 0u;
+static uint32_t g_aoc_voip_tx_pkts      = 0u;
+static uint32_t g_aoc_voip_tx_miss      = 0u;
+static uint32_t g_aoc_voip_rx_frames    = 0u;
+static uint32_t g_aoc_voip_rx_drop      = 0u;
+static uint64_t g_aoc_voip_last_poll_cnt = 0ULL;
+static uint32_t g_aoc_voip_max_poll_us  = 0u;
+static uint32_t g_aoc_amp_unmuted       = 0u;
+
+static void aoc_bringup_run(int log_usb);
+
+static void aoc_voip_stop(void) {
+    /* Unconditionally re-mute BOTH CS35L41 amps (0xA678 / 0x10) on any call exit! */
+    uint64_t v0 = 0ULL, m0 = 0ULL, v1 = 0ULL, m1 = 0ULL;
+    if (!g_hw.is_qemu_virt && (g_audio_mask & 3u) != 0u) {
+        (void)silo_audio_set_playback_enable(0ULL, 0ULL, 0ULL);
+        (void)silo_audio_set_playback_enable(1ULL, 0ULL, 0ULL);
+        v0 = silo_audio_reg_read(0ULL, 0x6000ULL) & 0xFFFFULL;
+        m0 = silo_audio_reg_read(0ULL, 0x2024ULL) & 0xFFULL;
+        v1 = silo_audio_reg_read(1ULL, 0x6000ULL) & 0xFFFFULL;
+        m1 = silo_audio_reg_read(1ULL, 0x2024ULL) & 0xFFULL;
+    }
+    if (g_aoc_voip_active && g_aoc_ready_for_audio) {
+        uint32_t rlen = 0u, l;
+        if (g_aoc_voip_cap0_on) {
+            l = silo_aoc_build_cap_trigger(aoc_next_seq(), 0u);
+            (void)aoc_send_ctrl_cmd(11u, l, &rlen);
+            g_aoc_voip_cap0_on = 0u;
+        }
+        if (g_aoc_voip_mic144_on) {
+            l = silo_aoc_build_voip_mic_close(aoc_next_seq());
+            (void)aoc_send_ctrl_cmd(11u, l, &rlen);
+            g_aoc_voip_mic144_on = 0u;
+        }
+        l = silo_aoc_build_incall_mic_gain(aoc_next_seq(), 0u, 0u);
+        (void)aoc_send_ctrl_cmd(9u, l, &rlen);
+        l = silo_aoc_build_path_bind(aoc_next_seq(), 8u, 0u, 0u);
+        (void)aoc_send_ctrl_cmd(9u, l, &rlen);
+        l = silo_aoc_build_voip_lifecycle(aoc_next_seq(), 0u);
+        (void)aoc_send_ctrl_cmd(9u, l, &rlen);
+        usb_push_str("VOIP AUDIO OFF: txNz="); usb_push_dec((uint64_t)g_aoc_voip_tx_nz);
+        usb_push_str("/"); usb_push_dec((uint64_t)g_aoc_voip_tx_tot);
+        usb_push_str(" txP="); usb_push_dec((uint64_t)g_aoc_voip_tx_pkts);
+        usb_push_str(" txMiss="); usb_push_dec((uint64_t)g_aoc_voip_tx_miss);
+        usb_push_str(" rxF="); usb_push_dec((uint64_t)g_aoc_voip_rx_frames);
+        usb_push_str(" rxP="); usb_push_dec((uint64_t)g_call_rtp_pkts);
+        usb_push_str(" rxDrop="); usb_push_dec((uint64_t)g_aoc_voip_rx_drop);
+        usb_push_str(" maxPollUs="); usb_push_dec((uint64_t)g_aoc_voip_max_poll_us);
+        usb_push_str(" micSvc="); usb_push_dec((uint64_t)g_aoc_voip_mic_svc);
+        usb_push_str(" muteL="); usb_push_hex64(v0); usb_push_str("/"); usb_push_hex64(m0);
+        usb_push_str(" muteR="); usb_push_hex64(v1); usb_push_str("/"); usb_push_hex64(m1);
+        usb_push_str("\n");
+    } else if (g_aoc_amp_unmuted) {
+        usb_push_str("VOIP AMP REMUTE: L="); usb_push_hex64(v0); usb_push_str("/"); usb_push_hex64(m0);
+        usb_push_str(" R="); usb_push_hex64(v1); usb_push_str("/"); usb_push_hex64(m1);
+        usb_push_str("\n");
+    }
+    g_aoc_voip_active        = 0u;
+    g_aoc_voip_cap0_on       = 0u;
+    g_aoc_voip_mic144_on     = 0u;
+    g_aoc_voip_mic_svc       = 54u;
+    g_aoc_voip_rx_prev       = 0u;
+    tx48_fifo_reset();
+    g_aoc_voip_rate_logged   = 0u;
+    g_aoc_voip_last_poll_cnt = 0ULL;
+    g_aoc_amp_unmuted        = 0u;
+}
+
+static void aoc_voip_start(void) {
+    if (g_hw.is_qemu_virt || g_aoc_voip_active) return;
+    if (!g_aoc_ready_for_audio && g_vendor_ext4.valid) {
+        aoc_bringup_run(0);
+    }
+    if (!g_aoc_ready_for_audio) return;
+    (void)silo_mic_enable_rails(1u); /* LDO19S/LDO20S/LDO20M -> 0xEC; LDO5S/LDO7S untouched */
+    uint32_t rl2 = 0u, l2, dl_ok = 0u, ul_ok = 0u;
+    uint32_t smk_ok = 0u, dc_ok = 0u, hwg_ok = 0u, ig_ok = 0u;
+    l2 = silo_aoc_build_voip_lifecycle(aoc_next_seq(), 1u);
+    dl_ok += aoc_send_ctrl_cmd(9u, l2, &rl2);
+    l2 = silo_aoc_build_pb_set_params2(aoc_next_seq(), 10u, 320u, 0x4000u, 7u);
+    dl_ok += aoc_send_ctrl_cmd(9u, l2, &rl2);
+    l2 = silo_aoc_build_path_bind(aoc_next_seq(), 8u, 0u, 1u); /* src=8 telephony downlink (aoc_telephony_sink_open:0x10fd4) */
+    dl_ok += aoc_send_ctrl_cmd(9u, l2, &rl2);
+    smk_ok = aoc_set_sink_mode_checked("VOIP", 1u); /* After 0x010F so Sink 0 is bound! (0x00C9(10) removed — triggered Entrypoint Haptic!) */
+    dl_ok += smk_ok;
+    l2 = silo_aoc_build_sink_resync(aoc_next_seq(), 0u);
+    (void)aoc_send_ctrl_cmd(9u, l2, &rl2);
+    (void)aoc_query_sink_bm0("VOIP");
+    l2 = silo_aoc_build_incall_mic_gain(aoc_next_seq(), 1u, 12u);
+    ig_ok = aoc_send_ctrl_cmd(9u, l2, &rl2);
+
+    /* Bring up [54] audio_capture0 (48 kHz mono, zero AEC) cleanly instead of [59] 0x0144 (no contention) */
+    aoc_ensure_mics_powered("VOIP");
+    l2 = silo_aoc_build_cap_set_params1(aoc_next_seq(), 1u, 16u, 5u, 0x07u, 0xFF020100u, 0u);
+    ul_ok += aoc_send_ctrl_cmd(11u, l2, &rl2);
+    l2 = silo_aoc_build_cap_set_params2(aoc_next_seq(), 0u, 1920u, 0x16800u);
+    ul_ok += aoc_send_ctrl_cmd(11u, l2, &rl2);
+    l2 = silo_aoc_build_mic_mask_set(aoc_next_seq(), 0u, 0xFF020100u);
+    ul_ok += aoc_send_ctrl_cmd(11u, l2, &rl2);
+    l2 = silo_aoc_build_mic_dc_blocker(aoc_next_seq(), 1u);
+    dc_ok = aoc_send_ctrl_cmd(11u, l2, &rl2);
+    l2 = silo_aoc_build_mic_hw_gain(aoc_next_seq(), 0u, 240u); /* +24.0 dB HP max legal */
+    hwg_ok = aoc_send_ctrl_cmd(11u, l2, &rl2);
+    l2 = silo_aoc_build_mic_hw_gain(aoc_next_seq(), 1u, 240u); /* +24.0 dB LP max legal */
+    (void)aoc_send_ctrl_cmd(11u, l2, &rl2);
+    aoc_log_mic_hw_and_clk("VOIP");
+    l2 = silo_aoc_build_cap_mic_prepare(aoc_next_seq(), 1u);
+    ul_ok += aoc_send_ctrl_cmd(11u, l2, &rl2);
+    aoc_flush_ring_rd(54u, 0u);
+    l2 = silo_aoc_build_cap_proc_mode(aoc_next_seq(), 0u);
+    ul_ok += aoc_send_ctrl_cmd(11u, l2, &rl2);
+    l2 = silo_aoc_build_cap_trigger(aoc_next_seq(), 1u);
+    ul_ok += aoc_send_ctrl_cmd(11u, l2, &rl2);
+
+    uint64_t vol = (g_call_flags & 0x02u) ? 0xBD00ULL : 0xBA00ULL; /* -12 dB speaker / -24 dB default */
+    uint64_t d0 = 0ULL, d1 = 0ULL;
+    uint32_t amp_ok = 0u;
+    if ((g_audio_mask & 3u) != 0u) {
+        for (uint64_t amp = 0ULL; amp < 2ULL; amp++) {
+            (void)silo_audio_set_tdm_config(amp, 48000ULL, 6144000ULL, 32ULL, amp);
+            uint64_t en = silo_audio_set_playback_enable(amp, 1ULL, vol);
+            uint64_t dg = silo_audio_diag_regs(amp);
+            if (amp == 0ULL) d0 = dg; else d1 = dg;
+            if ((en >> 32) == 1ULL && !cs35_diag_has_fault(dg)) {
+                amp_ok++;
+                cs35_dump_regs("VOIP-ON", amp);
+            } else {
+                /* Fail closed: immediately mute BOTH amps if any CS35L41 fault bit trips */
+                (void)silo_audio_set_playback_enable(0ULL, 0ULL, 0ULL);
+                (void)silo_audio_set_playback_enable(1ULL, 0ULL, 0ULL);
+                amp_ok = 0u;
+                usb_push_str("CS35L41 FAULT GUARD: amp="); usb_push_dec(amp);
+                usb_push_str(" en="); usb_push_hex64(en);
+                usb_push_str(" diag="); usb_push_hex64(dg);
+                usb_push_str(" -> MUTED\n");
+                break;
+            }
+        }
+        g_aoc_amp_unmuted = (amp_ok == 2u) ? 1u : 0u;
+    }
+    uint64_t cnt = 0ULL;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(cnt));
+    g_aoc_voip_mic_svc       = 54u;
+    g_aoc_voip_cap0_on       = (ul_ok >= 5u) ? 1u : 0u;
+    g_aoc_voip_mic144_on     = 0u;
+    g_aoc_voip_rx_prev       = 0u;
+    tx48_fifo_reset();
+    g_aoc_voip_br40_start    = aoc_svc_br(40u, 1u);
+    g_aoc_voip_bw40_start    = aoc_svc_bw(40u, 1u);
+    g_aoc_voip_bw54_start    = aoc_svc_bw(54u, 0u);
+    g_aoc_voip_bw59_start    = aoc_svc_bw(59u, 0u);
+    g_aoc_voip_rate_cnt      = cnt;
+    g_aoc_voip_rate_logged   = 0u;
+    g_aoc_voip_tx_nz         = 0u;
+    g_aoc_voip_tx_tot        = 0u;
+    g_aoc_voip_tx_pkts       = 0u;
+    g_aoc_voip_tx_miss       = 0u;
+    g_aoc_voip_rx_frames     = 0u;
+    g_aoc_voip_rx_drop       = 0u;
+    g_aoc_voip_last_poll_cnt = 0ULL;
+    g_aoc_voip_max_poll_us   = 0u;
+    g_aoc_voip_active        = (dl_ok >= 3u) ? 1u : 0u;
+    usb_push_str("VOIP AUDIO ON: dl="); usb_push_dec((uint64_t)dl_ok);
+    usb_push_str("/4 ul="); usb_push_dec((uint64_t)ul_ok);
+    usb_push_str("/6 smk="); usb_push_dec((uint64_t)smk_ok);
+    usb_push_str(" dc="); usb_push_dec((uint64_t)dc_ok);
+    usb_push_str(" hwg="); usb_push_dec((uint64_t)hwg_ok);
+    usb_push_str(" ig="); usb_push_dec((uint64_t)ig_ok);
+    usb_push_str(" amp="); usb_push_dec((uint64_t)amp_ok);
+    usb_push_str("/2 vol="); usb_push_hex64(vol);
+    usb_push_str(" d0="); usb_push_hex64(d0);
+    usb_push_str(" d1="); usb_push_hex64(d1);
+    usb_push_str("\n");
+    aoc_dump_new_log15("VOIP");
+}
+
+static uint32_t aoc_fill_svc40_stereo_tone(uint32_t maxBytes, uint32_t * ph_io, uint32_t freq_step) {
+    uint32_t written = 0u, ph = ph_io ? *ph_io : 0u;
+    while (written + 480u <= maxBytes) {
+        /* 120 stereo L=R frames = 240 int16 samples (<= 256 cap) = 480 B */
+        for (uint32_t f = 0u; f < 120u; f++) {
+            int16_t s = (int16_t)((((int32_t)(int16_t)silo_audio_pcm16_tone_sample(ph++, freq_step)) * 3) / 8);
+            uint16_t u = (uint16_t)s;
+            uint32_t o = f * 4u;
+            g_net_rx_buf[o]      = (uint8_t)(u & 0xFFu);
+            g_net_rx_buf[o + 1u] = (uint8_t)((u >> 8) & 0xFFu);
+            g_net_rx_buf[o + 2u] = (uint8_t)(u & 0xFFu);
+            g_net_rx_buf[o + 3u] = (uint8_t)((u >> 8) & 0xFFu);
+        }
+        aoc_civac_svc_ring(40u, 1u);
+        uint64_t wr = silo_aoc_ring_write_pcm16_frame(0x95C00000ULL, 40u, 1u, 240u);
+        if (!(wr >> 63)) break;
+        written += 480u;
+    }
+    aoc_civac_svc_ring(40u, 1u);
+    __asm__ __volatile__("dsb sy" ::: "memory");
+    if (ph_io) *ph_io = ph;
+    return written;
+}
+
+static void audio_ondevice_acoustic_selftest(void) {
+    /* Zero-AEC on-device 750 Hz loopback: cap0 [54] (48k mono) + voip_rx [40] (src=8, 48k stereo) + CS35L41 <= -12 dB (0xBD00) <= 350 ms */
+    if (g_hw.is_qemu_virt || !g_aoc_ready_for_audio) {
+        usb_push_str("ACOUSTIC LOOPBACK: ERR aoc_not_ready\n");
+        return;
+    }
+    (void)silo_mic_enable_rails(1u);
+    aoc_ensure_mics_powered("LOOP");
+    uint32_t rlen = 0u, l;
+    l = silo_aoc_build_cap_set_params1(aoc_next_seq(), 1u, 16u, 5u, 0x07u, 0xFF020100u, 0u);
+    (void)aoc_send_ctrl_cmd(11u, l, &rlen);
+    l = silo_aoc_build_cap_set_params2(aoc_next_seq(), 0u, 1920u, 0x16800u);
+    (void)aoc_send_ctrl_cmd(11u, l, &rlen);
+    l = silo_aoc_build_mic_mask_set(aoc_next_seq(), 0u, 0xFF020100u);
+    (void)aoc_send_ctrl_cmd(11u, l, &rlen);
+    l = silo_aoc_build_mic_dc_blocker(aoc_next_seq(), 1u);
+    (void)aoc_send_ctrl_cmd(11u, l, &rlen);
+    l = silo_aoc_build_mic_hw_gain(aoc_next_seq(), 0u, 240u);
+    (void)aoc_send_ctrl_cmd(11u, l, &rlen);
+    l = silo_aoc_build_mic_hw_gain(aoc_next_seq(), 1u, 240u);
+    (void)aoc_send_ctrl_cmd(11u, l, &rlen);
+    aoc_log_mic_hw_and_clk("LOOP");
+    l = silo_aoc_build_cap_mic_prepare(aoc_next_seq(), 1u);
+    (void)aoc_send_ctrl_cmd(11u, l, &rlen);
+    aoc_flush_ring_rd(54u, 0u);
+    l = silo_aoc_build_cap_proc_mode(aoc_next_seq(), 0u);
+    (void)aoc_send_ctrl_cmd(11u, l, &rlen);
+    l = silo_aoc_build_cap_trigger(aoc_next_seq(), 1u);
+    (void)aoc_send_ctrl_cmd(11u, l, &rlen);
+
+    uint64_t frq = 24576000ULL, t0 = 0ULL, now = 0ULL;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+    if (frq == 0ULL) frq = 24576000ULL;
+
+    /* Phase 1: ~120 ms quiet baseline (max 160 ms wall clock) */
+    uint32_t b_n = 0u, b_peak = 0u;
+    uint64_t b_sq = 0ULL;
+    int64_t b_s = 0LL, b_c = 0LL;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t0));
+    while (b_n < 5760u) {
+        aoc_civac_svc_ring(54u, 0u);
+        uint64_t rr = silo_aoc_ring_read_bytes(0x95C00000ULL, 54u, 0u, 256u);
+        uint32_t nb = (rr >> 63) ? (uint32_t)(rr & 0xFFFFULL) : 0u;
+        for (uint32_t j = 0u; j + 1u < nb && b_n < 5760u; j += 2u) {
+            int16_t sp = (int16_t)((uint16_t)g_net_tx_buf[j] | ((uint16_t)g_net_tx_buf[j + 1u] << 8));
+            uint32_t a = (uint32_t)(sp < 0 ? -(int32_t)sp : (int32_t)sp);
+            if (a > b_peak) b_peak = a;
+            b_sq += (uint64_t)((int64_t)sp * (int64_t)sp);
+            b_s += (int64_t)sp * (int64_t)(int16_t)silo_audio_pcm16_tone_sample(b_n, 1024u);
+            b_c += (int64_t)sp * (int64_t)(int16_t)silo_audio_pcm16_tone_sample(b_n + 16u, 1024u);
+            b_n++;
+        }
+        __asm__ volatile("mrs %0, cntpct_el0" : "=r"(now));
+        if ((now - t0) >= (frq * 16ULL) / 100ULL) break;
+        if (nb < 2u) (void)el2_delay_ms(2ULL);
+    }
+
+    /* Phase 2: Bring up verified loud [40] voip_rx (src=8, 48 kHz 2-ch stereo, NO 0x00C9(10)!) + CS35L41 <= -12 dB (0xBD00) */
+    uint32_t pb_ph = 0u;
+    l = silo_aoc_build_voip_lifecycle(aoc_next_seq(), 1u);
+    (void)aoc_send_ctrl_cmd(9u, l, &rlen);
+    l = silo_aoc_build_pb_set_params2(aoc_next_seq(), 10u, 320u, 0x4000u, 7u);
+    (void)aoc_send_ctrl_cmd(9u, l, &rlen);
+    l = silo_aoc_build_path_bind(aoc_next_seq(), 8u, 0u, 1u);
+    (void)aoc_send_ctrl_cmd(9u, l, &rlen);
+    (void)aoc_set_sink_mode_checked("LOOP", 1u);
+    l = silo_aoc_build_sink_resync(aoc_next_seq(), 0u);
+    (void)aoc_send_ctrl_cmd(9u, l, &rlen);
+    uint32_t bm0 = aoc_query_sink_bm0("LOOP");
+    uint32_t br40_pre = aoc_svc_br(40u, 1u);
+    (void)aoc_fill_svc40_stereo_tone(14400u, &pb_ph, 1024u);
+    aoc_flush_ring_rd(54u, 0u);
+
+    uint32_t amp_ok = 0u;
+    for (uint64_t amp = 0ULL; amp < 2ULL; amp++) {
+        (void)silo_audio_set_tdm_config(amp, 48000ULL, 6144000ULL, 32ULL, amp);
+        uint64_t en = silo_audio_set_playback_enable(amp, 1ULL, 0xBD00ULL); /* -12 dB cap */
+        uint64_t dg = silo_audio_diag_regs(amp);
+        if ((en >> 32) == 1ULL && !cs35_diag_has_fault(dg)) {
+            amp_ok++;
+        } else {
+            (void)silo_audio_set_playback_enable(0ULL, 0ULL, 0ULL);
+            (void)silo_audio_set_playback_enable(1ULL, 0ULL, 0ULL);
+            amp_ok = 0u;
+            usb_push_str("LOOP FAULT GUARD: amp="); usb_push_dec(amp);
+            usb_push_str(" diag="); usb_push_hex64(dg); usb_push_str(" -> MUTED\n");
+            break;
+        }
+    }
+
+    uint32_t a_n = 0u, a_peak = 0u;
+    uint64_t a_sq = 0ULL;
+    int64_t a_s = 0LL, a_c = 0LL;
+    if (amp_ok == 2u) {
+        __asm__ volatile("mrs %0, cntpct_el0" : "=r"(t0));
+        for (;;) {
+            (void)aoc_fill_svc40_stereo_tone(2400u, &pb_ph, 1024u);
+            aoc_civac_svc_ring(54u, 0u);
+            uint64_t rr = silo_aoc_ring_read_bytes(0x95C00000ULL, 54u, 0u, 256u);
+            uint32_t nb = (rr >> 63) ? (uint32_t)(rr & 0xFFFFULL) : 0u;
+            for (uint32_t j = 0u; j + 1u < nb; j += 2u) {
+                int16_t sp = (int16_t)((uint16_t)g_net_tx_buf[j] | ((uint16_t)g_net_tx_buf[j + 1u] << 8));
+                uint32_t a = (uint32_t)(sp < 0 ? -(int32_t)sp : (int32_t)sp);
+                if (a > a_peak) a_peak = a;
+                a_sq += (uint64_t)((int64_t)sp * (int64_t)sp);
+                a_s += (int64_t)sp * (int64_t)(int16_t)silo_audio_pcm16_tone_sample(a_n, 1024u);
+                a_c += (int64_t)sp * (int64_t)(int16_t)silo_audio_pcm16_tone_sample(a_n + 16u, 1024u);
+                a_n++;
+            }
+            __asm__ volatile("mrs %0, cntpct_el0" : "=r"(now));
+            if ((now - t0) >= (frq * 35ULL) / 100ULL) break;
+        }
+        cs35_dump_regs("LOOP-ON", 0ULL);
+        cs35_dump_regs("LOOP-ON", 1ULL);
+    }
+
+    /* Unconditionally re-mute BOTH CS35L41 amps (0xA678 / 0x10) and verify readback */
+    (void)silo_audio_set_playback_enable(0ULL, 0ULL, 0ULL);
+    (void)silo_audio_set_playback_enable(1ULL, 0ULL, 0ULL);
+    uint32_t v0 = (uint32_t)(silo_audio_reg_read(0ULL, 0x6000ULL) & 0xFFFFULL);
+    uint32_t m0 = (uint32_t)(silo_audio_reg_read(0ULL, 0x2024ULL) & 0xFFULL);
+    uint32_t v1 = (uint32_t)(silo_audio_reg_read(1ULL, 0x6000ULL) & 0xFFFFULL);
+    uint32_t m1 = (uint32_t)(silo_audio_reg_read(1ULL, 0x2024ULL) & 0xFFULL);
+
+    uint32_t dbr40 = aoc_svc_br(40u, 1u) - br40_pre;
+    l = silo_aoc_build_path_bind(aoc_next_seq(), 8u, 0u, 0u);
+    (void)aoc_send_ctrl_cmd(9u, l, &rlen);
+    l = silo_aoc_build_voip_lifecycle(aoc_next_seq(), 0u);
+    (void)aoc_send_ctrl_cmd(9u, l, &rlen);
+    l = silo_aoc_build_cap_trigger(aoc_next_seq(), 0u);
+    (void)aoc_send_ctrl_cmd(11u, l, &rlen);
+    aoc_dump_new_log15("LOOP");
+
+    int64_t bs = b_s >> 16, bc = b_c >> 16;
+    int64_t as = a_s >> 16, ac = a_c >> 16;
+    uint32_t b_750 = (b_n > 0u) ? (uint32_t)((audio_isqrt64((uint64_t)(bs * bs + bc * bc)) * 100ULL) / (uint64_t)b_n) : 0u;
+    uint32_t a_750 = (a_n > 0u) ? (uint32_t)((audio_isqrt64((uint64_t)(as * as + ac * ac)) * 100ULL) / (uint64_t)a_n) : 0u;
+    uint32_t b_rms = (b_n > 0u) ? (uint32_t)audio_isqrt64(b_sq / (uint64_t)b_n) : 0u;
+    uint32_t a_rms = (a_n > 0u) ? (uint32_t)audio_isqrt64(a_sq / (uint64_t)a_n) : 0u;
+    uint32_t ratio_x10 = (a_750 * 10u) / (b_750 ? b_750 : 1u);
+
+    usb_push_str("ACOUSTIC LOOPBACK: basePeak="); usb_push_dec((uint64_t)b_peak);
+    usb_push_str(" base750="); usb_push_dec((uint64_t)b_750);
+    usb_push_str(" actPeak="); usb_push_dec((uint64_t)a_peak);
+    usb_push_str(" act750="); usb_push_dec((uint64_t)a_750);
+    usb_push_str(" ratioX10="); usb_push_dec((uint64_t)ratio_x10);
+    usb_push_str(" muteL="); usb_push_hex_compact(v0); usb_push_str("/"); usb_push_hex_compact(m0);
+    usb_push_str(" muteR="); usb_push_hex_compact(v1); usb_push_str("/"); usb_push_hex_compact(m1);
+    usb_push_str(" baseRms="); usb_push_dec((uint64_t)b_rms);
+    usb_push_str(" actRms="); usb_push_dec((uint64_t)a_rms);
+    usb_push_str(" baseN="); usb_push_dec((uint64_t)b_n);
+    usb_push_str(" actN="); usb_push_dec((uint64_t)a_n);
+    usb_push_str(" bm0="); usb_push_hex_compact(bm0);
+    usb_push_str(" dBr40="); usb_push_dec((uint64_t)dbr40);
+    usb_push_str("\n");
+}
+
 static void audio_optin_chime_test(void) {
     /* Opt-in -24 dB (0xBA00) 500 ms safety-locked chime; ALWAYS verifies auto-mute back to 0xA678/0x10 */
     uint32_t pb_ok = 0u, pb_fill = 0u;
@@ -14444,9 +15991,8 @@ static void audio_optin_chime_test(void) {
         pb_ok += aoc_send_ctrl_cmd(9u, l, &rlen);
         l = silo_aoc_build_pb_set_params2(aoc_next_seq(), 0u, 1920u, 0x3C00u, 0u);
         pb_ok += aoc_send_ctrl_cmd(9u, l, &rlen);
-        l = silo_aoc_build_sink_mode(aoc_next_seq(), 0u, 0u);
-        pb_ok += aoc_send_ctrl_cmd(9u, l, &rlen);
-        l = silo_aoc_build_pb_volume(aoc_next_seq(), 0u, 0u, 0u);
+        pb_ok += aoc_set_sink_mode_checked("CHIME", 1u); /* 1=Active (prior 0=Idle!) */
+        l = silo_aoc_build_pb_volume(aoc_next_seq(), 0x10u, 0u, 0u);
         pb_ok += aoc_send_ctrl_cmd(9u, l, &rlen);
         pb_fill = aoc_fill_pb0_tone(14848u, 0u);
         l = silo_aoc_build_pb_start_stop(aoc_next_seq(), 0u, 1u);
@@ -14464,6 +16010,7 @@ static void audio_optin_chime_test(void) {
         uint64_t vol_pre = silo_audio_reg_read(amp, 0x6000ULL);
         uint64_t mut_pre = silo_audio_reg_read(amp, 0x2024ULL);
         uint64_t res     = silo_audio_play_chime_window(amp, 500ULL, 0xBA00ULL);
+        uint64_t diag    = silo_audio_diag_regs(amp);
         uint64_t vol_pst = silo_audio_reg_read(amp, 0x6000ULL);
         uint64_t mut_pst = silo_audio_reg_read(amp, 0x2024ULL);
         usb_push_str("CHIME amp="); usb_push_dec(amp);
@@ -14472,11 +16019,19 @@ static void audio_optin_chime_test(void) {
         usb_push_str(" tdm="); usb_push_hex64(tdm);
         usb_push_str(" res="); usb_push_hex64(res);
         usb_push_str(" pll="); usb_push_hex64(pll_pre);
+        usb_push_str(" diag="); usb_push_hex64(diag);
         usb_push_str(" vol="); usb_push_hex64(vol_pre & 0xFFFFULL);
         usb_push_str("->"); usb_push_hex64(vol_pst & 0xFFFFULL);
         usb_push_str(" mut="); usb_push_hex64(mut_pre & 0xFFULL);
         usb_push_str("->"); usb_push_hex64(mut_pst & 0xFFULL);
         usb_push_str("\n");
+        cs35_dump_regs("CHIME", amp);
+        if (cs35_diag_has_fault(diag)) {
+            (void)silo_audio_set_playback_enable(0ULL, 0ULL, 0ULL);
+            (void)silo_audio_set_playback_enable(1ULL, 0ULL, 0ULL);
+            usb_push_str("CHIME FAULT GUARD: stopped & muted\n");
+            break;
+        }
     }
     if (g_aoc_ready_for_audio) {
         uint32_t rlen = 0u, l;
@@ -14484,6 +16039,7 @@ static void audio_optin_chime_test(void) {
         (void)aoc_send_ctrl_cmd(9u, l, &rlen);
         l = silo_aoc_build_path_bind(aoc_next_seq(), 0u, 0u, 0u);
         (void)aoc_send_ctrl_cmd(9u, l, &rlen);
+        aoc_dump_new_log15("CHIME");
     }
 }
 
@@ -14500,7 +16056,8 @@ static void hw_probe_all_chips(int log_usb) {
     (void)silo_usb_poll(); usb_tx_drain_chunk();
 }
 static uint32_t g_call_elapsed_sec = 0u;
-static uint32_t g_call_dtmf_tone   = 0u;
+static uint32_t g_call_dtmf_tone       = 0u;
+static uint64_t g_call_dtmf_until_cnt  = 0ULL;
 static uint32_t g_prev_call_btn    = 0xFFu;
 static uint32_t g_call_num_len         = 0u;
 static char     g_call_num_ascii[16];
@@ -14606,10 +16163,16 @@ static int sip_send_register(int log_usb) {
     g_sip_reg_cseq = 1u;
     g_sip_auth_retried = 0u;
     g_sip_reg_state = 1u;
+    {
+        uint64_t now_c = 0ULL;
+        __asm__ volatile("mrs %0, cntpct_el0" : "=r"(now_c));
+        g_sip_last_reg_cnt  = now_c;
+        g_sip_reg_start_cnt = now_c;
+    }
     uint64_t lens = sip_stage_auth_rx("", 0u, (const uint8_t *)"", 0u, (const uint8_t *)"", 0u, 0u, 0u);
     uint64_t rlen = silo_sip_build_register(
         smhi, smlo, dmhi, dmlo, net_src_ip_for(use_cell), g_sip_server_ip, dst_port,
-        g_sip_reg_cid, g_sip_reg_cseq, 3600u, lens);
+        g_sip_reg_cid, g_sip_reg_cseq, 120u, lens);
     silo_zero_volatile(g_net_rx_buf + 128u, 48u);
     if (rlen >= 80ULL && rlen <= 1420ULL) {
         (void)net_l2_tx_frame(use_cell, g_net_tx_buf, (uint32_t)rlen);
@@ -14683,6 +16246,7 @@ static void call_start_from_dialer(uint64_t dial_state) {
     g_call_vu_level        = 2u;
     g_call_elapsed_sec     = 0u;
     g_call_dtmf_tone       = 0u;
+    g_call_dtmf_until_cnt  = 0ULL;
     g_call_last_err        = 0u;
     g_call_state_since_cnt = cnt;
     g_call_last_sec_cnt    = cnt;
@@ -14709,35 +16273,114 @@ static void call_start_from_dialer(uint64_t dial_state) {
     }
 }
 
+static uint32_t sip_be32(const uint8_t * p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint64_t sip_be64(const uint8_t * p) {
+    return ((uint64_t)sip_be32(p) << 32) | (uint64_t)sip_be32(p + 4u);
+}
+
+static void sip_tx_incoming_reply_saved(uint32_t code, int use_cell, uint32_t mhi, uint32_t mlo,
+                                        uint32_t dst_ip, uint32_t dst_port, uint32_t to_tag) {
+    uint32_t smhi = 0u, smlo = 0u, dmhi = 0u, dmlo = 0u;
+    net_macs_for(use_cell, mhi, mlo, &smhi, &smlo, &dmhi, &dmlo);
+    uint64_t rl = silo_sip_build_incoming_reply(
+        code, smhi, smlo, dmhi, dmlo, net_src_ip_for(use_cell), dst_ip, dst_port, to_tag);
+    if (rl >= 60ULL && rl <= 1024ULL) {
+        (void)net_l2_tx_frame(use_cell, g_net_tx_buf, (uint32_t)rl);
+    }
+}
+
+static void call_answer_incoming(void) {
+    if (g_call_state != 5u || !g_sip_inc_active) return;
+    int use_cell = (g_call_route == 2u) ? 1 : 0;
+    uint8_t * ictx = (uint8_t *)(uintptr_t)SIP_INC_CTX_PA;
+    memcpy(g_net_tx_buf + 1024u, ictx, 400u);
+    sip_tx_incoming_reply_saved(200u, use_cell, g_sip_inc_mac_hi, g_sip_inc_mac_lo,
+                                g_sip_inc_src_ip, g_sip_inc_src_port, g_sip_inc_to_tag);
+    uint64_t cnt = 0ULL;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(cnt));
+    g_call_state        = 3u;
+    g_call_elapsed_sec  = 0u;
+    g_call_rtp_pkts     = 0u;
+    g_call_dtmf_tone    = 0u;
+    g_call_dtmf_until_cnt = 0ULL;
+    g_call_last_sec_cnt = cnt;
+    g_call_last_rtp_tx  = 0ULL;
+    g_prev_call_btn     = 0xFFu;
+    ui_haptic_click();
+    aoc_voip_start();
+    usb_push_str("SIP INCOMING ANSWER 200 OK rtpPort="); usb_push_dec((uint64_t)g_call_rtp_port); usb_push_str("\n");
+}
+
+static void call_decline_incoming(uint32_t code) {
+    if (g_call_state != 5u || !g_sip_inc_active) return;
+    int use_cell = (g_call_route == 2u) ? 1 : 0;
+    uint8_t * ictx = (uint8_t *)(uintptr_t)SIP_INC_CTX_PA;
+    memcpy(g_net_tx_buf + 1024u, ictx, 400u);
+    uint32_t rcode = (code == 603u) ? 603u : 486u;
+    sip_tx_incoming_reply_saved(rcode, use_cell, g_sip_inc_mac_hi, g_sip_inc_mac_lo,
+                                g_sip_inc_src_ip, g_sip_inc_src_port, g_sip_inc_to_tag);
+    uint64_t cnt = 0ULL;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(cnt));
+    g_call_state           = 4u;
+    g_call_flags           = 0u;
+    g_call_dtmf_tone       = 0u;
+    g_call_dtmf_until_cnt  = 0ULL;
+    g_sip_inc_active       = 0u;
+    g_prev_call_btn        = 0xFFu;
+    g_call_last_rtp_tx     = 0ULL;
+    g_call_state_since_cnt = cnt;
+    aoc_voip_stop();
+    ui_haptic_click();
+    usb_push_str("SIP INCOMING DECLINE "); usb_push_dec((uint64_t)rcode); usb_push_str("\n");
+}
+
 static void call_hangup_active(void) {
-    if (g_call_state == 0u) return;
-    if (g_sip_server_ip != 0u &&
+    if (g_call_state == 0u || g_call_state == 4u) {
+        g_call_state = 0u;
+        g_sip_inc_active = 0u;
+        g_prev_call_btn = 0xFFu;
+        return;
+    }
+    if (g_call_state == 5u && g_sip_inc_active) {
+        call_decline_incoming(486u);
+        return;
+    }
+    uint32_t peer_ip   = g_sip_inc_active ? g_sip_inc_src_ip   : g_sip_server_ip;
+    uint32_t peer_port = g_sip_inc_active ? g_sip_inc_src_port : (g_sip_server_port ? g_sip_server_port : 5060u);
+    uint32_t peer_mhi  = g_sip_inc_active ? g_sip_inc_mac_hi   : g_sip_server_mac_hi;
+    uint32_t peer_mlo  = g_sip_inc_active ? g_sip_inc_mac_lo   : g_sip_server_mac_lo;
+    if (peer_ip != 0u &&
         ((g_call_route == 0u && net_is_wifi_ready()) || (g_call_route == 2u && net_is_cell_v4_ready()))) {
         int use_cell = (g_call_route == 2u) ? 1 : 0;
-        uint32_t dst_port = g_sip_server_port ? g_sip_server_port : 5060u;
         uint32_t smhi = 0u, smlo = 0u, dmhi = 0u, dmlo = 0u;
-        net_macs_for(use_cell, g_sip_server_mac_hi, g_sip_server_mac_lo, &smhi, &smlo, &dmhi, &dmlo);
-        for (uint32_t i = 0u; i < g_call_num_len; i++) g_net_rx_buf[i] = (uint8_t)g_call_num_ascii[i];
-        uint64_t blen = silo_sip_build_ack_or_bye_port(
-            1u, smhi, smlo, dmhi, dmlo, net_src_ip_for(use_cell), g_sip_server_ip, dst_port, g_call_id, g_sip_call_cseq + 1u, g_call_num_len);
-        if (blen >= 80ULL && blen <= 640ULL) {
+        net_macs_for(use_cell, peer_mhi, peer_mlo, &smhi, &smlo, &dmhi, &dmlo);
+        uint64_t blen = 0ULL;
+        if (g_sip_inc_active) {
+            uint8_t * ictx = (uint8_t *)(uintptr_t)SIP_INC_CTX_PA;
+            memcpy(g_net_tx_buf + 1024u, ictx, 400u);
+            blen = silo_sip_build_incoming_bye(
+                smhi, smlo, dmhi, dmlo, net_src_ip_for(use_cell), peer_ip, peer_port, g_sip_inc_to_tag, 0u);
+        } else {
+            for (uint32_t i = 0u; i < g_call_num_len; i++) g_net_rx_buf[i] = (uint8_t)g_call_num_ascii[i];
+            blen = silo_sip_build_ack_or_bye_port(
+                1u, smhi, smlo, dmhi, dmlo, net_src_ip_for(use_cell), peer_ip, peer_port, g_call_id, g_sip_call_cseq + 1u, g_call_num_len);
+        }
+        if (blen >= 80ULL && blen <= 1024ULL) {
             (void)net_l2_tx_frame(use_cell, g_net_tx_buf, (uint32_t)blen);
+            usb_push_str(g_sip_inc_active ? "SIP INCOMING BYE SENT\n" : "SIP OUT BYE TX\n");
         }
     }
-    if (g_aoc_voip_active && g_aoc_ready_for_audio) {
-        uint32_t rlen = 0u, l;
-        l = silo_aoc_build_pb_start_stop(aoc_next_seq(), 10u, 0u);
-        (void)aoc_send_ctrl_cmd(9u, l, &rlen);
-        l = silo_aoc_build_path_bind(aoc_next_seq(), 10u, 0u, 0u);
-        (void)aoc_send_ctrl_cmd(9u, l, &rlen);
-        l = silo_aoc_build_voip_lifecycle(aoc_next_seq(), 0u);
-        (void)aoc_send_ctrl_cmd(9u, l, &rlen);
-        g_aoc_voip_active = 0u;
-    }
-    g_call_state       = 0u;
-    g_call_flags       = 0u;
-    g_prev_call_btn    = 0xFFu;
-    g_call_last_rtp_tx = 0ULL;
+    aoc_voip_stop();
+    g_call_state          = 0u;
+    g_call_flags          = 0u;
+    g_call_dtmf_tone      = 0u;
+    g_call_dtmf_until_cnt = 0ULL;
+    g_sip_inc_active      = 0u;
+    g_prev_call_btn       = 0xFFu;
+    g_call_last_rtp_tx    = 0ULL;
 }
 
 static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
@@ -14745,19 +16388,53 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
     __asm__ volatile("mrs %0, cntpct_el0" : "=r"(cnt));
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
     if (frq == 0ULL) frq = 24576000ULL;
+    if (g_call_state == 3u) {
+        if (g_aoc_voip_last_poll_cnt != 0ULL && cnt > g_aoc_voip_last_poll_cnt) {
+            uint64_t pus = ((cnt - g_aoc_voip_last_poll_cnt) * 1000000ULL) / frq;
+            if (pus > (uint64_t)g_aoc_voip_max_poll_us) {
+                g_aoc_voip_max_poll_us = (pus > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)pus;
+            }
+        }
+        g_aoc_voip_last_poll_cnt = cnt;
+    } else {
+        g_aoc_voip_last_poll_cnt = 0ULL;
+    }
 
-    /* 15s DIALING / 45s RINGING timeout runs even if Wi-Fi drops */
-    if ((g_call_state == 1u || g_call_state == 2u) && g_call_state_since_cnt != 0ULL) {
+    /* 15s DIALING / 45s RINGING / 45s INCOMING timeout + 2s ENDED auto-clear */
+    if ((g_call_state == 1u || g_call_state == 2u || g_call_state == 5u) && g_call_state_since_cnt != 0ULL) {
         uint64_t limit_s = (g_call_state == 1u) ? 15ULL : 45ULL;
         if ((cnt - g_call_state_since_cnt) >= limit_s * frq) {
-            uint32_t was_dialing = (g_call_state == 1u) ? 1u : 0u;
+            uint32_t was_state = g_call_state;
             call_hangup_active();
             g_call_last_err = 3u;
             ui_haptic_click();
-            usb_push_str(was_dialing ? "SIP CALL TIMEOUT (15s)\n" : "SIP RING TIMEOUT (45s)\n");
+            usb_push_str((was_state == 1u) ? "SIP CALL TIMEOUT (15s)\n" :
+                         (was_state == 5u) ? "SIP INCOMING TIMEOUT (45s)\n" : "SIP RING TIMEOUT (45s)\n");
             if (ui_need_redraw) *ui_need_redraw = 1;
             return;
         }
+    }
+    if (g_call_state == 4u && g_call_state_since_cnt != 0ULL && (cnt - g_call_state_since_cnt) >= 2ULL * frq) {
+        g_call_state = 0u;
+        g_prev_call_btn = 0xFFu;
+        if (ui_need_redraw) *ui_need_redraw = 1;
+    }
+    if (g_call_state == 5u) {
+        if ((cnt - g_sip_last_ring_hap) >= (frq * 3ULL) / 2ULL) {
+            g_sip_last_ring_hap = cnt;
+            ui_haptic_click();
+        }
+        if ((cnt - g_sip_last_ring_draw) >= frq / 2ULL) {
+            g_sip_last_ring_draw = cnt;
+            g_call_vu_level = (g_call_vu_level >= 10u) ? 4u : 12u;
+            if (ui_need_redraw) *ui_need_redraw = 1;
+        }
+    }
+    if (g_call_dtmf_tone != 0u && g_call_dtmf_until_cnt != 0ULL && cnt >= g_call_dtmf_until_cnt) {
+        g_call_dtmf_tone      = 0u;
+        g_call_dtmf_until_cnt = 0ULL;
+        g_call_flags         &= ~0x04u;
+        if (ui_need_redraw) *ui_need_redraw = 1;
     }
     if (g_call_state == 3u && g_call_last_sec_cnt != 0ULL && (cnt - g_call_last_sec_cnt) >= frq) {
         while ((cnt - g_call_last_sec_cnt) >= frq) {
@@ -14765,6 +16442,9 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
             g_call_elapsed_sec++;
         }
         if (ui_need_redraw) *ui_need_redraw = 1;
+    }
+    if (g_sip_reg_state == 1u && g_sip_reg_start_cnt != 0ULL && (cnt - g_sip_reg_start_cnt) >= 10ULL * frq) {
+        g_sip_reg_state = 3u;
     }
 
     int use_cell = 0;
@@ -14776,48 +16456,101 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
     } else {
         return;
     }
+    /* Periodic Pixel REGISTER (~45 s) over Wi-Fi 7 when SIP server IP is configured */
+    if (!use_cell && g_sip_server_ip != 0u && g_call_state == 0u && g_sip_reg_state != 1u) {
+        if (g_sip_last_reg_cnt == 0ULL || (cnt - g_sip_last_reg_cnt) >= 45ULL * frq) {
+            g_sip_last_reg_cnt = cnt;
+            (void)sip_send_register(0);
+        }
+    }
     static uint8_t bg_eth[1536];
     if (!use_cell) (void)wifi_flow_drain_tx_cmpl();
-    if (g_call_state == 3u && g_sip_server_ip != 0u && (g_call_route == 0u || g_call_route == 2u)) {
-        if (cnt - g_call_last_rtp_tx >= frq / 50ULL) {
-            g_call_last_rtp_tx = cnt;
+    uint32_t rtp_peer_ip  = g_sip_inc_active ? g_sip_inc_src_ip : g_sip_server_ip;
+    uint32_t rtp_peer_mhi = g_sip_inc_active ? g_sip_inc_mac_hi : g_sip_server_mac_hi;
+    uint32_t rtp_peer_mlo = g_sip_inc_active ? g_sip_inc_mac_lo : g_sip_server_mac_lo;
+    if (g_call_state == 3u && g_aoc_voip_active && g_aoc_ready_for_audio && g_aoc_voip_mic_svc == 54u) {
+        tx48_fifo_drain_cap0();
+    }
+    if (g_call_state == 3u && rtp_peer_ip != 0u && (g_call_route == 0u || g_call_route == 2u)) {
+        /* Phase-locked 50 pkt/s RTP TX with bounded catch-up (max 4/poll) so UI/I2C stalls never halve rate */
+        uint64_t step = frq / 50ULL;
+        if (step > 0ULL && (g_call_last_rtp_tx == 0ULL || (cnt - g_call_last_rtp_tx) >= step * 8ULL)) {
+            g_call_last_rtp_tx = cnt - step;
+        }
+        for (int txb = 0; txb < 4 && step > 0ULL && (cnt - g_call_last_rtp_tx) >= step; txb++) {
+            g_call_last_rtp_tx += step;
+            if (!use_cell && txb > 0) (void)wifi_flow_drain_tx_cmpl();
             uint32_t smhi = 0u, smlo = 0u, dmhi = 0u, dmlo = 0u;
-            net_macs_for(use_cell, g_sip_server_mac_hi, g_sip_server_mac_lo, &smhi, &smlo, &dmhi, &dmlo);
-            uint32_t tone = (g_call_flags & 1u) ? 3u : g_call_dtmf_tone;
-            uint8_t mic_ulaw[160];
-            uint32_t mic_n = 0u;
+            net_macs_for(use_cell, rtp_peer_mhi, rtp_peer_mlo, &smhi, &smlo, &dmhi, &dmlo);
+            uint32_t tone = ((g_call_flags & 1u) || g_call_dtmf_tone == 0u) ? 3u : g_call_dtmf_tone;
+            uint32_t mic_samples = 0u;
             if (g_aoc_voip_active && g_aoc_ready_for_audio) {
-                aoc_civac_svc_ring(59u, 0u);
-                uint64_t vr = silo_aoc_ring_read_bytes(0x95C00000ULL, 59u, 0u, 320u);
-                uint32_t nb = (vr >> 63) ? (uint32_t)(vr & 0xFFFFULL) : 0u;
-                if (nb >= 2u) {
-                    uint32_t vpeak = 0u;
-                    for (uint32_t vi = 0u; vi + 1u < nb && mic_n < 160u; vi += 2u) {
-                        uint16_t u16 = (uint16_t)g_net_tx_buf[vi] | ((uint16_t)g_net_tx_buf[vi + 1u] << 8);
-                        int16_t s = (int16_t)u16;
-                        uint32_t a = (uint32_t)(s < 0 ? -(int32_t)s : (int32_t)s);
-                        if (a > vpeak) vpeak = a;
-                        mic_ulaw[mic_n++] = (uint8_t)(silo_mic_pcm16_to_ulaw((uint32_t)u16) & 0xFFu);
+                /* Log exact 1 s byte rates on [40], [54], and [59] */
+                if (!g_aoc_voip_rate_logged && g_aoc_voip_rate_cnt != 0ULL && (cnt - g_aoc_voip_rate_cnt) >= frq) {
+                    g_aoc_voip_rate_logged = 1u;
+                    uint32_t dt_ms = (uint32_t)(((cnt - g_aoc_voip_rate_cnt) * 1000ULL) / frq);
+                    uint32_t dbr40 = aoc_svc_br(40u, 1u) - g_aoc_voip_br40_start;
+                    uint32_t dbw40 = aoc_svc_bw(40u, 1u) - g_aoc_voip_bw40_start;
+                    uint32_t dbw54 = aoc_svc_bw(54u, 0u) - g_aoc_voip_bw54_start;
+                    uint32_t dbw59 = aoc_svc_bw(59u, 0u) - g_aoc_voip_bw59_start;
+                    usb_push_str("VOIP RATE: dtMs="); usb_push_dec((uint64_t)dt_ms);
+                    usb_push_str(" dBr40="); usb_push_dec((uint64_t)dbr40);
+                    usb_push_str(" dBw40="); usb_push_dec((uint64_t)dbw40);
+                    usb_push_str(" dBw54="); usb_push_dec((uint64_t)dbw54);
+                    usb_push_str(" dBw59="); usb_push_dec((uint64_t)dbw59);
+                    usb_push_str("\n");
+                }
+                if (g_aoc_voip_mic_svc == 54u) {
+                    tx48_fifo_drain_cap0();
+                    if (g_tx48_cnt >= 960u) {
+                        int16_t * fifo = (int16_t *)(uintptr_t)TX48_FIFO_PA;
+                        uint8_t out8[320];
+                        for (uint32_t half = 0u; half < 2u; half++) {
+                            for (uint32_t si = 0u; si < 480u; si++) {
+                                uint16_t u = (uint16_t)fifo[g_tx48_rd];
+                                g_tx48_rd = (g_tx48_rd + 1u) & (TX48_FIFO_CAP - 1u);
+                                g_tx48_cnt--;
+                                g_net_rx_buf[si * 2u]      = (uint8_t)(u & 0xFFu);
+                                g_net_rx_buf[si * 2u + 1u] = (uint8_t)((u >> 8) & 0xFFu);
+                            }
+                            (void)silo_aoc_pcm16_decimate_48k_to_8k(80u);
+                            for (uint32_t bi = 0u; bi < 160u; bi++) out8[half * 160u + bi] = g_net_tx_buf[bi];
+                        }
+                        uint32_t pk = 0u;
+                        for (uint32_t bi = 0u; bi < 320u; bi++) g_net_rx_buf[bi] = out8[bi];
+                        for (uint32_t si = 0u; si < 160u; si++) {
+                            int16_t sp = (int16_t)((uint16_t)out8[si * 2u] | ((uint16_t)out8[si * 2u + 1u] << 8));
+                            if (sp != 0) g_aoc_voip_tx_nz++;
+                            uint32_t a = (uint32_t)(sp < 0 ? -(int32_t)sp : (int32_t)sp);
+                            if (a > pk) pk = a;
+                            g_aoc_voip_tx_tot++;
+                        }
+                        g_call_vu_level = silo_mic_pcm_vu_level(pk);
+                        mic_samples = 160u;
+                    } else {
+                        g_aoc_voip_tx_miss++;
                     }
-                    g_call_vu_level = silo_mic_pcm_vu_level(vpeak);
                 }
             }
-            uint64_t rtp_len = silo_sip_build_rtp_pcmu(
-                smhi, smlo, dmhi, dmlo, net_src_ip_for(use_cell), g_sip_server_ip, g_call_rtp_port,
-                g_call_rtp_seq++, g_call_rtp_ts, 0x5110BEEFu, tone);
+            uint64_t rtp_len = 0ULL;
+            if (mic_samples > 0u && !(g_call_flags & 1u) && g_call_dtmf_tone == 0u) {
+                rtp_len = silo_sip_build_rtp_pcm_buf(
+                    smhi, smlo, dmhi, dmlo, net_src_ip_for(use_cell), rtp_peer_ip, g_call_rtp_port,
+                    g_call_rtp_seq++, g_call_rtp_ts, 0x5110BEEFu, mic_samples);
+            } else {
+                rtp_len = silo_sip_build_rtp_pcmu(
+                    smhi, smlo, dmhi, dmlo, net_src_ip_for(use_cell), rtp_peer_ip, g_call_rtp_port,
+                    g_call_rtp_seq++, g_call_rtp_ts, 0x5110BEEFu, tone);
+            }
             g_call_rtp_ts += 160u;
             if (rtp_len == 214ULL) {
-                if (mic_n > 0u && !(g_call_flags & 1u) && g_call_dtmf_tone == 0u) {
-                    for (uint32_t mi = 0u; mi < mic_n; mi++) g_net_tx_buf[54u + mi] = mic_ulaw[mi];
-                    for (uint32_t mi = mic_n; mi < 160u; mi++) g_net_tx_buf[54u + mi] = 0xFFu;
-                    g_net_tx_buf[40] = 0u; g_net_tx_buf[41] = 0u; /* RFC 768 UDP csum disabled */
-                }
-                (void)net_l2_tx_frame(use_cell, g_net_tx_buf, 214u);
+                if (net_l2_tx_frame(use_cell, g_net_tx_buf, 214u)) g_aoc_voip_tx_pkts++;
             }
         }
     }
-    for (int burst = 0; burst < 4; burst++) {
-        uint32_t rlen = net_l2_rx_frame(use_cell, bg_eth, sizeof(bg_eth), 5u);
+    int max_burst = (g_call_state == 3u) ? 16 : 8;
+    for (int burst = 0; burst < max_burst; burst++) {
+        uint32_t rlen = net_l2_rx_frame(use_cell, bg_eth, sizeof(bg_eth), (g_call_state == 3u) ? 1u : 5u);
         if (rlen == 0u) break;
         if (rlen < 42u || rlen > 1536u) continue;
 
@@ -14882,7 +16615,7 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
                         g_sip_auth_retried = 1u;
                         uint64_t reg_l = silo_sip_build_register(
                             smhi, smlo, dmhi, dmlo, net_src_ip_for(use_cell), g_sip_server_ip, dst_port,
-                            g_sip_reg_cid, ++g_sip_reg_cseq, 3600u, lens);
+                            g_sip_reg_cid, ++g_sip_reg_cseq, 120u, lens);
                         silo_zero_volatile(g_net_rx_buf + 128u, 48u);
                         if (reg_l >= 80ULL && reg_l <= 1420ULL) {
                             (void)net_l2_tx_frame(use_cell, g_net_tx_buf, (uint32_t)reg_l);
@@ -14906,17 +16639,9 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
                 uint32_t st     = (uint32_t)((sr >> 32) & 0xFFFFu);
                 uint32_t rport  = (uint32_t)(sr & 0xFFFFu);
                 if (is_bye) {
-                    if (g_aoc_voip_active && g_aoc_ready_for_audio) {
-                        uint32_t rl2 = 0u, l2;
-                        l2 = silo_aoc_build_pb_start_stop(aoc_next_seq(), 10u, 0u);
-                        (void)aoc_send_ctrl_cmd(9u, l2, &rl2);
-                        l2 = silo_aoc_build_path_bind(aoc_next_seq(), 10u, 0u, 0u);
-                        (void)aoc_send_ctrl_cmd(9u, l2, &rl2);
-                        l2 = silo_aoc_build_voip_lifecycle(aoc_next_seq(), 0u);
-                        (void)aoc_send_ctrl_cmd(9u, l2, &rl2);
-                        g_aoc_voip_active = 0u;
-                    }
-                    g_call_state = 0u; g_call_flags = 0u; g_call_last_rtp_tx = 0ULL;
+                    aoc_voip_stop();
+                    g_call_state = 0u; g_call_flags = 0u; g_call_dtmf_tone = 0u; g_call_dtmf_until_cnt = 0ULL;
+                    g_sip_inc_active = 0u; g_call_last_rtp_tx = 0ULL;
                     ui_haptic_click();
                     usb_push_str("SIP REMOTE BYE\n");
                     if (ui_need_redraw) *ui_need_redraw = 1;
@@ -14950,7 +16675,9 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
                         }
                     }
                 } else if (st >= 400u) {
-                    g_call_state = 0u; g_call_flags = 0u; g_call_last_err = 4u; g_call_last_rtp_tx = 0ULL;
+                    aoc_voip_stop();
+                    g_call_state = 0u; g_call_flags = 0u; g_call_dtmf_tone = 0u; g_call_dtmf_until_cnt = 0ULL;
+                    g_sip_inc_active = 0u; g_call_last_err = 4u; g_call_last_rtp_tx = 0ULL;
                     ui_haptic_click();
                     usb_push_str("SIP CALL REJECT: status="); usb_push_dec((uint64_t)st); usb_push_str("\n");
                     if (ui_need_redraw) *ui_need_redraw = 1;
@@ -14965,21 +16692,12 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
                     g_call_rtp_port = rport ? rport : 5062u;
                     if (g_call_state != 3u) {
                         g_call_state        = 3u;
+                        g_call_dtmf_tone    = 0u;
+                        g_call_dtmf_until_cnt = 0ULL;
                         g_call_last_sec_cnt = cnt;
                         g_call_last_rtp_tx  = 0ULL;
                         ui_haptic_click();
-                        if (g_aoc_ready_for_audio && !g_aoc_voip_active) {
-                            uint32_t rl2 = 0u, l2, vok = 0u;
-                            l2 = silo_aoc_build_voip_lifecycle(aoc_next_seq(), 1u);
-                            vok += aoc_send_ctrl_cmd(9u, l2, &rl2);
-                            l2 = silo_aoc_build_pb_set_params2(aoc_next_seq(), 10u, 320u, 0x4000u, 0u);
-                            vok += aoc_send_ctrl_cmd(9u, l2, &rl2);
-                            l2 = silo_aoc_build_path_bind(aoc_next_seq(), 10u, 0u, 1u);
-                            vok += aoc_send_ctrl_cmd(9u, l2, &rl2);
-                            l2 = silo_aoc_build_pb_start_stop(aoc_next_seq(), 10u, 1u);
-                            vok += aoc_send_ctrl_cmd(9u, l2, &rl2);
-                            if (vok == 4u) g_aoc_voip_active = 1u;
-                        }
+                        aoc_voip_start();
                         usb_push_str("SIP 200 OK: rtpPort="); usb_push_dec((uint64_t)g_call_rtp_port); usb_push_str("\n");
                     }
                     uint32_t dst_port = g_sip_server_port ? g_sip_server_port : 5060u;
@@ -14998,29 +16716,130 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
             uint64_t rr = silo_sip_parse_rtp_pcmu(rlen, g_call_local_rtp_port);
             if (rr >> 63) {
                 uint32_t peak = (uint32_t)((rr >> 48) & 0x7FFFu);
-                uint32_t poff = silo_sip_rtp_payload_offset(rlen);
-                if (poff >= 54u && poff < rlen) {
-                    uint32_t n = rlen - poff;
-                    if (n > 160u) n = 160u;
-                    for (uint32_t i = 0u; i < n; i++) {
-                        g_call_rx_pcm[i] = (int16_t)silo_sip_ulaw_decode((uint32_t)bg_eth[poff + i]);
-                    }
-                    if (g_aoc_voip_active && g_aoc_ready_for_audio && n > 0u) {
-                        uint32_t wn = (n > 128u) ? 128u : n;
-                        for (uint32_t i = 0u; i < wn; i++) {
-                            uint16_t u = (uint16_t)g_call_rx_pcm[i];
-                            g_net_rx_buf[i * 2u]      = (uint8_t)(u & 0xFFu);
-                            g_net_rx_buf[i * 2u + 1u] = (uint8_t)((u >> 8) & 0xFFu);
+                uint32_t n = silo_sip_decode_rtp_pcm_buf(rlen);
+                if (n > 160u) n = 160u;
+                for (uint32_t i = 0u; i < n; i++) {
+                    uint16_t u = (uint16_t)g_net_tx_buf[i * 2u] | ((uint16_t)g_net_tx_buf[i * 2u + 1u] << 8);
+                    g_call_rx_pcm[i] = (int16_t)u;
+                }
+                if (g_aoc_voip_active && g_aoc_ready_for_audio && n > 0u) {
+                    /* Upsample 8 kHz mono -> 48 kHz 2-ch stereo (12x) in 20-sample chunks (out_s <= 240 int16) */
+                    int all_ok = 1;
+                    uint32_t off = 0u;
+                    while (off < n) {
+                        uint32_t chunk = n - off;
+                        if (chunk > 20u) chunk = 20u;
+                        for (uint32_t ci = 0u; ci < chunk; ci++) {
+                            uint16_t u = (uint16_t)g_call_rx_pcm[off + ci];
+                            g_net_rx_buf[ci * 2u]      = (uint8_t)(u & 0xFFu);
+                            g_net_rx_buf[ci * 2u + 1u] = (uint8_t)((u >> 8) & 0xFFu);
                         }
+                        uint32_t out_s = silo_aoc_pcm16_upsample_8k_mono_to_48k_stereo(chunk, g_aoc_voip_rx_prev);
+                        g_aoc_voip_rx_prev = (uint32_t)(uint16_t)g_call_rx_pcm[off + chunk - 1u];
+                        if (out_s == 0u || out_s > 240u) { all_ok = 0; break; }
+                        for (uint32_t bi = 0u; bi < out_s * 2u; bi++) g_net_rx_buf[bi] = g_net_tx_buf[bi];
                         aoc_civac_svc_ring(40u, 1u);
-                        (void)silo_aoc_ring_write_bytes(0x95C00000ULL, 40u, 1u, wn * 2u);
+                        uint64_t wr40 = silo_aoc_ring_write_pcm16_frame(0x95C00000ULL, 40u, 1u, out_s);
                         aoc_civac_svc_ring(40u, 1u);
+                        if (!(wr40 >> 63)) { all_ok = 0; break; }
+                        off += chunk;
                     }
+                    __asm__ __volatile__("dsb sy" ::: "memory");
+                    if (all_ok) g_aoc_voip_rx_frames++;
+                    else g_aoc_voip_rx_drop++;
                 }
                 g_call_vu_level = (peak * 15u) / 32767u;
                 g_call_rtp_pkts++;
-                if (ui_need_redraw && (g_call_rtp_pkts == 1u || (g_call_rtp_pkts % 25u) == 0u)) *ui_need_redraw = 1;
+                if (ui_need_redraw && g_call_rtp_pkts == 1u) *ui_need_redraw = 1;
+                continue;
             }
+        }
+        /* 3. Incoming SIP request handler (INVITE / CANCEL / BYE / ACK) on UDP 5060 */
+        for (uint32_t i = 0u; i < rlen; i++) g_net_rx_buf[i] = bg_eth[i];
+        uint64_t inc = silo_sip_parse_incoming(rlen);
+        if (inc >> 63) {
+            uint32_t mk       = (uint32_t)((inc >> 56) & 0x7Fu);
+            uint32_t dig_len  = (uint32_t)((inc >> 48) & 0xFFu);
+            uint32_t sdp_port = (uint32_t)((inc >> 16) & 0xFFFFu);
+            uint32_t src_port = (uint32_t)(inc & 0xFFFFu);
+            uint32_t src_ip   = sip_be32(g_net_tx_buf + 1404u);
+            uint32_t src_mhi  = ((uint32_t)bg_eth[6] << 8) | (uint32_t)bg_eth[7];
+            uint32_t src_mlo  = ((uint32_t)bg_eth[8] << 24) | ((uint32_t)bg_eth[9] << 16)
+                              | ((uint32_t)bg_eth[10] << 8) | (uint32_t)bg_eth[11];
+            uint8_t * ictx = (uint8_t *)(uintptr_t)SIP_INC_CTX_PA;
+            if (mk == 1u) { /* INVITE */
+                if (g_call_state == 0u || g_call_state == 4u) {
+                    memcpy(ictx, g_net_tx_buf + 1024u, 400u);
+                    g_sip_inc_to_tag = (g_sip_inc_to_tag + 1u) & 0xFFFFu;
+                    if (g_sip_inc_to_tag == 0u) g_sip_inc_to_tag = 1u;
+                    g_sip_inc_caller_bcd = sip_be64(ictx + 352u);
+                    g_sip_inc_caller_len = (dig_len > 15u) ? 15u : dig_len;
+                    g_call_num_len = g_sip_inc_caller_len;
+                    for (uint32_t ci = 0u; ci < g_call_num_len; ci++) g_call_num_ascii[ci] = (char)ictx[360u + ci];
+                    g_call_num_ascii[g_call_num_len] = '\0';
+                    g_sip_inc_src_ip     = src_ip;
+                    g_sip_inc_src_port   = src_port;
+                    g_sip_inc_mac_hi     = src_mhi;
+                    g_sip_inc_mac_lo     = src_mlo;
+                    g_sip_inc_active     = 1u;
+                    g_call_route         = use_cell ? 2u : 0u;
+                    g_call_rtp_port      = sdp_port ? sdp_port : 5062u;
+                    g_call_id            = sip_be32(ictx + 388u);
+                    g_call_flags         = 0u;
+                    g_call_elapsed_sec   = 0u;
+                    g_call_rtp_pkts      = 0u;
+                    g_call_vu_level      = 8u;
+                    g_call_last_err      = 0u;
+                    g_call_state         = 5u; /* INCOMING */
+                    g_call_state_since_cnt = cnt;
+                    g_sip_last_ring_hap  = cnt;
+                    g_sip_last_ring_draw = cnt;
+                    g_sip_auto_switch_phone = 1u;
+                    g_prev_call_btn      = 0xFFu;
+                    sip_tx_incoming_reply_saved(180u, use_cell, src_mhi, src_mlo, src_ip, src_port, g_sip_inc_to_tag);
+                    ui_haptic_click();
+                    usb_push_str("SIP INCOMING INVITE len="); usb_push_dec((uint64_t)g_sip_inc_caller_len);
+                    usb_push_str(" rtp="); usb_push_dec((uint64_t)g_call_rtp_port); usb_push_str("\n");
+                    if (ui_need_redraw) *ui_need_redraw = 1;
+                } else {
+                    sip_tx_incoming_reply_saved(486u, use_cell, src_mhi, src_mlo, src_ip, src_port, (g_sip_inc_to_tag + 7u) & 0xFFFFu);
+                    if (g_sip_inc_active) memcpy(g_net_tx_buf + 1024u, ictx, 400u);
+                    usb_push_str("SIP INCOMING BUSY -> 486\n");
+                }
+            } else if (mk == 2u && g_call_state == 5u) { /* CANCEL */
+                uint32_t c_tag = g_sip_inc_to_tag;
+                sip_tx_incoming_reply_saved(200u, use_cell, src_mhi, src_mlo, src_ip, src_port, c_tag);
+                if (g_sip_inc_active) memcpy(g_net_tx_buf + 1024u, ictx, 400u);
+                sip_tx_incoming_reply_saved(487u, use_cell, src_mhi, src_mlo, src_ip, src_port, c_tag);
+                aoc_voip_stop();
+                g_call_state           = 4u;
+                g_call_flags           = 0u;
+                g_call_dtmf_tone       = 0u;
+                g_call_dtmf_until_cnt  = 0ULL;
+                g_sip_inc_active       = 0u;
+                g_call_state_since_cnt = cnt;
+                g_prev_call_btn        = 0xFFu;
+                ui_haptic_click();
+                usb_push_str("SIP INCOMING CANCEL -> 200/487\n");
+                if (ui_need_redraw) *ui_need_redraw = 1;
+            } else if (mk == 3u) { /* BYE */
+                sip_tx_incoming_reply_saved(200u, use_cell, src_mhi, src_mlo, src_ip, src_port, g_sip_inc_to_tag);
+                aoc_voip_stop();
+                g_call_state           = 4u;
+                g_call_flags           = 0u;
+                g_call_dtmf_tone       = 0u;
+                g_call_dtmf_until_cnt  = 0ULL;
+                g_sip_inc_active       = 0u;
+                g_call_last_rtp_tx     = 0ULL;
+                g_call_state_since_cnt = cnt;
+                g_prev_call_btn        = 0xFFu;
+                ui_haptic_click();
+                usb_push_str("SIP REMOTE BYE -> 200\n");
+                if (ui_need_redraw) *ui_need_redraw = 1;
+            } else if (mk == 4u && g_call_state == 3u && g_sip_inc_active) { /* ACK */
+                usb_push_str("SIP INCOMING ACK\n");
+            }
+            continue;
         }
     }
 }
@@ -19872,8 +21691,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                             usb_push_str(" aoc="); usb_push_hex64(g_mic_aoc_word);
                             usb_push_str(" soc="); usb_push_dec((uint64_t)bat_pct); usb_push_str("%\n");
                         } else if (b == 'A') {
-                            hw_probe_stereo_audio(1);
-                            if (active_app == 4u && sys_subtab == 2u) ui_need_redraw = 1;
+                            audio_ondevice_acoustic_selftest();
                         } else if (b == 'z') {
                             hw_probe_bt_live(1);
                             if (active_app == 4u && sys_subtab == 2u) ui_need_redraw = 1;
@@ -20057,19 +21875,24 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                             usb_push_str(" domLen="); usb_push_dec((uint64_t)g_sip_domain_len);
                             usb_push_str("\n");
                         } else if (b == 'J') {
-                            /* Trigger live untethered Wi-Fi 7 SIP call to auto-learned SIP gateway */
-                            uint64_t d911 = silo_ui_dial_step(silo_ui_dial_step(silo_ui_dial_step(0ULL, 5u), 5u), 5u);
-                            d911 = silo_ui_dial_step(silo_ui_dial_step(silo_ui_dial_step(silo_ui_dial_step(d911, 1u), 2u), 3u), 4u);
-                            dial_state = d911;
-                            call_start_from_dialer(dial_state);
-                            active_app = 0u; ui_need_redraw = 1;
-                            usb_push_str("SIP CALL START: route="); usb_push_dec(g_call_route);
-                            usb_push_str(" state="); usb_push_dec(g_call_state);
-                            usb_push_str(" err="); usb_push_dec(g_call_last_err);
-                            usb_push_str(" srv="); usb_push_ipv4(g_sip_server_ip);
-                            usb_push_str(":"); usb_push_dec(g_sip_server_port);
-                            usb_push_str(" mac="); usb_push_mac6(g_sip_server_mac_hi, g_sip_server_mac_lo);
-                            usb_push_str("\n");
+                            if (g_call_state == 5u && g_sip_inc_active) {
+                                call_answer_incoming();
+                                active_app = 0u; ui_need_redraw = 1;
+                            } else {
+                                /* Trigger live untethered Wi-Fi 7 SIP call to auto-learned SIP gateway */
+                                uint64_t d911 = silo_ui_dial_step(silo_ui_dial_step(silo_ui_dial_step(0ULL, 5u), 5u), 5u);
+                                d911 = silo_ui_dial_step(silo_ui_dial_step(silo_ui_dial_step(silo_ui_dial_step(d911, 1u), 2u), 3u), 4u);
+                                dial_state = d911;
+                                call_start_from_dialer(dial_state);
+                                active_app = 0u; ui_need_redraw = 1;
+                                usb_push_str("SIP CALL START: route="); usb_push_dec(g_call_route);
+                                usb_push_str(" state="); usb_push_dec(g_call_state);
+                                usb_push_str(" err="); usb_push_dec(g_call_last_err);
+                                usb_push_str(" srv="); usb_push_ipv4(g_sip_server_ip);
+                                usb_push_str(":"); usb_push_dec(g_sip_server_port);
+                                usb_push_str(" mac="); usb_push_mac6(g_sip_server_mac_hi, g_sip_server_mac_lo);
+                                usb_push_str("\n");
+                            }
                         } else if (b == 'j') {
                             usb_push_str("SIP CALL END: state="); usb_push_dec(g_call_state);
                             usb_push_str(" err="); usb_push_dec(g_call_last_err);
@@ -20232,21 +22055,36 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                         if (active_app == 0u) {
                             /* PHONE (Live In-Call SiloCallUi OR Dialer + DTMF/SIP/SIT Call) */
                             if (g_call_state != 0u) {
-                                uint32_t cb = silo_call_ui_hit_test(tx, ty);
+                                uint32_t cb = silo_call_ui_hit_test_state(g_call_state, tx, ty);
                                 if (cb != 0xFFu) {
                                     ui_haptic_click();
                                     g_prev_call_btn = cb;
                                     if (cb == 0u) {
                                         g_call_flags ^= 0x01u; /* MUTE */
                                     } else if (cb == 1u) {
-                                        g_call_flags ^= 0x02u; /* SPEAKER */
+                                        g_call_flags ^= 0x02u; /* SPEAKER: -24 dB (0xBA00) <-> -12 dB (0xBD00) */
+                                        if (g_aoc_amp_unmuted && !g_hw.is_qemu_virt) {
+                                            uint64_t vc = (g_call_flags & 0x02u) ? 0xBD00ULL : 0xBA00ULL;
+                                            (void)silo_audio_set_volume(0ULL, vc);
+                                            (void)silo_audio_set_volume(1ULL, vc);
+                                        }
                                     } else if (cb == 2u) {
-                                        g_call_flags ^= 0x04u; /* DTMF */
-                                        g_call_dtmf_tone = (g_call_flags & 0x04u) ? 0x35u : 0u;
+                                        /* 250 ms momentary DTMF burst (never latches on!) */
+                                        uint64_t dcnt = 0ULL, dfrq = 24576000ULL;
+                                        __asm__ volatile("mrs %0, cntpct_el0" : "=r"(dcnt));
+                                        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(dfrq));
+                                        if (dfrq == 0ULL) dfrq = 24576000ULL;
+                                        g_call_flags         |= 0x04u;
+                                        g_call_dtmf_tone      = 0x35u;
+                                        g_call_dtmf_until_cnt = dcnt + dfrq / 4ULL;
                                         ui_haptic_dtmf(5u);
                                     } else if (cb == 3u) {
                                         call_hangup_active();
                                         dial_flags &= ~0x08u;
+                                    } else if (cb == 4u && g_call_state == 5u) {
+                                        call_answer_incoming();
+                                    } else if (cb == 5u && g_call_state == 5u) {
+                                        call_decline_incoming(486u);
                                     }
                                     ui_need_redraw = 1;
                                 }
@@ -21435,6 +23273,12 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
 
                 /* 3c. Poll untethered Wi-Fi 7 background UDP/5110 Beeper & SIP/RTP frames + SiloShield */
                 wifi_poll_bg_udp_and_sip(&ui_need_redraw);
+                if (g_sip_auto_switch_phone != 0u) {
+                    g_sip_auto_switch_phone = 0u;
+                    if (g_lock_state == 0u) active_app = 0u;
+                    g_screen_blanked = 0u;
+                    ui_need_redraw = 1;
+                }
                 shield_poll_tick(&ui_need_redraw);
                 if (vault_unlocked != g_secret_unlocked) {
                     vault_unlocked = g_secret_unlocked;
@@ -21556,11 +23400,16 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                     usb_push_str(" cell="); usb_push_dec((uint64_t)g_cell_data_up);
                     usb_push_str("\n");
                     usb_flush_tx_ms(20u);
-                    /* AoC bring-up is strictly opt-in ('a') so it cannot stall BCM4390 TX/RX post-AUTO-NET. */
+                    /* Auto-start AoC strictly post-AUTO-NET + enable DMIC rails (CS35L41 stays muted 0xA678/0x10!) */
+                    if (!g_hw.is_qemu_virt && !g_aoc_ready_for_audio && g_vendor_ext4.valid) {
+                        aoc_bringup_run(1);
+                        if (g_aoc_ready_for_audio) (void)silo_mic_enable_rails(1u);
+                    }
                     ui_need_redraw = 1;
                 }
 
                 /* 4. Full active-app redraw when needed (tab switch, state change, incoming SBP1/SNT1) */
+                int did_full_flush = 0;
                 if (!g_screen_blanked && ui_need_redraw) {
                     if (g_lock_state != 0u) {
                         uint32_t lclk = 0u, ldate = 0u;
@@ -21575,8 +23424,10 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                     } else {
                     if (active_app == 0u) {
                         if (g_call_state != 0u) {
+                            uint64_t show_bcd = g_sip_inc_active ? g_sip_inc_caller_bcd : silo_ui_dial_state_buf(dial_state);
+                            uint32_t show_len = g_sip_inc_active ? g_sip_inc_caller_len : silo_ui_dial_state_len(dial_state);
                             (void)silo_call_ui_draw(g_call_state, g_call_route,
-                                silo_ui_dial_state_buf(dial_state), silo_ui_dial_state_len(dial_state),
+                                show_bcd, show_len,
                                 g_call_elapsed_sec, g_call_rtp_pkts, g_call_vu_level,
                                 g_call_flags, g_prev_call_btn);
                         } else {
@@ -21742,7 +23593,9 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                     (void)silo_shell_draw_chrome(active_app, prev_dock, bat_pct, shell_flags,
                                                  g_beeper_total_unread, (uint32_t)sec);
                     fb_flush();
+                    did_full_flush = 1;
                     ui_need_redraw = 0;
+                    if (g_call_state == 3u) wifi_poll_bg_udp_and_sip(&ui_need_redraw);
                     }
                 }
 
@@ -21757,25 +23610,27 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                     last_sec = sec;
                     (void)silo_wdt_tame();
 
-                    hw_refresh_max77779_telemetry();
-                    if (g_batt_soc_pct <= 100u) {
-                        bat_pct = g_batt_soc_pct;
-                    } else {
-                        uint64_t r_soc = silo_fg_read16(0x07);
-                        if (r_soc >> 32) {
-                            uint32_t pct = (uint32_t)((r_soc & 0xFFFFULL) >> 8);
-                            if (pct > 100u) pct = 100u;
-                            bat_pct = pct;
+                    if (g_call_state != 3u || (sec % 5ULL) == 0ULL) {
+                        hw_refresh_max77779_telemetry();
+                        if (g_batt_soc_pct <= 100u) {
+                            bat_pct = g_batt_soc_pct;
+                        } else {
+                            uint64_t r_soc = silo_fg_read16(0x07);
+                            if (r_soc >> 32) {
+                                uint32_t pct = (uint32_t)((r_soc & 0xFFFFULL) >> 8);
+                                if (pct > 100u) pct = 100u;
+                                bat_pct = pct;
+                            }
                         }
+                        shell_flags = (shell_flags & ~0x10u) | ((g_batt_ma_signed > 10) ? 0x10u : 0u);
                     }
-                    shell_flags = (shell_flags & ~0x10u) | ((g_batt_ma_signed > 10) ? 0x10u : 0u);
 
                     if (!g_screen_blanked) {
                         if (g_lock_state != 0u) {
                             uint32_t lclk = 0u, ldate = 0u;
                             silo_time_get_packed(&lclk, &ldate);
                             if (lclk != last_lock_clk) ui_need_redraw = 1;
-                        } else {
+                        } else if (!did_full_flush) {
                             /* Tear-free 1 Hz Top Status Bar refresh (ONLY y = 170..268!) */
                             (void)silo_shell_draw_status_bar(bat_pct, shell_flags, g_beeper_total_unread, (uint32_t)sec);
                             fb_flush_rows(170u, 98u);

@@ -17,6 +17,15 @@ Pure Lean 4 (zero Linux, zero `Nat`/`Int`/`String`/`Array` runtime symbols, zero
   - `silo_sip_rtp_payload_offset`: returns byte offset of G.711 µ-law payload in `rx_buf` (typically `54`; skips CSRC & `X=1` extension, `0` on invalid).
   - `silo_sip_parse_rtp_pcmu`: validates `V=2, PT=0` RTP packets and returns `(1<<63) | (peakAmp<<48) | (payLen<<32) | (seq<<16) | ssrcLo16`.
 
+- **Incoming SIP Request Parser, Reply Builder & Live PCM16 RTP Helpers** (4 new exports, zero heap allocs, zero `.bss` added, zero new C externs):
+  - `silo_sip_parse_incoming`: parses incoming `INVITE` (`1`), `CANCEL` (`2`), `BYE` (`3`), `ACK` (`4`) in `rx_buf[0..ethLen-1]` (validates IPv4+UDP checksums, extracts `Via`/`From`/`To`/`Call-ID`, packed 15-digit caller BCD matching `SiloCallUi`, `CSeq`, src IP/port, SDP `m=audio <rtpPort>`, and `callId32` into `tx_buf[1024..1423]`).
+  - `silo_sip_build_incoming_reply`: builds `180 Ringing`, `200 OK` (+ `Contact:` + SDP `m=audio 5062 RTP/AVP 0` for `INVITE`), `486 Busy Here`, `487 Request Terminated` (always `CSeq: <n> INVITE`), `603 Decline`, or `200 OK` to `CANCEL`/`BYE` into `tx_buf[0..1023]` without modifying `tx_buf[1024..1423]`.
+  - `silo_sip_build_rtp_pcm_buf`: encodes up to 160 signed 16-bit LE PCM samples staged in `rx_buf[0..sampleCount*2-1]` (AoC `DMIC` capture) into a `214 B` RFC 3550 RTP G.711 µ-law PCMU frame in `tx_buf[0..213]` (pads short buffers with `0xFF` silence).
+  - `silo_sip_decode_rtp_pcm_buf`: decodes incoming RTP PCMU payload in `rx_buf[0..ethLen-1]` into up to 160 signed 16-bit LE PCM samples written to `tx_buf[0..count*2-1]` (for AoC `CS35L41` playback; returns sample count `0..160`).
+- **`SiloCallUi.lean` Incoming Call State (`stateIncoming = 5`)**:
+  - `silo_call_ui_hit_test_state(callState, x, y)`: returns `4` (`ANSWER`), `5` (`DECLINE`), or `0xFF` when `callState == 5`; delegates to existing `silo_call_ui_hit_test(x, y)` otherwise (100% ABI-compatible).
+  - `silo_call_ui_btn_bounds(0..5)` and `silo_call_ui_draw_btn(0..5, pressed, active)` extended for `4=ANSWER` (`690, 1960, 606, 680`, emerald `#065F46` w/ white `6.50:1`, pressed `#00FF9C` w/ `#061019` `14.40:1`) and `5=DECLINE` (`48, 1960, 606, 680`, crimson `#B91C2C` w/ white `5.44:1`, pressed `#FF4D5E` w/ `#061019` `5.91:1`), strictly inside Shell `[276, 2732)` above dock `y = 2740`.
+
 ---
 
 ## 1. Buffer Layouts (`g_net_rx_buf[1600]` & `g_net_tx_buf[1600]`)
@@ -38,12 +47,29 @@ Pure Lean 4 (zero Linux, zero `Nat`/`Int`/`String`/`Array` runtime symbols, zero
 
 ### C. Internal Scratch in `tx_buf[1424..1599]` (Wiped to `0x00` Before Return)
 
+- `tx_buf[1024..1423]`: **Incoming SIP context block (`400 B`)** — strictly disjoint from `silo_sip_build_incoming_reply` output (`tx_buf[0..1023]`), `build_rtp_pcm_buf` (`0..213`), `decode_rtp_pcm_buf` (`0..319`), and Digest scratch (`1424..1599`):
+  - `1024..1119` (`96 B`): `Via` value (`len` at `1416`)
+  - `1120..1215` (`96 B`): `From` value (`len` at `1417`)
+  - `1216..1311` (`96 B`): `To` value (`len` at `1418`)
+  - `1312..1375` (`64 B`): `Call-ID` value (`len` at `1419`)
+  - `1376..1383` (`8 B`): Caller packed 15-digit BCD (BE `uint64_t`, exact `SiloCallUi` `dialBuf` format)
+  - `1384..1399` (`16 B`): Raw caller digits ASCII (0-padded, `0..15` chars; `len` at `1420`)
+  - `1400..1403` (`4 B`): `CSeq` number (BE `uint32_t`)
+  - `1404..1407` (`4 B`): Source IPv4 (BE `uint32_t`)
+  - `1408..1409` (`2 B`): Source UDP port (BE `uint16_t`)
+  - `1410..1411` (`2 B`): SDP `m=audio <rtpPort>` (BE `uint16_t`, `0` if absent)
+  - `1412..1415` (`4 B`): `callId32` (BE `uint32_t`: leading 8 hex chars or XOR-rot hash)
+  - `1416..1423` (`8 B`): `viaLen`, `fromLen`, `toLen`, `callIdLen`, `callerDigitsLen`, `methodKind` (`1=INVITE, 2=CANCEL, 3=BYE, 4=ACK`), `flags` (`bit0=fromHasPlus, bit1=toHasTag, bit2=hasSdp`), `reserved (0)`.
 - `tx_buf[1424..1455]`: `HA1` hex (32 B)
 - `tx_buf[1456..1487]`: `HA2` hex (32 B)
 - `tx_buf[1488..1519]`: Digest `response` hex (32 B)
 - `tx_buf[1520..1535]`: MD5 state `A, B, C, D` (16 B LE u32)
 - `tx_buf[1536..1599]`: MD5 64-byte block buffer
-- Output frame limit enforced strictly at `<= 1420 B` (`sipTxFrameMax`), never colliding with scratch or MTU `1518 B`.
+- Output frame limit enforced strictly at `<= 1420 B` (`sipTxFrameMax`), never colliding with scratch or MTU `1518 B` (and `<= 1024 B` for `silo_sip_build_incoming_reply`).
+
+### D. Return Packing for `silo_sip_parse_incoming(ethLen)`
+
+`[63]=ok (1) | [62:56]=methodKind (1=INVITE, 2=CANCEL, 3=BYE, 4=ACK) | [55:48]=callerDigitsLen (0..15) | [47:32]=cseqLo16 | [31:16]=sdpRtpPort | [15:0]=srcUdpPort` (`0` if invalid/unsupported/header overflow).
 
 ---
 
@@ -64,30 +90,17 @@ Agreed across `@beeper-v3`, `@phone-sip`, and `@integrator` (zero `SiloSecretSto
 
 ---
 
-## 3. Verification Log (2026-12-14)
+## 3. Verification Log (Wave 7 — 2026-12-15)
 
-- **`lean4-stack-v4 -c` + freestanding AArch64 `clang`** (`-Os -fpie -mstrict-align -ffunction-sections -fdata-sections -DNDEBUG -Werror=implicit-function-declaration -w`): **0 errors, 0 warnings**.
-- **All 8 kernel-checked `decide` proof bundles PASS:**
-  1. `g711_ulaw_and_synth_verified`
-  2. `sip_sdp_packing_and_lengths_verified`
-  3. `rtp_pcmu_framing_and_checksum_verified`
-  4. `dial_sanitizer_and_hex_verified`
-  5. `rtp_phase_continuity_and_port_verified`
-  6. `md5_rfc1321_and_rfc2617_kat_verified` — kernel `Prop` proof (0 runtime C code emitted!) checking **`MD5("")`**, **`MD5("abc")`**, and **RFC 2617 Section 3.5** (`HA1 = 939e7578ed9e3c518a452acee763bce9`, `HA2 = 39aff3a2bab6126f332b942af96d3366`, 100-byte 2-block `MD5(HA1:nonce:HA2) = 670fd8c2df070c60b045671b8b24ff02`) directly against the exported `md5Step`, `md5MsgIdx`, `md5Shift`, `md5Const`, `md5IvA..D`!
-  7. (Combined with #6 above in `md5KatProp`.)
-  8. `sip_auth_packing_and_sanitizers_verified` — `packAuthChallengeResult`, `packSipAuthLens`, sanitizer CRLF/quote rejection, non-overlapping scratch bounds.
-- **Freestanding AArch64 `build/ld.lld -pie -nostdlib --no-dynamic-linker --gc-sections`:**
-  - **ELF total:** `43,360 B` (`42.3 KiB`); **`.text` = `25,752 B` (`0x6498`)**, **`.rodata` = `816 B` (`0x330`)**, **`.bss` = `9 B`** (unchanged pre-existing `parseSipResponse___closed__0`; 0 `.bss` added!).
-  - **`UNDEF = 0`**, **0 `lean_*` runtime symbols in ELF**, only `el2_net_rx_read8`, `el2_net_tx_read8`, `el2_net_tx_write8` imported!
-  - **Zero-alloc export body scan:** **16/16** `LEAN_EXPORT silo_sip_*` bodies have **0** `lean_alloc_`/`lean_dec_`/`lean_inc_`/`lean_mk_string`/`lean_nat_`/`lean_int_`/`lean_uint64_mul`/`lean_uint64_div`/`lean_uint64_mod`/`lean_uint64_complement`/`lean_uint32_dec_le`/`lean_uint32_add`/`lean_apply_`/`lean_array_` calls.
-  - Note: new function sizes: `computeSipDigestToScratch` `628 B`, `parse_auth_challenge` `908 B`, `build_register` `1,584 B`, `build_invite_auth` `1,844 B`.
-- **`python3 drivers/phone/sip_gateway.py --self-test`:** **12/12 PASS** (G.711 symmetry/accuracy, RFC 1321 MD5 + RFC 2617 Digest KAT + constant-time `verify_digest_auth` negative tests, unauth `INVITE -> 100/180/200 (<=512B Eth) -> ACK`, 10× RTP PCMU echo, idempotent `BYE -> 200`, `OPTIONS` + `INVITE` retransmit + `CANCEL -> 200/487`, paced `--mode tone`, `REGISTER -> 401 -> wrong-pass 401 -> authed REGISTER -> 200 OK`, `INVITE -> 401 Authorization -> 100/180/200 -> ACK -> RTP -> BYE`, `INVITE -> 407 Proxy-Authorization -> 100/180/200 -> ACK -> RTP -> BYE`, `--greeting-ms` burst, and bidirectional `--mode bridge` relay — fixing a real loopback bug where `bridge_peer` sharing `127.0.0.1` triggered symmetric RTP overwrite!).
-- **Compiled `SiloSipPhone.c` host `.dylib` <-> `SiloSipEchoServer` E2E:** **6/6 PASS**:
-  - `silo_sip_md5` bit-exact `hashlib.md5` parity across 11 block-boundary lengths (`0, 1, 3, 55, 56, 63, 64, 65, 100, 128, 255`) + scratch wipe.
-  - `silo_sip_build_digest_auth` parity across `INVITE`/`REGISTER`, custom port `5080`, domain vs dotted IPv4, special chars in password (`P@ss:w0rd!#9`, `s3cr3t$!`), + scratch wipe.
-  - G.711 256-code parity + legacy `INVITE` `worst5060 = 512 B <= 512 B`.
-  - Full `401` (`Authorization:`) AND `407` (`Proxy-Authorization:`) E2E: `REGISTER -> 401/407 (corrupt UDP csum rejected) -> authed REGISTER -> 200 OK`, `INVITE -> 401/407 -> authed INVITE -> 100/180/200 -> ACK -> RTP echo -> BYE -> 200` (`401`: `REG=534 B`, `INV=687 B`; `407`: `REG=540 B`, `INV=693 B`).
-  - CRLF & quote injection sanitization verified.
+- **`lean4-stack-v4 -c` + freestanding AArch64 `clang`** (`-Os -fpie -mstrict-align -ffunction-sections -fdata-sections -DNDEBUG -w`): **0 errors, 0 warnings** for both `SiloSipPhone.lean` and `SiloCallUi.lean`.
+- **Kernel-checked `decide` proof bundles:**
+  - `SiloSipPhone.lean` (**9/9 PASS**, adding `sip_incoming_packing_and_bcd_verified` covering `tx_buf` disjoint layout, `packIncomingResult`, `isValidSipHdrChar`, `asciiToBcdNibble`, `hexNibbleVal`).
+  - `SiloCallUi.lean` (**ALL PASS**, including `call_all_buttons_in_shell_bounds` over `Fin 6`, `call_buttons_never_overlap` over `Fin 4`, `incoming_buttons_never_overlap`, `incoming_centers_and_corners_hit_exact`, and kernel `Prop` `incoming_wcag_contrast_ge_4_5`!).
+- **Freestanding AArch64 `ld.lld -pie -nostdlib --no-dynamic-linker --gc-sections`:**
+  - `SiloSipPhone.elf`: **`54,944 B` (`53.7 KiB`)**, `.text = 34,024 B`, `.rodata = 532 B`, **`.bss = 9 B`** (**0 B `.bss` added**), **`UNDEF = 0`**, **0 `lean_*` runtime symbols**, **20/20** `silo_sip_*` exports pass zero-alloc body scan.
+  - `SiloCallUi.elf`: **`12,872 B` (`12.6 KiB`)**, `.text = 8,560 B`, `.rodata = 12 B`, **`.bss = 0 B`**, **`UNDEF = 0`**, **0 `lean_*` runtime symbols**, **5/5** `silo_call_ui_*` exports pass zero-alloc body scan.
+- **`python3 drivers/phone/sip_gateway.py --self-test`:** **22/22 PASS** (all 16 prior tests + `--print-twiml-bin` exact 4-line XML, unified outbound trunk + inbound Twilio SIP Domain `401` `REGISTER` + CRLF/OPTIONS NAT keepalive, Pixel `REGISTER` `<= 512 B` + `Expires: 0` deregister + `480`, inbound Twilio `INVITE -> Pixel <= 512 B INVITE -> 180 -> 200 -> ACK -> bidir RTP -> BYE`, inbound `407` `REGISTER` + Pixel `486`/`603` Decline + ACK + Twilio `CANCEL -> 200/487`, and `CallBridgeRouter` directory/prefix routing + `inject_inbound_call` + bidir RTP + hangup).
+- **Compiled host `.dylib` (`SiloSipPhone.c` + `SiloCallUi.c`) E2E <-> `sip_gateway.py`:** **6/6 PASS** (`md5` parity + scratch wipe, outbound `407` Digest `REGISTER`+`INVITE -> 100/180/200 -> ACK -> RTP -> BYE`, incoming `INVITE -> 180 -> 200 -> ACK -> PCM16 build/decode RTP <-> -> BYE` with `tx_buf[1024..1423]` preservation verified, incoming `486 Busy Here` + ACK, incoming Twilio `CANCEL -> 200(CANCEL)/487(INVITE)`, and `SiloCallUi` `stateIncoming=5` bounds `276..2731` + hit-testing).
 
 ---
 
@@ -136,7 +149,46 @@ extern uint64_t silo_sip_build_invite_auth(uint32_t srcMacHi16, uint32_t srcMacL
                                            uint32_t dstMacHi16, uint32_t dstMacLo32,
                                            uint32_t srcIp, uint32_t dstIp, uint32_t dstPort,
                                            uint32_t callId, uint32_t cseq, uint64_t lens64);
+
+/* Wave 7 exports (Incoming SIP request parser, reply builder & live PCM16 RTP buffers) */
+extern uint64_t silo_sip_parse_incoming(uint32_t ethLen);
+extern uint64_t silo_sip_build_incoming_reply(uint32_t replyCode,
+                                              uint32_t srcMacHi16, uint32_t srcMacLo32,
+                                              uint32_t dstMacHi16, uint32_t dstMacLo32,
+                                              uint32_t srcIp, uint32_t dstIp,
+                                              uint32_t dstPort, uint32_t toTag16);
+extern uint64_t silo_sip_build_rtp_pcm_buf(uint32_t srcMacHi16, uint32_t srcMacLo32,
+                                           uint32_t dstMacHi16, uint32_t dstMacLo32,
+                                           uint32_t srcIp, uint32_t dstIp, uint32_t dstPort,
+                                           uint32_t seq, uint32_t ts, uint32_t ssrc,
+                                           uint32_t sampleCount);
+extern uint32_t silo_sip_decode_rtp_pcm_buf(uint32_t ethLen);
+
+/* SiloCallUi Wave 7 export (stateIncoming = 5; 4 = ANSWER, 5 = DECLINE, 0xFF = miss) */
+extern uint32_t silo_call_ui_hit_test_state(uint32_t callState, uint32_t x, uint32_t y);
+/* Existing SiloCallUi exports (extended for btnId 4..5 and callState == 5):
+ *   silo_call_ui_hit_test(x, y)            -- unchanged (0..3 or 0xFF)
+ *   silo_call_ui_btn_bounds(btnId)         -- now supports 0..5
+ *   silo_call_ui_draw_btn(btnId, p, act)   -- now supports 0..5
+ *   silo_call_ui_draw(callState, ...)      -- callState == 5 renders INCOMING CALL + ANSWER/DECLINE
+ */
 ```
+
+### Wave 7 `pixel_main.c` Incoming Call Wiring Checklist (`@integrator`)
+
+1. **Periodic Pixel `REGISTER` (~45 s):** When Wi-Fi 7 is up and `g_sip_server_ip != 0u`, send `silo_sip_build_register(..., expires=120, ...)` every ~45 s so `sip_gateway.py` keeps the Pixel LAN `(ip, 5060)` fresh in `pixel_registrations`.
+2. **Incoming `INVITE` / `CANCEL` / `BYE` / `ACK` in `wifi_poll_bg_udp_and_sip()`:**
+   - Copy incoming UDP-5060 frame to `g_net_rx_buf[0..rlen-1]` and call `uint64_t inc = silo_sip_parse_incoming(rlen);` when `silo_sip_parse_response` returns `0`.
+   - Decode `mk = (inc >> 56) & 0x7F`, `digLen = (inc >> 48) & 0xFF`, `sdpRtpPort = (inc >> 16) & 0xFFFF`, `srcPort = inc & 0xFFFF`.
+   - On `mk == 1` (`INVITE`): if idle (`g_call_state == 0` or `4`), `memcpy(g_sip_inc_ctx, g_net_tx_buf + 1024, 400)`, read caller BCD from `g_sip_inc_ctx[1376-1024]` (BE `uint64_t`), `g_dial_len = digLen`, save `g_call_remote_rtp_port = sdpRtpPort`, `g_call_state = 5u` (`INCOMING`), immediately reply `silo_sip_build_incoming_reply(180u, ..., toTag16)`, trigger `CS40L26A` haptic ring pulse, redraw `silo_call_ui_draw(5u, ...)`. (If already in a call, reply `486u`.)
+   - On `mk == 2` (`CANCEL`) while `g_call_state == 5u`: send `silo_sip_build_incoming_reply(200u, ...)` (`CSeq: <n> CANCEL`) AND `silo_sip_build_incoming_reply(487u, ...)` (`CSeq: <n> INVITE`), return to `g_call_state = 4u`.
+   - On `mk == 3` (`BYE`): send `silo_sip_build_incoming_reply(200u, ...)` (`CSeq: <n> BYE`), end call cleanly (`g_call_state = 4u`).
+   - On touch in `g_call_state == 5u`: call `uint32_t cb = silo_call_ui_hit_test_state(g_call_state, tx, ty);`:
+     - `cb == 4u` (`ANSWER`): restore `g_sip_inc_ctx` to `g_net_tx_buf + 1024`, transmit `silo_sip_build_incoming_reply(200u, ..., toTag16)`, transition `g_call_state = 3u` (`IN CALL`) and start AoC <-> RTP PCM bridge!
+     - `cb == 5u` (`DECLINE`): restore `g_sip_inc_ctx` to `g_net_tx_buf + 1024`, transmit `silo_sip_build_incoming_reply(486u, ..., toTag16)` (or `603u`), transition `g_call_state = 4u`.
+3. **Live AoC PCM16 <-> RTP Bridge:**
+   - **TX (AoC `DMIC` -> RTP):** stage 160 signed 16-bit LE PCM samples into `g_net_rx_buf[0..319]`, call `silo_sip_build_rtp_pcm_buf(..., 160u)` -> transmit `g_net_tx_buf[0..213]`.
+   - **RX (RTP -> AoC `CS35L41`):** call `uint32_t n = silo_sip_decode_rtp_pcm_buf(rlen)` -> read `n` signed 16-bit LE PCM samples from `g_net_tx_buf[0..2*n-1]`.
 
 ---
 
@@ -191,7 +243,7 @@ Current `pixel_main.c` (`51febfe`) already has the earlier base SIP fixes applie
 ## 6. Running `sip_gateway.py`
 
 ```bash
-# 1. Self-test (12/12 PASS, zero pip deps)
+# 1. Self-test (22/22 PASS, zero pip deps)
 python3 drivers/phone/sip_gateway.py --self-test
 
 # 2. Unauthenticated LAN echo server with 600 ms 440/660 Hz greeting burst on ACK
@@ -210,7 +262,13 @@ python3 drivers/phone/sip_gateway.py --echo-server \
 python3 drivers/phone/sip_gateway.py --echo-server \
   --bind <mac-lan-ip> --mode bridge --bridge-peer <peer-ip>:<peer-port>
 
-# 5. Optional PSTN SIP trunk proxy (VoIP.ms / Telnyx / Twilio; password via env ONLY)
-SIP_PASSWORD='...' python3 drivers/phone/sip_gateway.py \
-  --bind <mac-lan-ip> --trunk-host sip.example.net --trunk-user myuser
+# 5. Unified outbound Elastic SIP Trunk + Option 2 inbound Twilio Voice SIP Domain (passwords via env ONLY)
+SIP_PASSWORD='...' TWILIO_SIP_DOMAIN_PASSWORD='...' python3 drivers/phone/sip_gateway.py \
+  --bind <mac-lan-ip> \
+  --trunk-host example.pstn.twilio.com --trunk-user myuser --no-register \
+  --inbound-sip-host example.sip.twilio.com --inbound-sip-user pixel_user \
+  --nat-keepalive-sec 25
+
+# 6. Print exact 4-line Twilio TwiML Bin XML for inbound <Dial><Sip> routing
+python3 drivers/phone/sip_gateway.py --print-twiml-bin pixel_user example.sip.twilio.com
 ```

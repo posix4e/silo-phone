@@ -279,6 +279,7 @@ extern lean_obj_res silo_ui_draw_dialer(uint32_t batteryPct, uint32_t flags,
 
 /* SiloCallUi */
 extern uint32_t silo_call_ui_hit_test(uint32_t x, uint32_t y);
+extern uint32_t silo_call_ui_hit_test_state(uint32_t callState, uint32_t x, uint32_t y);
 extern uint64_t silo_call_ui_btn_bounds(uint32_t btnId);
 extern lean_obj_res silo_call_ui_draw(uint32_t callState, uint32_t routeMode,
                                       uint64_t dialBuf, uint32_t dialLen,
@@ -1179,8 +1180,35 @@ static uint32_t beeper_v2_k1_hit(uint32_t x, uint32_t y)   {
     if (y >= 1860u && y < 2716u) return silo_kbd_hit_test(x, y, g_active_kbd_mode);
     return silo_beeper_v2_hit_test(2u, 1u, x, y);
 }
+static uint32_t call_ui_incoming_hit(uint32_t x, uint32_t y) { return silo_call_ui_hit_test_state(5u, x, y); }
 static uint32_t vault_lock_bfu_hit(uint32_t x, uint32_t y) { return silo_vault_lock_hit_test_mode(0u, x, y); }
 static uint32_t vault_lock_afu_hit(uint32_t x, uint32_t y) { return silo_vault_lock_hit_test_mode(1u, x, y); }
+
+static void maybe_dump_fb_ppm(const char * env_name) {
+    const char * path = getenv(env_name);
+    if (!path || !path[0]) return;
+    FILE * f = fopen(path, "wb");
+    if (!f) {
+        fprintf(stderr, "WARN: cannot open %s for PPM dump\n", path);
+        return;
+    }
+    fprintf(f, "P6\n%u %u\n255\n", FB_W, FB_H);
+    uint8_t row[FB_W * 3u];
+    for (uint32_t y = 0; y < FB_H; y++) {
+        const uint32_t * src = &g_fb[y * FB_W];
+        for (uint32_t x = 0; x < FB_W; x++) {
+            uint32_t p = src[x];
+            row[x * 3u + 0u] = (uint8_t)((p >> 16) & 0xFFu);
+            row[x * 3u + 1u] = (uint8_t)((p >> 8)  & 0xFFu);
+            row[x * 3u + 2u] = (uint8_t)(p & 0xFFu);
+        }
+        if (fwrite(row, 1u, sizeof(row), f) != sizeof(row)) {
+            fprintf(stderr, "WARN: short write dumping %s\n", path);
+            break;
+        }
+    }
+    fclose(f);
+}
 
 static void register_settings_home_ctrls(uint32_t flags) {
     static const char * names[8] = {
@@ -1628,6 +1656,43 @@ int main(void) {
         print_scene_report("call-ui-active", 0, NULL, &sum);
         if (sum.occlusion_issues || sum.hit_issues || sum.chrome_issues || sum.collision_issues || sum.erased_issues) hard_failures++;
         if (sum.contrast_issues) contrast_findings++;
+    }
+
+    /* 16b. SiloCallUi incoming call (caller ID + ANSWER/DECLINE, unpressed/pressed/unknown) */
+    {
+        uint64_t st = 0;
+        st = silo_ui_dial_step(st, 5u);
+        st = silo_ui_dial_step(st, 5u);
+        st = silo_ui_dial_step(st, 5u);
+        st = silo_ui_dial_step(st, 0u);
+        st = silo_ui_dial_step(st, 1u);
+        st = silo_ui_dial_step(st, 9u);
+        st = silo_ui_dial_step(st, 9u);
+        static const struct {
+            const char * name;
+            uint32_t has_caller;
+            uint32_t pressed;
+            const char * dump_env;
+        } cases[4] = {
+            { "call-ui-incoming",                 1u, 0xFFu, "SILO_CANARY_DUMP_INCOMING_PPM" },
+            { "call-ui-incoming-answer-pressed",  1u, 4u,    NULL },
+            { "call-ui-incoming-decline-pressed", 1u, 5u,    NULL },
+            { "call-ui-incoming-unknown",         0u, 0xFFu, NULL },
+        };
+        for (int ci = 0; ci < 4; ci++) {
+            uint64_t dbuf = cases[ci].has_caller ? silo_ui_dial_state_buf(st) : 0ULL;
+            uint32_t dlen = cases[ci].has_caller ? silo_ui_dial_state_len(st) : 0u;
+            scene_reset(LAYER_APP, 0u);
+            register_ctrl_packed(4u, silo_call_ui_btn_bounds(4u), 0u, 0u, "CALL_ANSWER");
+            register_ctrl_packed(5u, silo_call_ui_btn_bounds(5u), 0u, 0u, "CALL_DECLINE");
+            (void)silo_call_ui_draw(5u, 0u, dbuf, dlen, 2u, 0u, 0u, 0u, cases[ci].pressed);
+            draw_shell_chrome_std(0u, 0u);
+            if (cases[ci].dump_env) maybe_dump_fb_ppm(cases[ci].dump_env);
+            run_audit(call_ui_incoming_hit, 1, &sum);
+            print_scene_report(cases[ci].name, 0, NULL, &sum);
+            if (sum.occlusion_issues || sum.hit_issues || sum.chrome_issues || sum.collision_issues || sum.erased_issues) hard_failures++;
+            if (sum.contrast_issues) contrast_findings++;
+        }
     }
 
     /* 17. SiloHwDash + pixel_main.c footer strip */

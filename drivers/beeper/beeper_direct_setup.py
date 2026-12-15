@@ -315,6 +315,45 @@ def parse_cloudflared_url(line: str) -> tuple[str, int] | None:
     return host, port
 
 
+def format_named_tunnel_guide(
+    raw_host: str,
+    hub_port: int = 23374,
+    tunnel_name: str = "silo-msg-hub",
+) -> str:
+    """Return exact one-shot cutover commands for a Named Cloudflare Tunnel + Vault slots 6+7 + Twilio webhook."""
+    if not (1 <= hub_port <= 65535):
+        raise ValueError(f"Hub port must be 1..65535, got {hub_port}")
+    host, port, _ = encode_public_host(raw_host)
+    pub_arg = host if port == 443 else f"{host}:{port}"
+    public_base = f"https://{pub_arg}"
+    webhook_url = f"{public_base}/twilio/sms"
+    lines = [
+        f"[NAMED-TUNNEL-GUIDE] Public hostname: {public_base} -> http://127.0.0.1:{hub_port}",
+        "",
+        "1. Create and route the Named Cloudflare Tunnel (one-time):",
+        "   cloudflared tunnel login",
+        f"   cloudflared tunnel create {tunnel_name}",
+        f"   cloudflared tunnel route dns {tunnel_name} {host}",
+        "",
+        "2. Start silo_msg_hub.py (inbound-only Twilio SMS by default, SQLite WAL 0600):",
+        f"   python3 drivers/beeper/silo_msg_hub.py --bind 127.0.0.1 --port {hub_port} \\",
+        f"     --sms-db ~/.silo/sms_inbox.db --twilio-webhook-url {webhook_url}",
+        "",
+        "3. Run the Named Cloudflare Tunnel:",
+        f"   cloudflared tunnel run --url http://127.0.0.1:{hub_port} {tunnel_name}",
+        f"   curl -fsS {public_base}/health",
+        "",
+        "4. Pin the public TLS SPKI into Pixel Vault slots 6+7 (beeper_pub + beeper_pin):",
+        f"   python3 drivers/beeper/beeper_direct_setup.py --public-host {pub_arg} --fetch-pin",
+        "   (Optional dry-run without USB/Vault write: add --no-usb; revert later: --clear-public)",
+        "",
+        "5. Twilio Console -> Phone Number -> Messaging -> \"A message comes in\":",
+        "   Method: HTTP POST",
+        f"   URL:    {webhook_url}",
+    ]
+    return "\n".join(lines)
+
+
 def build_svl1_unlock_payload(pin_str: str) -> bytes:
     pin_p, pin_l = pack_pin_bcd(pin_str)
     return struct.pack("<QI", pin_p, pin_l)
@@ -1216,6 +1255,33 @@ def run_self_test() -> int:
             pass
     tests.append("cloudflared Quick Tunnel URL parser & 32-byte hex pin validation")
 
+    # 13. Named Cloudflare Tunnel cutover guide validation
+    guide = format_named_tunnel_guide("https://msg.example.com")
+    for expected in (
+        "cloudflared tunnel login",
+        "cloudflared tunnel create silo-msg-hub",
+        "cloudflared tunnel route dns silo-msg-hub msg.example.com",
+        "cloudflared tunnel run --url http://127.0.0.1:23374 silo-msg-hub",
+        "beeper_direct_setup.py --public-host msg.example.com --fetch-pin",
+        "slots 6+7",
+        "Method: HTTP POST",
+        "https://msg.example.com/twilio/sms",
+    ):
+        assert expected in guide, f"Missing expected guide line: {expected}"
+    assert "--allow-twilio-send" not in guide
+    assert os.path.expanduser("~") not in guide
+    guide_port = format_named_tunnel_guide("msg.example.com:8443", hub_port=24444)
+    assert "--public-host msg.example.com:8443 --fetch-pin" in guide_port
+    assert "http://127.0.0.1:24444" in guide_port
+    assert "https://msg.example.com:8443/twilio/sms" in guide_port
+    for bad_host in ("http://msg.example.com", "a" * 49 + ".com"):
+        try:
+            format_named_tunnel_guide(bad_host)
+            raise AssertionError(f"Should reject {bad_host!r}")
+        except ValueError:
+            pass
+    tests.append("Named Cloudflare Tunnel cutover guide generator & hostname validation")
+
     for i, name in enumerate(tests, 1):
         print(f"  [PASS {i}/{len(tests)}] {name}")
     print(f"ALL {len(tests)}/{len(tests)} Silo beeper_direct_setup.py self-tests PASSED!")
@@ -1247,6 +1313,8 @@ def main() -> int:
     ap.add_argument("--no-verify-tls", action="store_true", help="Allow self-signed leaf certs during --fetch-pin (dev only)")
     ap.add_argument("--no-usb", action="store_true", help="Fetch/verify public TLS pin without opening USB-C (18d1:5110)")
     ap.add_argument("--cloudflared", action="store_true", help="Cloudflare Tunnel helper: prints Named Tunnel steps with --public-host, or starts Quick Tunnel without it")
+    ap.add_argument("--named-tunnel-guide", metavar="HOSTNAME", default="", help="Print exact one-shot Named Cloudflare Tunnel -> Vault slots 6+7 -> Twilio webhook cutover commands")
+    ap.add_argument("--hub-port", type=int, default=23374, help="Local silo_msg_hub.py port for --named-tunnel-guide (default: 23374)")
     ap.add_argument("--cloudflared-timeout", type=float, default=25.0, help="Seconds to wait for Quick Tunnel trycloudflare.com URL (default: 25)")
     ap.add_argument("--clear-public", action="store_true", help="Delete Vault slots 6 (beeper_pub) and 7 (beeper_pin) to revert to LAN-only")
     ap.add_argument("--no-sync", action="store_true", help="Provision Vault slots without triggering immediate Wi-Fi sync")
@@ -1257,6 +1325,14 @@ def main() -> int:
 
     if args.self_test:
         return run_self_test()
+
+    if args.named_tunnel_guide:
+        try:
+            print(format_named_tunnel_guide(args.named_tunnel_guide, hub_port=args.hub_port))
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        return 0
 
     if (
         not args.host

@@ -1,0 +1,14 @@
+{"version": "1.3.0",
+ "packagesDir": ".lake/packages",
+ "packages":
+ [{"type": "path",
+   "scope": "",
+   "name": "leannative",
+   "manifestFile": "lake-manifest.json",
+   "inherited": false,
+   "dir": "/Users/posix4e/code/leannative-journey-v2/framework/lean",
+   "copy": false,
+   "configFile": "lakefile.toml"}],
+ "name": "qemu_journey",
+ "lakeDir": ".lake",
+ "fixedToolchain": false}

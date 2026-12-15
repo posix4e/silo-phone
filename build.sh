@@ -35,16 +35,22 @@ CFLAGS=(
   -mstrict-align -fdata-sections -ffunction-sections
 )
 
+echo "0. Checking generated LeanNative HVC capability header..."
+if [ "${SILO_REGEN_HVC:-0}" = "1" ] || [ ! -f build/LNHvcCaps.h ] || [ ! -f build/LNHvcDeniedOps.h ]; then
+  echo "   Generating build/LNHvcCaps.h (+ LNHvcDeniedOps.h) from LeanNativeShell.HvcTable..."
+  (cd tests/qemu_journey && lake exe gen-hvc ../../build/LNHvcCaps.h)
+fi
+
 echo "1. Compiling SiloEl2.lean -> build/SiloEl2.c (using lean4-secret with @[secret] + @*)..."
-"$LEAN_SECRET" -c build/SiloEl2.c SiloEl2.lean
+env -u LEAN_PATH -u LEAN_SRC_PATH -u LEAN_SYSROOT "$LEAN_SECRET" -c build/SiloEl2.c SiloEl2.lean
 
 echo "2. Building untrusted EL1 Blob VM (0x4300_0000)..."
-"$CC" -c "${CFLAGS[@]}" -Wall -Wextra -Werror -o build/blob_vm.o blob_vm.c
+"$CC" -c "${CFLAGS[@]}" -I build -Wall -Wextra -Werror -o build/blob_vm.o blob_vm.c
 "$LD" -static -nostdlib --oformat binary -T blob_vm.ld -o build/blob_vm.bin build/blob_vm.o
 
 echo "3. Building ARM64 EL2 Silo Hypervisor + compiled Lean 4..."
 "$CC" -c "${CFLAGS[@]}" -o build/el2_boot.o el2_boot.S
-"$CC" -c "${CFLAGS[@]}" -I include -Wall -Wextra -Werror -o build/el2_main.o el2_main.c
+"$CC" -c "${CFLAGS[@]}" -I include -I build -Wall -Wextra -Werror -o build/el2_main.o el2_main.c
 "$CC" -c "${CFLAGS[@]}" -I include -DNDEBUG -w -o build/SiloEl2.o build/SiloEl2.c
 "$CC" -c "${CFLAGS[@]}" -o build/blob_vm_embed.o blob_vm_embed.S
 
@@ -60,12 +66,25 @@ if [ "${SILO_SKIP_QEMU:-0}" = "1" ]; then
   exit 0
 fi
 
-echo "5. Running live ARM64 EL2 simulation in QEMU (-M virt,virtualization=on,gic-version=3 -cpu max)..."
-qemu-system-aarch64 \
-  -M virt,virtualization=on,gic-version=3 \
-  -cpu max \
-  -smp 1 \
-  -m 128M \
-  -nographic \
-  -serial mon:stdio \
-  -kernel build/silo-el2.elf
+QEMU_TIMEOUT="${SILO_QEMU_TIMEOUT:-60}"
+echo "5. Running live ARM64 EL2 simulation in QEMU (-M virt,virtualization=on,gic-version=3 -cpu max, timeout=${QEMU_TIMEOUT}s)..."
+python3 - "$QEMU_TIMEOUT" <<'PY'
+import subprocess, sys
+timeout_s = float(sys.argv[1])
+cmd = [
+    "qemu-system-aarch64",
+    "-M", "virt,virtualization=on,gic-version=3",
+    "-cpu", "max",
+    "-smp", "1",
+    "-m", "128M",
+    "-nographic",
+    "-serial", "mon:stdio",
+    "-kernel", "build/silo-el2.elf",
+]
+try:
+    rc = subprocess.run(cmd, timeout=timeout_s).returncode
+except subprocess.TimeoutExpired:
+    sys.stderr.write(f"ERROR: QEMU timed out after {timeout_s}s\n")
+    sys.exit(124)
+sys.exit(rc)
+PY

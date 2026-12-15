@@ -1,6 +1,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <lean/lean.h>
+#include "LNHvcCaps.h"
 
 /* ============================================================================
  * Memory map (QEMU virt, RAM at 0x4000_0000)
@@ -263,6 +264,8 @@ struct trap_frame {
 static uint64_t traps_stage2_blocked = 0;
 static uint64_t traps_smc_blocked = 0;
 static uint64_t traps_hvc_handled = 0;
+static uint64_t traps_hvc_cap_allowed = 0;
+static uint64_t traps_hvc_cap_denied = 0;
 
 void el2_panic(uint64_t esr, uint64_t elr, uint64_t far) {
     uart_puts("[EL2/SILO] UNEXPECTED EXCEPTION! ESR=");
@@ -321,7 +324,26 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
     }
 
     if (ec == 0x16) {
-        /* HVC doorbell from EL1 -> dispatch directly into compiled Lean 4! */
+        /* LeanNative capability HVC opcodes (0x0100..0x01FF) gated by generated LNHvcCaps.h */
+        uint64_t op = tf->x[0];
+        if (op >= 0x0100ULL && op <= 0x01FFULL) {
+            if (ln_hvc_allowed((uint16_t)op)) {
+                traps_hvc_cap_allowed++;
+                uart_puts("[EL2/SILO] HVC CAP ALLOWED op=");
+                uart_puthex(op);
+                uart_puts("\n");
+                tf->x[0] = 1ULL;
+            } else {
+                traps_hvc_cap_denied++;
+                uart_puts("[EL2/SILO] HVC CAP DENIED (EPERM) op=");
+                uart_puthex(op);
+                uart_puts("\n");
+                tf->x[0] = 0xFFFFFFFFFFFFFFFFULL;
+            }
+            /* HVC ELR_EL2 already points to next instruction */
+            return;
+        }
+        /* Legacy HVC doorbell from EL1 (ops 0..4) -> dispatch directly into compiled Lean 4! */
         traps_hvc_handled++;
         uint64_t res = silo_handle_hvc(tf->x[0], tf->x[1], tf->x[2], tf->x[3]);
         if (res == 0x51100000ULL) {
@@ -329,6 +351,8 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
             uart_puts("  Stage-2 attacks blocked : "); uart_putdec(traps_stage2_blocked); uart_puts("\n");
             uart_puts("  Forbidden SMCs blocked  : "); uart_putdec(traps_smc_blocked); uart_puts("\n");
             uart_puts("  Lean HVC IPCs handled   : "); uart_putdec(traps_hvc_handled); uart_puts("\n");
+            uart_puts("  LeanNative HVC caps allowed: "); uart_putdec(traps_hvc_cap_allowed); uart_puts("\n");
+            uart_puts("  LeanNative HVC caps denied : "); uart_putdec(traps_hvc_cap_denied); uart_puts("\n");
             uart_puts("  @[secret] wipes executed: "); uart_putdec(total_secret_wipes);
             uart_puts(" ("); uart_putdec(total_secret_bytes_wiped); uart_puts(" bytes zeroed)\n");
             uart_puts("  Status                  : ALL CHECKS PASSED -> PSCI SYSTEM_OFF\n");

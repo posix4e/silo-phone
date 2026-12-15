@@ -1,4 +1,6 @@
 #include <stdint.h>
+#include "LNHvcCaps.h"
+#include "LNHvcDeniedOps.h"
 
 #define UART0_BASE          0x09000000ULL
 #define SILO_SECRET_ADDR    0x40800000ULL
@@ -120,6 +122,24 @@ void blob_vm_main(void) {
         passed++;
     } else {
         puts_el1("[EL1/BLOB-VM] Test 5 FAIL\n\n");
+    }
+
+    /* TEST 6: Generated LNHvcCaps.h least-privilege HVC capability gating */
+    puts_el1("[EL1/BLOB-VM] Test 6: testing LNHvcCaps.h HVC gating (3 allowed, 3 denied -EPERM)...\n");
+    uint64_t cap_auth = call_hvc(LN_HVC_OP_AUTH, 0, 0, 0);
+    uint64_t cap_kc   = call_hvc(LN_HVC_OP_KEYCHAIN_GET, 0, 0, 0);
+    uint64_t cap_ble  = call_hvc(LN_HVC_OP_BLE_CONNECT, 0, 0, 0);
+    uint64_t cap_http = call_hvc(LN_HVC_DENIED_OP_HTTP_GET, 0, 0, 0);
+    uint64_t cap_ck   = call_hvc(LN_HVC_DENIED_OP_CLOUDKIT_SAVE, 0, 0, 0);
+    uint64_t cap_push = call_hvc(LN_HVC_DENIED_OP_PUSH_REGISTER, 0, 0, 0);
+    if (cap_auth == 1 && cap_kc == 1 && cap_ble == 1
+        && cap_http == 0xFFFFFFFFFFFFFFFFULL
+        && cap_ck   == 0xFFFFFFFFFFFFFFFFULL
+        && cap_push == 0xFFFFFFFFFFFFFFFFULL) {
+        puts_el1("[EL1/BLOB-VM] Test 6 PASS: LNHvcCaps.h allowed 3 declared ops & denied 3 undeclared ops (-EPERM)!\n\n");
+        passed++;
+    } else {
+        puts_el1("[EL1/BLOB-VM] Test 6 FAIL: HVC capability gate mismatch!\n\n");
     }
 
     /* Done: notify EL2 Silo to print summary & cleanly shut down QEMU */

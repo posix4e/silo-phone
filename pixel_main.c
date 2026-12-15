@@ -30,6 +30,8 @@ extern uint64_t silo_ufs_nop_ping(uint64_t dmaPhysBase);
 extern uint64_t silo_ufs_device_init(uint64_t dmaPhysBase);
 extern uint64_t silo_ufs_read_block(uint64_t dmaPhysBase, uint64_t lun, uint64_t lba);
 extern uint64_t silo_ufs_read_blocks(uint64_t dmaPhysBase, uint64_t dataPhysBase, uint64_t lun, uint64_t lba, uint64_t blocks);
+extern uint64_t silo_ufs_dme_set(uint64_t attrId, uint64_t genSelIdx, uint64_t val);
+extern uint64_t silo_ufs_set_hs_gear(uint64_t targetGear, uint64_t hsSeries, uint64_t pwrMode);
 extern uint64_t silo_ufs_read_gpt(uint64_t dmaPhysBase);
 extern uint64_t silo_ufs_write_block(uint64_t dmaPhysBase, uint64_t lun, uint64_t lba);
 extern uint64_t silo_touch_init(void);
@@ -3414,6 +3416,7 @@ static void wifi_run_dhcp_and_ping(void) {
         g_wifi_dhcp_ip = my_ip; g_wifi_dhcp_mask = mask_ip ? mask_ip : 0xFFFFFF00u;
         g_wifi_gw_ip = gw_ip; g_wifi_dns_ip = dns_ip;
         g_wifi_my_mac_hi = my_mac_hi; g_wifi_my_mac_lo = my_mac_lo;
+        g_sip_server_mac_hi = 0u; g_sip_server_mac_lo = 0u;
         g_net_resolved_ip = my_ip;
         usb_push_str(" IP="); usb_push_ipv4(my_ip);
         usb_push_str(" MASK="); usb_push_ipv4(mask_ip);
@@ -3948,6 +3951,7 @@ static int mmio_window_allowed(uint64_t addr) {
     if (addr >= 0x10CA0000ULL && addr <= 0x10CA0FFCULL) return 1; /* hsi2c_10 (RA9530 WLC + m24c08 EEPROM) */
     if (addr >= 0x111B0000ULL && addr <= 0x111B0FFCULL) return 1; /* spi_18 (Qorvo QM35 UWB, pd_hsi0-guarded) */
     if (addr == 0x15462280ULL || addr == 0x15462284ULL) return 1; /* PMU_ALIVE pd_aoc CFG/STATUS (read-only) */
+    if (addr == 0x15463AC0ULL || addr == 0x15463AC4ULL) return 1; /* PMU_ALIVE custom_out/custom_in (read-only) */
     /* Microphone / AoC Safe Probe (SiloMic.lean): BLK_ALIVE aoc_req, mailbox-wc inst 0..2, aoc_reserve DRAM */
     if (addr >= 0x154B0000ULL && addr <= 0x154B0FFCULL) return 1; /* BLK_ALIVE aoc_req */
     if (addr >= 0x15200000ULL && addr <= 0x15200FFCULL) return 1; /* mbox@15200000 (inst 0, iq 0..15) */
@@ -4001,10 +4005,56 @@ lean_obj_res el2_dma_sync(uint64_t toDevice) {
 }
 
 #define UFS_MULTI_DATA_BASE 0x84E60000ULL /* 64 KiB (16 x 4 KiB) Arena bounce, zero .bss */
+#define UFS_MULTI_REF_BASE  0x84E71000ULL /* 64 KiB ref buffer for 'I' probe (disjoint from d16_tail @ 0x84E70000) */
 #define UFS_MULTI_MAX_BLKS  16u
-static int      g_ufs_multi_state = -1; /* -1=untried, 0=1-blk fallback, 1=multi-blk OK */
+static int      g_ufs_multi_state = -1; /* -1=untried (auto 16B JEDEC multi-blk w/ 0xE2/0xE5 recover), 0=fallback, 1=OK */
 static uint64_t g_boot_to_usb_ms  = 0ULL;
 static uint32_t g_gpt_scan_done   = 0u;
+
+static void ufs_recover_link_raw(uint64_t ufs_dma) {
+    (void)silo_ufs_wake_and_linkup();
+    for (int nr = 0; nr < 5; nr++) {
+        if ((silo_ufs_nop_ping(ufs_dma) >> 32) == 1ULL) break;
+        (void)el2_delay_ms(5ULL);
+    }
+    (void)silo_ufs_device_init(ufs_dma);
+}
+
+static int ufs_enable_pwm_2lane(uint64_t ufs_dma) {
+    if (g_hw.is_qemu_virt) return 0;
+    uint64_t avTx = silo_ufs_dme_get(0x1520ULL, 0ULL) & 0xFFULL;
+    uint64_t avRx = silo_ufs_dme_get(0x1540ULL, 0ULL) & 0xFFULL;
+    uint64_t cnTx = silo_ufs_dme_get(0x1561ULL, 0ULL) & 0xFFULL;
+    uint64_t cnRx = silo_ufs_dme_get(0x1581ULL, 0ULL) & 0xFFULL;
+    uint64_t lanes = (cnTx < avTx) ? cnTx : avTx;
+    if (cnRx < lanes) lanes = cnRx;
+    if (avRx < lanes) lanes = avRx;
+    if (lanes < 2ULL) return 0;
+    el2_hw_write32(0x132011B4ULL, el2_hw_read32(0x132011B4ULL) & ~0x420u);
+    (void)silo_ufs_dme_set(0x1568ULL, 0ULL, 1ULL);
+    (void)silo_ufs_dme_set(0x1583ULL, 0ULL, 1ULL);
+    (void)silo_ufs_dme_set(0x1569ULL, 0ULL, 0ULL);
+    (void)silo_ufs_dme_set(0x1584ULL, 0ULL, 0ULL);
+    (void)silo_ufs_dme_set(0x1560ULL, 0ULL, 2ULL);
+    (void)silo_ufs_dme_set(0x1580ULL, 0ULL, 2ULL);
+    el2_hw_write32(0x13200020ULL, 0x14u);
+    uint64_t ep = silo_ufs_dme_set(0x1571ULL, 0ULL, 0x55ULL);
+    uint32_t upms = 0u;
+    for (uint32_t k = 0u; k < 400000u; k++) {
+        if (el2_hw_read32(0x13200020ULL) & 0x10u) { upms = 1u; break; }
+    }
+    uint32_t hcs_up = el2_hw_read32(0x13200030ULL);
+    el2_hw_write32(0x13200020ULL, 0x14u);
+    if ((ep >> 32) == 1ULL && upms && ((hcs_up >> 8) & 0x7u) == 1u &&
+        (silo_ufs_nop_ping(ufs_dma) >> 32) == 1ULL) {
+        return 1;
+    }
+    return 0;
+}
+
+static void ufs_recover_link(uint64_t ufs_dma) {
+    ufs_recover_link_raw(ufs_dma);
+}
 
 static void el2_dcache_ivac_range(uint64_t start, uint64_t size) {
     if (size == 0ULL) return;
@@ -4030,16 +4080,252 @@ static uint32_t ufs_read_blocks_arena(uint32_t lun, uint64_t lba, uint32_t nbloc
             if (g_ufs_multi_state < 0) {
                 g_ufs_multi_state = 1;
                 con_puts("[UFS] multi-blk READ(10) OK (16x4KiB)\n");
+                usb_push_str("[UFS] multi-blk READ(10) OK (16x4KiB)\n");
+                usb_flush_tx_ms(10u);
             }
             *out_ptr = (const uint8_t *)(uintptr_t)UFS_MULTI_DATA_BASE;
             return nblocks;
         }
         g_ufs_multi_state = 0;
         con_puts("[UFS] multi-blk READ(10) fallback err="); con_puthex(mr); con_puts("\n");
+        usb_push_str("[UFS] multi-blk READ(10) fallback err="); usb_push_hex64(mr); usb_push_str("\n");
+        usb_flush_tx_ms(10u);
+        if ((mr >> 56) == 0xE5ULL || (mr >> 56) == 0xE2ULL) {
+            ufs_recover_link(ufs_dma);
+        }
     }
     if ((silo_ufs_read_block(ufs_dma, (uint64_t)lun, lba) >> 32) != 1ULL) return 0u;
     *out_ptr = &g_ufs_dma_buf[0x1000u];
     return 1u;
+}
+
+static int g_ufs_gpt_ready;
+
+static void ufs_probe_multiblk_cmd(void) {
+    if (g_hw.is_qemu_virt || !g_ufs_gpt_ready) {
+        usb_push_str("UFS MULTI PROBE: unavailable\n");
+        return;
+    }
+    uint64_t ufs_dma = (uint64_t)(uintptr_t)g_ufs_dma_buf;
+    uint64_t fmp = silo_ufs_probe_fmp_state();
+    uint64_t d_rx = silo_ufs_dme_get(0x1583ULL, 0ULL); /* PA_RXGEAR */
+    uint64_t d_tx = silo_ufs_dme_get(0x1568ULL, 0ULL); /* PA_TXGEAR */
+    uint64_t d_pm = silo_ufs_dme_get(0x1571ULL, 0ULL); /* PA_PWRMODE */
+    usb_push_str("UFS MULTI PROBE: fmp=0x"); usb_push_hex64(fmp);
+    usb_push_str(" rxG=0x"); usb_push_hex64(d_rx);
+    usb_push_str(" txG=0x"); usb_push_hex64(d_tx);
+    usb_push_str(" pwr=0x"); usb_push_hex64(d_pm);
+    usb_push_str(" is0=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x13200020ULL));
+    usb_push_str(" hcs0=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x13200030ULL));
+    usb_push_str("\n"); usb_flush_tx_ms(10u);
+
+    uint8_t * ref = (uint8_t *)(uintptr_t)UFS_MULTI_REF_BASE;
+    for (uint32_t b = 0u; b < 16u; b++) {
+        uint64_t r = silo_ufs_read_block(ufs_dma, 0ULL, 1ULL + (uint64_t)b);
+        if ((r >> 32) != 1ULL) {
+            usb_push_str("UFS MULTI PROBE: ref read fail b="); usb_push_dec((uint64_t)b);
+            usb_push_str(" err=0x"); usb_push_hex64(r); usb_push_str("\n");
+            if ((r >> 56) == 0xE2ULL || (r >> 56) == 0xE5ULL) ufs_recover_link(ufs_dma);
+            return;
+        }
+        memcpy(ref + (uint64_t)b * 4096ULL, &g_ufs_dma_buf[0x1000u], 4096u);
+    }
+
+    static const uint32_t ns[5] = { 1u, 2u, 4u, 8u, 16u };
+    int need_rec = 0;
+    for (uint32_t k = 0u; k < 5u; k++) {
+        uint32_t n = ns[k];
+        uint64_t bytes = (uint64_t)n * 4096ULL;
+        uint8_t * dst = (uint8_t *)(uintptr_t)UFS_MULTI_DATA_BASE;
+        memset(dst, 0xA5, (size_t)bytes);
+        el2_dcache_civac_range(UFS_MULTI_DATA_BASE, bytes);
+        uint64_t t_frq = 0ULL, t_0 = 0ULL, t_1 = 0ULL;
+        __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(t_frq));
+        if (!t_frq) t_frq = 24576000ULL;
+        __asm__ __volatile__("mrs %0, cntpct_el0" : "=r"(t_0));
+        uint64_t res = silo_ufs_read_blocks(ufs_dma, UFS_MULTI_DATA_BASE, 0ULL, 1ULL, (uint64_t)n);
+        __asm__ __volatile__("mrs %0, cntpct_el0" : "=r"(t_1));
+        uint64_t t_ms  = ((t_1 - t_0) * 1000ULL) / t_frq;
+        el2_dcache_ivac_range(UFS_MULTI_DATA_BASE, bytes);
+        uint32_t is_r = el2_hw_read32(0x13200020ULL);
+        uint32_t hcs_r = el2_hw_read32(0x13200030ULL);
+        uint32_t smu_r = el2_hw_read32(0x13201218ULL);
+        uint32_t matched = 0u;
+        for (uint32_t b = 0u; b < n; b++) {
+            int eq = 1;
+            const uint8_t * a = dst + (uint64_t)b * 4096ULL;
+            const uint8_t * r = ref + (uint64_t)b * 4096ULL;
+            for (uint32_t j = 0u; j < 4096u; j++) { if (a[j] != r[j]) { eq = 0; break; } }
+            if (eq) matched++;
+        }
+        usb_push_str("UFS MULTI n="); usb_push_dec((uint64_t)n);
+        usb_push_str(" ms="); usb_push_dec(t_ms);
+        usb_push_str(" res=0x"); usb_push_hex64(res);
+        usb_push_str(" match="); usb_push_dec((uint64_t)matched);
+        usb_ring_push('/'); usb_push_dec((uint64_t)n);
+        usb_push_str(" is=0x"); usb_push_hex64((uint64_t)is_r);
+        usb_push_str(" hcs=0x"); usb_push_hex64((uint64_t)hcs_r);
+        usb_push_str(" smu=0x"); usb_push_hex64((uint64_t)smu_r);
+        usb_push_str("\n"); usb_flush_tx_ms(10u);
+        if ((res >> 32) != 1ULL || (hcs_r & 0xFu) != 0xFu || matched != n) {
+            need_rec = 1;
+            break;
+        }
+    }
+    if (need_rec) {
+        ufs_recover_link(ufs_dma);
+        uint64_t vr = silo_ufs_read_block(ufs_dma, 0ULL, 1ULL);
+        usb_push_str("UFS MULTI RECOVER: lba1=0x"); usb_push_hex64(vr);
+        usb_push_str(" hcs=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x13200030ULL));
+        usb_push_str("\n");
+    }
+}
+
+static int ufs_verify_16_and_bench(uint64_t ufs_dma, const uint8_t * ref, uint64_t * out_ms16, uint64_t * out_mb1, uint32_t * out_match) {
+    uint64_t frq = 0ULL, t0 = 0ULL, t1 = 0ULL;
+    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(frq));
+    if (!frq) frq = 24576000ULL;
+    uint8_t * dst = (uint8_t *)(uintptr_t)UFS_MULTI_DATA_BASE;
+    memset(dst, 0xA5, 65536u);
+    el2_dcache_civac_range(UFS_MULTI_DATA_BASE, 65536ULL);
+    __asm__ __volatile__("mrs %0, cntpct_el0" : "=r"(t0));
+    uint64_t res = silo_ufs_read_blocks(ufs_dma, UFS_MULTI_DATA_BASE, 0ULL, 1ULL, 16ULL);
+    __asm__ __volatile__("mrs %0, cntpct_el0" : "=r"(t1));
+    el2_dcache_ivac_range(UFS_MULTI_DATA_BASE, 65536ULL);
+    *out_ms16 = ((t1 - t0) * 1000ULL) / frq;
+    uint32_t matched = 0u;
+    for (uint32_t b = 0u; b < 16u; b++) {
+        int eq = 1;
+        const uint8_t * a = dst + (uint64_t)b * 4096ULL;
+        const uint8_t * r = ref + (uint64_t)b * 4096ULL;
+        for (uint32_t j = 0u; j < 4096u; j++) { if (a[j] != r[j]) { eq = 0; break; } }
+        if (eq) matched++;
+    }
+    *out_match = matched;
+    uint32_t is_r = el2_hw_read32(0x13200020ULL);
+    uint32_t hcs_r = el2_hw_read32(0x13200030ULL);
+    if ((res >> 32) != 1ULL || matched != 16u || is_r != 0u || (hcs_r & 0xFu) != 0xFu) {
+        *out_mb1 = 0ULL;
+        return 0;
+    }
+    /* 1 MiB throughput check: 16 x (16 x 4 KiB) reads on read-only LUN0 LBA 1..16 */
+    __asm__ __volatile__("mrs %0, cntpct_el0" : "=r"(t0));
+    for (uint32_t rep = 0u; rep < 16u; rep++) {
+        el2_dcache_civac_range(UFS_MULTI_DATA_BASE, 65536ULL);
+        uint64_t br = silo_ufs_read_blocks(ufs_dma, UFS_MULTI_DATA_BASE, 0ULL, 1ULL, 16ULL);
+        el2_dcache_ivac_range(UFS_MULTI_DATA_BASE, 65536ULL);
+        if ((br >> 32) != 1ULL) { *out_mb1 = 0ULL; return 0; }
+    }
+    __asm__ __volatile__("mrs %0, cntpct_el0" : "=r"(t1));
+    *out_mb1 = ((t1 - t0) * 1000ULL) / frq;
+    return 1;
+}
+
+static void ufs_dump_uec(const char * tag) {
+    uint32_t u_pa  = el2_hw_read32(0x13200038ULL);
+    uint32_t u_dl  = el2_hw_read32(0x1320003CULL);
+    uint32_t u_nl  = el2_hw_read32(0x13200040ULL);
+    uint32_t u_tl  = el2_hw_read32(0x13200044ULL);
+    uint32_t u_dme = el2_hw_read32(0x13200048ULL);
+    uint32_t fhcs  = el2_hw_read32(0x132011B4ULL);
+    uint32_t txact = el2_hw_read32(0x13283180ULL);
+    uint32_t rxact = el2_hw_read32(0x13283200ULL);
+    usb_push_str("  UEC "); usb_push_str(tag);
+    usb_push_str(": PA=0x"); usb_push_hex64((uint64_t)u_pa);
+    usb_push_str(" DL=0x"); usb_push_hex64((uint64_t)u_dl);
+    usb_push_str(" NL=0x"); usb_push_hex64((uint64_t)u_nl);
+    usb_push_str(" TL=0x"); usb_push_hex64((uint64_t)u_tl);
+    usb_push_str(" DME=0x"); usb_push_hex64((uint64_t)u_dme);
+    usb_push_str(" FHCS=0x"); usb_push_hex64((uint64_t)fhcs);
+    usb_push_str(" ACT="); usb_push_dec((uint64_t)txact);
+    usb_ring_push('/'); usb_push_dec((uint64_t)rxact);
+    usb_push_str("\n"); usb_flush_tx_ms(10u);
+}
+
+static void ufs_probe_hs_gear_cmd(void) {
+    if (g_hw.is_qemu_virt || !g_ufs_gpt_ready) {
+        usb_push_str("UFS HS: unavailable\n");
+        return;
+    }
+    uint64_t maxG = silo_ufs_dme_get(0x1587ULL, 0ULL);
+    uint64_t ufs_dma = (uint64_t)(uintptr_t)g_ufs_dma_buf;
+    usb_push_str("UFS HS CAPS: maxHs="); usb_push_dec(maxG & 0xFFULL);
+    usb_push_str(" pma140=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x13204140ULL));
+    usb_push_str(" cal0=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x13204C74ULL));
+    usb_push_str(" cal1=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x13205474ULL));
+    usb_push_str(" u044=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x13280044ULL));
+    usb_push_str(" 1us=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x1320110CULL));
+    usb_push_str(" v210=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x13201210ULL));
+    usb_push_str(" v214=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x13201214ULL));
+    usb_push_str("\n"); usb_flush_tx_ms(10u);
+
+    uint8_t * ref = (uint8_t *)(uintptr_t)UFS_MULTI_REF_BASE;
+    for (uint32_t b = 0u; b < 16u; b++) {
+        uint64_t r = silo_ufs_read_block(ufs_dma, 0ULL, 1ULL + (uint64_t)b);
+        if ((r >> 32) != 1ULL) { usb_push_str("UFS HS: ref fail\n"); return; }
+        memcpy(ref + (uint64_t)b * 4096ULL, &g_ufs_dma_buf[0x1000u], 4096u);
+    }
+    uint64_t ms16 = 0ULL, ms1m = 0ULL; uint32_t m = 0u;
+    (void)ufs_verify_16_and_bench(ufs_dma, ref, &ms16, &ms1m, &m);
+    usb_push_str("UFS HS BASE: m="); usb_push_dec(m); usb_push_str("/16 ms16="); usb_push_dec(ms16);
+    usb_push_str(" ms1M="); usb_push_dec(ms1m); usb_push_str("\n"); usb_flush_tx_ms(10u);
+
+    static const uint32_t ser_list[2] = { 1u, 2u };
+    uint32_t win = 0u, win_ser = 1u, win_pwr = 0x11u;
+    for (uint32_t c = 0u; c < 2u; c++) {
+        uint64_t gr = silo_ufs_set_hs_gear(1ULL, (uint64_t)ser_list[c], 0x11ULL);
+        uint64_t nop = silo_ufs_nop_ping(ufs_dma);
+        uint32_t is_r = el2_hw_read32(0x13200020ULL);
+        uint32_t hcs_r = el2_hw_read32(0x13200030ULL);
+        int ok = 0; ms16 = 0ULL; ms1m = 0ULL; m = 0u;
+        if (((gr >> 48) == 0x8001ULL) && (nop >> 32) == 1ULL) {
+            ok = ufs_verify_16_and_bench(ufs_dma, ref, &ms16, &ms1m, &m);
+        }
+        usb_push_str("  HS G1(s"); usb_push_dec((uint64_t)ser_list[c]);
+        usb_push_str("): res=0x"); usb_push_hex64(gr);
+        usb_push_str(" nop=0x"); usb_push_hex64(nop);
+        usb_push_str(" m="); usb_push_dec((uint64_t)m); usb_push_str("/16 ms1M="); usb_push_dec(ms1m);
+        if (ms1m > 0ULL) { usb_push_str(" MBps="); usb_push_dec(1000ULL / ms1m); }
+        usb_push_str(" is=0x"); usb_push_hex64((uint64_t)is_r);
+        usb_push_str(" hcs=0x"); usb_push_hex64((uint64_t)hcs_r);
+        usb_push_str("\n"); usb_flush_tx_ms(10u);
+        if (ok) { win = 1u; win_ser = ser_list[c]; break; }
+        ufs_dump_uec("G1_fail");
+        ufs_recover_link_raw(ufs_dma);
+    }
+    if (!win) {
+        (void)ufs_enable_pwm_2lane(ufs_dma);
+        return;
+    }
+    static const uint32_t gears[2] = { 3u, 4u };
+    uint32_t maxg = (uint32_t)(maxG & 0xFFULL);
+    for (uint32_t i = 0u; i < 2u; i++) {
+        uint32_t tg = gears[i];
+        if (tg > maxg) break;
+        uint64_t gr = silo_ufs_set_hs_gear((uint64_t)tg, (uint64_t)win_ser, (uint64_t)win_pwr);
+        uint64_t nop = silo_ufs_nop_ping(ufs_dma);
+        uint32_t is_r = el2_hw_read32(0x13200020ULL);
+        uint32_t hcs_r = el2_hw_read32(0x13200030ULL);
+        int ok = 0; ms16 = 0ULL; ms1m = 0ULL; m = 0u;
+        if (((gr >> 48) == 0x8001ULL) && (nop >> 32) == 1ULL) {
+            ok = ufs_verify_16_and_bench(ufs_dma, ref, &ms16, &ms1m, &m);
+        }
+        usb_push_str("  HS G"); usb_push_dec((uint64_t)tg);
+        usb_push_str(": res=0x"); usb_push_hex64(gr);
+        usb_push_str(" nop=0x"); usb_push_hex64(nop);
+        usb_push_str(" m="); usb_push_dec((uint64_t)m); usb_push_str("/16 ms16="); usb_push_dec(ms16);
+        usb_push_str(" ms1M="); usb_push_dec(ms1m);
+        if (ms1m > 0ULL) { usb_push_str(" MBps="); usb_push_dec(1000ULL / ms1m); }
+        usb_push_str(" is=0x"); usb_push_hex64((uint64_t)is_r);
+        usb_push_str(" hcs=0x"); usb_push_hex64((uint64_t)hcs_r);
+        usb_push_str("\n"); usb_flush_tx_ms(10u);
+        if (!ok) {
+            ufs_dump_uec("Gn_fail");
+            ufs_recover_link_raw(ufs_dma);
+            (void)ufs_enable_pwm_2lane(ufs_dma);
+            break;
+        }
+    }
 }
 
 /* ============================================================================
@@ -7918,7 +8204,7 @@ static void modem_udl_run_stage(uint32_t stage_id, uint32_t flags, uint32_t src_
             uint32_t creq  = (uint32_t)(cpair & 0xFFFFFFFFULL);
             uint32_t cexp  = (uint32_t)(cpair >> 32);
             uint32_t mss   = (flags & 0x20u) ? 0x7D00u : 0xC000u;
-            uint64_t ufs_dma = (uint64_t)(uintptr_t)g_ufs_dma_buf;
+    uint64_t ufs_dma = (uint64_t)(uintptr_t)g_ufs_dma_buf;
 
             const ext4_ctx_t     * src_fs    = NULL;
             const f2fs_ro_ctx_t  * src_f2fs  = NULL;
@@ -8998,7 +9284,7 @@ static uint32_t modem_cell_tx_lean_wait(uint32_t ch_id, uint32_t msg_id, uint32_
     uint32_t flen = (uint32_t)(enc_res & 0xFFFFULL);
     uint32_t rc = modem_fmt_send_and_wait(ch_id, msg_id, token, g_net_tx_buf, flen,
                                           timeout_ms, g_net_rx_buf, 1416u, out_rx_len);
-    if (rc == 0u) (void)el2_delay_ms(20ULL);
+    if (rc == 0u) (void)el2_delay_ms(80ULL);
     return rc;
 }
 
@@ -9089,6 +9375,11 @@ static void modem_standalone_cell_bringup(int log_usb, uint32_t * s2mpu_mode_out
 
     if (!already_online) {
         modem_ensure_rfcfg_raw(log_usb);
+        if (log_usb) {
+            usb_push_str("[CELL-UP] rfcfgOk="); usb_push_dec((uint64_t)g_modem_rfcfg_raw_valid);
+            usb_push_str(" rfcfgSz="); usb_push_dec((uint64_t)g_modem_rfcfg_raw_size);
+            usb_push_str("\n"); usb_flush_tx_ms(10u);
+        }
         modem_cell_oled_progress("CELL 1/5: WAKE + STAGE1/2A...", 5u);
         if (log_usb) { usb_push_str("[CELL-UP] 1/5 Wake + Stage1 + Stage2a + UDL...\n"); usb_flush_tx_ms(20u); }
         (void)silo_modem_power_off_s5400();
@@ -9217,28 +9508,32 @@ static void modem_standalone_cell_bringup(int log_usb, uint32_t * s2mpu_mode_out
             goto cell_done;
         }
     }
-    /* Exact task-9642 handoff: queue 0x074F(rat_bm) + 0x0704 immediately after 0x4600
-     * (NO 0x0801 wait loop!) so Exynos 5400 executes LTE-only clamp right after 0x4601
-     * and BEFORE 0x070e starts RF network search. RX_EMPTY_TMO (1) is expected here. */
+    /* Exact task-9642 handoff (~1.2s drain after 0x4600; longer silence lets S5400 drop CP_ACTIVE=0 gpa5=1!). */
     modem_cell_oled_progress("CELL 2/5: QUEUE LTE-ONLY + CC...", 82u);
+    uint64_t w4601_t0 = modem_cntpct_now();
+    uint64_t w4601_frq = 0ULL;
+    __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(w4601_frq));
+    if (!w4601_frq) w4601_frq = 24576000ULL;
     modem_fmt_drain_ind(400u, 400u);
     modem_fmt_drain_ind(400u, 400u);
     modem_fmt_drain_ind(400u, 400u);
+    uint64_t w4601_ms = ((modem_cntpct_now() - w4601_t0) * 1000ULL) / w4601_frq;
     (void)silo_wdt_tame();
 
     /* Stage 3/5: Network mode (0x074F + 0x0704) + pre-cycle PS reg polls + radio 0->1 + 0x0603 cycle */
     if (log_usb) {
         el2_dcache_civac_range(MODEM_IPC_BASE + 0x800ULL, 0x40ULL);
         uint32_t pre_gpa5 = (uint32_t)((silo_modem_probe_sim_det() >> 8) & 0x7ULL);
-        usb_push_str("[CELL-UP] pre-NW cp2ap="); usb_push_hex64((uint64_t)ipc[0x804u / 4u]);
+        usb_push_str("[CELL-UP] pre-NW wait4601="); usb_push_dec(w4601_ms);
+        usb_push_str("ms cp2ap="); usb_push_hex64((uint64_t)ipc[0x804u / 4u]);
         usb_push_str(" cpSt="); usb_push_hex64((uint64_t)ipc[0x80Cu / 4u]);
         usb_push_str(" gpa5="); usb_push_dec((uint64_t)pre_gpa5);
         usb_push_str(" seen4601="); usb_push_dec((uint64_t)g_cell_seen_4601);
         usb_push_str("\n"); usb_flush_tx_ms(10u);
     }
-    uint32_t r2[2] = { 0u, 0u };
+    uint32_t r2[2] = { 0u, 99u };
     r2[0] = modem_cell_tx_lean_wait(data_ch_slot, 0x074Fu, 0x41Bu, silo_modem_build_allowed_ntw(0x41Bu, rat_bm), 6000u, &rx_len);
-    if (r2[0] != 3u && r2[0] != 6u) {
+    if (r2[0] == 0u) {
         r2[1] = modem_cell_tx_lean_wait(data_ch_slot, 0x0704u, 0x41Cu, silo_modem_build_simple_req(0x0704u, 0x41Cu), 10000u, &rx_len);
     }
     (void)silo_wdt_tame();
@@ -9752,7 +10047,7 @@ static void modem_smd1_handle_complete(uint32_t flen, uint32_t * s2mpu_mode_out,
         uint32_t req_len = (raw1 > 1024u) ? 1024u : raw1;
         memset(g_peek_tx_buf, 0, sizeof(g_peek_tx_buf));
         uint32_t actual_len = 0u;
-        uint64_t ufs_dma = (uint64_t)(uintptr_t)g_ufs_dma_buf;
+    uint64_t ufs_dma = (uint64_t)(uintptr_t)g_ufs_dma_buf;
 
         if (target == 0u) {
             if (!g_hw.is_qemu_virt && g_modem_ext4.valid && g_modem_bin_ino != 0u && req_len > 0u) {
@@ -10135,6 +10430,7 @@ static void settings_set_msg(const char * s);
 /* Persistent encrypted UFS A/B container (SILOVLT1 v3, 16 slots + SILOCFG3, 4096 B, zero plaintext on flash) */
 #define SILO_UFS_STORE_MAGIC 0x31544C564F4C4953ULL /* "SILOVLT1" LE */
 #define SILO_PIN_MAGIC       0x50494E5631303030ULL /* "PINV1000" LE */
+#define SILO_NOPIN_MAGIC     0x3030314E49504F4EULL /* "NOPIN100" LE */
 #define SILO_PIN_ROUNDS      64u
 static uint8_t  g_ufs_store_stage[4096] __attribute__((aligned(64)));
 static uint64_t g_ufs_store_lba_a     = 0ULL;
@@ -10146,6 +10442,7 @@ static uint32_t g_ufs_store_last_err  = 0u;
 static char     g_ufs_store_part[16]  = "NONE";
 static int      g_ufs_gpt_ready       = 0;
 static uint32_t g_vault_custom_pin_set = 0u;
+static uint32_t g_cfg_pin_off          = 0u;
 static uint64_t g_vault_hw_salt        = 0ULL;
 static uint64_t g_vault_pin_verifier   = 0ULL;
 static uint32_t g_vault_pin_rounds     = SILO_PIN_ROUNDS;
@@ -10166,6 +10463,7 @@ static uint32_t g_lock_ud_status          = 0u; /* 0=BFU gated */
 static uint64_t g_lock_pin_state          = 0ULL;
 static uint32_t g_lock_pressed_key        = 0xFFu;
 static uint32_t g_post_pin_auto_net_pend  = 0u;
+static uint64_t g_auto_net_not_before     = 0ULL;
 static uint32_t g_auto_net_ran            = 0u;
 static uint32_t g_vault_ui_page           = 0u; /* 0 = slots 0..7, 1 = slots 8..15 */
 
@@ -10525,11 +10823,19 @@ static void silo_ufs_store_load(void) {
         uint32_t anet = le32_read(&g_ufs_store_stage[796u]);
         if (pmag == SILO_PIN_MAGIC && prnd >= 1u && prnd <= 256u) {
             g_vault_custom_pin_set = 1u;
+            g_cfg_pin_off          = 0u;
             g_vault_hw_salt        = hslt;
             g_vault_pin_verifier   = pver;
             g_vault_pin_rounds     = prnd;
+        } else if (pmag == SILO_NOPIN_MAGIC) {
+            g_vault_custom_pin_set = 0u;
+            g_cfg_pin_off          = 1u;
+            g_vault_hw_salt        = 0ULL;
+            g_vault_pin_verifier   = 0ULL;
+            g_vault_pin_rounds     = SILO_PIN_ROUNDS;
         } else {
             g_vault_custom_pin_set = 0u;
+            g_cfg_pin_off          = 0u;
             g_vault_hw_salt        = 0ULL;
             g_vault_pin_verifier   = 0ULL;
             g_vault_pin_rounds     = SILO_PIN_ROUNDS;
@@ -10555,6 +10861,7 @@ static void silo_ufs_store_load(void) {
         g_secret_nonce_ctr = best_nonce + 16ULL;
         g_ufs_store_loaded = 1u;
     } else {
+        g_cfg_pin_off = 0u;
         silo_cfg3_apply_meta64(silo_secret_cfg3_default_meta());
         (void)vlt_copy_str(g_cfg_cell_apn, sizeof(g_cfg_cell_apn), 0u, "h2g2");
         g_cfg_cell_apn_len = 4u;
@@ -10594,6 +10901,8 @@ static int silo_ufs_store_save(void) {
         le64_write_buf(g_ufs_store_stage + 776u, g_vault_hw_salt);
         le64_write_buf(g_ufs_store_stage + 784u, g_vault_pin_verifier);
         le32_write_buf(g_ufs_store_stage + 792u, g_vault_pin_rounds);
+    } else if (g_cfg_pin_off) {
+        le64_write_buf(g_ufs_store_stage + 768u, SILO_NOPIN_MAGIC);
     }
     le32_write_buf(g_ufs_store_stage + 796u, g_vault_auto_net ? 1u : 0u);
     /* Write SILOCFG3 at [800..863] */
@@ -13522,12 +13831,14 @@ static void fdt_scan_slc_acpm_dvfs(void) {
     char dname[12][40];
     uint8_t dmatch[12], dc_buf[12][80], dr_buf[12][24], dp_buf[12][4];
     uint32_t dc_len[12], dr_len[12], dp_len[12];
-    uint32_t d_id[12], d_ch[12], d_use[12], d_pts[12], d_pbha[12], d_async[12], d_fmin[12], d_fmax[12], d_fini[12], d_cal[12], d_ptid[12];
+    uint32_t d_id[12], d_ch[12], d_use[12], d_pts[12], d_pbha[12], d_async[12], d_fmin[12], d_fmax[12], d_fini[12], d_cal[12], d_ptid[12], d_en[12];
+    uint32_t d_isp[12][4], d_isp_n[12];
+    char d_idn[12][32];
     uint32_t d_mask[12];
     for (int k = 0; k < 12; k++) {
-        dname[k][0] = '\0'; dmatch[k] = 0u; dc_len[k] = dr_len[k] = dp_len[k] = 0u;
+        dname[k][0] = '\0'; d_idn[k][0] = '\0'; dmatch[k] = 0u; dc_len[k] = dr_len[k] = dp_len[k] = d_isp_n[k] = 0u;
         d_id[k] = d_ch[k] = d_use[k] = d_pts[k] = d_pbha[k] = d_async[k] = 0u;
-        d_fmin[k] = d_fmax[k] = d_fini[k] = d_cal[k] = d_ptid[k] = d_mask[k] = 0u;
+        d_fmin[k] = d_fmax[k] = d_fini[k] = d_cal[k] = d_ptid[k] = d_en[k] = d_mask[k] = 0u;
     }
     while (pos + 4u <= end) {
         uint32_t tok = fdt_be32(fdt + pos); pos += 4u;
@@ -13554,8 +13865,8 @@ static void fdt_scan_slc_acpm_dvfs(void) {
                                   fdt_bytes_contains(fdt + ns, nl, "acpm-ipc") ||
                                   fdt_bytes_contains(fdt + ns, nl, "devfreq") ||
                                   fdt_bytes_contains(fdt + ns, nl, "dvfs")) ? 1u : 0u);
-                dc_len[depth] = dr_len[depth] = dp_len[depth] = d_mask[depth] = 0u;
-                d_async[depth] = 0u;
+                dc_len[depth] = dr_len[depth] = dp_len[depth] = d_isp_n[depth] = d_mask[depth] = 0u;
+                d_async[depth] = 0u; d_idn[depth][0] = '\0';
             }
         } else if (tok == 2u) {
             if (skip_depth >= 0) { if (depth == skip_depth) skip_depth = -1; if (depth > 0) depth--; continue; }
@@ -13572,6 +13883,16 @@ static void fdt_scan_slc_acpm_dvfs(void) {
                 if (d_mask[depth] & 0x08u) { usb_push_str(" pt_size="); usb_push_dec(d_pts[depth]); }
                 if (d_mask[depth] & 0x10u) { usb_push_str(" pbha="); usb_push_dec(d_pbha[depth]); }
                 if (d_mask[depth] & 0x200u) { usb_push_str(" pt_id="); usb_push_dec(d_ptid[depth]); }
+                if (d_mask[depth] & 0x400u) { usb_push_str(" en="); usb_push_dec(d_en[depth]); }
+                if (d_idn[depth][0]) { usb_push_str(" id_name="); usb_push_str(d_idn[depth]); }
+                if (d_isp_n[depth]) {
+                    usb_push_str(" isp=[");
+                    for (uint32_t q = 0u; q < d_isp_n[depth]; q++) {
+                        if (q) usb_ring_push(',');
+                        usb_push_hex64(d_isp[depth][q]);
+                    }
+                    usb_ring_push(']');
+                }
                 if (d_async[depth]) usb_push_str(" async=1");
                 if (d_mask[depth] & 0x20u) { usb_push_str(" fmin="); usb_push_dec(d_fmin[depth]); }
                 if (d_mask[depth] & 0x40u) { usb_push_str(" fmax="); usb_push_dec(d_fmax[depth]); }
@@ -13615,8 +13936,20 @@ static void fdt_scan_slc_acpm_dvfs(void) {
                     d_pts[depth] = fdt_be32(fdt + pos); d_mask[depth] |= 0x08u;
                 } else if (fdt_prop_eq(pname, pmax, "pbha") && plen == 4u) {
                     d_pbha[depth] = fdt_be32(fdt + pos); d_mask[depth] |= 0x10u;
-                } else if ((fdt_prop_eq(pname, pmax, "pt_id") || fdt_prop_eq(pname, pmax, "id")) && plen == 4u) {
+                } else if ((fdt_prop_eq(pname, pmax, "pt_id") || fdt_prop_eq(pname, pmax, "ptid") || fdt_prop_eq(pname, pmax, "id")) && plen == 4u) {
                     d_ptid[depth] = fdt_be32(fdt + pos); d_mask[depth] |= 0x200u;
+                } else if (fdt_prop_eq(pname, pmax, "enable") && plen == 4u) {
+                    d_en[depth] = fdt_be32(fdt + pos); d_mask[depth] |= 0x400u;
+                } else if (fdt_prop_eq(pname, pmax, "id_name") && plen > 0u) {
+                    uint32_t cp = (plen > 31u) ? 31u : plen;
+                    uint32_t o = 0u;
+                    for (uint32_t q = 0u; q < cp && fdt[pos + q] >= 32u && fdt[pos + q] <= 126u; q++) d_idn[depth][o++] = (char)fdt[pos + q];
+                    d_idn[depth][o] = '\0';
+                } else if (fdt_prop_eq(pname, pmax, "id_size_priority") && plen >= 4u) {
+                    uint32_t nw = plen / 4u;
+                    if (nw > 4u) nw = 4u;
+                    for (uint32_t q = 0u; q < nw; q++) d_isp[depth][q] = fdt_be32(fdt + pos + q * 4u);
+                    d_isp_n[depth] = nw;
                 } else if (fdt_prop_eq(pname, pmax, "async")) {
                     d_async[depth] = 1u;
                 } else if (fdt_prop_eq(pname, pmax, "min-freq") && plen == 4u) {
@@ -13811,6 +14144,11 @@ static void acpm_diag_dump_channels_and_slc_probe(void) {
             usb_push_str(" ("); usb_push_dec(r_mif & 0xFFFFFFFFULL); usb_push_str("kHz) int=");
             usb_push_hex64(r_int);
             usb_push_str(" ("); usb_push_dec(r_int & 0xFFFFFFFFULL); usb_push_str("kHz)\n");
+            uint32_t pmu_out = el2_hw_read32(0x15463AC0ULL);
+            uint32_t pmu_in  = el2_hw_read32(0x15463AC4ULL);
+            usb_push_str("W6 PMU_AOC: custom_out=0x"); usb_push_hex64((uint64_t)pmu_out);
+            usb_push_str(" custom_in=0x"); usb_push_hex64((uint64_t)pmu_in);
+            usb_push_str("\n");
         }
         el2_guard_leave(&actx);
     } else {
@@ -14042,6 +14380,8 @@ static void aoc_bringup_run(int log_usb) {
             }
         }
         usb_push_str("AOC BRINGUP: sz="); usb_push_dec((uint64_t)s_aoc_sz);
+        usb_push_str(" pmuOut=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x15463AC0ULL));
+        usb_push_str(" pmuIn=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x15463AC4ULL));
         usb_push_str(" bsz="); usb_push_dec((uint64_t)s_aoc_body_sz);
         usb_push_str(" sup="); usb_push_hex64(s_aoc_sup);
         usb_push_str(" load="); usb_push_hex64(g_aoc_gsa_load_res);
@@ -14406,15 +14746,18 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
     if (frq == 0ULL) frq = 24576000ULL;
 
-    /* 10s INVITE / RINGING timeout runs even if Wi-Fi drops */
-    if ((g_call_state == 1u || g_call_state == 2u) &&
-        g_call_state_since_cnt != 0ULL && (cnt - g_call_state_since_cnt) >= 10ULL * frq) {
-        call_hangup_active();
-        g_call_last_err = 3u;
-        ui_haptic_click();
-        usb_push_str("SIP CALL TIMEOUT (10s)\n");
-        if (ui_need_redraw) *ui_need_redraw = 1;
-        return;
+    /* 15s DIALING / 45s RINGING timeout runs even if Wi-Fi drops */
+    if ((g_call_state == 1u || g_call_state == 2u) && g_call_state_since_cnt != 0ULL) {
+        uint64_t limit_s = (g_call_state == 1u) ? 15ULL : 45ULL;
+        if ((cnt - g_call_state_since_cnt) >= limit_s * frq) {
+            uint32_t was_dialing = (g_call_state == 1u) ? 1u : 0u;
+            call_hangup_active();
+            g_call_last_err = 3u;
+            ui_haptic_click();
+            usb_push_str(was_dialing ? "SIP CALL TIMEOUT (15s)\n" : "SIP RING TIMEOUT (45s)\n");
+            if (ui_need_redraw) *ui_need_redraw = 1;
+            return;
+        }
     }
     if (g_call_state == 3u && g_call_last_sec_cnt != 0ULL && (cnt - g_call_last_sec_cnt) >= frq) {
         while ((cnt - g_call_last_sec_cnt) >= frq) {
@@ -14611,9 +14954,13 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
                     ui_haptic_click();
                     usb_push_str("SIP CALL REJECT: status="); usb_push_dec((uint64_t)st); usb_push_str("\n");
                     if (ui_need_redraw) *ui_need_redraw = 1;
-                } else if (st == 180u) {
-                    g_call_state = 2u;
-                    if (ui_need_redraw) *ui_need_redraw = 1;
+                } else if (st == 180u || st == 183u) {
+                    if (g_call_state != 2u) {
+                        g_call_state = 2u;
+                        g_call_state_since_cnt = cnt;
+                        usb_push_str((st == 183u) ? "SIP 183 PROGRESS\n" : "SIP 180 RINGING\n");
+                        if (ui_need_redraw) *ui_need_redraw = 1;
+                    }
                 } else if (st == 200u && g_sip_server_ip != 0u) {
                     g_call_rtp_port = rport ? rport : 5062u;
                     if (g_call_state != 3u) {
@@ -16861,11 +17208,91 @@ static int vault_change_pin_reencrypt(uint64_t new_pp, uint64_t new_pl, uint64_t
     g_vault_pin_rounds     = SILO_PIN_ROUNDS;
     g_vault_pin_verifier   = vault_compute_pin_verifier(new_pp, new_pl, g_vault_hw_salt, SILO_PIN_ROUNDS);
     g_vault_custom_pin_set = 1u;
+    g_cfg_pin_off          = 0u;
     if (g_ufs_store_ready && !g_hw.is_qemu_virt) {
         if (!silo_ufs_store_save()) return 0;
     }
     vault_set_msg("CUSTOM PIN SAVED (64-RND)");
     return 1;
+}
+
+static int vault_set_pin_lock_enabled(uint32_t enable) {
+    if (!g_secret_unlocked) return 0;
+    if (enable == 0u) {
+        if (g_vault_custom_pin_set != 0u) {
+            uint8_t  pts[16][48];
+            char     lbls[16][17];
+            uint32_t lens[16];
+            uint8_t  occ[16];
+            for (uint32_t s = 0u; s < 16u; s++) {
+                occ[s]  = 0u;
+                lens[s] = 0u;
+                silo_zero_volatile((volatile uint8_t *)pts[s], 48u);
+                silo_zero_volatile((volatile uint8_t *)lbls[s], 17u);
+                if (g_secret_occ_mask & (uint16_t)(1u << s)) {
+                    uint32_t pn = secret_read_slot_plain(s, pts[s], 48u);
+                    uint32_t ll = 0u;
+                    for (uint32_t c = 0u; c < 16u; c++) {
+                        uint8_t ch = g_secret_slots[s][12u + c];
+                        if (ch == 0u) break;
+                        lbls[s][ll++] = (char)ch;
+                    }
+                    lbls[s][ll] = '\0';
+                    if (ll == 0u) (void)vlt_copy_str(lbls[s], 17u, 0u, vault_default_slot_label(s));
+                    lens[s] = pn;
+                    occ[s]  = 1u;
+                }
+            }
+            uint64_t old_pp = g_secret_pin_packed;
+            uint64_t old_pl = g_secret_pin_len;
+            uint32_t old_fp = g_secret_fp32;
+            uint64_t def_fp = silo_secret_kdf_fingerprint(0x1337ULL, 4ULL);
+            if ((def_fp >> 32) != 1ULL) {
+                for (uint32_t s = 0u; s < 16u; s++) {
+                    silo_zero_volatile((volatile uint8_t *)pts[s], 48u);
+                    silo_zero_volatile((volatile uint8_t *)lbls[s], 17u);
+                }
+                return 0;
+            }
+            g_secret_pin_packed = 0x1337ULL;
+            g_secret_pin_len    = 4ULL;
+            g_secret_fp32       = (uint32_t)(def_fp & 0xFFFFFFFFULL);
+            int all_ok = 1;
+            for (uint32_t s = 0u; s < 16u; s++) {
+                if (occ[s] && !secret_put_slot_internal(s, lbls[s], pts[s], lens[s], 0)) {
+                    all_ok = 0;
+                    break;
+                }
+            }
+            for (uint32_t s = 0u; s < 16u; s++) {
+                silo_zero_volatile((volatile uint8_t *)pts[s], 48u);
+                silo_zero_volatile((volatile uint8_t *)lbls[s], 17u);
+            }
+            if (!all_ok) {
+                g_secret_pin_packed = old_pp;
+                g_secret_pin_len    = old_pl;
+                g_secret_fp32       = old_fp;
+                return 0;
+            }
+            g_vault_custom_pin_set = 0u;
+            g_vault_hw_salt        = 0ULL;
+            g_vault_pin_verifier   = 0ULL;
+            g_vault_pin_rounds     = SILO_PIN_ROUNDS;
+        }
+        g_cfg_pin_off = 1u;
+        if (g_ufs_store_ready && !g_hw.is_qemu_virt) {
+            if (!silo_ufs_store_save()) return 0;
+        }
+        vault_set_msg("PIN LOCK: OFF (DEV SAVED)");
+        return 1;
+    } else {
+        g_cfg_pin_off = 0u;
+        if (g_ufs_store_ready && !g_hw.is_qemu_virt) {
+            if (!silo_ufs_store_save()) return 0;
+        }
+        vault_set_msg("PIN LOCK: ON (SAVED)");
+        return 1;
+    }
 }
 
 static void vault_draw_unlocked_ui(uint32_t kbd_mode, uint32_t prev_key) {
@@ -17037,6 +17464,12 @@ static void vault_draw_unlocked_ui(uint32_t kbd_mode, uint32_t prev_key) {
         settings_draw_pill(1036u, 1836u, 248u, 84u,
                            (g_cfg_cell_rat == 0x000403FEu) ? "RAT:NR+LTE" : "RAT:LTE",
                            2u, 0xFF33280Eu, FB_AMBER, FB_AMBER);
+        settings_draw_pill(60u, 1972u, 420u, 84u,
+                           g_cfg_pin_off ? "PIN LOCK: OFF" : "PIN LOCK: ON",
+                           3u,
+                           g_cfg_pin_off ? 0xFF33280Eu : 0xFF0A3327u,
+                           g_cfg_pin_off ? FB_AMBER    : FB_GREEN,
+                           g_cfg_pin_off ? FB_AMBER    : FB_GREEN);
     }
 }
 
@@ -18135,6 +18568,12 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                 con_puts("UFS fDeviceInit    : ");
                 if ((dinit >> 32) == 1ULL) {
                     con_puts_col(FB_GREEN, "READY\n");
+                    if (ufs_enable_pwm_2lane((uint64_t)(uintptr_t)g_ufs_dma_buf)) {
+                        con_puts_col(FB_GREEN, "UFS Link Speed     : PWM-G1 2-LANE (2x)\n");
+                    } else {
+                        ufs_recover_link_raw((uint64_t)(uintptr_t)g_ufs_dma_buf);
+                        con_puts_col(FB_AMBER, "UFS Link Speed     : PWM-G1 1-LANE (fallback)\n");
+                    }
                 } else {
                     con_puts_col(FB_AMBER, "ERR="); con_puthex(dinit); con_puts("\n");
                 }
@@ -18907,6 +19346,31 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
             g_lock_pressed_key = 0xFFu;
             g_auto_net_ran = 0u;
             g_post_pin_auto_net_pend = 0u;
+            if (!g_hw.is_qemu_virt && g_cfg_pin_off != 0u && !g_vault_custom_pin_set) {
+                uint32_t vfp = 0u;
+                if (vault_verify_pin_any(0x1337ULL, 4ULL, &vfp)) {
+                    uint64_t fp = silo_secret_kdf_fingerprint(0x1337ULL, 4ULL);
+                    vault_unlocked      = 1u;
+                    vault_fp32          = (fp >> 32) ? (uint32_t)(fp & 0xFFFFFFFFULL) : vfp;
+                    g_secret_pin_packed = 0x1337ULL;
+                    g_secret_pin_len    = 4ULL;
+                    g_secret_unlocked   = 1u;
+                    g_secret_fp32       = vault_fp32;
+                    vault_hydrate_settings_from_slots();
+                    g_lock_state        = 0u;
+                    g_screen_blanked    = 0u;
+                    g_lock_fp_status    = 3u;
+                    g_lock_pressed_key  = 0xFFu;
+                    active_app          = (g_cfg_home_tab < 5u) ? g_cfg_home_tab : 0u;
+                    if (g_vault_auto_net) {
+                        uint64_t t_un = 0ULL;
+                        __asm__ __volatile__("mrs %0, cntpct_el0" : "=r"(t_un));
+                        g_auto_net_not_before = t_un + freq * 2ULL;
+                        g_post_pin_auto_net_pend = 1u;
+                    }
+                    con_puts_col(FB_AMBER, "PIN LOCK: OFF (DEV AUTO-UNLOCK)\n");
+                }
+            }
             shield_init_boot(g_vault_gpt_b3);
             uint32_t last_lock_clk = 0xFFFFFFFFu;
             uint64_t pwr_hold_start = 0ULL;
@@ -19176,6 +19640,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                             usb_push_str(" pdp="); usb_push_dec((uint64_t)g_cfg_cell_pdp);
                             usb_push_str(" rat="); usb_push_hex64((uint64_t)g_cfg_cell_rat);
                             usb_push_str(" savedWifi="); usb_push_hex64((uint64_t)g_saved_wifi_mask);
+                            usb_push_str(" pinOff="); usb_push_dec((uint64_t)g_cfg_pin_off);
                             usb_push_str("\n");
                         } else if (b == 's') {
                             usb_push_str("[STATE] lock="); usb_push_dec((uint64_t)g_lock_state);
@@ -19211,6 +19676,10 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                             usb_push_str(" trip="); usb_push_dec((uint64_t)g_shield_tripped);
                             usb_push_str(" bootMs="); usb_push_dec(g_boot_to_usb_ms);
                             usb_push_str(" ufsM="); usb_push_dec((uint64_t)(g_ufs_multi_state == 1 ? 1 : 0));
+                            usb_push_str(" pinOff="); usb_push_dec((uint64_t)g_cfg_pin_off);
+                            usb_push_str(" cellUp="); usb_push_dec((uint64_t)g_cell_data_up);
+                            usb_push_str(" cellReg="); usb_push_dec((uint64_t)g_cell_reg_state);
+                            usb_push_str(" cellRat="); usb_push_dec((uint64_t)g_cell_rat);
                             usb_push_str("\n");
                         } else if (b == 'W') {
                             /* Disambiguate 1-byte 'W' (FETCH WEB) vs >=8-byte "WF..." (SWF1)! */
@@ -19460,6 +19929,47 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                         } else if (b == 'p') {
                             fdt_scan_slc_acpm_dvfs();
                             acpm_diag_dump_channels_and_slc_probe();
+                        } else if (b == 'I') {
+                            ufs_probe_multiblk_cmd();
+                        } else if (b == '0') {
+                            uint32_t rch = (g_cfg_cell_slot == 0u) ? 245u : 246u;
+                            uint32_t rlen = 0u, rc0 = 99u, r_reg = 0u, r_rat = 0u, r_rej = 0u, r_tac = 0u;
+                            volatile uint32_t * ripc = (volatile uint32_t *)(uintptr_t)MODEM_IPC_BASE;
+                            if (!g_hw.is_qemu_virt && ripc[0] == 0x000000AAu) {
+                                rc0 = modem_cell_tx_lean_wait(rch, 0x0701u, 0x489u, silo_modem_build_simple_req(0x0701u, 0x489u), 5000u, &rlen);
+                                if (rc0 == 0u) {
+                                    uint64_t pr = silo_modem_parse_ps_reg(rlen);
+                                    if (pr >> 63) {
+                                        r_reg = (uint32_t)((pr >> 32) & 0xFFULL);
+                                        r_rej = (uint32_t)((pr >> 24) & 0xFFULL);
+                                        r_rat = (uint32_t)((pr >> 16) & 0xFFULL);
+                                        r_tac = (uint32_t)(pr & 0xFFFFULL);
+                                        g_cell_reg_state = r_reg;
+                                        g_cell_rat = r_rat;
+                                    }
+                                }
+                            }
+                            usb_push_str("CELL PS_REG: rc="); usb_push_dec((uint64_t)rc0);
+                            usb_push_str(" reg="); usb_push_dec((uint64_t)r_reg);
+                            usb_push_str(" rat="); usb_push_dec((uint64_t)r_rat);
+                            usb_push_str(" rej="); usb_push_dec((uint64_t)r_rej);
+                            usb_push_str(" tac=0x"); usb_push_hex64((uint64_t)r_tac);
+                            usb_push_str(" bm=0x"); usb_push_hex64((uint64_t)g_cfg_cell_rat);
+                            usb_push_str("\n");
+                        } else if (b == 'e') {
+                            ufs_probe_hs_gear_cmd();
+                        } else if (b == 'l') {
+                            if (!g_secret_unlocked) {
+                                usb_push_str("PIN LOCK: DENIED (LOCKED)\n");
+                            } else {
+                                (void)vault_set_pin_lock_enabled(g_cfg_pin_off ? 1u : 0u);
+                                vault_fp32 = g_secret_fp32;
+                                usb_push_str("PIN LOCK: ");
+                                usb_push_str(g_cfg_pin_off ? "OFF" : "ON");
+                                usb_push_str(" (seq="); usb_push_dec((uint64_t)g_ufs_store_seq);
+                                usb_push_str(")\n");
+                                ui_need_redraw = 1;
+                            }
                         } else if (b == 'u') {
                             g_cfg_call_force_cell ^= 1u;
                             usb_push_str("CALL ROUTE: forceCell="); usb_push_dec((uint64_t)g_cfg_call_force_cell);
@@ -20193,6 +20703,11 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                         settings_save_cfg3((g_cfg_cell_rat == 0x000403FEu) ? "RAT NR+LTE" : "RAT LTE");
                                         ui_need_redraw = 1;
                                     }
+                                } else if (ty >= 1972u && ty < 2056u && tx >= 60u && tx < 480u) {
+                                    ui_haptic_click();
+                                    (void)vault_set_pin_lock_enabled(g_cfg_pin_off ? 1u : 0u);
+                                    vault_fp32 = g_secret_fp32;
+                                    ui_need_redraw = 1;
                                 } else if (ty >= 344u && ty < 412u) {
                                     if (tx >= 504u && tx < 672u) {
                                         ui_haptic_click();
@@ -20928,8 +21443,9 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                 }
 
                 /* 3d. Automatic post-PIN dual-radio bring-up: Cellular first so ~3 min UDL never starves/deauths Wi-Fi! */
-                if (g_lock_state == 0u && g_post_pin_auto_net_pend != 0u && g_secret_unlocked != 0u) {
+                if (g_lock_state == 0u && g_post_pin_auto_net_pend != 0u && g_secret_unlocked != 0u && now >= g_auto_net_not_before) {
                     g_post_pin_auto_net_pend = 0u;
+                    g_auto_net_not_before = 0ULL;
                     g_auto_net_ran = 1u;
                     /* A. Cellular (if enabled in SILOCFG3 and not already up) */
                     if (!g_cfg_airplane && g_cfg_cell_en && !g_cell_data_up && !g_hw.is_qemu_virt) {
@@ -20939,8 +21455,22 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                             volatile uint32_t * aipc = (volatile uint32_t *)(uintptr_t)MODEM_IPC_BASE;
                             el2_dcache_civac_range(MODEM_IPC_BASE, 0x40ULL);
                             uint32_t s2h1_r = el2_hw_read32(0x12092000ULL);
-                            if (aipc[0] == 0x000000AAu && s2h1_r == 0u) {
-                                usb_push_str("[AUTO-NET] CELL soft retry 1/1 (magic=0xaa, s2mpu=0)\n");
+                            uint32_t wake_gpa5 = (uint32_t)((silo_modem_probe_sim_det() >> 8) & 0x7ULL);
+                            if (aipc[0] == 0x000000AAu && s2h1_r == 0u && (wake_gpa5 & 4u) == 0u) {
+                                /* Probe AP->CP doorbell wakeup before resorting to cold UDL */
+                                (void)silo_modem_write_bar0(0u, 0x00010000u);
+                                (void)silo_modem_read_bar0(0u);
+                                for (uint32_t wk = 0u; wk < 20u; wk++) {
+                                    (void)el2_delay_ms(50ULL);
+                                    wake_gpa5 = (uint32_t)((silo_modem_probe_sim_det() >> 8) & 0x7ULL);
+                                    if (wake_gpa5 & 4u) break;
+                                }
+                                usb_push_str("[AUTO-NET] CELL wake probe gpa5=");
+                                usb_push_dec((uint64_t)wake_gpa5); usb_push_str("\n");
+                                usb_flush_tx_ms(10u);
+                            }
+                            if (aipc[0] == 0x000000AAu && s2h1_r == 0u && (wake_gpa5 & 4u) != 0u) {
+                                usb_push_str("[AUTO-NET] CELL soft retry 1/1 (magic=0xaa, cpAct=1, s2mpu=0)\n");
                                 usb_flush_tx_ms(20u);
                                 (void)el2_delay_ms(500ULL);
                                 (void)silo_wdt_tame();

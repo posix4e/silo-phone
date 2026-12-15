@@ -258,6 +258,7 @@ theorem dma_layout_non_overlapping_and_aligned :
     isValidDmaRegion dmaCmdUpiuOff 512 = true ∧
     isValidDmaRegion dmaRspUpiuOff 512 = true ∧
     isValidDmaRegion dmaPrdtOff 128 = true ∧
+    isValidDmaRegion dmaPrdtOff 2048 = true ∧
     isValidDmaRegion dmaDataOff 4096 = true ∧
     (dmaUtrdOff &&& 0x3FF) == 0 ∧
     (dmaUcdOff &&& 0x7F) == 0 ∧
@@ -266,6 +267,7 @@ theorem dma_layout_non_overlapping_and_aligned :
     dmaCmdUpiuOff + 512 <= dmaRspUpiuOff ∧
     dmaRspUpiuOff + 512 <= dmaPrdtOff ∧
     dmaPrdtOff + 128 <= dmaDataOff ∧
+    dmaPrdtOff + 2048 <= dmaDataOff ∧
     dmaDataOff + 4096 <= dmaTotalSize := by
   decide
 
@@ -534,7 +536,12 @@ private def submitSlot0 (dmaPhysBase : UInt64) (isScsi : Bool) : BaseIO UInt64 :
     let smuAbort ← vsRead32 vsSmuRdAbort
     -- Active-low clear of slot 0 (`~1 = 0xFFFFFFFE`, works cleanly via `fixed-prdt-req_list-ocs`)
     hciWrite32 regUtrlclr 0xFFFFFFFE
-    let _ ← pollDbrClear 1 200000
+    let clrOk ← pollDbrClear 1 200000
+    if !clrOk then
+      hciWrite32 regUtrlrsr 0
+      let _ ← pollUtrlRsr 0 200000
+      hciWrite32 regUtrlrsr 1
+      let _ ← pollUtrlRsr 1 200000
     dmaSync 0
     let dw2 ← dmaRead32 (dmaUtrdOff + 0x08)
     let ocs := dw2.toUInt64 &&& 0xFF
@@ -728,17 +735,31 @@ private partial def readBlockRetry (dmaPhysBase lun lba tries : UInt64) : BaseIO
 def readBlock (dmaPhysBase lun lba : UInt64) : BaseIO UInt64 :=
   readBlockRetry dmaPhysBase lun lba 6
 
+/-- Fills `blocks` contiguous 16-byte standard JEDEC PRDT entries (`des3 = 0x0FFF`, `CRYPTO_ENABLE = 0`)
+    starting at `dmaPrdtOff` (`0x800`), covering `[dataPhysBase, dataPhysBase + blocks * 4096)`. -/
+private partial def fillPrdt4kLoop (idx blocks dataPhysBase : UInt64) : BaseIO Unit := do
+  if idx >= blocks then return ()
+  let entryOff := dmaPrdtOff + idx * 16
+  let segPhys  := dataPhysBase + idx * ufsBlockSize
+  dmaWrite32 (entryOff + 0x00) (segPhys &&& 0xFFFFFFFF).toUInt32
+  dmaWrite32 (entryOff + 0x04) (segPhys >>> 32).toUInt32
+  dmaWrite32 (entryOff + 0x08) 0
+  dmaWrite32 (entryOff + 0x0C) prdtDbc4096
+  fillPrdt4kLoop (idx + 1) blocks dataPhysBase
+
 /-- Prepares and submits a multi-block (`1..16` × 4096-byte) SCSI `READ(10)` directly into
-    4 KiB-aligned `dataPhysBase` using a single zero-padded PRDT entry (`CRYPTO_ENABLE = 0`).
+    4 KiB-aligned `dataPhysBase` using `blocks` separate 4 KiB PRDT entries at 16-byte JEDEC stride
+    (`DESCTYPE=0`, confirmed live via `'I'` probe on Tensor G4 without `SMC_CMD_FMP_SECURITY`).
     Caller MUST invalidate CPU cache for `[dataPhysBase, dataPhysBase + blocks * 4096)` around DMA. -/
 private def readBlocksOnce (dmaPhysBase dataPhysBase lun lba blocks : UInt64) : BaseIO UInt64 := do
   if blocks == 0 || blocks > 16 || dataPhysBase == 0 || (dataPhysBase &&& 0xFFF) != 0 then
     return ((0xE1 : UInt64) <<< 56) ||| (blocks &&& 0xFFFF)
   let totalBytes : UInt64 := blocks * ufsBlockSize
+  let zeroWords  : UInt64 := if blocks * 4 < 32 then 32 else blocks * 4
   dmaZeroWords dmaUtrdOff 8
   dmaZeroWords dmaCmdUpiuOff 16
   dmaZeroWords dmaRspUpiuOff 16
-  dmaZeroWords dmaPrdtOff 32
+  dmaZeroWords dmaPrdtOff zeroWords
 
   let ucdPhys := dmaPhysBase + dmaUcdOff
   dmaWrite32 (dmaUtrdOff + 0x00) utrdDw0Read10
@@ -748,7 +769,7 @@ private def readBlocksOnce (dmaPhysBase dataPhysBase lun lba blocks : UInt64) : 
   dmaWrite32 (dmaUtrdOff + 0x10) (ucdPhys &&& 0xFFFFFFFF).toUInt32
   dmaWrite32 (dmaUtrdOff + 0x14) (ucdPhys >>> 32).toUInt32
   dmaWrite32 (dmaUtrdOff + 0x18) utrdDw6Rsp
-  dmaWrite32 (dmaUtrdOff + 0x1C) utrdDw7Prdt1
+  dmaWrite32 (dmaUtrdOff + 0x1C) (utrdDw7Prdt0 ||| blocks.toUInt32)
 
   dmaWrite32 (dmaCmdUpiuOff + 0x00) (cmdUpiuDw0 upiuTxnCommand upiuFlagsRead lun 0)
   dmaWrite32 (dmaCmdUpiuOff + 0x04) 0
@@ -759,10 +780,7 @@ private def readBlocksOnce (dmaPhysBase dataPhysBase lun lba blocks : UInt64) : 
   dmaWrite32 (dmaCmdUpiuOff + 0x18) (read10CdbDw6 blocks)
   dmaWrite32 (dmaCmdUpiuOff + 0x1C) 0
 
-  dmaWrite32 (dmaPrdtOff + 0x00) (dataPhysBase &&& 0xFFFFFFFF).toUInt32
-  dmaWrite32 (dmaPrdtOff + 0x04) (dataPhysBase >>> 32).toUInt32
-  dmaWrite32 (dmaPrdtOff + 0x08) 0
-  dmaWrite32 (dmaPrdtOff + 0x0C) (totalBytes - 1).toUInt32
+  fillPrdt4kLoop 0 blocks dataPhysBase
 
   submitSlot0 dmaPhysBase true
 
@@ -1041,13 +1059,9 @@ def ufsWakeAndLinkup : BaseIO UInt64 := do
   vsWrite32 vsForceHcs 0
   vsWrite32 vsClkstopCtrl 0
 
-  -- 3. Host SW reset (`exynos_ufs_init_host`) + device HW reset (`exynos_ufs_dev_hw_reset`)
+  -- 3. Host SW reset (`exynos_ufs_init_host`)
   vsWrite32 vsSwRst 0x3
   let _ ← pollSwRstClear 200000
-  vsWrite32 vsGpioOut 0
-  delayMs 2
-  vsWrite32 vsGpioOut 1
-  delayMs 15
 
   -- 4. Toggle HCE (`0 -> 1`) so UFSHCI enters clean LINK_OFF state for `DME_LINKSTARTUP`
   hciWrite32 regHce 0
@@ -1057,9 +1071,11 @@ def ufsWakeAndLinkup : BaseIO UInt64 := do
   if !hceOk then
     return ((0xEE : UInt64) <<< 56) ||| 0x00010000
 
-  -- Re-ensure clocks stay un-gated after HCE toggle and configure Exynos HCI (`exynos_ufs_config_host`)
-  vsWrite32 vsForceHcs 0
-  vsWrite32 vsClkstopCtrl 0
+  -- `exynos_ufs_hce_enable_notify` (ufs-exynos-gs.ko:0x1510..0x17bc)
+  let fh0 ← vsRead32 vsForceHcs
+  vsWrite32 vsForceHcs (fh0 &&& 0xFFFFFFEF) -- clear bit 4
+  let c8c ← vsRead32 0x08C
+  vsWrite32 0x08C (c8c ||| 0x00010000)
   vsWrite32 vs1usToCnt saved1us
   vsWrite32 vsDataReorder 0xA
   vsWrite32 vsTxPrdtSize 0x8000000C   -- PRDT_PREFECT_EN | PRDT_SET_SIZE(12)
@@ -1069,11 +1085,35 @@ def ufsWakeAndLinkup : BaseIO UInt64 := do
   vsWrite32 vsAxiBurstLen 0x98000003  -- WLU_EN | BURST_LEN(3)
   let iop0 ← vsRead32 vsIopAcgDisable
   vsWrite32 vsIopAcgDisable (iop0 &&& 0xFFFFFFFE)
+  uniproWrite32 0x39A8 0x90913C1C
+  uniproWrite32 0x39B4 0xE01C115F
+  -- `ufs_rst_n` low 21475 us (22 ms) per ufs-exynos-gs.ko:0x1690
+  vsWrite32 vsGpioOut 0
+  delayMs 22
+  vsWrite32 vsGpioOut 1
+  delayMs 15
+  let fh1 ← vsRead32 vsForceHcs
+  vsWrite32 vsForceHcs (fh1 ||| 0x00000DE0)
+  let cs0 ← vsRead32 vsClkstopCtrl
+  vsWrite32 vsClkstopCtrl (cs0 &&& 0xFFFFFFE8) -- clear bits 0..2,4 (~0x17)
+  vsWrite32 0x114 0x00000022
+  vsWrite32 0x110 0x00000001
 
-  -- 5. Apply `zuma/ufs-cal.h` `init_cfg_evt1` (UNIPRO + PCS + PMA) across 2 lanes
-  uniproWrite32 0x044 savedPrd
+  -- 5. `exynos_ufs_link_startup_notify` PRE (ufs-exynos-gs.ko:0x1954..0x1a80)
+  vsWrite32 0x07C 0x80002020
+  vsWrite32 0x080 0x80000007
+  vsWrite32 0x084 0x80000017
+  uniproWrite32 0x39A8 0x90913C1C
+  uniproWrite32 0x39B4 0xE01C115F
+  let fh2 ← vsRead32 vsForceHcs
+  vsWrite32 vsForceHcs (fh2 &&& 0xFFFFFBDF) -- clear bits 5 & 10 (~0x420)
+
+  -- Match UNIPRO+0x0044 (16e9/178e6 = 89 = 0x59) to `1us=0xB2` and `applyPcsLane` 178 MHz table
+  let _ := savedPrd
+  let _ := saved2808
+  uniproWrite32 0x044 0x00000059
   uniproWrite32 0x2800 0x40
-  uniproWrite32 0x2808 saved2808
+  uniproWrite32 0x2808 0x00000022
   applyPcsLane 0
   applyPcsLane 1
   uniproWrite32 0x2800 0x00
@@ -1102,20 +1142,181 @@ def ufsWakeAndLinkup : BaseIO UInt64 := do
   let c0 ← pollPmaCalDone 0x000 200000
   let c1 ← pollPmaCalDone 0x800 200000
   let calBits : UInt64 := (if c0 then 1 else 0) ||| (if c1 then 2 else 0)
+  let fh3 ← vsRead32 vsForceHcs
+  vsWrite32 vsForceHcs (fh3 ||| 0x00000400) -- set bit 10 before DME_LINKSTARTUP
 
   -- 6. Execute `DME_LINKSTARTUP` (`0x16`)
   let ls ← tryLinkStartup 3
   if (ls >>> 32) != 1 then
     return ls ||| (calBits <<< 48)
 
-  -- 7. Apply `post_init_cfg_evt1` (`zuma/ufs-cal.h:255`) + re-init SMU + enable UTRL
+  -- 7. Apply `post_init_cfg_evt1` (`zuma/ufs-cal.h:255`, incl. `0x3348`/`0x334C`) + re-init SMU + enable UTRL
+  let fh4 ← vsRead32 vsForceHcs
+  vsWrite32 vsForceHcs (fh4 &&& 0xFFFFFBDF)
+  let v3348 ← uniproRead32 0x3348
+  if (v3348 &&& 0x80) != 0 && (v3348 &&& 0x7E) == 0 then
+    uniproWrite32 0x3348 0x82
+  else if (v3348 &&& 0x80) == 0 && (v3348 &&& 0x03) != 0x03 then
+    uniproWrite32 0x3348 (v3348 ||| 0x03)
+  let v334c ← uniproRead32 0x334C
+  if (v334c &&& 0x80) != 0 && (v334c &&& 0x7E) == 0 then
+    uniproWrite32 0x334C 0x82
+  else if (v334c &&& 0x80) == 0 && (v334c &&& 0x03) != 0x03 then
+    uniproWrite32 0x334C (v334c ||| 0x03)
   uniproWrite32 0x38A4 0x01
   uniproWrite32 0x3290 0x3E8
   uniproWrite32 0x38A4 0x00
+  let fh5 ← vsRead32 vsForceHcs
+  vsWrite32 vsForceHcs (fh5 ||| 0x00000400)
   let _ ← smcCall4 0xC2001850 0 0 0 -- SMC_CMD_SMU(SMU_INIT, SMU_EMBEDDED, 0)
   hciWrite32 regIs isClearAllMask
   hciWrite32 regUtrlrsr 1
   let _ ← pollUtrlRsr 1 100000
   return ((1 : UInt64) <<< 32) ||| (calBits <<< 24) ||| (ls &&& 0xFFFF)
+
+/-! ## 12. Zero-PMA UniPro HS Gear-Shift (`SLOWAUTO` PWM-G1 -> `HS-G1` / `HS-G3` / `HS-G4`) -/
+
+private def dmeGetRaw (attrId genSelIdx : UInt64) : BaseIO UInt64 := do
+  let hcs ← hciRead32 regHcs
+  if (hcs &&& hcsUcrdyMask) == 0 then return 0
+  hciWrite32 regIs isUccsMask
+  hciWrite32 regUcmdarg1 ((attrId <<< 16) ||| (genSelIdx &&& 0xFFFF)).toUInt32
+  hciWrite32 regUcmdarg2 0
+  hciWrite32 regUcmdarg3 0
+  hciWrite32 regUiccmd 0x00000001 -- DME_GET
+  let ok ← pollIsBits isUccsMask 400000
+  let arg2 ← hciRead32 regUcmdarg2
+  let arg3 ← hciRead32 regUcmdarg3
+  hciWrite32 regIs isUccsMask
+  if !ok || (arg2 &&& 0xFF) != 0 then
+    return 0
+  return ((1 : UInt64) <<< 32) ||| arg3.toUInt64
+
+private def dmeSetRaw (attrId genSelIdx val : UInt64) : BaseIO UInt32 := do
+  let hcs ← hciRead32 regHcs
+  if (hcs &&& hcsUcrdyMask) == 0 then return 0x100
+  hciWrite32 regIs isUccsMask
+  hciWrite32 regUcmdarg1 ((attrId <<< 16) ||| (genSelIdx &&& 0xFFFF)).toUInt32
+  hciWrite32 regUcmdarg2 0
+  hciWrite32 regUcmdarg3 val.toUInt32
+  hciWrite32 regUiccmd 0x00000002 -- DME_SET
+  let ok ← pollIsBits isUccsMask 400000
+  let arg2 ← hciRead32 regUcmdarg2
+  hciWrite32 regIs isUccsMask
+  if !ok then return 0x200
+  if (arg2 &&& 0xFF) != 0 then return 0x300 ||| (arg2 &&& 0xFF)
+  return 0
+
+@[export silo_ufs_dme_set]
+def dmeSet (attrId genSelIdx val : UInt64) : BaseIO UInt64 := do
+  let rc ← dmeSetRaw attrId genSelIdx val
+  if rc != 0 then
+    return ((0xED : UInt64) <<< 56) ||| (attrId <<< 16) ||| rc.toUInt64
+  return ((1 : UInt64) <<< 32)
+
+-- `ufs_cal_config_uic` writes `calib_of_hs_rate_a/b` directly to UNIPRO (NO 0x13280040 lane wrapper!)
+private def applyHsCalDirect : BaseIO Unit := do
+  uniproWrite32 0x3350 0x0001
+  uniproWrite32 0x4104 0x1F80
+  uniproWrite32 0x4108 0x6E40
+  uniproWrite32 0x410C 0x4EC0
+  uniproWrite32 0x32C0 0x2EE0
+  uniproWrite32 0x32C4 0x7D00
+  uniproWrite32 0x32C8 0x3E80
+  uniproWrite32 0x7888 0x1F80
+  uniproWrite32 0x788C 0x6E40
+  uniproWrite32 0x7890 0x4EC0
+  uniproWrite32 0x78B8 0x2EE0
+  uniproWrite32 0x78BC 0x7D00
+  uniproWrite32 0x78C0 0x3E80
+
+/-- Shifts an active Tensor G4 UniPro link to HS gear `min(targetGear, PA_MAXRXHSGEAR)`
+    with zero PMA writes (`ufs-exynos-gs.ko` `exynos_ufs_pwr_change_notify` / `calib_of_hs_rate_a/b`).
+    Returns `(1 << 63) | (upmcrs << 48) | (txL << 40) | (rxL << 32) | (pwr << 16) | (txG << 8) | rxG` on success,
+    or `0xEBxx...` diagnostic word on failure. -/
+@[export silo_ufs_set_hs_gear]
+def setHsGear (targetGear hsSeries pwrMode : UInt64) : BaseIO UInt64 := do
+  let idle ← pollDbrClear 0xFFFFFFFF 200000
+  if !idle then
+    return ((0xEB00 : UInt64) <<< 48)
+  let r0 ← dmeGetRaw 0x1587 0 -- PA_MAXRXHSGEAR
+  let r1 ← dmeGetRaw 0x1520 0 -- PA_AVAILTXDATALANES
+  let r2 ← dmeGetRaw 0x1540 0 -- PA_AVAILRXDATALANES
+  let r3 ← dmeGetRaw 0x1561 0 -- PA_CONNECTEDTXDATALANES
+  let r4 ← dmeGetRaw 0x1581 0 -- PA_CONNECTEDRXDATALANES
+  let ok0 := (r0 >>> 32) == 1
+  let ok1 := (r1 >>> 32) == 1
+  let ok2 := (r2 >>> 32) == 1
+  let ok3 := (r3 >>> 32) == 1
+  let ok4 := (r4 >>> 32) == 1
+  if !ok0 || !ok1 || !ok2 || !ok3 || !ok4 then
+    let m : UInt64 := (if ok0 then 1 else 0) ||| (if ok1 then 2 else 0) |||
+                      (if ok2 then 4 else 0) ||| (if ok3 then 8 else 0) ||| (if ok4 then 16 else 0)
+    return ((0xEB01 : UInt64) <<< 48) ||| m
+  let maxRxG  := r0 &&& 0xFFFFFFFF
+  let availTx := r1 &&& 0xFFFFFFFF
+  let availRx := r2 &&& 0xFFFFFFFF
+  let connTx  := r3 &&& 0xFFFFFFFF
+  let connRx  := r4 &&& 0xFFFFFFFF
+  let g       := if targetGear < maxRxG then targetGear else maxRxG
+  let txL     := if connTx < availTx then connTx else availTx
+  let rxL     := if connRx < availRx then connRx else availRx
+  if g == 0 || txL == 0 || rxL == 0 then
+    return ((0xEB02 : UInt64) <<< 48) ||| (g <<< 16) ||| (txL <<< 8) ||| rxL
+
+  -- PRE_CHANGE (exynos_ufs_pwr_change_notify:0x1e34..0x1edc)
+  let f0 ← vsRead32 vsForceHcs
+  vsWrite32 vsForceHcs (f0 &&& 0xFFFFFBDF) -- clear bits 5 & 10 (~0x420)
+  let u0 ← uniproRead32 0x4844
+  uniproWrite32 0x4844 (u0 ||| 0x8000)
+  applyHsCalDirect
+  let f1 ← vsRead32 vsForceHcs
+  vsWrite32 vsForceHcs (f1 ||| 0x00000400) -- set bit 10
+
+  -- DME_SET sequence
+  let e1 ← dmeSetRaw 0x1568 0 g        -- PA_TXGEAR
+  let e2 ← dmeSetRaw 0x1583 0 g        -- PA_RXGEAR
+  let e3 ← dmeSetRaw 0x156A 0 hsSeries -- PA_HSSERIES
+  let e4 ← dmeSetRaw 0x1569 0 1        -- PA_TXTERMINATION
+  let e5 ← dmeSetRaw 0x1584 0 1        -- PA_RXTERMINATION
+  let e6 ← dmeSetRaw 0x1560 0 txL      -- PA_ACTIVETXDATALANES
+  let e7 ← dmeSetRaw 0x1580 0 rxL      -- PA_ACTIVERXDATALANES
+  if e1 != 0 then return ((0xEB03 : UInt64) <<< 48) ||| ((1 : UInt64) <<< 16) ||| e1.toUInt64
+  if e2 != 0 then return ((0xEB03 : UInt64) <<< 48) ||| ((2 : UInt64) <<< 16) ||| e2.toUInt64
+  if e3 != 0 then return ((0xEB03 : UInt64) <<< 48) ||| ((3 : UInt64) <<< 16) ||| e3.toUInt64
+  if e4 != 0 then return ((0xEB03 : UInt64) <<< 48) ||| ((4 : UInt64) <<< 16) ||| e4.toUInt64
+  if e5 != 0 then return ((0xEB03 : UInt64) <<< 48) ||| ((5 : UInt64) <<< 16) ||| e5.toUInt64
+  if e6 != 0 then return ((0xEB03 : UInt64) <<< 48) ||| ((6 : UInt64) <<< 16) ||| e6.toUInt64
+  if e7 != 0 then return ((0xEB03 : UInt64) <<< 48) ||| ((7 : UInt64) <<< 16) ||| e7.toUInt64
+
+  -- Clear IS.UPMS + IS.UE (0x14; NOT in isClearAllMask for bit 4!), then trigger PA_PWRMODE
+  hciWrite32 regIs 0x00000014
+  let ep ← dmeSetRaw 0x1571 0 pwrMode  -- PA_PWRMODE (0x11 = FAST_MODE)
+  if ep != 0 then return ((0xEB04 : UInt64) <<< 48) ||| ep.toUInt64
+  let upmsOk ← pollIsBits 0x00000010 600000
+  let isReg  ← hciRead32 regIs
+  let hcs    ← hciRead32 regHcs
+  hciWrite32 regIs 0x00000014
+  let upmcrs : UInt64 := (hcs.toUInt64 >>> 8) &&& 0x7
+  if !upmsOk || upmcrs != 1 then
+    return ((0xEB05 : UInt64) <<< 48) ||| (upmcrs <<< 32) |||
+           ((isReg.toUInt64 &&& 0xFFFF) <<< 16) ||| (hcs.toUInt64 &&& 0xFFFF)
+
+  -- POST_CHANGE (exynos_ufs_pwr_change_notify:0x1ee0..0x2014)
+  let txAct ← uniproRead32 0x3180
+  let rxAct ← uniproRead32 0x3200
+  let f2 ← vsRead32 vsForceHcs
+  vsWrite32 vsForceHcs (f2 &&& 0xFFFFFBDF)
+  let f3 ← vsRead32 vsForceHcs
+  vsWrite32 vsForceHcs (f3 ||| 0x00000400)
+  if txAct == 0 || txAct != rxAct then
+    return ((0xEB06 : UInt64) <<< 48) ||| ((txAct.toUInt64 &&& 0xFFFF) <<< 16) ||| (rxAct.toUInt64 &&& 0xFFFF)
+
+  let curRxG ← dmeGetRaw 0x1583 0
+  let curTxG ← dmeGetRaw 0x1568 0
+  let curPwr ← dmeGetRaw 0x1571 0
+  return ((1 : UInt64) <<< 63) ||| (upmcrs <<< 48) ||| (txL <<< 40) ||| (rxL <<< 32) |||
+         ((curPwr &&& 0xFF) <<< 16) ||| ((curTxG &&& 0xFF) <<< 8) |||
+         (curRxG &&& 0xFF)
 
 end SiloUfsRead

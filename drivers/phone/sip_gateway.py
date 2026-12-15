@@ -212,15 +212,31 @@ def compute_digest_auth(
     nonce: str,
     method: str,
     uri: str,
+    qop: str = "",
+    nc: str = "00000001",
+    cnonce: str = "",
+    opaque: str = "",
 ) -> str:
-    """RFC 2617 MD5 SIP Digest Authorization header value."""
+    """RFC 2617 MD5 SIP Digest Authorization header value (supports RFC 2069 and qop=auth)."""
     ha1 = hashlib.md5(f"{user}:{realm}:{password}".encode("utf-8")).hexdigest()
-    ha2 = hashlib.md5(f"{method}:{uri}".encode("utf-8")).hexdigest()
-    resp = hashlib.md5(f"{ha1}:{nonce}:{ha2}".encode("utf-8")).hexdigest()
-    return (
-        f'Digest username="{user}", realm="{realm}", nonce="{nonce}", '
-        f'uri="{uri}", response="{resp}", algorithm=MD5'
-    )
+    ha2 = hashlib.md5(f"{method.upper()}:{uri}".encode("utf-8")).hexdigest()
+    qop_tokens = [t.strip().lower() for t in qop.split(",") if t.strip()]
+    if "auth" in qop_tokens:
+        cn = cnonce or secrets.token_hex(8)
+        resp = hashlib.md5(f"{ha1}:{nonce}:{nc}:{cn}:auth:{ha2}".encode("utf-8")).hexdigest()
+        hdr = (
+            f'Digest username="{user}", realm="{realm}", nonce="{nonce}", '
+            f'uri="{uri}", response="{resp}", algorithm=MD5, qop=auth, nc={nc}, cnonce="{cn}"'
+        )
+    else:
+        resp = hashlib.md5(f"{ha1}:{nonce}:{ha2}".encode("utf-8")).hexdigest()
+        hdr = (
+            f'Digest username="{user}", realm="{realm}", nonce="{nonce}", '
+            f'uri="{uri}", response="{resp}", algorithm=MD5'
+        )
+    if opaque:
+        hdr += f', opaque="{opaque}"'
+    return hdr
 
 
 def parse_www_authenticate(header_val: str) -> dict:
@@ -232,6 +248,32 @@ def parse_www_authenticate(header_val: str) -> dict:
     return out
 
 
+def parse_via_nat_params(via_hdr: str) -> tuple[str, int]:
+    """Extract RFC 3581 received=<ip> and rport=<port> from a Via header."""
+    m_ip = re.search(r"(?:^|;)\s*received=([0-9.]+)", via_hdr, re.IGNORECASE)
+    m_pt = re.search(r"(?:^|;)\s*rport=(\d+)", via_hdr, re.IGNORECASE)
+    rec_ip = m_ip.group(1) if m_ip else ""
+    rec_port = int(m_pt.group(1)) if m_pt else 0
+    return rec_ip, rec_port
+
+
+def extract_to_tag(to_hdr: str) -> str:
+    """Extract ;tag=<val> from a SIP To/From header."""
+    m = re.search(r";\s*tag=([^;\s>]+)", to_hdr, re.IGNORECASE)
+    return m.group(1) if m else ""
+
+
+def extract_contact_uri(contact_hdr: str) -> str:
+    """Extract sip:/sips: URI from a SIP Contact header."""
+    if not contact_hdr:
+        return ""
+    m = re.search(r"<([^>]+)>", contact_hdr)
+    if m:
+        return m.group(1).strip()
+    m2 = re.search(r"(sips?:[^\s;>,]+)", contact_hdr, re.IGNORECASE)
+    return m2.group(1).strip() if m2 else ""
+
+
 def verify_digest_auth(
     header_val: str,
     expected_user: str,
@@ -239,6 +281,7 @@ def verify_digest_auth(
     expected_realm: str,
     valid_nonces: set[str],
     method: str,
+    expected_opaque: str = "",
 ) -> tuple[bool, str]:
     """Verify RFC 2617 MD5 Digest Authorization/Proxy-Authorization header (constant-time)."""
     if not header_val or not header_val.strip().lower().startswith("digest "):
@@ -257,12 +300,24 @@ def verify_digest_auth(
         return False, "bad_realm"
     if nonce not in valid_nonces:
         return False, "bad_nonce"
+    if expected_opaque and params.get("opaque", "") != expected_opaque:
+        return False, "bad_opaque"
     alg = params.get("algorithm", "MD5").upper()
     if alg != "MD5":
         return False, "bad_alg"
     ha1 = hashlib.md5(f"{user}:{realm}:{expected_password}".encode("utf-8")).hexdigest()
     ha2 = hashlib.md5(f"{method.upper()}:{uri}".encode("utf-8")).hexdigest()
-    expected_resp = hashlib.md5(f"{ha1}:{nonce}:{ha2}".encode("utf-8")).hexdigest()
+    qop = params.get("qop", "").strip().lower()
+    if qop:
+        if qop != "auth":
+            return False, "bad_qop"
+        nc = params.get("nc", "").strip()
+        cnonce = params.get("cnonce", "").strip()
+        if not nc or not cnonce:
+            return False, "missing_qop_params"
+        expected_resp = hashlib.md5(f"{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}".encode("utf-8")).hexdigest()
+    else:
+        expected_resp = hashlib.md5(f"{ha1}:{nonce}:{ha2}".encode("utf-8")).hexdigest()
     if not hmac.compare_digest(got_resp, expected_resp):
         return False, "bad_response"
     return True, "ok"
@@ -678,69 +733,829 @@ class SiloSipEchoServer:
 
 
 # ============================================================================
-# Optional PSTN SIP Trunk Proxy (Twilio / VoIP.ms / Telnyx — Env Password Only)
+# Two-Leg RFC 3261/2617 PSTN SIP + RTP Trunk B2BUA Proxy
+# (VoIP.ms / Telnyx / Callcentric / Twilio — Password From Env Only)
 # ============================================================================
 
-def run_trunk_proxy(bind_ip: str, local_port: int, trunk_host: str, trunk_port: int, trunk_user: str) -> int:
+def _sip_host_port(host: str, port: int) -> str:
+    return host if port == 5060 else f"{host}:{port}"
+
+
+def _normalize_dial_number(raw_num: str, e164_prefix: str) -> str:
+    cleaned = raw_num.strip()
+    if not e164_prefix or not cleaned.isascii():
+        return cleaned
+    if len(cleaned) == 10 and cleaned.isdigit():
+        return f"{e164_prefix}{cleaned}"
+    if (
+        e164_prefix.startswith("+")
+        and len(cleaned) == 10 + len(e164_prefix) - 1
+        and cleaned.isdigit()
+        and cleaned.startswith(e164_prefix[1:])
+    ):
+        return f"+{cleaned}"
+    return cleaned
+
+
+class SiloSipTrunkB2BUA:
+    """Two-leg SIP+RTP B2BUA bridging Pixel 9 Pro XL to an external PSTN SIP trunk."""
+
+    def __init__(
+        self,
+        bind_ip: str = "0.0.0.0",
+        local_sip_port: int = 5060,
+        local_rtp_port: int = 5062,
+        trunk_host: str = "",
+        trunk_port: int = 5060,
+        trunk_user: str = "",
+        trunk_password: str = "",
+        trunk_domain: str = "",
+        caller_id: str = "",
+        e164_prefix: str = "",
+        register: bool = True,
+        register_expires: int = 120,
+        public_ip: str = "",
+        quiet: bool = False,
+    ):
+        self.bind_ip = bind_ip
+        self.local_sip_port = local_sip_port
+        self.local_rtp_port = local_rtp_port
+        self.trunk_host = trunk_host
+        self.trunk_port = trunk_port
+        self.trunk_user = trunk_user
+        self.trunk_password = trunk_password
+        self.trunk_domain = trunk_domain or trunk_host
+        self.caller_id = caller_id or trunk_user
+        self.e164_prefix = e164_prefix
+        self.register = bool(register)
+        self.register_expires = max(30, int(register_expires))
+        self.public_ip = public_ip.strip()
+        self.quiet = quiet
+
+        self.trunk_ip = socket.gethostbyname(trunk_host)
+        self.trunk_sig_addr = (self.trunk_ip, self.trunk_port)
+
+        self.pixel_sip_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.pixel_sip_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.pixel_sip_sock.bind((bind_ip, local_sip_port))
+        self.pixel_sip_sock.settimeout(0.2)
+
+        self.pixel_rtp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.pixel_rtp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.pixel_rtp_sock.bind((bind_ip, local_rtp_port))
+        self.pixel_rtp_sock.settimeout(0.2)
+
+        self.trunk_sip_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.trunk_sip_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.trunk_sip_sock.bind(("0.0.0.0", 0))
+        self.trunk_sip_sock.settimeout(0.2)
+
+        self.trunk_rtp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.trunk_rtp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.trunk_rtp_sock.bind(("0.0.0.0", 0))
+        self.trunk_rtp_sock.settimeout(0.2)
+
+        self.actual_pixel_sip_port = self.pixel_sip_sock.getsockname()[1]
+        self.actual_pixel_rtp_port = self.pixel_rtp_sock.getsockname()[1]
+        self.actual_trunk_sip_port = self.trunk_sip_sock.getsockname()[1]
+        self.actual_trunk_rtp_port = self.trunk_rtp_sock.getsockname()[1]
+
+        self.ext_ip = self.public_ip or self._detect_outbound_ip(self.trunk_ip, self.trunk_port)
+        self.ext_sip_port = self.actual_trunk_sip_port
+
+        self._stop = threading.Event()
+        self._reg_wake = threading.Event()
+        self._lock = threading.Lock()
+        self._threads: list[threading.Thread] = []
+
+        self.calls: dict[str, dict] = {}           # trunk_call_id -> call dict
+        self.pixel_to_trunk: dict[str, str] = {}   # pixel_call_id -> trunk_call_id
+        self.rtp_p2t_total = 0
+        self.rtp_t2p_total = 0
+
+        self.registered = False
+        self._reg_call_id = f"reg-{secrets.token_hex(6)}@{self.ext_ip}"
+        self._reg_from_tag = secrets.token_hex(4)
+        self._reg_cseq = 0
+        self._reg_auth_retried = False
+        self._reg_next_due = 0.0
+
+    def _log(self, msg: str) -> None:
+        if not self.quiet:
+            print(msg, flush=True)
+
+    @staticmethod
+    def _detect_outbound_ip(peer_ip: str, peer_port: int) -> str:
+        if peer_ip.startswith("127."):
+            return "127.0.0.1"
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect((peer_ip, peer_port))
+            ip = s.getsockname()[0]
+            s.close()
+            return ip
+        except OSError:
+            return "127.0.0.1"
+
+    def _pixel_local_ip_for(self, peer_ip: str) -> str:
+        if self.bind_ip not in ("0.0.0.0", ""):
+            return self.bind_ip
+        return self._detect_outbound_ip(peer_ip, 5060)
+
+    def _send_pixel_sip(self, pkt: bytes, addr: tuple[str, int]) -> None:
+        try:
+            self.pixel_sip_sock.sendto(pkt, addr)
+        except OSError:
+            pass
+
+    def _send_trunk_sip(self, pkt: bytes, addr: tuple[str, int] | None = None) -> None:
+        try:
+            self.trunk_sip_sock.sendto(pkt, addr or self.trunk_sig_addr)
+        except OSError:
+            pass
+
+    def _send_pixel_rtp(self, pkt: bytes, addr: tuple[str, int]) -> None:
+        try:
+            self.pixel_rtp_sock.sendto(pkt, addr)
+        except OSError:
+            pass
+
+    def _send_trunk_rtp(self, pkt: bytes, addr: tuple[str, int]) -> None:
+        try:
+            self.trunk_rtp_sock.sendto(pkt, addr)
+        except OSError:
+            pass
+
+    def _send_rtp_pinhole(self, sock: socket.socket, addr: tuple[str, int]) -> None:
+        if addr[0].startswith("127."):
+            return
+        try:
+            sock.sendto(build_rtp_packet(0, 0, 0x5110B2B0, bytes([0xFF]) * 160, pt=0), addr)
+        except OSError:
+            pass
+
+    def _build_register_msg(self, auth_hdr_line: str = "") -> bytes:
+        with self._lock:
+            self._reg_cseq += 1
+            cseq = self._reg_cseq
+            cid = self._reg_call_id
+            ftag = self._reg_from_tag
+            ext_ip = self.ext_ip
+            ext_port = self.ext_sip_port
+        branch = f"z9hG4bKreg{secrets.token_hex(6)}"
+        dom_hp = _sip_host_port(self.trunk_domain, self.trunk_port)
+        lines = [
+            f"REGISTER sip:{dom_hp} SIP/2.0",
+            f"Via: SIP/2.0/UDP {ext_ip}:{ext_port};branch={branch};rport",
+            f"From: <sip:{self.trunk_user}@{dom_hp}>;tag={ftag}",
+            f"To: <sip:{self.trunk_user}@{dom_hp}>",
+            f"Call-ID: {cid}",
+            f"CSeq: {cseq} REGISTER",
+            f"Contact: <sip:{self.trunk_user}@{ext_ip}:{ext_port}>",
+            f"Expires: {self.register_expires}",
+            "Max-Forwards: 70",
+        ]
+        if auth_hdr_line:
+            lines.append(auth_hdr_line)
+        lines.append("Content-Length: 0")
+        return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
+
+    def _build_trunk_invite(self, call: dict, auth_hdr_line: str = "") -> bytes:
+        dom_hp = _sip_host_port(self.trunk_domain, self.trunk_port)
+        uri = call["trunk_uri"]
+        ext_ip = self.ext_ip
+        ext_port = self.ext_sip_port
+        call["trunk_via_ip"] = ext_ip
+        call["trunk_via_port"] = ext_port
+        sdp = make_sdp_body(ext_ip, self.actual_trunk_rtp_port)
+        lines = [
+            f"INVITE {uri} SIP/2.0",
+            f"Via: SIP/2.0/UDP {ext_ip}:{ext_port};branch={call['trunk_branch']};rport",
+            f"From: <sip:{self.caller_id}@{dom_hp}>;tag={call['trunk_from_tag']}",
+            f"To: <sip:{call['trunk_num']}@{dom_hp}>",
+            f"Call-ID: {call['trunk_call_id']}",
+            f"CSeq: {call['trunk_cseq']} INVITE",
+            f"Contact: <sip:{self.trunk_user}@{ext_ip}:{ext_port}>",
+            "Max-Forwards: 70",
+        ]
+        if auth_hdr_line:
+            lines.append(auth_hdr_line)
+        lines.append("Content-Type: application/sdp")
+        lines.append(f"Content-Length: {len(sdp)}")
+        return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii") + sdp
+
+    def _build_trunk_ack(
+        self,
+        call: dict,
+        branch: str,
+        req_uri: str,
+        to_tag: str,
+        cseq: int | None = None,
+        via_ip: str = "",
+        via_port: int = 0,
+    ) -> bytes:
+        dom_hp = _sip_host_port(self.trunk_domain, self.trunk_port)
+        to_hdr = f"<sip:{call['trunk_num']}@{dom_hp}>"
+        if to_tag:
+            to_hdr += f";tag={to_tag}"
+        use_cseq = call["trunk_cseq"] if cseq is None else cseq
+        use_ip = via_ip or self.ext_ip
+        use_port = via_port or self.ext_sip_port
+        lines = [
+            f"ACK {req_uri} SIP/2.0",
+            f"Via: SIP/2.0/UDP {use_ip}:{use_port};branch={branch};rport",
+            f"From: <sip:{self.caller_id}@{dom_hp}>;tag={call['trunk_from_tag']}",
+            f"To: {to_hdr}",
+            f"Call-ID: {call['trunk_call_id']}",
+            f"CSeq: {use_cseq} ACK",
+            "Max-Forwards: 70",
+            "Content-Length: 0",
+        ]
+        return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
+
+    def _build_trunk_cancel(self, call: dict) -> bytes:
+        dom_hp = _sip_host_port(self.trunk_domain, self.trunk_port)
+        use_ip = call.get("trunk_via_ip") or self.ext_ip
+        use_port = call.get("trunk_via_port") or self.ext_sip_port
+        lines = [
+            f"CANCEL {call['trunk_uri']} SIP/2.0",
+            f"Via: SIP/2.0/UDP {use_ip}:{use_port};branch={call['trunk_branch']};rport",
+            f"From: <sip:{self.caller_id}@{dom_hp}>;tag={call['trunk_from_tag']}",
+            f"To: <sip:{call['trunk_num']}@{dom_hp}>",
+            f"Call-ID: {call['trunk_call_id']}",
+            f"CSeq: {call['trunk_cseq']} CANCEL",
+            "Max-Forwards: 70",
+            "Content-Length: 0",
+        ]
+        return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
+
+    def _build_trunk_bye(self, call: dict) -> bytes:
+        dom_hp = _sip_host_port(self.trunk_domain, self.trunk_port)
+        req_uri = call["trunk_remote_contact"] or call["trunk_uri"]
+        to_hdr = f"<sip:{call['trunk_num']}@{dom_hp}>"
+        if call["trunk_to_tag"]:
+            to_hdr += f";tag={call['trunk_to_tag']}"
+        cseq = call["trunk_cseq"] + 1
+        call["trunk_cseq"] = cseq
+        branch = f"z9hG4bKbye{secrets.token_hex(6)}"
+        lines = [
+            f"BYE {req_uri} SIP/2.0",
+            f"Via: SIP/2.0/UDP {self.ext_ip}:{self.ext_sip_port};branch={branch};rport",
+            f"From: <sip:{self.caller_id}@{dom_hp}>;tag={call['trunk_from_tag']}",
+            f"To: {to_hdr}",
+            f"Call-ID: {call['trunk_call_id']}",
+            f"CSeq: {cseq} BYE",
+            "Max-Forwards: 70",
+            "Content-Length: 0",
+        ]
+        return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
+
+    def _build_pixel_bye(self, call: dict) -> bytes:
+        local_ip = call["pixel_local_ip"]
+        to_hdr = call["pixel_to_hdr"]
+        if ";tag=" not in to_hdr.lower():
+            to_hdr = f"{to_hdr};tag={call['pixel_to_tag']}"
+        branch = f"z9hG4bKpby{secrets.token_hex(4)}"
+        lines = [
+            f"BYE {call['pixel_uri']} SIP/2.0",
+            f"Via: SIP/2.0/UDP {local_ip}:{self.actual_pixel_sip_port};branch={branch}",
+            f"From: {to_hdr}",
+            f"To: {call['pixel_from_hdr']}",
+            f"Call-ID: {call['pixel_call_id']}",
+            f"CSeq: {call['pixel_bye_cseq']} BYE",
+            "Content-Length: 0",
+        ]
+        return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
+
+    def _learn_nat_from_via(self, via_hdr: str) -> None:
+        if self.public_ip:
+            return
+        rec_ip, rec_port = parse_via_nat_params(via_hdr)
+        with self._lock:
+            if rec_ip:
+                self.ext_ip = rec_ip
+            if rec_port > 0:
+                self.ext_sip_port = rec_port
+
+    def _register_loop(self) -> None:
+        while not self._stop.is_set():
+            now = time.monotonic()
+            with self._lock:
+                due = self._reg_next_due
+            if now >= due:
+                with self._lock:
+                    self._reg_auth_retried = False
+                    self._reg_next_due = now + 15.0
+                self._send_trunk_sip(self._build_register_msg())
+            self._reg_wake.wait(timeout=0.5)
+            self._reg_wake.clear()
+
+    def _pixel_sip_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                data, addr = self.pixel_sip_sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                msg = parse_sip_message(data)
+            except ValueError:
+                continue
+            if msg["is_response"]:
+                continue
+            method = msg["method"].upper()
+            pixel_cid = msg["headers"].get("call-id", "unknown")
+            local_ip = self._pixel_local_ip_for(addr[0])
+            if method == "OPTIONS":
+                self._send_pixel_sip(
+                    make_sip_response(
+                        msg, 200, "OK", local_ip, self.actual_pixel_sip_port,
+                        extra_headers=["Allow: INVITE, ACK, CANCEL, BYE, OPTIONS"],
+                    ),
+                    addr,
+                )
+            elif method == "INVITE":
+                with self._lock:
+                    tcid = self.pixel_to_trunk.get(pixel_cid)
+                    existing = self.calls.get(tcid) if tcid else None
+                if existing is not None:
+                    st = existing["trunk_state"]
+                    if st == "ringing":
+                        self._send_pixel_sip(
+                            make_sip_response(msg, 180, "Ringing", local_ip, self.actual_pixel_sip_port, to_tag=existing["pixel_to_tag"]),
+                            addr,
+                        )
+                    elif st == "answered":
+                        psdp = make_sdp_body(existing["pixel_local_ip"], self.actual_pixel_rtp_port)
+                        self._send_pixel_sip(
+                            make_sip_response(existing["pixel_invite_msg"], 200, "OK", existing["pixel_local_ip"], self.actual_pixel_sip_port, to_tag=existing["pixel_to_tag"], sdp_body=psdp),
+                            addr,
+                        )
+                    else:
+                        self._send_pixel_sip(
+                            make_sip_response(msg, 100, "Trying", local_ip, self.actual_pixel_sip_port, to_tag=existing["pixel_to_tag"]),
+                            addr,
+                        )
+                    continue
+                m_num = re.match(r"sips?:([^@;]+)@", msg["uri"], re.IGNORECASE)
+                raw_num = m_num.group(1) if m_num else "100"
+                dial_num = _normalize_dial_number(raw_num, self.e164_prefix)
+                dom_hp = _sip_host_port(self.trunk_domain, self.trunk_port)
+                trunk_uri = f"sip:{dial_num}@{dom_hp}"
+                trunk_cid = f"silo-{secrets.token_hex(8)}@{self.ext_ip}"
+                sdp_ip = msg["sdp_ip"]
+                if not sdp_ip or sdp_ip == "0.0.0.0":
+                    sdp_ip = addr[0]
+                pixel_rtp_addr = (sdp_ip, msg["sdp_audio_port"] or 5062)
+                cseq_m = re.match(r"(\d+)", msg["headers"].get("cseq", "1"))
+                p_cseq = int(cseq_m.group(1)) if cseq_m else 1
+                call = {
+                    "pixel_sip_addr": addr,
+                    "pixel_rtp_addr": pixel_rtp_addr,
+                    "pixel_local_ip": local_ip,
+                    "pixel_invite_msg": msg,
+                    "pixel_call_id": pixel_cid,
+                    "pixel_to_tag": f"b2b{secrets.token_hex(2)}",
+                    "pixel_acked": False,
+                    "pixel_from_hdr": msg["headers"].get("from", f"<sip:s@{addr[0]}>"),
+                    "pixel_to_hdr": msg["headers"].get("to", f"<sip:{raw_num}@{local_ip}>"),
+                    "pixel_uri": msg["uri"],
+                    "pixel_bye_cseq": p_cseq + 1,
+                    "trunk_call_id": trunk_cid,
+                    "trunk_uri": trunk_uri,
+                    "trunk_num": dial_num,
+                    "trunk_from_tag": secrets.token_hex(4),
+                    "trunk_to_tag": "",
+                    "trunk_remote_contact": "",
+                    "trunk_cseq": 1,
+                    "trunk_branch": f"z9hG4bKinv{secrets.token_hex(6)}",
+                    "trunk_auth_retried": False,
+                    "trunk_rtp_addr": None,
+                    "trunk_state": "dialing",
+                    "rtp_p2t": 0,
+                    "rtp_t2p": 0,
+                    "started": time.monotonic(),
+                }
+                with self._lock:
+                    self.calls[trunk_cid] = call
+                    self.pixel_to_trunk[pixel_cid] = trunk_cid
+                self._send_pixel_sip(
+                    make_sip_response(msg, 100, "Trying", local_ip, self.actual_pixel_sip_port, to_tag=call["pixel_to_tag"]),
+                    addr,
+                )
+                inv = self._build_trunk_invite(call)
+                self._send_trunk_sip(inv)
+                self._log(f"[TRUNK] Pixel -> {dom_hp}: INVITE {dial_num} (tcid={trunk_cid})")
+            elif method == "ACK":
+                with self._lock:
+                    tcid = self.pixel_to_trunk.get(pixel_cid)
+                    call = self.calls.get(tcid) if tcid else None
+                    if call is not None:
+                        call["pixel_acked"] = True
+            elif method in ("BYE", "CANCEL"):
+                with self._lock:
+                    tcid = self.pixel_to_trunk.pop(pixel_cid, None)
+                    call = self.calls.pop(tcid, None) if tcid else None
+                self._send_pixel_sip(
+                    make_sip_response(msg, 200, "OK", local_ip, self.actual_pixel_sip_port, to_tag=call["pixel_to_tag"] if call else "b2b0"),
+                    addr,
+                )
+                if call is not None:
+                    sig_dst = call.get("trunk_sig_addr") or self.trunk_sig_addr
+                    if call["trunk_state"] in ("dialing", "ringing"):
+                        self._send_trunk_sip(self._build_trunk_cancel(call), sig_dst)
+                        self._log(f"[TRUNK] Pixel {method} while {call['trunk_state']} -> sent CANCEL (tcid={call['trunk_call_id']})")
+                    else:
+                        self._send_trunk_sip(self._build_trunk_bye(call), sig_dst)
+                        dur = time.monotonic() - call["started"]
+                        self._log(
+                            f"[TRUNK] Pixel {method} -> sent BYE (tcid={call['trunk_call_id']}, "
+                            f"dur={dur:.2f}s, p2t={call['rtp_p2t']}, t2p={call['rtp_t2p']})"
+                        )
+
+    def _trunk_sip_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                data, addr = self.trunk_sip_sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                msg = parse_sip_message(data)
+            except ValueError:
+                continue
+            cid = msg["headers"].get("call-id", "")
+            if not msg["is_response"]:
+                method = msg["method"].upper()
+                if method == "OPTIONS":
+                    self._send_trunk_sip(
+                        make_sip_response(
+                            msg, 200, "OK", self.ext_ip, self.ext_sip_port,
+                            extra_headers=["Allow: INVITE, ACK, CANCEL, BYE, OPTIONS"],
+                        ),
+                        addr,
+                    )
+                elif method == "BYE":
+                    with self._lock:
+                        call = self.calls.pop(cid, None)
+                        if call is not None:
+                            self.pixel_to_trunk.pop(call["pixel_call_id"], None)
+                    self._send_trunk_sip(
+                        make_sip_response(msg, 200, "OK", self.ext_ip, self.ext_sip_port),
+                        addr,
+                    )
+                    if call is not None:
+                        self._send_pixel_sip(self._build_pixel_bye(call), call["pixel_sip_addr"])
+                        dur = time.monotonic() - call["started"]
+                        self._log(
+                            f"[TRUNK] Remote BYE -> Pixel BYE (tcid={cid}, dur={dur:.2f}s, "
+                            f"p2t={call['rtp_p2t']}, t2p={call['rtp_t2p']})"
+                        )
+                continue
+
+            status = msg["status"]
+            via_hdr = msg["headers"].get("via", "")
+            if via_hdr:
+                self._learn_nat_from_via(via_hdr)
+
+            # Handle REGISTER responses
+            if cid == self._reg_call_id:
+                if status == 200:
+                    exp_s = msg["headers"].get("expires", "").strip()
+                    if not exp_s.isdigit():
+                        cm = re.search(r"expires=(\d+)", msg["headers"].get("contact", ""), re.IGNORECASE)
+                        exp_s = cm.group(1) if cm else str(self.register_expires)
+                    exp = max(30, int(exp_s))
+                    with self._lock:
+                        self.registered = True
+                        self._reg_auth_retried = False
+                        self._reg_next_due = time.monotonic() + max(30, exp // 2)
+                    self._log(f"[TRUNK] REGISTER 200 OK (expires={exp}s, ext={self.ext_ip}:{self.ext_sip_port})")
+                elif status in (401, 407):
+                    with self._lock:
+                        retried = self._reg_auth_retried
+                        self._reg_auth_retried = True
+                    if not retried:
+                        ch_hdr = msg["headers"].get("proxy-authenticate" if status == 407 else "www-authenticate", "")
+                        if not ch_hdr:
+                            ch_hdr = msg["headers"].get("www-authenticate" if status == 407 else "proxy-authenticate", "")
+                        ch = parse_www_authenticate(ch_hdr)
+                        if "realm" in ch and "nonce" in ch:
+                            dom_hp = _sip_host_port(self.trunk_domain, self.trunk_port)
+                            auth_val = compute_digest_auth(
+                                self.trunk_user,
+                                self.trunk_password,
+                                ch["realm"],
+                                ch["nonce"],
+                                "REGISTER",
+                                f"sip:{dom_hp}",
+                                qop=ch.get("qop", ""),
+                                nc="00000001",
+                                opaque=ch.get("opaque", ""),
+                            )
+                            hdr_name = "Proxy-Authorization" if status == 407 else "Authorization"
+                            self._send_trunk_sip(self._build_register_msg(f"{hdr_name}: {auth_val}"))
+                            self._log(f"[TRUNK] REGISTER {status} Digest challenge answered")
+                        else:
+                            with self._lock:
+                                self.registered = False
+                                self._reg_next_due = time.monotonic() + 15.0
+                    else:
+                        with self._lock:
+                            self.registered = False
+                            self._reg_next_due = time.monotonic() + 15.0
+                        self._log(f"[TRUNK] REGISTER rejected after auth retry (status={status})")
+                elif status >= 400:
+                    with self._lock:
+                        self.registered = False
+                        self._reg_next_due = time.monotonic() + 15.0
+                    self._log(f"[TRUNK] REGISTER failed status={status}")
+                continue
+
+            # Handle INVITE/dialog responses
+            with self._lock:
+                call = self.calls.get(cid)
+            if call is None:
+                continue
+            call["trunk_sig_addr"] = addr
+            cseq_hdr = msg["headers"].get("cseq", "")
+            cseq_m = re.match(r"(\d+)", cseq_hdr)
+            resp_cseq = int(cseq_m.group(1)) if cseq_m else 0
+            to_tag = extract_to_tag(msg["headers"].get("to", ""))
+            contact_uri = extract_contact_uri(msg["headers"].get("contact", ""))
+
+            # Ignore/re-ACK stale retransmissions from an earlier INVITE transaction (RFC 3261 §17.1.1.3)
+            if resp_cseq > 0 and resp_cseq < call["trunk_cseq"]:
+                if status >= 300:
+                    prev_branch = call.get("prev_inv_branch", call["trunk_branch"])
+                    prev_via_ip = call.get("prev_inv_via_ip", "")
+                    prev_via_port = call.get("prev_inv_via_port", 0)
+                    ack_stale = self._build_trunk_ack(
+                        call, prev_branch, call["trunk_uri"], to_tag,
+                        cseq=resp_cseq, via_ip=prev_via_ip, via_port=prev_via_port,
+                    )
+                    self._send_trunk_sip(ack_stale, addr)
+                    self._log(
+                        f"[TRUNK] Stale {status} retransmit for CSeq {resp_cseq} "
+                        f"(active CSeq {call['trunk_cseq']}) -> re-ACKed"
+                    )
+                continue
+
+            if status in (401, 407):
+                # RFC 3261 §17.1.1.3: copy exact INVITE Via sent-by, branch, and CSeq on non-2xx ACK
+                ack_4xx = self._build_trunk_ack(
+                    call,
+                    call["trunk_branch"],
+                    call["trunk_uri"],
+                    to_tag,
+                    cseq=resp_cseq or call["trunk_cseq"],
+                    via_ip=call.get("trunk_via_ip", ""),
+                    via_port=call.get("trunk_via_port", 0),
+                )
+                self._send_trunk_sip(ack_4xx, addr)
+                ch_hdr = msg["headers"].get("proxy-authenticate" if status == 407 else "www-authenticate", "")
+                if not ch_hdr:
+                    ch_hdr = msg["headers"].get("www-authenticate" if status == 407 else "proxy-authenticate", "")
+                ch = parse_www_authenticate(ch_hdr)
+                ch_meta = f"cseq={resp_cseq} realm={ch.get('realm', '')} qop={ch.get('qop', '')} alg={ch.get('algorithm', 'MD5')}"
+                with self._lock:
+                    retried = call["trunk_auth_retried"]
+                    if not retried:
+                        call["trunk_auth_retried"] = True
+                if not retried:
+                    if "realm" in ch and "nonce" in ch:
+                        auth_val = compute_digest_auth(
+                            self.trunk_user,
+                            self.trunk_password,
+                            ch["realm"],
+                            ch["nonce"],
+                            "INVITE",
+                            call["trunk_uri"],
+                            qop=ch.get("qop", ""),
+                            nc="00000001",
+                            opaque=ch.get("opaque", ""),
+                        )
+                        hdr_name = "Proxy-Authorization" if status == 407 else "Authorization"
+                        with self._lock:
+                            call["prev_inv_cseq"] = call["trunk_cseq"]
+                            call["prev_inv_branch"] = call["trunk_branch"]
+                            call["prev_inv_via_ip"] = call.get("trunk_via_ip", "")
+                            call["prev_inv_via_port"] = call.get("trunk_via_port", 0)
+                            call["trunk_cseq"] += 1
+                            call["trunk_branch"] = f"z9hG4bKinv{secrets.token_hex(6)}"
+                        self._send_trunk_sip(self._build_trunk_invite(call, f"{hdr_name}: {auth_val}"), addr)
+                        self._log(f"[TRUNK] INVITE {status} Digest challenge answered for {call['trunk_num']} ({ch_meta})")
+                        continue
+                # Auth failed after retry: propagate reject to Pixel and drop call
+                with self._lock:
+                    self.calls.pop(cid, None)
+                    self.pixel_to_trunk.pop(call["pixel_call_id"], None)
+                self._send_pixel_sip(
+                    make_sip_response(
+                        call["pixel_invite_msg"], status, "Auth Failed",
+                        call["pixel_local_ip"], self.actual_pixel_sip_port, to_tag=call["pixel_to_tag"],
+                    ),
+                    call["pixel_sip_addr"],
+                )
+                self._log(f"[TRUNK] INVITE auth failed status={status} ({ch_meta}, tcid={cid})")
+            elif status in (180, 183):
+                with self._lock:
+                    call["trunk_state"] = "ringing"
+                    if to_tag:
+                        call["trunk_to_tag"] = to_tag
+                    if msg["sdp_audio_port"] > 0:
+                        mip = msg["sdp_ip"] or self.trunk_ip
+                        call["trunk_rtp_addr"] = (mip, msg["sdp_audio_port"])
+                        em_addr = call["trunk_rtp_addr"]
+                    else:
+                        em_addr = None
+                if em_addr is not None:
+                    self._send_rtp_pinhole(self.trunk_rtp_sock, em_addr)
+                self._send_pixel_sip(
+                    make_sip_response(
+                        call["pixel_invite_msg"], 180, "Ringing",
+                        call["pixel_local_ip"], self.actual_pixel_sip_port, to_tag=call["pixel_to_tag"],
+                    ),
+                    call["pixel_sip_addr"],
+                )
+                self._log(f"[TRUNK] {status} -> Pixel 180 Ringing (tcid={cid})")
+            elif status == 200:
+                if "BYE" in msg["headers"].get("cseq", "").upper() or "CANCEL" in msg["headers"].get("cseq", "").upper():
+                    continue
+                with self._lock:
+                    was_answered = call["trunk_state"] == "answered"
+                    call["trunk_state"] = "answered"
+                    if to_tag:
+                        call["trunk_to_tag"] = to_tag
+                    if contact_uri:
+                        call["trunk_remote_contact"] = contact_uri
+                    if msg["sdp_audio_port"] > 0:
+                        mip = msg["sdp_ip"] or self.trunk_ip
+                        call["trunk_rtp_addr"] = (mip, msg["sdp_audio_port"])
+                    trtp = call["trunk_rtp_addr"]
+                    prtp = call["pixel_rtp_addr"]
+                    ack_uri = call["trunk_remote_contact"] or call["trunk_uri"]
+                    ack_to_tag = call["trunk_to_tag"]
+                ack_branch = f"z9hG4bKack{secrets.token_hex(6)}"
+                self._send_trunk_sip(
+                    self._build_trunk_ack(call, ack_branch, ack_uri, ack_to_tag, cseq=resp_cseq or call["trunk_cseq"]),
+                    addr,
+                )
+                if not was_answered:
+                    if trtp is not None:
+                        self._send_rtp_pinhole(self.trunk_rtp_sock, trtp)
+                    if prtp is not None:
+                        self._send_rtp_pinhole(self.pixel_rtp_sock, prtp)
+                psdp = make_sdp_body(call["pixel_local_ip"], self.actual_pixel_rtp_port)
+                self._send_pixel_sip(
+                    make_sip_response(
+                        call["pixel_invite_msg"], 200, "OK",
+                        call["pixel_local_ip"], self.actual_pixel_sip_port,
+                        to_tag=call["pixel_to_tag"], sdp_body=psdp,
+                    ),
+                    call["pixel_sip_addr"],
+                )
+                if not was_answered:
+                    self._log(f"[TRUNK] 200 OK -> ACK sent, Pixel 200 OK (trunkRTP={trtp}, tcid={cid})")
+            elif status >= 400:
+                ack_4xx = self._build_trunk_ack(
+                    call,
+                    call["trunk_branch"],
+                    call["trunk_uri"],
+                    to_tag,
+                    cseq=resp_cseq or call["trunk_cseq"],
+                    via_ip=call.get("trunk_via_ip", ""),
+                    via_port=call.get("trunk_via_port", 0),
+                )
+                self._send_trunk_sip(ack_4xx, addr)
+                with self._lock:
+                    self.calls.pop(cid, None)
+                    self.pixel_to_trunk.pop(call["pixel_call_id"], None)
+                self._send_pixel_sip(
+                    make_sip_response(
+                        call["pixel_invite_msg"], status, "Rejected",
+                        call["pixel_local_ip"], self.actual_pixel_sip_port, to_tag=call["pixel_to_tag"],
+                    ),
+                    call["pixel_sip_addr"],
+                )
+                self._log(f"[TRUNK] Reject {status} -> ACK trunk & forward to Pixel (tcid={cid})")
+
+    def _pixel_rtp_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                data, addr = self.pixel_rtp_sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            dst = None
+            with self._lock:
+                for call in self.calls.values():
+                    if call["trunk_state"] in ("ringing", "answered"):
+                        call["pixel_rtp_addr"] = addr
+                        if call["trunk_rtp_addr"] is not None:
+                            dst = call["trunk_rtp_addr"]
+                            call["rtp_p2t"] += 1
+                            self.rtp_p2t_total += 1
+                        break
+            if dst is not None:
+                self._send_trunk_rtp(data, dst)
+
+    def _trunk_rtp_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                data, addr = self.trunk_rtp_sock.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            dst = None
+            with self._lock:
+                for call in self.calls.values():
+                    if call["trunk_state"] in ("ringing", "answered"):
+                        call["trunk_rtp_addr"] = addr
+                        if call["pixel_rtp_addr"] is not None:
+                            dst = call["pixel_rtp_addr"]
+                            call["rtp_t2p"] += 1
+                            self.rtp_t2p_total += 1
+                        break
+            if dst is not None:
+                self._send_pixel_rtp(data, dst)
+
+    def start(self) -> None:
+        targets = [
+            self._pixel_sip_loop,
+            self._trunk_sip_loop,
+            self._pixel_rtp_loop,
+            self._trunk_rtp_loop,
+        ]
+        if self.register:
+            targets.append(self._register_loop)
+        self._threads = [threading.Thread(target=fn, daemon=True) for fn in targets]
+        for t in self._threads:
+            t.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._reg_wake.set()
+        for t in self._threads:
+            t.join(timeout=1.0)
+        for sock in (self.pixel_sip_sock, self.pixel_rtp_sock, self.trunk_sip_sock, self.trunk_rtp_sock):
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def run_trunk_proxy(
+    bind_ip: str,
+    local_port: int,
+    trunk_host: str,
+    trunk_port: int,
+    trunk_user: str,
+    local_rtp_port: int = 5062,
+    trunk_domain: str = "",
+    caller_id: str = "",
+    e164_prefix: str = "",
+    register: bool = True,
+    register_expires: int = 120,
+    public_ip: str = "",
+) -> int:
     password = os.environ.get("SIP_PASSWORD", "")
     if not password:
         print("ERROR: Set SIP_PASSWORD in environment (never hardcode credentials!).", file=sys.stderr)
         return 1
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind((bind_ip, local_port))
-    trunk_ip = socket.gethostbyname(trunk_host)
-    print(f"[TRUNK] Silo SIP proxy listening on {bind_ip}:{local_port} -> {trunk_host} ({trunk_ip}:{trunk_port}) user={trunk_user}", flush=True)
-    pixel_addr = None
-    last_invite_num = "100"
-    last_req_raw = b""
+    b2b = SiloSipTrunkB2BUA(
+        bind_ip=bind_ip,
+        local_sip_port=local_port,
+        local_rtp_port=local_rtp_port,
+        trunk_host=trunk_host,
+        trunk_port=trunk_port,
+        trunk_user=trunk_user,
+        trunk_password=password,
+        trunk_domain=trunk_domain,
+        caller_id=caller_id,
+        e164_prefix=e164_prefix,
+        register=register,
+        register_expires=register_expires,
+        public_ip=public_ip,
+    )
+    b2b.start()
+    print(
+        f"[TRUNK] Silo B2BUA live on SIP {bind_ip}:{b2b.actual_pixel_sip_port}, "
+        f"RTP {bind_ip}:{b2b.actual_pixel_rtp_port} -> {trunk_host}:{trunk_port} "
+        f"(domain={b2b.trunk_domain}, user={trunk_user}, register={'on' if register else 'off'}) (Ctrl-C to stop)",
+        flush=True,
+    )
     try:
         while True:
-            data, addr = sock.recvfrom(4096)
-            msg = parse_sip_message(data)
-            if addr[0] != trunk_ip:
-                pixel_addr = addr
-                if msg["method"] == "INVITE":
-                    m = re.match(r"sip:([^@]+)@", msg["uri"])
-                    last_invite_num = m.group(1) if m else "100"
-                    rewritten = data.decode("latin-1").replace(msg["uri"], f"sip:{last_invite_num}@{trunk_host}")
-                    last_req_raw = rewritten.encode("latin-1")
-                    sock.sendto(last_req_raw, (trunk_ip, trunk_port))
-                    print(f"[TRUNK] Pixel -> {trunk_host}: INVITE {last_invite_num}", flush=True)
-                else:
-                    sock.sendto(data, (trunk_ip, trunk_port))
-            else:
-                if msg["status"] in (401, 407) and last_req_raw:
-                    ch_hdr = msg["headers"].get("proxy-authenticate") or msg["headers"].get("www-authenticate", "")
-                    ch = parse_www_authenticate(ch_hdr)
-                    if "realm" in ch and "nonce" in ch:
-                        uri = f"sip:{last_invite_num}@{trunk_host}"
-                        auth_val = compute_digest_auth(trunk_user, password, ch["realm"], ch["nonce"], "INVITE", uri)
-                        hdr_name = "Proxy-Authorization" if msg["status"] == 407 else "Authorization"
-                        authed_txt = last_req_raw.decode("latin-1")
-                        authed_txt = re.sub(
-                            r"(?im)^CSeq:\s*(\d+)\s+INVITE",
-                            lambda m: f"CSeq: {int(m.group(1)) + 1} INVITE",
-                            authed_txt,
-                            count=1,
-                        )
-                        authed_txt = re.sub(
-                            r"(?im)(;branch=z9hG4bK[A-Za-z0-9._-]+)",
-                            r"\1a",
-                            authed_txt,
-                            count=1,
-                        )
-                        authed = authed_txt.replace("\r\n\r\n", f"\r\n{hdr_name}: {auth_val}\r\n\r\n", 1)
-                        sock.sendto(authed.encode("latin-1"), (trunk_ip, trunk_port))
-                        print(f"[TRUNK] Responded to {msg['status']} Digest challenge for {last_invite_num}", flush=True)
-                        continue
-                if pixel_addr is not None:
-                    sock.sendto(data, pixel_addr)
-                    print(f"[TRUNK] {trunk_host} -> Pixel: {msg['start']}", flush=True)
+            time.sleep(0.5)
     except KeyboardInterrupt:
-        print("\n[TRUNK] Stopped.")
+        print("\n[TRUNK] Shutting down.")
     finally:
-        sock.close()
+        b2b.stop()
     return 0
 
 
@@ -1185,6 +2000,427 @@ def run_self_test() -> int:
     finally:
         peer_b.close(); cbs.close(); cbr.close(); srv_b.stop()
 
+    # 13. RFC 2617 qop="auth" + opaque Digest KAT & verify_digest_auth parity + E.164 normalization
+    assert _normalize_dial_number("5075551234", "+1") == "+15075551234"
+    assert _normalize_dial_number("15075551234", "+1") == "+15075551234"
+    assert _normalize_dial_number("+15075551234", "+1") == "+15075551234"
+    q_realm, q_nonce, q_op, q_nc, q_cn = "sip.carrier.test", "n1234567890", "silo-op", "00000001", "deadbeef01"
+    q_uri = "sip:+17875551234@sip.carrier.test"
+    q_hdr = compute_digest_auth("acct1", "p@ss!", q_realm, q_nonce, "INVITE", q_uri, qop="auth,auth-int", nc=q_nc, cnonce=q_cn, opaque=q_op)
+    assert "qop=auth" in q_hdr and f'nc={q_nc}' in q_hdr and f'cnonce="{q_cn}"' in q_hdr and f'opaque="{q_op}"' in q_hdr
+    ok_q, why_q = verify_digest_auth(q_hdr, "acct1", "p@ss!", q_realm, {q_nonce}, "INVITE", expected_opaque=q_op)
+    assert ok_q and why_q == "ok"
+    assert not verify_digest_auth(q_hdr, "acct1", "p@ss!", q_realm, {q_nonce}, "INVITE", expected_opaque="wrong-op")[0]
+    assert not verify_digest_auth(q_hdr, "acct1", "bad", q_realm, {q_nonce}, "INVITE", expected_opaque=q_op)[0]
+    q_ha1 = hashlib.md5(f"acct1:{q_realm}:p@ss!".encode()).hexdigest()
+    q_ha2 = hashlib.md5(f"INVITE:{q_uri}".encode()).hexdigest()
+    q_exp = hashlib.md5(f"{q_ha1}:{q_nonce}:{q_nc}:{q_cn}:auth:{q_ha2}".encode()).hexdigest()
+    assert f'response="{q_exp}"' in q_hdr
+    tests.append("RFC 2617 qop=\"auth\" + opaque Digest KAT & verify_digest_auth negative checks")
+
+    # Helper in-process strict mock PSTN carrier for Tests 14 & 15
+    def _start_strict_mock_carrier(scenario: str = "answer"):
+        sig = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sig.bind(("127.0.0.1", 0))
+        sig.settimeout(0.2)
+        media = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        media.bind(("127.0.0.1", 0))
+        media.settimeout(0.2)
+        state = {
+            "stop": threading.Event(),
+            "reg_ok": False,
+            "inv_407_acked": False,
+            "saw_183_path": False,
+            "rtp_rx": 0,
+            "rtp_tx": 0,
+            "bye_to_tag": "",
+            "saw_cancel_match": False,
+            "saw_486_ack": False,
+            "remote_bye_ok": False,
+            "sig_port": sig.getsockname()[1],
+            "media_port": media.getsockname()[1],
+            "active_inv_branch": "",
+            "active_inv_cseq": "",
+            "active_inv_msg": None,
+            "active_b2b_addr": None,
+            "active_b2b_rtp": None,
+            "to_tag": "carrtag77",
+            "nonce_r": "rn001",
+            "nonce_i": "in002",
+            "opaque": "op99",
+        }
+        def _sig_loop():
+            while not state["stop"].is_set():
+                try:
+                    data, addr = sig.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                m = parse_sip_message(data)
+                if m["is_response"]:
+                    if m["status"] == 200 and "BYE" in m["headers"].get("cseq", "").upper():
+                        state["remote_bye_ok"] = True
+                    continue
+                meth = m["method"].upper()
+                if meth == "REGISTER":
+                    ah = m["headers"].get("authorization", "")
+                    if ah and verify_digest_auth(ah, "u1", "pw1", "mock.pstn", {state["nonce_r"]}, "REGISTER", expected_opaque=state["opaque"])[0]:
+                        state["reg_ok"] = True
+                        sig.sendto(make_sip_response(m, 200, "OK", "127.0.0.1", state["sig_port"], to_tag="regtag1", extra_headers=["Expires: 120"]), addr)
+                    else:
+                        ch = f'WWW-Authenticate: Digest realm="mock.pstn", nonce="{state["nonce_r"]}", qop="auth", opaque="{state["opaque"]}", algorithm=MD5'
+                        sig.sendto(make_sip_response(m, 401, "Unauthorized", "127.0.0.1", state["sig_port"], extra_headers=[ch]), addr)
+                elif meth == "INVITE":
+                    ah = m["headers"].get("proxy-authorization", "")
+                    if not (ah and verify_digest_auth(ah, "u1", "pw1", "mock.pstn", {state["nonce_i"]}, "INVITE", expected_opaque=state["opaque"])[0]):
+                        vm = re.search(r"branch=([^;\s]+)", m["headers"].get("via", ""))
+                        state["active_inv_branch"] = vm.group(1) if vm else ""
+                        state["active_inv_cseq"] = m["headers"].get("cseq", "").split()[0]
+                        ch = f'Proxy-Authenticate: Digest realm="mock.pstn", nonce="{state["nonce_i"]}", qop="auth", opaque="{state["opaque"]}", algorithm=MD5'
+                        sig.sendto(make_sip_response(m, 407, "Proxy Authentication Required", "127.0.0.1", state["sig_port"], to_tag="chtag1", extra_headers=[ch]), addr)
+                    else:
+                        vm = re.search(r"branch=([^;\s]+)", m["headers"].get("via", ""))
+                        state["active_inv_branch"] = vm.group(1) if vm else ""
+                        state["active_inv_cseq"] = m["headers"].get("cseq", "").split()[0]
+                        state["active_inv_msg"] = m
+                        state["active_b2b_addr"] = addr
+                        state["active_b2b_rtp"] = (m["sdp_ip"] or "127.0.0.1", m["sdp_audio_port"])
+                        if scenario == "busy":
+                            sig.sendto(make_sip_response(m, 486, "Busy Here", "127.0.0.1", state["sig_port"], to_tag=state["to_tag"]), addr)
+                        else:
+                            msdp = make_sdp_body("127.0.0.1", state["media_port"])
+                            sig.sendto(make_sip_response(m, 183, "Session Progress", "127.0.0.1", state["sig_port"], to_tag=state["to_tag"], sdp_body=msdp), addr)
+                            state["saw_183_path"] = True
+                            if scenario == "answer":
+                                time.sleep(0.05)
+                                sig.sendto(make_sip_response(m, 200, "OK", "127.0.0.1", state["sig_port"], to_tag=state["to_tag"], sdp_body=msdp), addr)
+                            elif scenario == "remote_bye":
+                                time.sleep(0.05)
+                                sig.sendto(make_sip_response(m, 200, "OK", "127.0.0.1", state["sig_port"], to_tag=state["to_tag"], sdp_body=msdp), addr)
+                elif meth == "ACK":
+                    tt = extract_to_tag(m["headers"].get("to", ""))
+                    if tt == "chtag1":
+                        state["inv_407_acked"] = True
+                    elif scenario == "busy" and tt == state["to_tag"]:
+                        state["saw_486_ack"] = True
+                elif meth == "CANCEL":
+                    vm = re.search(r"branch=([^;\s]+)", m["headers"].get("via", ""))
+                    cb = vm.group(1) if vm else ""
+                    cc = m["headers"].get("cseq", "").split()[0]
+                    if cb == state["active_inv_branch"] and cc == state["active_inv_cseq"]:
+                        state["saw_cancel_match"] = True
+                    sig.sendto(make_sip_response(m, 200, "OK", "127.0.0.1", state["sig_port"], to_tag=state["to_tag"]), addr)
+                    if state["active_inv_msg"] is not None:
+                        sig.sendto(make_sip_response(state["active_inv_msg"], 487, "Request Terminated", "127.0.0.1", state["sig_port"], to_tag=state["to_tag"]), addr)
+                elif meth == "BYE":
+                    state["bye_to_tag"] = extract_to_tag(m["headers"].get("to", ""))
+                    sig.sendto(make_sip_response(m, 200, "OK", "127.0.0.1", state["sig_port"], to_tag=state["to_tag"]), addr)
+        def _media_loop():
+            while not state["stop"].is_set():
+                try:
+                    pkt, addr = media.recvfrom(2048)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                state["rtp_rx"] += 1
+                media.sendto(pkt, addr)
+                state["rtp_tx"] += 1
+        t1 = threading.Thread(target=_sig_loop, daemon=True)
+        t2 = threading.Thread(target=_media_loop, daemon=True)
+        t1.start(); t2.start()
+        def _close():
+            state["stop"].set()
+            t1.join(timeout=1.0); t2.join(timeout=1.0)
+            sig.close(); media.close()
+        return state, sig, _close
+
+    # 14. Full two-leg SiloSipTrunkB2BUA E2E (REGISTER 401 qop=auth + INVITE 407 qop=auth + 183 + separate RTP + BYE)
+    mc, _mc_sig, mc_close = _start_strict_mock_carrier("answer")
+    b2b = SiloSipTrunkB2BUA(
+        bind_ip="127.0.0.1", local_sip_port=0, local_rtp_port=0,
+        trunk_host="127.0.0.1", trunk_port=mc["sig_port"], trunk_user="u1", trunk_password="pw1",
+        trunk_domain="mock.pstn", e164_prefix="1", register=True, quiet=True,
+    )
+    b2b.start()
+    pxs = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); pxs.bind(("127.0.0.1", 0)); pxs.settimeout(2.0)
+    pxr = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); pxr.bind(("127.0.0.1", 0)); pxr.settimeout(2.0)
+    try:
+        deadline = time.monotonic() + 2.0
+        while not b2b.registered and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert b2b.registered and mc["reg_ok"], "B2BUA failed REGISTER 401 qop=auth"
+        psp, prp = pxs.getsockname()[1], pxr.getsockname()[1]
+        psdp = make_sdp_body("127.0.0.1", prp)
+        pinv = (
+            f"INVITE sip:7875551234@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:{psp};branch=z9hG4bKt14\r\n"
+            f"From: <sip:s@127.0.0.1>;tag=t14\r\nTo: <sip:7875551234@127.0.0.1>\r\nCall-ID: t14call@127.0.0.1\r\n"
+            f"CSeq: 1 INVITE\r\nContent-Type: application/sdp\r\nContent-Length: {len(psdp)}\r\n\r\n"
+        ).encode("ascii") + psdp
+        pxs.sendto(pinv, ("127.0.0.1", b2b.actual_pixel_sip_port))
+        got_st = []
+        b2b_rtp = 0
+        to_tag_p = ""
+        for _ in range(3):
+            raw_r, _ = pxs.recvfrom(4096)
+            assert len(raw_r) + 42 <= 512, f"B2BUA response exceeded 512B Eth ({len(raw_r)+42}B)"
+            mr = parse_sip_message(raw_r)
+            got_st.append(mr["status"])
+            if mr["status"] == 200:
+                b2b_rtp = mr["sdp_audio_port"]
+                to_tag_p = extract_to_tag(mr["headers"].get("to", ""))
+        assert got_st == [100, 180, 200], f"Unexpected B2BUA statuses: {got_st}"
+        assert mc["inv_407_acked"] and mc["saw_183_path"] and b2b_rtp == b2b.actual_pixel_rtp_port
+        assert mc["active_inv_msg"]["uri"].startswith("sip:17875551234@"), f"E164 prefix missing: {mc['active_inv_msg']['uri']}"
+        pack = (
+            f"ACK sip:7875551234@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:{psp};branch=z9hG4bKt14a\r\n"
+            f"From: <sip:s@127.0.0.1>;tag=t14\r\nTo: <sip:7875551234@127.0.0.1>;tag={to_tag_p}\r\n"
+            f"Call-ID: t14call@127.0.0.1\r\nCSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n"
+        ).encode("ascii")
+        pxs.sendto(pack, ("127.0.0.1", b2b.actual_pixel_sip_port))
+        tone14 = make_pcmu_sine_frame(440.0, 0, 160, 12000.0)
+        for seq in range(1, 11):
+            pkt = build_rtp_packet(seq, seq * 160, 0xCAFEBABE, tone14, pt=0)
+            pxr.sendto(pkt, ("127.0.0.1", b2b_rtp))
+            echoed, _ = pxr.recvfrom(2048)
+            assert parse_rtp_packet(echoed)["seq"] == seq
+        assert b2b.rtp_p2t_total == 10 and b2b.rtp_t2p_total >= 10 and mc["rtp_rx"] == 10
+        pbye = (
+            f"BYE sip:7875551234@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:{psp};branch=z9hG4bKt14b\r\n"
+            f"From: <sip:s@127.0.0.1>;tag=t14\r\nTo: <sip:7875551234@127.0.0.1>;tag={to_tag_p}\r\n"
+            f"Call-ID: t14call@127.0.0.1\r\nCSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n"
+        ).encode("ascii")
+        pxs.sendto(pbye, ("127.0.0.1", b2b.actual_pixel_sip_port))
+        assert parse_sip_message(pxs.recvfrom(4096)[0])["status"] == 200
+        deadline = time.monotonic() + 1.0
+        while not mc["bye_to_tag"] and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert mc["bye_to_tag"] == mc["to_tag"], f"Trunk BYE missing To tag: {mc['bye_to_tag']}"
+        tests.append("SiloSipTrunkB2BUA E2E (REGISTER 401 qop=auth, INVITE 407+ACK, 183->180, E.164, 10x RTP relay, BYE w/ To tag)")
+    finally:
+        pxs.close(); pxr.close(); b2b.stop(); mc_close()
+
+    # 15. SiloSipTrunkB2BUA CANCEL while ringing, 486 reject + ACK, and remote Trunk BYE -> Pixel BYE
+    # 15a: early hangup -> CANCEL
+    mc_r, _, mc_r_close = _start_strict_mock_carrier("ring_only")
+    b2b_r = SiloSipTrunkB2BUA(
+        bind_ip="127.0.0.1", local_sip_port=0, local_rtp_port=0,
+        trunk_host="127.0.0.1", trunk_port=mc_r["sig_port"], trunk_user="u1", trunk_password="pw1",
+        trunk_domain="mock.pstn", register=False, quiet=True,
+    )
+    b2b_r.start()
+    s15 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s15.bind(("127.0.0.1", 0)); s15.settimeout(2.0)
+    try:
+        p15 = s15.getsockname()[1]
+        inv15 = (
+            f"INVITE sip:100@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:{p15};branch=z9hG4bKc15\r\n"
+            f"From: <sip:s@127.0.0.1>;tag=c15\r\nTo: <sip:100@127.0.0.1>\r\nCall-ID: c15@127.0.0.1\r\n"
+            f"CSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n"
+        ).encode("ascii")
+        s15.sendto(inv15, ("127.0.0.1", b2b_r.actual_pixel_sip_port))
+        assert [parse_sip_message(s15.recvfrom(4096)[0])["status"] for _ in range(2)] == [100, 180]
+        bye15 = (
+            f"BYE sip:100@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:{p15};branch=z9hG4bKb15\r\n"
+            f"From: <sip:s@127.0.0.1>;tag=c15\r\nTo: <sip:100@127.0.0.1>\r\nCall-ID: c15@127.0.0.1\r\n"
+            f"CSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n"
+        ).encode("ascii")
+        s15.sendto(bye15, ("127.0.0.1", b2b_r.actual_pixel_sip_port))
+        assert parse_sip_message(s15.recvfrom(4096)[0])["status"] == 200
+        deadline = time.monotonic() + 1.0
+        while not mc_r["saw_cancel_match"] and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert mc_r["saw_cancel_match"], "Early hangup did not send matching CANCEL to trunk"
+    finally:
+        s15.close(); b2b_r.stop(); mc_r_close()
+
+    # 15b: carrier 486 reject -> Trunk ACK + Pixel 486
+    mc_b, _, mc_b_close = _start_strict_mock_carrier("busy")
+    b2b_b = SiloSipTrunkB2BUA(
+        bind_ip="127.0.0.1", local_sip_port=0, local_rtp_port=0,
+        trunk_host="127.0.0.1", trunk_port=mc_b["sig_port"], trunk_user="u1", trunk_password="pw1",
+        trunk_domain="mock.pstn", register=False, quiet=True,
+    )
+    b2b_b.start()
+    s15b = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s15b.bind(("127.0.0.1", 0)); s15b.settimeout(2.0)
+    try:
+        p15b = s15b.getsockname()[1]
+        inv15b = (
+            f"INVITE sip:100@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:{p15b};branch=z9hG4bKb15b\r\n"
+            f"From: <sip:s@127.0.0.1>;tag=b15b\r\nTo: <sip:100@127.0.0.1>\r\nCall-ID: b15b@127.0.0.1\r\n"
+            f"CSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n"
+        ).encode("ascii")
+        s15b.sendto(inv15b, ("127.0.0.1", b2b_b.actual_pixel_sip_port))
+        assert [parse_sip_message(s15b.recvfrom(4096)[0])["status"] for _ in range(2)] == [100, 486]
+        deadline = time.monotonic() + 1.0
+        while not mc_b["saw_486_ack"] and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert mc_b["saw_486_ack"], "Trunk 486 was not ACKed"
+    finally:
+        s15b.close(); b2b_b.stop(); mc_b_close()
+
+    # 15c: remote trunk BYE -> Trunk 200 OK + Pixel BYE
+    mc_e, mc_e_sig, mc_e_close = _start_strict_mock_carrier("remote_bye")
+    b2b_e = SiloSipTrunkB2BUA(
+        bind_ip="127.0.0.1", local_sip_port=0, local_rtp_port=0,
+        trunk_host="127.0.0.1", trunk_port=mc_e["sig_port"], trunk_user="u1", trunk_password="pw1",
+        trunk_domain="mock.pstn", register=False, quiet=True,
+    )
+    b2b_e.start()
+    s15e = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s15e.bind(("127.0.0.1", 0)); s15e.settimeout(2.0)
+    try:
+        p15e = s15e.getsockname()[1]
+        inv15e = (
+            f"INVITE sip:100@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:{p15e};branch=z9hG4bKe15\r\n"
+            f"From: <sip:s@127.0.0.1>;tag=e15\r\nTo: <sip:100@127.0.0.1>\r\nCall-ID: e15@127.0.0.1\r\n"
+            f"CSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n"
+        ).encode("ascii")
+        s15e.sendto(inv15e, ("127.0.0.1", b2b_e.actual_pixel_sip_port))
+        assert [parse_sip_message(s15e.recvfrom(4096)[0])["status"] for _ in range(3)] == [100, 180, 200]
+        rbye = (
+            f"BYE sip:u1@127.0.0.1:{b2b_e.actual_trunk_sip_port} SIP/2.0\r\n"
+            f"Via: SIP/2.0/UDP 127.0.0.1:{mc_e['sig_port']};branch=z9hG4bKrb15\r\n"
+            f"From: <sip:100@mock.pstn>;tag={mc_e['to_tag']}\r\n"
+            f"To: {mc_e['active_inv_msg']['headers']['from']}\r\n"
+            f"Call-ID: {mc_e['active_inv_msg']['headers']['call-id']}\r\n"
+            f"CSeq: 5 BYE\r\nContent-Length: 0\r\n\r\n"
+        ).encode("ascii")
+        mc_e_sig.sendto(rbye, mc_e["active_b2b_addr"])
+        p_got = parse_sip_message(s15e.recvfrom(4096)[0])
+        assert p_got["method"] == "BYE" and p_got["headers"].get("call-id") == "e15@127.0.0.1"
+        deadline = time.monotonic() + 1.0
+        while not mc_e["remote_bye_ok"] and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert mc_e["remote_bye_ok"], "Remote trunk BYE did not receive 200 OK"
+    finally:
+        s15e.close(); b2b_e.stop(); mc_e_close()
+    tests.append("SiloSipTrunkB2BUA early hangup CANCEL, carrier 486+ACK, and remote BYE -> Pixel BYE")
+
+    # 16. Retransmitted 407 (CSeq: 1) + NAT Via update must preserve Via sent-by & keep CSeq: 2 alive
+    sig16 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); sig16.bind(("127.0.0.1", 0)); sig16.settimeout(0.2)
+    med16 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); med16.bind(("127.0.0.1", 0)); med16.settimeout(0.2)
+    s16_state = {
+        "stop": threading.Event(),
+        "sig_port": sig16.getsockname()[1],
+        "med_port": med16.getsockname()[1],
+        "orig_via_line": "",
+        "orig_branch": "",
+        "acks_cseq1": [],
+        "saw_inv2": False,
+        "stale_407_sent": False,
+        "bye_to_tag": "",
+        "rtp_rx": 0,
+    }
+    def _s16_sig():
+        while not s16_state["stop"].is_set():
+            try:
+                data, addr = sig16.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            m = parse_sip_message(data)
+            if m["is_response"]:
+                continue
+            meth = m["method"].upper()
+            if meth == "INVITE":
+                ah = m["headers"].get("proxy-authorization", "")
+                if not ah:
+                    via_in = m["headers"].get("via", "")
+                    s16_state["orig_via_line"] = via_in
+                    bm = re.search(r"branch=([^;\s]+)", via_in)
+                    s16_state["orig_branch"] = bm.group(1) if bm else ""
+                    # Rewrite Via with received/rport to trigger _learn_nat_from_via!
+                    m_nat = dict(m)
+                    m_nat["headers"] = dict(m["headers"])
+                    m_nat["headers"]["via"] = f"{via_in};received=203.0.113.5;rport=45000"
+                    ch = 'Proxy-Authenticate: Digest realm="sip.twilio.com", nonce="n16", qop="auth", algorithm=MD5'
+                    r407 = make_sip_response(m_nat, 407, "Proxy Authentication Required", "127.0.0.1", s16_state["sig_port"], to_tag="twtag1", extra_headers=[ch])
+                    s16_state["r407_pkt"] = r407
+                    s16_state["b2b_addr"] = addr
+                    sig16.sendto(r407, addr)
+                else:
+                    s16_state["saw_inv2"] = True
+                    if not s16_state["stale_407_sent"]:
+                        s16_state["stale_407_sent"] = True
+                        # Inject stale retransmitted 407 for CSeq: 1 AFTER CSeq: 2 arrived!
+                        sig16.sendto(s16_state["r407_pkt"], addr)
+                    msdp16 = make_sdp_body("127.0.0.1", s16_state["med_port"])
+                    sig16.sendto(make_sip_response(m, 183, "Session Progress", "127.0.0.1", s16_state["sig_port"], to_tag="twtag2", sdp_body=msdp16), addr)
+                    def _ans16(im=m, a=addr, sb=msdp16):
+                        if not s16_state["stop"].is_set():
+                            sig16.sendto(make_sip_response(im, 200, "OK", "127.0.0.1", s16_state["sig_port"], to_tag="twtag2", sdp_body=sb), a)
+                    tm = threading.Timer(0.08, _ans16); tm.daemon = True; tm.start()
+            elif meth == "ACK":
+                if m["headers"].get("cseq", "").startswith("1 "):
+                    s16_state["acks_cseq1"].append(m["headers"].get("via", ""))
+            elif meth == "BYE":
+                s16_state["bye_to_tag"] = extract_to_tag(m["headers"].get("to", ""))
+                sig16.sendto(make_sip_response(m, 200, "OK", "127.0.0.1", s16_state["sig_port"], to_tag="twtag2"), addr)
+    def _s16_med():
+        while not s16_state["stop"].is_set():
+            try:
+                pkt, addr = med16.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            s16_state["rtp_rx"] += 1
+            med16.sendto(pkt, addr)
+    t16a = threading.Thread(target=_s16_sig, daemon=True)
+    t16b = threading.Thread(target=_s16_med, daemon=True)
+    t16a.start(); t16b.start()
+    b2b16 = SiloSipTrunkB2BUA(
+        bind_ip="127.0.0.1", local_sip_port=0, local_rtp_port=0,
+        trunk_host="127.0.0.1", trunk_port=s16_state["sig_port"], trunk_user="u1", trunk_password="pw1",
+        trunk_domain="mock.twilio.test", register=False, quiet=True,
+    )
+    b2b16.start()
+    p16s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); p16s.bind(("127.0.0.1", 0)); p16s.settimeout(2.0)
+    p16r = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); p16r.bind(("127.0.0.1", 0)); p16r.settimeout(2.0)
+    try:
+        sp16, rp16 = p16s.getsockname()[1], p16r.getsockname()[1]
+        sdp16 = make_sdp_body("127.0.0.1", rp16)
+        inv16 = (
+            f"INVITE sip:+15075551234@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:{sp16};branch=z9hG4bKr16\r\n"
+            f"From: <sip:s@127.0.0.1>;tag=r16\r\nTo: <sip:+15075551234@127.0.0.1>\r\nCall-ID: r16@127.0.0.1\r\n"
+            f"CSeq: 1 INVITE\r\nContent-Type: application/sdp\r\nContent-Length: {len(sdp16)}\r\n\r\n"
+        ).encode("ascii") + sdp16
+        p16s.sendto(inv16, ("127.0.0.1", b2b16.actual_pixel_sip_port))
+        st16 = []
+        tt16 = ""
+        for _ in range(3):
+            mr = parse_sip_message(p16s.recvfrom(4096)[0])
+            st16.append(mr["status"])
+            if mr["status"] == 200:
+                tt16 = extract_to_tag(mr["headers"].get("to", ""))
+        assert st16 == [100, 180, 200], f"Stale 407 killed active call: {st16}"
+        assert s16_state["saw_inv2"] and s16_state["stale_407_sent"]
+        assert len(s16_state["acks_cseq1"]) >= 2, f"Expected >=2 ACKs for CSeq 1, got {len(s16_state['acks_cseq1'])}"
+        orig_sentby = s16_state["orig_via_line"].split(";")[0]
+        for av in s16_state["acks_cseq1"]:
+            assert av.startswith(orig_sentby) and f"branch={s16_state['orig_branch']}" in av, f"ACK Via mismatch: {av} vs {orig_sentby}"
+        pkt16 = build_rtp_packet(1, 160, 0x16161616, make_pcmu_sine_frame(440.0, 0, 160, 12000.0), pt=0)
+        p16r.sendto(pkt16, ("127.0.0.1", b2b16.actual_pixel_rtp_port))
+        assert parse_rtp_packet(p16r.recvfrom(2048)[0])["seq"] == 1
+        assert s16_state["rtp_rx"] >= 1
+        bye16 = (
+            f"BYE sip:+15075551234@127.0.0.1 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:{sp16};branch=z9hG4bKb16\r\n"
+            f"From: <sip:s@127.0.0.1>;tag=r16\r\nTo: <sip:+15075551234@127.0.0.1>;tag={tt16}\r\n"
+            f"Call-ID: r16@127.0.0.1\r\nCSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n"
+        ).encode("ascii")
+        p16s.sendto(bye16, ("127.0.0.1", b2b16.actual_pixel_sip_port))
+        assert parse_sip_message(p16s.recvfrom(4096)[0])["status"] == 200
+        dl16 = time.monotonic() + 1.0
+        while not s16_state["bye_to_tag"] and time.monotonic() < dl16:
+            time.sleep(0.02)
+        assert s16_state["bye_to_tag"] == "twtag2"
+    finally:
+        p16s.close(); p16r.close(); b2b16.stop()
+        s16_state["stop"].set(); t16a.join(timeout=1.0); t16b.join(timeout=1.0)
+        sig16.close(); med16.close()
+    tests.append("RFC 3261 stale 407 (CSeq: 1) retransmit + NAT Via sent-by preserved on ACK")
+
     for i, name in enumerate(tests, 1):
         print(f"  [PASS {i}/{len(tests)}] {name}")
     print(f"ALL {len(tests)}/{len(tests)} Silo SIP/RTP sip_gateway.py self-tests PASSED!")
@@ -1212,6 +2448,12 @@ def main() -> int:
     ap.add_argument("--trunk-host", help="Optional PSTN SIP trunk hostname (reads SIP_PASSWORD from env)")
     ap.add_argument("--trunk-port", type=int, default=5060, help="PSTN SIP trunk UDP port (default: 5060)")
     ap.add_argument("--trunk-user", help="PSTN SIP trunk username")
+    ap.add_argument("--trunk-domain", default="", help="Optional SIP domain/realm host (defaults to --trunk-host)")
+    ap.add_argument("--trunk-caller-id", default="", help="Optional outbound From user / caller ID (defaults to --trunk-user)")
+    ap.add_argument("--e164-prefix", default="", help="Optional prefix for 10-digit numbers (e.g. '1' or '+1')")
+    ap.add_argument("--no-register", action="store_true", help="Disable SIP REGISTER keepalive (for IP-auth trunks like Twilio)")
+    ap.add_argument("--register-expires", type=int, default=120, help="SIP REGISTER Expires seconds (default: 120)")
+    ap.add_argument("--public-ip", default="", help="Optional explicit public IP for Via/Contact/SDP (otherwise learned via rport/received)")
     args = ap.parse_args()
 
     if args.self_test:
@@ -1219,7 +2461,20 @@ def main() -> int:
     if args.trunk_host:
         if not args.trunk_user:
             ap.error("--trunk-host requires --trunk-user")
-        return run_trunk_proxy(args.bind, args.port, args.trunk_host, args.trunk_port, args.trunk_user)
+        return run_trunk_proxy(
+            args.bind,
+            args.port,
+            args.trunk_host,
+            args.trunk_port,
+            args.trunk_user,
+            local_rtp_port=args.rtp_port,
+            trunk_domain=args.trunk_domain,
+            caller_id=args.trunk_caller_id,
+            e164_prefix=args.e164_prefix,
+            register=not args.no_register,
+            register_expires=args.register_expires,
+            public_ip=args.public_ip,
+        )
     if args.echo_server:
         auth_password = args.password or os.environ.get("SIP_PASSWORD", "")
         if args.require_auth and (not args.user or not auth_password):

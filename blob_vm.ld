@@ -18,8 +18,11 @@ SECTIONS
     }
 
     .bss (NOLOAD) : ALIGN(16) {
+        _vm_bss_start = .;
         *(.bss*)
         *(COMMON)
+        . = ALIGN(16);
+        _vm_bss_end = .;
     }
 
     /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }

@@ -1,5 +1,6 @@
 # Build outputs & generated C/objects
 build/
+.lake/
 drivers/*/build/
 drivers/*/build_*/
 *.o

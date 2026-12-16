@@ -18,6 +18,8 @@
 .global el2_guard_leave
 .global el2_guard_is_active
 .global el2_debug_trigger_udf
+.global el2_kexec_trampoline
+.global el2_kexec_trampoline_end
 
 /* ============================================================================
  * Standard 64-byte ARM64 Linux Image Header (required by Pixel ABL & QEMU -kernel)
@@ -407,6 +409,59 @@ el2_guard_is_active:
 el2_debug_trigger_udf:
     .inst 0x00000000
     ret
+
+/* void el2_kexec_trampoline(uint64_t src_pa, uint64_t dst_pa, uint64_t img_len,
+ *                           uint64_t fdt_pa, uint64_t clean_dst_len)
+ * Position-independent, stack-free, literal-free EL2 kexec trampoline (copied to 0x87410000). */
+el2_kexec_trampoline:
+    msr  daifset, #0xf
+    mov  x5, x1
+    add  x6, x1, x4
+    and  x5, x5, #~63
+1:
+    cmp  x5, x6
+    b.hs 2f
+    dc   civac, x5
+    add  x5, x5, #64
+    b    1b
+2:
+    dsb  sy
+    mrs  x5, sctlr_el2
+    bic  x5, x5, #1
+    bic  x5, x5, #4
+    bic  x5, x5, #(1 << 12)
+    msr  sctlr_el2, x5
+    dsb  sy
+    isb
+    tlbi alle2
+    dsb  sy
+    isb
+
+    mov  x5, #(1 << 31)
+    msr  hcr_el2, x5
+    isb
+
+    mov  x7, x1
+    mov  x5, xzr
+3:
+    cmp  x5, x2
+    b.hs 4f
+    ldr  x6, [x0, x5]
+    str  x6, [x1, x5]
+    add  x5, x5, #8
+    b    3b
+4:
+    dsb  sy
+    ic   iallu
+    dsb  sy
+    isb
+
+    mov  x0, x3
+    mov  x1, xzr
+    mov  x2, xzr
+    mov  x3, xzr
+    br   x7
+el2_kexec_trampoline_end:
 
 /* ============================================================================
  * EL2 Exception Vector Table (2 KiB aligned)

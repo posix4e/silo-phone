@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""Hands-free Silo EL2 USB-C controller (macOS libusb via ctypes, zero pip deps).
-Commands:
-  log                Connect to 18d1:5110, send 'P', print full boot + probe log.
-  send <str>         Send raw ASCII command char(s) over 18d1:5110 and print response.
-  faults [--log F]   Send 'E' over USB-C, dump Crash Guard fault registry (optional JSONL log).
+"""Hands-free Silo EL2 USB-C & Wi-Fi controller (macOS libusb / UDP SDV1, zero pip deps).
+USB-C & Wi-Fi commands (`--wifi <ip>` / `--wifi-env <path>` / `SILO_WIFI_IP` + `SILO_WIFI_KEY`):
+  log                Print full boot + probe log (`P` over USB, `LOG_READ` over Wi-Fi).
+  send <str>         Send raw ASCII command char(s) over USB-C and print response.
+  faults [--log F]   Dump Crash Guard fault registry (optional JSONL log).
   fault-test         Send '!' over USB-C and verify live recoverable EL2 Crash Guard trap.
   reboot-fb          Send 'F' over USB-C and wait until fastboot detects the device.
   dialer             Send 'U' over USB-C to toggle Console <-> Pure-Lean Phone Dialer UI.
   cell-up [--timeout S]  Send 'D' over USB-C and stream standalone LTE bring-up + ping/DNS.
-  load-el1-fb [path] Stream wrapped SILOEL1F app over USB-C ("GF") into disjoint 32 MiB EL1 cage and run.
-  tap-el1 <x> <y>    Send live tap ("GT" + u16 LE x, y) to interactive EL1 SiloPhone UI.
-  scroll-el1 <dy>    Send live scroll ("GS" + i16 LE dy) to interactive EL1 SiloPhone UI.
-  --self-test        Offline unit test for SILOEL1F header parsing, FNV-1a64, 512 B chunking, GT/GS packing.
-  deploy             If running Silo EL2, send 'F' -> wait for fastboot -> RAM-boot image -> wait for 18d1:5110 -> print full boot log!
+  ping               Authenticated UDP/5111 health check (`--wifi`).
+  load-el1-fb [path] Stream wrapped SILOEL1F app over USB-C ("GF") or Wi-Fi (`SDV1`) and run.
+  kexec [Image] [el1_fb.img]  Upload ARM64 EL2 kernel (+ optional EL1 FB) over Wi-Fi and warm kexec!
+  tap-el1 <x> <y>    Send live tap ("GT" over USB, `SDV1` over Wi-Fi) to interactive EL1 SiloPhone UI.
+  scroll-el1 <dy>    Send live scroll ("GS" over USB, `SDV1` over Wi-Fi) to interactive EL1 SiloPhone UI.
+  --self-test        Offline unit test for SILOEL1F, FNV-1a64, 512 B chunking, GT/GS, and SDV1 HMAC-MD5.
+  deploy             If running Silo EL2, send 'F' -> wait for fastboot -> RAM-boot image -> wait for USB -> boot log.
 """
-import ctypes, json, os, struct, subprocess, sys, time
+import ctypes, hashlib, hmac, json, os, socket, struct, subprocess, sys, time
 
 EL1_FB_MAGIC = 0x46314C454F4C4953
 EL1_FB_HDR_SIZE = 64
@@ -22,7 +24,28 @@ EL1_FB_MAX_LEN = 0x00200000
 DEFAULT_EL1_FB_IMG = os.path.normpath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "build", "pixel_el1_fb.img")
 )
+DEFAULT_KERNEL_IMG = os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "build", "silo-pixel.Image")
+)
 EXPECTED_PARITY_STR = "fb=0xc3acec6511402486 owner=0xac49e30eed757a05 nodes=32 glyphs=343 issues=0"
+
+SDV1_MAGIC = 0x31564453
+SDV1_HDR20_FMT = "<IBBHIII"
+SDV1_HDR28_FMT = "<IBBHIIIQ"
+SDV1_DEFAULT_PORT = 5111
+SDV1_CHUNK_BYTES = 1024
+SILO_KEXEC_KERNEL_MAX = 0x00180000
+ARM64_IMAGE_MAGIC = 0x644D5241
+WDEV_CMD_PING = 0x01
+WDEV_CMD_LOG_READ = 0x02
+WDEV_CMD_FAULTS = 0x03
+WDEV_CMD_TAP_EL1 = 0x04
+WDEV_CMD_SCROLL_EL1 = 0x05
+WDEV_CMD_STAGE_BEGIN = 0x10
+WDEV_CMD_STAGE_CHUNK = 0x11
+WDEV_CMD_COMMIT_EL1 = 0x12
+WDEV_CMD_KEXEC = 0x13
+QEMU_WDEV_AUTH_VECTOR = 0x0CA53BBF92F5BF30
 
 VID = 0x18D1
 PID = int(os.environ.get("SILO_USB_PID", "0x5110"), 0)
@@ -186,6 +209,239 @@ def pack_scroll_el1(dy: int) -> bytes:
     return b"GS" + struct.pack("<h", dy)
 
 
+def wdev_auth64(key_u64: int, hdr20: bytes, payload: bytes) -> int:
+    msg = hdr20 + struct.pack("<Q", _fnv1a64(payload))
+    digest = hmac.new(struct.pack("<Q", key_u64 & 0xFFFFFFFFFFFFFFFF), msg, hashlib.md5).digest()
+    return struct.unpack_from("<Q", digest, 0)[0]
+
+
+def wdev_pack_pkt(key_u64: int, cmd: int, flags: int, seq: int, arg0: int, arg1: int, payload: bytes = b"") -> bytes:
+    if len(payload) > SDV1_CHUNK_BYTES:
+        raise ValueError(f"SDV1 payload too large: {len(payload)}")
+    hdr20 = struct.pack(SDV1_HDR20_FMT, SDV1_MAGIC, cmd & 0xFF, flags & 0xFF, len(payload),
+                        seq & 0xFFFFFFFF, arg0 & 0xFFFFFFFF, arg1 & 0xFFFFFFFF)
+    auth64 = wdev_auth64(key_u64, hdr20, payload)
+    return hdr20 + struct.pack("<Q", auth64) + payload
+
+
+def wdev_unpack_pkt(key_u64: int, pkt: bytes):
+    if len(pkt) < 28:
+        raise ValueError(f"SDV1 packet too short: {len(pkt)}")
+    magic, cmd, flags, pay_len, seq, arg0, arg1, got_auth = struct.unpack_from(SDV1_HDR28_FMT, pkt, 0)
+    if magic != SDV1_MAGIC:
+        raise ValueError(f"Bad SDV1 magic: 0x{magic:08x}")
+    if pay_len > SDV1_CHUNK_BYTES or len(pkt) != 28 + pay_len:
+        raise ValueError(f"Bad SDV1 length: pay_len={pay_len} total={len(pkt)}")
+    payload = pkt[28:]
+    exp_auth = wdev_auth64(key_u64, pkt[:20], payload)
+    if not hmac.compare_digest(struct.pack("<Q", got_auth), struct.pack("<Q", exp_auth)):
+        raise ValueError("SDV1 authentication failed")
+    return cmd, flags, seq, arg0, arg1, payload
+
+
+def parse_and_verify_kernel_image(img_bytes: bytes):
+    if len(img_bytes) < 64 or len(img_bytes) > SILO_KEXEC_KERNEL_MAX:
+        raise ValueError(f"ARM64 kernel Image size out of bounds: {len(img_bytes)} B")
+    magic = struct.unpack_from("<I", img_bytes, 0x38)[0]
+    if magic != ARM64_IMAGE_MAGIC:
+        raise ValueError(f"Bad ARM64 Image magic at +0x38: 0x{magic:08x}")
+    return len(img_bytes), _fnv1a64(img_bytes)
+
+
+def parse_wifi_env_file(path: str):
+    vals = {}
+    with open(path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            vals[k.strip()] = v.strip().strip('"').strip("'")
+    return vals
+
+
+class SiloWifiClient:
+    def __init__(self, ip: str, port: int, key_u64: int):
+        self.ip = ip
+        self.port = port
+        self.key = key_u64
+        self.seq = 1
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+    def close(self):
+        self.sock.close()
+
+    def rpc(self, cmd: int, arg0: int = 0, arg1: int = 0, payload: bytes = b"",
+            timeout_s: float = 0.35, retries: int = 8):
+        s = self.seq
+        self.seq = (self.seq + 1) & 0xFFFFFFFF
+        if self.seq == 0:
+            self.seq = 1
+        pkt = wdev_pack_pkt(self.key, cmd, 0, s, arg0, arg1, payload)
+        for _ in range(retries):
+            self.sock.settimeout(timeout_s)
+            self.sock.sendto(pkt, (self.ip, self.port))
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                rem = max(0.02, deadline - time.monotonic())
+                self.sock.settimeout(rem)
+                try:
+                    raw, _ = self.sock.recvfrom(2048)
+                except socket.timeout:
+                    break
+                try:
+                    rcmd, rflags, rseq, rarg0, rarg1, rpay = wdev_unpack_pkt(self.key, raw)
+                except ValueError:
+                    continue
+                if rcmd == (cmd & 0xFF) and rseq == s:
+                    return rflags, rarg0, rarg1, rpay
+        raise TimeoutError(f"Wi-Fi SDV1 cmd=0x{cmd:02x} timed out ({self.ip}:{self.port})")
+
+    def stage_blob(self, target: int, blob: bytes, label: str):
+        total_len = len(blob)
+        digest = _fnv1a64(blob)
+        fl, a0, a1, rpay = self.rpc(
+            WDEV_CMD_STAGE_BEGIN, target, total_len, struct.pack("<Q", digest), timeout_s=0.4, retries=8
+        )
+        if fl != 1:
+            raise RuntimeError(f"{label} STAGE_BEGIN failed: {rpay.decode('utf-8', 'replace').strip()}")
+        for off in range(0, total_len, SDV1_CHUNK_BYTES):
+            chunk = blob[off:off + SDV1_CHUNK_BYTES]
+            fl, _, _, rpay = self.rpc(WDEV_CMD_STAGE_CHUNK, target, off, chunk, timeout_s=0.35, retries=8)
+            if fl != 1:
+                raise RuntimeError(f"{label} chunk @{off} failed: {rpay.decode('utf-8', 'replace').strip()}")
+        return total_len, digest
+
+
+def _parse_kexec_count(ping_text: str):
+    for tok in ping_text.split():
+        if tok.startswith("kexec="):
+            return int(tok.split("=", 1)[1])
+    return None
+
+
+def run_wifi_cli(client: SiloWifiClient, cmd: str, args: list[str]) -> int:
+    if cmd == "ping":
+        fl, a0, _, rpay = client.rpc(WDEV_CMD_PING)
+        txt = rpay.decode("utf-8", "replace")
+        sys.stdout.write(txt if txt.endswith("\n") else txt + "\n")
+        return 0 if fl == 1 else 1
+    elif cmd == "faults":
+        log_path = None
+        if len(args) >= 2 and args[0] == "--log":
+            log_path = args[1]
+        fl, _, _, rpay = client.rpc(WDEV_CMD_FAULTS)
+        txt = rpay.decode("utf-8", "replace")
+        sys.stdout.write(txt if txt.endswith("\n") else txt + "\n")
+        if log_path:
+            recs = parse_trap_lines(txt)
+            with open(log_path, "a", encoding="utf-8") as fh:
+                for rec in recs:
+                    fh.write(json.dumps(rec) + "\n")
+        return 0 if (fl == 1 and "FAULTS " in txt) else 1
+    elif cmd == "log":
+        out = bytearray()
+        off = 0
+        total = None
+        while True:
+            fl, tot, nread, rpay = client.rpc(WDEV_CMD_LOG_READ, off, SDV1_CHUNK_BYTES)
+            if fl != 1:
+                return 1
+            if total is None:
+                total = tot
+            out.extend(rpay)
+            off += len(rpay)
+            if len(rpay) == 0 or off >= tot:
+                break
+        sys.stdout.write(out.decode("utf-8", "replace"))
+        if out and not out.endswith(b"\n"):
+            sys.stdout.write("\n")
+        return 0
+    elif cmd == "tap-el1":
+        if len(args) < 2:
+            print("Usage: silo_ctl.py --wifi ... tap-el1 <x> <y>", file=sys.stderr)
+            return 1
+        x, y = int(args[0]), int(args[1])
+        pack_tap_el1(x, y)
+        fl, _, _, rpay = client.rpc(WDEV_CMD_TAP_EL1, x, y, timeout_s=4.0, retries=2)
+        txt = rpay.decode("utf-8", "replace")
+        sys.stdout.write(txt if txt.endswith("\n") else txt + "\n")
+        return 0 if (fl == 1 and "EL1 FB TAP: x=" in txt) else 1
+    elif cmd == "scroll-el1":
+        if len(args) < 1:
+            print("Usage: silo_ctl.py --wifi ... scroll-el1 <dy>", file=sys.stderr)
+            return 1
+        dy = int(args[0])
+        pack_scroll_el1(dy)
+        fl, _, _, rpay = client.rpc(WDEV_CMD_SCROLL_EL1, dy & 0xFFFFFFFF, 0, timeout_s=1.0, retries=4)
+        txt = rpay.decode("utf-8", "replace")
+        sys.stdout.write(txt if txt.endswith("\n") else txt + "\n")
+        return 0 if (fl == 1 and "EL1 FB SCROLL:" in txt) else 1
+    elif cmd == "load-el1-fb":
+        img_path = args[0] if args else DEFAULT_EL1_FB_IMG
+        with open(img_path, "rb") as fh:
+            img_bytes = fh.read()
+        parse_and_verify_el1_fb(img_bytes)
+        t0 = time.monotonic()
+        nbytes, _ = client.stage_blob(0, img_bytes, "EL1_FB")
+        fl, _, _, rpay = client.rpc(WDEV_CMD_COMMIT_EL1, 0, 0, timeout_s=3.5, retries=3)
+        dt = time.monotonic() - t0
+        txt = rpay.decode("utf-8", "replace")
+        sys.stdout.write(txt if txt.endswith("\n") else txt + "\n")
+        ok = (fl == 1 and "EL1 FB LOAD: OK" in txt and "passed=8/8" in txt and "el2_verify=MATCH" in txt)
+        if ok:
+            print(f"Wi-Fi EL1 FB loaded ({nbytes} B) in {dt:.2f}s")
+        return 0 if ok else 1
+    elif cmd == "kexec":
+        kpath = args[0] if len(args) >= 1 else DEFAULT_KERNEL_IMG
+        epath = args[1] if len(args) >= 2 else None
+        with open(kpath, "rb") as fh:
+            kbytes = fh.read()
+        klen, _ = parse_and_verify_kernel_image(kbytes)
+        ebytes = None
+        if epath:
+            with open(epath, "rb") as fh:
+                ebytes = fh.read()
+            parse_and_verify_el1_fb(ebytes)
+        fl, a0, _, rpay = client.rpc(WDEV_CMD_PING)
+        ptxt = rpay.decode("utf-8", "replace")
+        prev_kexec = _parse_kexec_count(ptxt)
+        if fl != 1 or prev_kexec is None:
+            print("ERROR: initial Wi-Fi PING failed before kexec", file=sys.stderr)
+            return 1
+        t0 = time.monotonic()
+        client.stage_blob(1, kbytes, "EL2_KERNEL")
+        if ebytes is not None:
+            client.stage_blob(0, ebytes, "EL1_FB")
+        fl, _, _, kpay = client.rpc(
+            WDEV_CMD_KEXEC, 1 if ebytes is not None else 0, 0, timeout_s=1.0, retries=3
+        )
+        ktxt = kpay.decode("utf-8", "replace")
+        sys.stdout.write(ktxt if ktxt.endswith("\n") else ktxt + "\n")
+        if fl != 1 or "OK KEXEC" not in ktxt:
+            return 1
+        target_kexec = prev_kexec + 1
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            try:
+                rfl, _, _, rrpay = client.rpc(WDEV_CMD_PING, timeout_s=0.25, retries=1)
+                rtxt = rrpay.decode("utf-8", "replace")
+                kc = _parse_kexec_count(rtxt)
+                if rfl == 1 and kc is not None and kc >= target_kexec:
+                    dt = time.monotonic() - t0
+                    sys.stdout.write(rtxt if rtxt.endswith("\n") else rtxt + "\n")
+                    print(f"Wi-Fi warm kexec verified ({klen} B) in {dt:.2f}s!")
+                    return 0
+            except TimeoutError:
+                pass
+            time.sleep(0.15)
+        print(f"ERROR: kexec did not answer PING with kexec={target_kexec} within 10s", file=sys.stderr)
+        return 1
+    else:
+        print(f"Unsupported command in --wifi mode: {cmd}", file=sys.stderr)
+        return 1
+
+
 def run_self_test() -> int:
     sample = bytes((i * 37 + 13) & 0xFF for i in range(1200))
     digest = _fnv1a64(sample)
@@ -208,7 +464,24 @@ def run_self_test() -> int:
     assert len(tp) == 6 and tp[:2] == b"GT" and struct.unpack_from("<HH", tp, 2) == (168, 2890)
     sp = pack_scroll_el1(-300)
     assert len(sp) == 4 and sp[:2] == b"GS" and struct.unpack_from("<h", sp, 2)[0] == -300
-    print("ALL silo_ctl.py --self-test checks PASSED! (SILOEL1F parse, FNV-1a64, 512B chunking, GT/GS)")
+    hdr20 = struct.pack(SDV1_HDR20_FMT, SDV1_MAGIC, 1, 0, 4, 1, 0, 0)
+    assert wdev_auth64(0x0123456789ABCDEF, hdr20, b"PING") == QEMU_WDEV_AUTH_VECTOR
+    pkt = wdev_pack_pkt(0x0123456789ABCDEF, 1, 0, 1, 10, 20, b"PING")
+    ucmd, ufl, useq, ua0, ua1, upay = wdev_unpack_pkt(0x0123456789ABCDEF, pkt)
+    assert (ucmd, ufl, useq, ua0, ua1, upay) == (1, 0, 1, 10, 20, b"PING")
+    bad_pkt = bytearray(pkt)
+    bad_pkt[-1] ^= 0x01
+    tamper_rejected = False
+    try:
+        wdev_unpack_pkt(0x0123456789ABCDEF, bytes(bad_pkt))
+    except ValueError:
+        tamper_rejected = True
+    assert tamper_rejected, "Tampered SDV1 packet must fail auth"
+    fake_kern = bytearray(128)
+    struct.pack_into("<I", fake_kern, 0x38, ARM64_IMAGE_MAGIC)
+    kl, _ = parse_and_verify_kernel_image(bytes(fake_kern))
+    assert kl == 128
+    print("ALL silo_ctl.py --self-test checks PASSED! (SILOEL1F, FNV-1a64, 512B, GT/GS, SDV1 HMAC-MD5, kexec hdr)")
     return 0
 
 
@@ -260,9 +533,70 @@ def load_el1_fb(h, img_path: str) -> int:
 
 
 def main():
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "log"
+    argv = sys.argv[1:]
+    wifi_ip = os.environ.get("SILO_WIFI_IP", "").strip()
+    wifi_port = int(os.environ.get("SILO_WIFI_PORT", str(SDV1_DEFAULT_PORT)), 0)
+    wifi_key_s = os.environ.get("SILO_WIFI_KEY", "").strip()
+    wifi_env_path = os.environ.get("SILO_WIFI_ENV", "").strip()
+
+    cli_wifi_ip = None
+    cli_wifi_port = None
+    cli_wifi_key = None
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--self-test":
+            return run_self_test()
+        elif tok == "--wifi" and i + 1 < len(argv):
+            cli_wifi_ip = argv[i + 1]
+            i += 2
+        elif tok == "--port" and i + 1 < len(argv):
+            cli_wifi_port = int(argv[i + 1], 0)
+            i += 2
+        elif tok == "--key" and i + 1 < len(argv):
+            cli_wifi_key = argv[i + 1]
+            i += 2
+        elif tok == "--wifi-env" and i + 1 < len(argv):
+            wifi_env_path = argv[i + 1]
+            i += 2
+        elif tok.startswith("--"):
+            print(f"Unknown option: {tok}", file=sys.stderr)
+            return 1
+        else:
+            break
+
+    if wifi_env_path:
+        ev = parse_wifi_env_file(wifi_env_path)
+        wifi_ip = ev.get("SILO_WIFI_IP", wifi_ip)
+        if "SILO_WIFI_PORT" in ev:
+            wifi_port = int(ev["SILO_WIFI_PORT"], 0)
+        wifi_key_s = ev.get("SILO_WIFI_KEY", wifi_key_s)
+
+    if cli_wifi_ip is not None:
+        wifi_ip = cli_wifi_ip
+    if cli_wifi_port is not None:
+        wifi_port = cli_wifi_port
+    if cli_wifi_key is not None:
+        wifi_key_s = cli_wifi_key
+
+    pos = argv[i:]
+    cmd = pos[0] if pos else "log"
+    args = pos[1:]
     if cmd == "--self-test":
         return run_self_test()
+
+    if wifi_ip:
+        if not wifi_key_s:
+            print("ERROR: --wifi requires --key 0x<hex>, SILO_WIFI_KEY, or --wifi-env", file=sys.stderr)
+            return 1
+        key_u64 = int(wifi_key_s, 16) if not wifi_key_s.lower().startswith("0x") else int(wifi_key_s, 0)
+        client = SiloWifiClient(wifi_ip, wifi_port, key_u64)
+        try:
+            return run_wifi_cli(client, cmd, args)
+        finally:
+            client.close()
+
+    sys.argv = [sys.argv[0], cmd] + args
     ctx = ctypes.c_void_p()
     assert lib.libusb_init(ctypes.byref(ctx)) == 0
     try:

@@ -517,7 +517,7 @@ private def l2PushRx (sharedBase : UInt64) (frame : @& ByteArray) : BaseIO Unit 
 -- LAN ARP Auto-Responder + Authenticated SDV1 Protocol Dispatch
 -- ============================================================================
 
-private def maybeReplyArp (wRef : IO.Ref WdevState) (eth : @& ByteArray) : BaseIO Unit := do
+def maybeReplyArp (wRef : IO.Ref WdevState) (eth : @& ByteArray) : BaseIO Unit := do
   if eth.size < 42 then return ()
   let ethHdr : SiloPlatform.EthHdr := ⟨
     SiloPlatform.read16Be eth 0, SiloPlatform.read32Be eth 2,

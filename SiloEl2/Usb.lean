@@ -813,7 +813,7 @@ def handleConsoleCmd (isQemuVirt isStallion : Bool) (faults : UInt64) (cmd : UIn
   else if cmd == 0x3F then -- '?'
     let liveB ← Hal.heapLive
     let peakB ← Hal.heapPeak
-    return "HELP cmds=[P,?,V,M,u,w,W,S,D,GF,GT,GS,GJ,F] board=" ++ board ++ " faults=" ++ Nat.repr faults.toNat ++
+    return "HELP cmds=[P,?,V,M,u,w,W,S,D,B,GF,GT,GS,GJ,GB,F] board=" ++ board ++ " faults=" ++ Nat.repr faults.toNat ++
       " heap=" ++ Nat.repr liveB.toNat ++ "/" ++ Nat.repr peakB.toNat ++ "\n"
   else if cmd == 0x56 then -- 'V'
     return "VAULT 3-layer-ct=ON bincheck=STRICT board=" ++ board ++ "\n"
@@ -903,6 +903,25 @@ private def receiveWifiJoinOverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bo
   Hal.dmb
   return some (devKey, ssid, psk)
 
+private def receiveBeeperCfgOverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
+    (scratchBase : UInt64) : BaseIO (Option (UInt32 × UInt16 × ByteArray)) := do
+  let hdrPa := scratchBase + 0x5900
+  if !(← usbRxExactToMem arena isQemuVirt hdrPa 8 1500) then return none
+  let hostIp ← Hal.rd32LeMem hdrPa
+  let port ← Hal.rd16LeMem (hdrPa + 4)
+  let tokLen := (← Hal.rd8 (hdrPa + 6)).toUInt64
+  if hostIp == 0 || port == 0 || tokLen == 0 || tokLen > 96 then
+    Hal.memzero hdrPa 160
+    return none
+  let bodyPa := hdrPa + 0x10
+  if !(← usbRxExactToMem arena isQemuVirt bodyPa tokLen 1500) then
+    Hal.memzero hdrPa 160
+    return none
+  let tok ← Hal.readBytes bodyPa tokLen.toUInt32
+  Hal.memzero hdrPa 160
+  Hal.dmb
+  return some (hostIp, port, tok)
+
 def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
     (scratchBase faults : UInt64)
     (guestBase : UInt64 := 0)
@@ -910,7 +929,8 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
     (onEl1Loaded : UInt64 → UInt64 → BaseIO String := fun _ _ => pure "")
     (onWifiJoin : UInt64 → ByteArray → ByteArray → BaseIO String := fun _ _ _ => pure "")
     (onEl1Tap : UInt32 → UInt32 → BaseIO String := fun _ _ => pure "")
-    (onEl1Scroll : UInt64 → BaseIO String := fun _ => pure "") : BaseIO Unit := do
+    (onEl1Scroll : UInt64 → BaseIO String := fun _ => pure "")
+    (onBeeperCfg : UInt32 → UInt16 → ByteArray → BaseIO String := fun _ _ _ => pure "") : BaseIO Unit := do
   if !isQemuVirt then
     let _ ← pollEventsLoop arena 16 0
   match ← usbRxByte arena isQemuVirt with
@@ -959,6 +979,13 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
           if msg != "" then usbTxChunked arena isQemuVirt msg.toUTF8
         | none =>
           usbTxChunked arena isQemuVirt "WIFI JOIN: ERR stream/args\n".toUTF8
+      | some 0x42 =>
+        match ← receiveBeeperCfgOverUsb arena isQemuVirt scratchBase with
+        | some (hostIp, port, tok) =>
+          let msg ← onBeeperCfg hostIp port tok
+          if msg != "" then usbTxChunked arena isQemuVirt msg.toUTF8
+        | none =>
+          usbTxChunked arena isQemuVirt "BEEPER CFG: ERR stream/args\n".toUTF8
       | _ => pure ()
     else
       let reply ← handleConsoleCmd isQemuVirt isStallion faults c

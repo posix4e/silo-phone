@@ -81,6 +81,7 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/Stage2.c"
   ".lake/build/ir/SiloEl2/Vault.c"
   ".lake/build/ir/SiloEl2/WifiKexec.c"
+  ".lake/build/ir/SiloEl2/Beeper.c"
   ".lake/build/ir/SiloEl2/Core.c"
 )
 

@@ -15,6 +15,7 @@ import SiloEl2.WifiPcie
 import SiloEl2.WifiWpa
 import SiloEl2.Dhcp
 import SiloEl2.WifiBoot
+import SiloEl2.Beeper
 
 /-! Top-Level 3-Layer Pure Lean 4 Silo EL2 Core (`silo_el2_lean_main`, `silo_el2_lean_trap`). -/
 
@@ -153,7 +154,9 @@ private def fmtInt64Str (v : UInt64) : String :=
 private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) :
     BaseIO (UInt64 × UInt64 × UInt64 × UInt64 × UInt64 × UInt64) := do
   WifiBoot.syncEl1WifiShm ctx.sharedBase ctx.wRef
+  Beeper.syncEl1BeeperShm ctx.sharedBase
   let w ← ctx.wRef.get
+  let (bUnread, bHttpSt) ← Beeper.getSummaryFlags
   let lockOn ← ctx.lockdownRef.get
   let airOn  ← ctx.airplaneRef.get
   let wifiOn ← ctx.wifiEnRef.get
@@ -162,8 +165,10 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
     (if lockOn then (1 : UInt64) else 0) |||
     (if airOn then (2 : UInt64) else 0) |||
     (if wifiOn then (4 : UInt64) else 0) |||
-    (wifiReady <<< 5)
+    (wifiReady <<< 5) |||
+    (bUnread.toUInt64 <<< 16)
   let pack70 : UInt64 := (if w.booted then (2 : UInt64) else 0) <<< 36
+  let pack71 : UInt64 := bHttpSt.toUInt64 <<< 16
   Hal.wr64 (ctx.sharedBase + 512) 1
   Hal.wr64 (ctx.sharedBase + 520) evType
   Hal.wr64 (ctx.sharedBase + 528) evX
@@ -171,7 +176,7 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
   Hal.wr64 (ctx.sharedBase + 544) flags
   Hal.wr64 (ctx.sharedBase + 552) 0
   Hal.wr64 (ctx.sharedBase + 560) pack70
-  Hal.wr64 (ctx.sharedBase + 568) 0
+  Hal.wr64 (ctx.sharedBase + 568) pack71
   Hal.wr64 (ctx.sharedBase + 576) ((ctx.fb.width.toUInt64 <<< 16) ||| ctx.fb.height.toUInt64)
   Hal.dcacheCivac ctx.sharedBase 1024
   let t0 ← Hal.timeMs
@@ -185,7 +190,7 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
   let scrollPx ← Hal.rd64 (ctx.sharedBase + 664)
   return (rc, tab, actId, actArg, scrollPx, t1 - t0)
 
-private def handleEl1Action (ctx : HwDashCtx) (actId _actArg : UInt64) : BaseIO Bool := do
+private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO Bool := do
   if actId == 13 then
     let _ ← WifiBoot.scanWifiForUi ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef
     return true
@@ -194,6 +199,15 @@ private def handleEl1Action (ctx : HwDashCtx) (actId _actArg : UInt64) : BaseIO 
     return true
   if actId == 15 then
     WifiBoot.syncEl1WifiShm ctx.sharedBase ctx.wRef
+    return true
+  if actId == 16 || actId == 7 then
+    let _ ← Beeper.syncChats ctx.sharedBase ctx.wRef
+    return true
+  if actId == 17 then
+    let _ ← Beeper.syncMessages ctx.sharedBase ctx.wRef actArg.toUInt8
+    return true
+  if actId == 18 then
+    let _ ← Beeper.sendReplyFromEl1Shm ctx.sharedBase ctx.wRef
     return true
   if actId == 1 then
     ctx.lockdownRef.set !(← ctx.lockdownRef.get)
@@ -347,10 +361,11 @@ private partial def runHwInteractiveLoop
     (onWifiJoin : UInt64 → ByteArray → ByteArray → BaseIO String)
     (onEl1Tap : UInt32 → UInt32 → BaseIO String)
     (onEl1Scroll : UInt64 → BaseIO String)
+    (onBeeperCfg : UInt32 → UInt16 → ByteArray → BaseIO String)
     (taps pollTick : UInt64) : BaseIO Unit := do
   let stNow ← ctx.stRef.get
   Usb.pollConsoleOnce usbArena false ctx.isStallion ctx.scratchBase stNow.faultTotal ctx.guestBase
-    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll
+    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg
   let wNow ← ctx.wRef.get
   if wNow.active && wNow.booted then
     WifiKexec.pollWifiDevOnce ctx.wRef ctx.stRef
@@ -415,7 +430,7 @@ private partial def runHwInteractiveLoop
       pure taps
   Hal.delayMs (if wNow.active then 1 else 2)
   runHwInteractiveLoop ctx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
-    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll nextTaps (pollTick + 1)
+    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg nextTaps (pollTick + 1)
 
 @[export silo_el2_lean_main]
 def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
@@ -502,10 +517,14 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let ufsOk ← Ext4.selfTestUfsExt4 scratchBase
     let pcieOk ← WifiPcie.selfTestWifiPcie scratchBase
     let dhcpOk ← Dhcp.selfTestWpaDhcp scratchBase
-    let m2bOk := ufsOk && pcieOk && dhcpOk
+    let beeperOk ← Beeper.selfTestBeeper scratchBase
+    let m2bOk := ufsOk && pcieOk && dhcpOk && beeperOk
     Console.puts scratchBase "QEMU M2B ColdBoot : "
     if m2bOk then Console.println scratchBase "PASS"
-    else Console.println scratchBase "FAIL"
+    else
+      Console.println scratchBase "FAIL"
+      Hal.psciOff
+      return ()
 
     let stagedLen ← stageEl1Initrd fdt.initrdStart fdt.initrdEnd guestBase
     if stagedLen > 0 then
@@ -647,11 +666,21 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
         return msg
       else if c == 0x44 then -- 'D'
         WifiBoot.checkLinkDiag wRef
+      else if c == 0x42 then -- 'B'
+        let msg ← Beeper.syncChats dashCtx.sharedBase wRef
+        if ← dashCtx.el1FbViewRef.get then
+          let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
+        return msg
       else
         return ""
     let onEl1Loaded : UInt64 → UInt64 → BaseIO String := handleHotLoadedEl1 dashCtx
     let onEl1Tap : UInt32 → UInt32 → BaseIO String := handleEl1Tap dashCtx
     let onEl1Scroll : UInt64 → BaseIO String := handleEl1Scroll dashCtx
+    let onBeeperCfg : UInt32 → UInt16 → ByteArray → BaseIO String := fun hostIp port tok => do
+      let msg ← Beeper.provision dashCtx.sharedBase wRef hostIp port tok
+      if ← dashCtx.el1FbViewRef.get then
+        let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
+      return msg
     let onWifiJoin : UInt64 → ByteArray → ByteArray → BaseIO String := fun devKey ssid psk => do
       let msg ← WifiBoot.joinWifiAndDhcp dashCtx.scratchBase isStallion wRef stRef devKey ssid psk dashCtx.sharedBase
       let wUp ← wRef.get
@@ -666,7 +695,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
         Oled.drawBootDashboard dashCtx.fb dashCtx.boardTag dashCtx.pinGateOk true dashCtx.ufsCap dashCtx.pcieWord dashCtx.touchWord dashCtx.usbProbe ipStr
       return msg
     runHwInteractiveLoop dashCtx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
-      onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll 0 0
+      onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg 0 0
     return ()
 
   let w ← wRef.get

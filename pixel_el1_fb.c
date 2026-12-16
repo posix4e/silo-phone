@@ -52,6 +52,35 @@ _Static_assert(sizeof(struct el1_wifi_shm) <= (EL1_WIFI_JOIN_OFF - EL1_WIFI_SHM_
 _Static_assert(sizeof(struct el1_wifi_join_req) <= 128u,
                "el1_wifi_join_req must fit in shared_region_base + [1536, 1664)");
 
+#define EL1_TYPE_OFF        1664u
+#define EL1_SDV2_SHM_OFF    2048u
+#define EL1_SDV2_SHM_MAGIC  0x53445632u
+
+struct el1_type_req {
+    uint8_t len;
+    uint8_t rsvd[3];
+    char    text[124];
+};
+
+struct el1_sdv2_shm {
+    uint32_t magic;
+    uint32_t gen;
+    uint32_t dhcp_ip;
+    uint16_t port;
+    uint8_t  enabled;
+    uint8_t  paired;
+    uint8_t  active_slot;
+    uint8_t  kexec_cnt;
+    uint8_t  reveal;
+    uint8_t  rsvd;
+    char     key_hex[68];
+};
+
+_Static_assert(sizeof(struct el1_type_req) <= 128u,
+               "el1_type_req must fit in shared_region_base + [1664, 1792)");
+_Static_assert(sizeof(struct el1_sdv2_shm) <= 256u,
+               "el1_sdv2_shm must fit in shared_region_base + [2048, 2304)");
+
 /* Persistent interactive UI state placed at guest_base + 0x0020_0000
  * (outside .bss, strictly below EL1 stack at 0x0021_0000..0x0030_0000). */
 struct el1_ui_state {
@@ -79,6 +108,7 @@ struct el1_ui_state {
     uint8_t     last_wifi_show;
     uint8_t     wifi_pad[2];
     uint32_t    last_wifi_gen;
+    uint32_t    last_sdv2_gen;
     char        wifi_sel_ssid[33];
     char        wifi_pw[65];
     ln_fb_ctx_t ctx;
@@ -739,6 +769,7 @@ static void build_wifi_kbd_screen(struct jbuf * j, const struct el1_ui_state * s
 
 static void build_settings_screen(struct jbuf * j, const struct el1_ui_state * st,
                                   const struct el1_wifi_shm * wshm,
+                                  const struct el1_sdv2_shm * sshm,
                                   uint64_t flags, uint64_t pack70, uint64_t pack71) {
     if (st->wifi_view == 1u) {
         build_wifi_picker_screen(j, wshm);
@@ -824,7 +855,47 @@ static void build_settings_screen(struct jbuf * j, const struct el1_ui_state * s
     build_net_summary(cell_up, wifi_ready, ping_rtt, http_st, j);
     jb_ch(j, ',');
     jb_button(j, "Fetch Web", "secondary", 1);
-    jb_raw(j, "],\"footer\":\"Live Stage-2 peripheral isolation status\",\"header\":\"Radio & S2MPU\",\"t\":\"section\"}");
+    jb_raw(j, "],\"footer\":\"Live Stage-2 peripheral isolation status\",\"header\":\"Radio & S2MPU\",\"t\":\"section\"},");
+
+    /* Section 4: Wi-Fi Remote & OTA (SDV2) */
+    jb_raw(j, "{\"c\":[");
+    if (sshm && sshm->magic == EL1_SDV2_SHM_MAGIC) {
+        jb_toggle(j, "Remote Control (SDV2)", sshm->enabled ? 1 : 0);
+        jb_ch(j, ',');
+        if (sshm->dhcp_ip != 0u) {
+            char ep[28];
+            format_ipv4_el1(sshm->dhcp_ip, ep);
+            int p = 0; while (ep[p] != '\0') p++;
+            ep[p++] = ':'; ep[p++] = '5'; ep[p++] = '1'; ep[p++] = '1'; ep[p++] = '1'; ep[p] = '\0';
+            jb_labeled(j, "LAN Endpoint", ep);
+        } else {
+            jb_labeled(j, "LAN Endpoint", "Offline (:5111)");
+        }
+        jb_ch(j, ',');
+        {
+            char sb[32];
+            int sp = 0;
+            const char * sl = (sshm->active_slot == 0u) ? "_a" : ((sshm->active_slot == 1u) ? "_b" : "?");
+            sb[sp++] = 'S'; sb[sp++] = 'l'; sb[sp++] = 'o'; sb[sp++] = 't'; sb[sp++] = ' ';
+            while (*sl) sb[sp++] = *sl++;
+            sb[sp++] = ' '; sb[sp++] = '|'; sb[sp++] = ' ';
+            sb[sp++] = 'k'; sb[sp++] = 'x'; sb[sp++] = '#';
+            uint32_t kx = (uint32_t)sshm->kexec_cnt;
+            if (kx >= 100u) { sb[sp++] = (char)('0' + ((kx / 100u) % 10u)); }
+            if (kx >= 10u)  { sb[sp++] = (char)('0' + ((kx / 10u) % 10u)); }
+            sb[sp++] = (char)('0' + (kx % 10u));
+            sb[sp] = '\0';
+            jb_labeled(j, "OTA Slot", sb);
+        }
+        jb_ch(j, ',');
+        jb_labeled_esc(j, "SDV2 Key", sshm->key_hex[0] ? sshm->key_hex : "(unarmed)", 64u);
+        jb_ch(j, ',');
+    } else {
+        jb_labeled(j, "Remote Control", "SDV2 Init");
+        jb_ch(j, ',');
+    }
+    jb_button(j, "Pair / Rotate Key", "secondary", 1);
+    jb_raw(j, "],\"footer\":\"ChaCha20-Poly1305 LAN OTA & console\",\"header\":\"Wi-Fi Remote (SDV2)\",\"t\":\"section\"}");
 
     jb_raw(j, "],\"t\":\"list\"}],\"depth\":0,\"largeTitle\":true,\"refreshable\":false,\"t\":\"screen\",\"title\":\"Settings\"}");
 }
@@ -954,6 +1025,7 @@ static void build_vault_screen(struct jbuf * j, uint64_t flags, uint64_t pack70,
 
 static int build_live_wire_json(struct el1_ui_state * st,
                                 const struct el1_wifi_shm * wshm,
+                                const struct el1_sdv2_shm * sshm,
                                 uint64_t flags, uint64_t dial_bcd,
                                 uint64_t pack70, uint64_t pack71) {
     struct jbuf j;
@@ -973,7 +1045,7 @@ static int build_live_wire_json(struct el1_ui_state * st,
         build_vault_screen(&j, flags, pack70, has_camera);
     } else {
         st->selected_tab = 3u;
-        build_settings_screen(&j, st, wshm, flags, pack70, pack71);
+        build_settings_screen(&j, st, wshm, sshm, flags, pack70, pack71);
     }
     jb_raw(&j, "],\"icons\":[\"phone\",\"bubble.left.and.bubble.right\",\"lock.shield\",\"gear\"],"
                "\"labels\":[\"Phone\",\"Beeper\",\"Vault\",\"Settings\"],"
@@ -1139,6 +1211,8 @@ static void dispatch_tap(struct el1_ui_state * st, volatile uint64_t * shm,
         else if (str_eq_el1(lbl, "Boot 5G Modem"))      { *out_action_id = 5ULL; }
         else if (str_eq_el1(lbl, "Lock Modem"))         { *out_action_id = 6ULL; }
         else if (str_eq_el1(lbl, "Fetch Web"))          { *out_action_id = 7ULL; }
+        else if (str_eq_el1(lbl, "Remote Control (SDV2)")) { *out_action_id = 16ULL; }
+        else if (str_eq_el1(lbl, "Pair / Rotate Key"))     { *out_action_id = 17ULL; }
     } else if (st->selected_tab == 0u) {
         if (lbl[0] >= '0' && lbl[0] <= '9' && lbl[1] == '\0') {
             *out_action_id = 8ULL;
@@ -1203,7 +1277,14 @@ static void run_interactive_cmd(volatile uint64_t * shm, uint64_t guest_base, ui
 
     const struct el1_wifi_shm * wshm =
         (const struct el1_wifi_shm *)((const uint8_t *)(uintptr_t)shm + EL1_WIFI_SHM_OFF);
+    const struct el1_sdv2_shm * sshm =
+        (const struct el1_sdv2_shm *)((const uint8_t *)(uintptr_t)shm + EL1_SDV2_SHM_OFF);
     uint32_t cur_wgen = (wshm->magic == EL1_WIFI_SHM_MAGIC) ? wshm->scan_gen : 0u;
+    uint32_t cur_sgen = (sshm->magic == EL1_SDV2_SHM_MAGIC)
+                            ? (sshm->gen ^ ((uint32_t)sshm->enabled << 24) ^
+                               ((uint32_t)sshm->paired << 25) ^ ((uint32_t)sshm->active_slot << 16) ^
+                               (sshm->dhcp_ip ? 0x10000000u : 0u))
+                            : 0u;
 
     uint64_t action_id = 0ULL;
     uint64_t action_arg = 0ULL;
@@ -1225,6 +1306,43 @@ static void run_interactive_cmd(volatile uint64_t * shm, uint64_t guest_base, ui
         zeroize_volatile_el1(st->wifi_pw, sizeof(st->wifi_pw));
         reset_el1_scroll(st);
         tab_switched = 1;
+    } else if (ev_type == 4ULL) {
+        const struct el1_type_req * treq =
+            (const struct el1_type_req *)((const uint8_t *)(uintptr_t)shm + EL1_TYPE_OFF);
+        uint32_t n = (treq->len <= 124u) ? (uint32_t)treq->len : 124u;
+        for (uint32_t i = 0u; i < n; i++) {
+            char ch = treq->text[i];
+            if (st->selected_tab == 3u && st->wifi_view == 2u) {
+                if (ch == '\b' || (uint8_t)ch == 0x7Fu) {
+                    if (st->wifi_pw_len > 0u) {
+                        st->wifi_pw[--st->wifi_pw_len] = '\0';
+                    }
+                } else if (ch == '\n' || ch == '\r') {
+                    if (st->wifi_sel_ssid_len > 0u && st->wifi_pw_len > 0u) {
+                        struct el1_wifi_join_req * jr =
+                            (struct el1_wifi_join_req *)((uint8_t *)(uintptr_t)shm + EL1_WIFI_JOIN_OFF);
+                        memset(jr, 0, sizeof(*jr));
+                        jr->ssid_len = st->wifi_sel_ssid_len;
+                        jr->psk_len  = st->wifi_pw_len;
+                        memcpy(jr->ssid, st->wifi_sel_ssid, st->wifi_sel_ssid_len);
+                        memcpy(jr->psk, st->wifi_pw, st->wifi_pw_len);
+                        __asm__ __volatile__("dmb ish" ::: "memory");
+                        action_id = 14ULL;
+                        st->wifi_view = 0u;
+                        st->wifi_pw_len = 0u;
+                        zeroize_volatile_el1(st->wifi_pw, sizeof(st->wifi_pw));
+                        reset_el1_scroll(st);
+                        break;
+                    }
+                } else if ((uint8_t)ch >= 0x20u && (uint8_t)ch <= 0x7Eu) {
+                    if (st->wifi_pw_len < 64u) {
+                        st->wifi_pw[st->wifi_pw_len++] = ch;
+                        st->wifi_pw[st->wifi_pw_len] = '\0';
+                    }
+                }
+            }
+        }
+        tab_switched = 1;
     }
 
     int snap_changed = (st->last_flags != flags ||
@@ -1237,11 +1355,12 @@ static void run_interactive_cmd(volatile uint64_t * shm, uint64_t guest_base, ui
                         st->last_wifi_kbd != st->wifi_kbd_mode ||
                         st->last_wifi_pw_len != st->wifi_pw_len ||
                         st->last_wifi_show != st->wifi_show_pw ||
-                        st->last_wifi_gen != cur_wgen);
+                        st->last_wifi_gen != cur_wgen ||
+                        st->last_sdv2_gen != cur_sgen);
 
     int render_ok = 1;
     if (!did_scroll_render || snap_changed || tab_switched) {
-        int jlen = build_live_wire_json(st, wshm, flags, dial_bcd, pack70, pack71);
+        int jlen = build_live_wire_json(st, wshm, sshm, flags, dial_bcd, pack70, pack71);
         if (jlen <= 0 || ln_fb_render_wire_json(&st->ctx, st->json_buf, jlen) != 0) {
             render_ok = 0;
         } else {
@@ -1257,6 +1376,7 @@ static void run_interactive_cmd(volatile uint64_t * shm, uint64_t guest_base, ui
             st->last_wifi_pw_len = st->wifi_pw_len;
             st->last_wifi_show = st->wifi_show_pw;
             st->last_wifi_gen = cur_wgen;
+            st->last_sdv2_gen = cur_sgen;
         }
     }
 

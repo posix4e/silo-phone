@@ -21,9 +21,11 @@ Usage:
 import argparse
 import ctypes
 import os
+import socket
 import struct
 import sys
 import tempfile
+import threading
 import time
 
 # Silo EL2 High-Speed USB-C Bulk Gadget (SiloUsb.lean)
@@ -498,6 +500,62 @@ class SiloUsbVaultLink:
         return ack, rseq, rpay, (time.monotonic() - t0) * 1000.0
 
 
+def _import_silo_ctl():
+    usb_dir = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "usb"))
+    if usb_dir not in sys.path:
+        sys.path.insert(0, usb_dir)
+    import silo_ctl
+    return silo_ctl
+
+
+class SiloWifiVaultLink:
+    """Tunnel `SVL1` secret-store frames over authenticated `SDV2` (`0x09 VAULT_SVL1`)."""
+
+    def __init__(self, wifi_ip: str, port: int, key_s: str = "", wifi_env: str = "", seq_path=None):
+        self.wifi_ip = wifi_ip
+        self.port = port
+        self.key_s = key_s
+        self.wifi_env = wifi_env
+        self.seq_path = seq_path
+        self.client = None
+
+    def open(self, timeout_s: float = 10.0) -> None:
+        sctl = _import_silo_ctl()
+        ip, port, key_s = sctl.resolve_wifi_config(
+            self.wifi_ip, self.port if self.port else None, self.key_s or None, self.wifi_env
+        )
+        if not key_s:
+            raise RuntimeError("Wi-Fi vault requires --key <64hex>, SILO_WIFI_KEY, or ~/.silo_sdv2.env")
+        key32 = sctl.parse_sdv2_key(key_s)
+        sp = self.seq_path if self.seq_path is not None else sctl.DEFAULT_SDV2_SEQ
+        if ip == "auto":
+            hits = sctl.sdv2_discover(key32, port=port, timeout_s=min(timeout_s, 1.5), seq_path=sp or None)
+            if not hits:
+                raise RuntimeError("No SDV2 devices answered LAN discovery")
+            ip = hits[0][0]
+        self.client = sctl.SiloWifiClient(ip, port, key32, seq_path=(None if sp is False else sp))
+
+    def close(self) -> None:
+        if self.client is not None:
+            self.client.close()
+            self.client = None
+
+    def transact(self, cmd: int, seq: int, payload: bytes = b""):
+        sctl = _import_silo_ctl()
+        t0 = time.monotonic()
+        frame = pack_svl1(cmd, seq, payload)
+        fl, _, _, rpay = self.client.rpc(
+            sctl.WDEV_CMD_VAULT_SVL1, len(frame), 0, frame, timeout_s=3.5, retries=4
+        )
+        if fl != 1:
+            raise RuntimeError(f"SDV2 VAULT_SVL1 error: {rpay.decode('utf-8', 'replace').strip()}")
+        pkt = extract_svl1(bytearray(rpay), {cmd | 0x80})
+        if pkt is None:
+            raise RuntimeError(f"Invalid SVL1 reply inside SDV2 (len={len(rpay)})")
+        ack, rseq, body = pkt
+        return ack, rseq, body, (time.monotonic() - t0) * 1000.0
+
+
 # ============================================================================
 # Offline Self-Test Suite
 # ============================================================================
@@ -617,13 +675,61 @@ def run_self_test() -> int:
     assert not cfg_v2_fb["valid"] and cfg_v2_fb["auto_net"] == 0 and cfg_v2_fb["cell_apn"] == b"h2g2"
     assert slot_offset_in_vlt(15) + SLOT_RECORD_BYTES == 1600
     print("[PASS] 6/6 SILOVLT1 v1/v2/v3 non-overlapping 16-slot layout & SILOCFG3 round-trips")
-    print("ALL 6/6 VAULT SELF-TESTS PASSED.")
+
+    # 7. SVL1-over-SDV2 Wi-Fi vault tunnel loopback E2E
+    sctl = _import_silo_ctl()
+    test_key = bytes.fromhex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+    srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    srv.bind(("127.0.0.1", 0))
+    vport = srv.getsockname()[1]
+    srv.settimeout(0.05)
+    stop = {"flag": False}
+
+    def serve_vault():
+        while not stop["flag"]:
+            try:
+                raw, addr = srv.recvfrom(4096)
+            except socket.timeout:
+                continue
+            cmd, flags, s_seq, _, _, pt = sctl.sdv2_unpack_pkt(test_key, raw, direction=b"H2D\x00")
+            assert cmd == sctl.WDEV_CMD_VAULT_SVL1 and flags == 0
+            svl = extract_svl1(bytearray(pt), {VL_CMD_STATUS, VL_CMD_PUT})
+            assert svl is not None
+            scmd, sseq, spay = svl
+            if scmd == VL_CMD_STATUS:
+                rframe = pack_svl1(VL_ACK_STATUS, sseq, struct.pack("<BBBBIII", 1, 0x03, 16, 0, 2, 0x12345678, 0x564C5431))
+            else:
+                rframe = pack_svl1(VL_ACK_PUT, sseq, struct.pack("<II", 1, 0x00000105))
+            srv.sendto(sctl.sdv2_pack_pkt(test_key, cmd, 1, s_seq, len(rframe), 1, rframe, direction=b"D2H\x00"), addr)
+
+    th = threading.Thread(target=serve_vault, daemon=True)
+    th.start()
+    try:
+        vlink = SiloWifiVaultLink("127.0.0.1", vport, test_key.hex(), seq_path=False)
+        vlink.open()
+        try:
+            ack1, rseq1, body1, _ = vlink.transact(VL_CMD_STATUS, 11)
+            assert ack1 == VL_ACK_STATUS and rseq1 == 11 and struct.unpack("<BBBBIII", body1)[0] == 1
+            ack2, rseq2, body2, _ = vlink.transact(VL_CMD_PUT, 12, bytes([0, 4]) + b"lbl".ljust(16, b"\x00") + b"abcd")
+            assert ack2 == VL_ACK_PUT and rseq2 == 12 and struct.unpack("<II", body2)[0] == 1
+        finally:
+            vlink.close()
+    finally:
+        stop["flag"] = True
+        th.join(timeout=1.0)
+        srv.close()
+    print("[PASS] 7/7 SVL1-over-SDV2 Wi-Fi vault tunnel loopback E2E")
+    print("ALL 7/7 VAULT SELF-TESTS PASSED.")
     return 0
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Silo EL2 Encrypted Secret Store CLI (SVL1 over USB-C)")
-    ap.add_argument("--self-test", action="store_true", help="Run offline AEAD + SVL1 + tamper self-tests")
+    ap = argparse.ArgumentParser(description="Silo EL2 Encrypted Secret Store CLI (SVL1 over USB-C or Wi-Fi SDV2)")
+    ap.add_argument("--self-test", action="store_true", help="Run offline AEAD + SVL1 + tamper + SDV2 tests")
+    ap.add_argument("--wifi", metavar="IP_OR_AUTO", help="Connect over Wi-Fi SDV2 (<ip> or 'auto' discovery)")
+    ap.add_argument("--port", type=int, default=5111, help="Wi-Fi SDV2 UDP port (default: 5111)")
+    ap.add_argument("--key", metavar="HEX64", help="SDV2 256-bit key (64 hex chars)")
+    ap.add_argument("--wifi-env", metavar="FILE", help="SDV2 env file (default: ~/.silo_sdv2.env)")
     ap.add_argument("--status", action="store_true", help="Query live vault lock/slot/wipe status")
     ap.add_argument("--unlock", metavar="PIN", help="Unlock vault with 4-8 digit PIN (default: 1337)")
     ap.add_argument("--lock", action="store_true", help="Lock vault and zeroize RAM secrets immediately")
@@ -670,7 +776,10 @@ def main() -> int:
         ap.print_help()
         return 1
 
-    link = SiloUsbVaultLink()
+    if args.wifi:
+        link = SiloWifiVaultLink(args.wifi, args.port, key_s=(args.key or ""), wifi_env=(args.wifi_env or ""))
+    else:
+        link = SiloUsbVaultLink()
     link.open()
     seq = 1
     try:

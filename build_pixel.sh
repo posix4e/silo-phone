@@ -57,6 +57,7 @@ compile_lean SiloGpio drivers/gpio/SiloGpio.lean
 compile_lean SiloUfs drivers/io/SiloUfs.lean
 compile_lean SiloUfsRead drivers/io/SiloUfsRead.lean
 compile_lean SiloUfsScan drivers/io/SiloUfsScan.lean
+compile_lean SiloOta drivers/io/SiloOta.lean
 compile_lean SiloExt4 drivers/io/SiloExt4.lean
 compile_lean SiloTouch drivers/touch/SiloTouch.lean
 compile_lean SiloTouchFocal drivers/touch/SiloTouchFocal.lean
@@ -175,14 +176,15 @@ echo "3. Building position-independent ARM64 EL2 Silo Image..."
 "$LD" -pie -nostdlib --no-dynamic-linker --gc-sections --oformat binary -T pixel.ld \
   -o build/silo-pixel.Image \
   build/pixel_boot.o build/fdt.o build/pixel_main.o \
-  build/SiloEl2.o build/SiloGpio.o build/SiloUfs.o build/SiloUfsRead.o build/SiloUfsScan.o build/SiloExt4.o build/SiloTouch.o build/SiloTouchFocal.o \
+  build/SiloEl2.o build/SiloGpio.o build/SiloUfs.o build/SiloUfsRead.o build/SiloUfsScan.o build/SiloOta.o build/SiloExt4.o build/SiloTouch.o build/SiloTouchFocal.o \
   build/SiloAcpm.o build/SiloUsb.o build/SiloS2mpu.o build/SiloSecElem.o build/SiloTrustyTipc.o build/SiloQfs4008.o build/SiloShield.o build/SiloPhoneUi.o \
   build/SiloShell.o build/SiloKeyboard.o build/SiloRadioUi.o build/SiloCallUi.o build/SiloHwDash.o build/SiloSettingsUi.o build/SiloHaptics.o build/SiloAudio.o build/SiloMic.o \
   build/SiloBeeper.o build/SiloBeeperHttp.o build/SiloXhci.o build/SiloCamera.o build/SiloCameraHw.o build/SiloCameraCsis.o build/SiloCameraSensor.o build/SiloCameraDebayer.o build/SiloCameraOps.o build/SiloVault.o build/SiloSecretStore.o build/SiloNet.o build/SiloTls13.o build/SiloSipPhone.o build/SiloBluetooth.o build/SiloNfcFp.o build/SiloSensors.o \
   build/SiloWifiPcie.o build/SiloWifiS2mpu.o build/SiloWifiMsgBuf.o build/SiloWifiFlow.o build/SiloWifiNet.o build/SiloModemPcie.o build/SiloModemToc.o build/SiloModemIpc.o build/SiloModemBoot.o build/SiloModemControl.o build/SiloModemPktProc.o build/blob_vm_embed.o
 
-echo "4. Packing Android Header v4 boot.img (< 1 MiB, EL1 FB delivered over USB-C 'GF' on Pixel)..."
+echo "4. Packing Android Header v4 boot.img (< 1 MiB) + bundled OTA boot_b image (< 3 MiB)..."
 python3 mkbootv4.py build/silo-pixel.Image build/silo-pixel-boot.img
+python3 mkbootv4.py build/silo-pixel.Image build/silo-pixel-ota-boot.img --ramdisk build/pixel_el1_fb.img
 python3 - <<'PY'
 import os, struct, sys
 b = open("build/silo-pixel.Image", "rb").read(64)
@@ -190,11 +192,13 @@ _, isz = struct.unpack_from("<QQ", b, 8)
 ksz = os.path.getsize("build/silo-pixel.Image")
 rsz = os.path.getsize("build/pixel_el1_fb.img")
 bsz = os.path.getsize("build/silo-pixel-boot.img")
+osz = os.path.getsize("build/silo-pixel-ota-boot.img")
 end_pa = 0x80080000 + isz
-print(f"  Image footprint: kernel={ksz} B (max 1048576 B), boot.img={bsz} B (max 1048576 B), el1_fb.img={rsz} B (max 2097152 B), end_pa={hex(end_pa)} (max 0x80200000)")
+print(f"  Image footprint: kernel={ksz} B (max 1048576 B), boot.img={bsz} B (max 1048576 B), el1_fb.img={rsz} B (max 2097152 B), ota_boot.img={osz} B (max 3145728 B), end_pa={hex(end_pa)} (max 0x80200000)")
 errs = []
 if ksz >= 1048576: errs.append(f"kernel {ksz} >= 1048576")
 if bsz >= 1048576: errs.append(f"boot.img {bsz} >= 1048576")
+if osz >= 3145728: errs.append(f"ota_boot.img {osz} >= 3145728")
 if end_pa >= 0x80200000: errs.append(f"end_pa {hex(end_pa)} >= 0x80200000")
 if rsz >= 2097152: errs.append(f"el1_fb.img {rsz} >= 2097152")
 if errs:
@@ -241,6 +245,7 @@ need = [
     "Blob VM finished: 8/8 passed",
     "STATUS: ALL CHECKS PASSED!",
     "QEMU CellBG/Slab   : PASS",
+    "QEMU SDV2/OTA      : PASS",
 ]
 missing = [s for s in need if s not in out]
 if missing:

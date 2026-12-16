@@ -528,6 +528,11 @@ extern uint64_t silo_tls13_build_close_notify(void);
 extern uint64_t silo_tls13_wipe(void);
 extern uint64_t silo_tls13_get_state(void);
 extern uint64_t silo_tls13_last_error(void);
+extern uint64_t silo_aead_chacha20_poly1305_seal(uint64_t keyPa, uint64_t noncePa, uint64_t aadPa, uint64_t aadLen,
+                                                 uint64_t ptPa, uint64_t ptLen, uint64_t ctOutPa, uint64_t tagOutPa);
+extern uint64_t silo_aead_chacha20_poly1305_open(uint64_t keyPa, uint64_t noncePa, uint64_t aadPa, uint64_t aadLen,
+                                                 uint64_t ctPa, uint64_t ctLen, uint64_t tagPa, uint64_t ptOutPa);
+extern uint64_t silo_sha256_buf(uint64_t srcPa, uint64_t len, uint64_t out32Pa);
 /* Pure-Lean 4 Read-Only UFS GPT + Android super LP Scanner (drivers/io/SiloUfsScan.lean) */
 extern uint64_t silo_ufs_gpt_find_part(uint64_t dmaOff, uint32_t numEntries, uint32_t targetTag);
 extern uint64_t silo_ufs_gpt_entry_last_lba(uint64_t dmaOff, uint32_t entryIdx);
@@ -536,6 +541,14 @@ extern uint64_t silo_ufs_lp_find_vendor(uint64_t dmaOff, uint32_t targetTag);
 extern uint64_t silo_ufs_lp_sector_to_lba(uint64_t superFirstLba, uint64_t sector512);
 extern uint64_t silo_ufs_lp_slot_lba(uint64_t superFirstLba, uint32_t metaMaxSize, uint32_t slotIdx);
 extern uint32_t silo_ufs_probe_fs_magic(uint64_t dmaOff);
+/* Pure-Lean 4 Verified Dedicated boot_b OTA & BCB Guard (drivers/io/SiloOta.lean) */
+extern uint32_t silo_ota_boot_b_lba_allowed(uint64_t lba, uint64_t bootAFirst, uint64_t bootALast,
+                                            uint64_t bootBFirst, uint64_t bootBLast);
+extern uint32_t silo_ota_bcb_lba_allowed(uint64_t lba, uint64_t miscFirst, uint64_t miscLast);
+extern uint64_t silo_ota_validate_boot_v4_hdr(uint64_t bufPa, uint64_t totalLen);
+extern uint64_t silo_ota_bcb_crc32(uint64_t bufPa);
+extern uint64_t silo_ota_bcb_parse(uint64_t bufPa);
+extern uint64_t silo_ota_bcb_set_slot(uint64_t bufPa, uint32_t op);
 /* Pure-Lean 4 Read-Only ext4 Reader for vendor_a Wi-Fi Firmware (drivers/io/SiloExt4.lean) */
 extern uint64_t silo_ext4_parse_super(uint64_t dmaOff);
 extern uint64_t silo_ext4_gdt_inode_table(uint64_t dmaOff, uint32_t groupIdx, uint32_t descSize);
@@ -901,9 +914,15 @@ extern const uint8_t el2_kexec_trampoline_end[];
 #define SILO_KEXEC_EL1_MAX     0x00200000ULL
 #define SILO_KEXEC_HANDOFF_PA  0x87400000ULL
 #define SILO_KEXEC_TRAMP_PA    0x87410000ULL
+#define SILO_OTA_STAGE_PA      (g_arena_base + 0x07500000ULL)
+#define SILO_OTA_VERIFY_PA     (g_arena_base + 0x07900000ULL)
+#define SILO_OTA_STAGE_MAX     0x00380000ULL
 #define SILO_KEXEC_MAGIC       0x3130584B4F4C4953ULL /* "SILOKX01" LE */
 #define SILO_WDEV_PORT         5111u
 #define SILO_WDEV_MAGIC        0x31564453u /* "SDV1" LE */
+#define SILO_SDV2_MAGIC        0x32564453u /* "SDV2" LE */
+#define SILO_SDV2_UFS_MAGIC    0x325644534F4C4953ULL /* "SILOSDV2" LE */
+#define SILO_SDV2_HDR_LEN      40u /* 24 B AAD + 16 B Poly1305 tag */
 struct el2_guard_ctx {
     uint64_t x19_to_x28[10];
     uint64_t fp;
@@ -953,6 +972,43 @@ static uint64_t g_saved_fdt_pa = 0;
 static uint64_t g_saved_runtime_base = 0;
 static uint64_t g_wifi_dev_key = 0;
 static uint32_t g_kexec_boot_count = 0;
+
+/* SDV2 (256-bit ChaCha20-Poly1305 + monotonic anti-replay + OTA GPT bounds + capture buffers) */
+static uint8_t  g_sdv2_key[32];
+static uint32_t g_sdv2_key_armed      = 0u;
+static uint32_t g_sdv2_enabled        = 1u;
+static uint32_t g_sdv2_paired         = 0u;
+static uint32_t g_sdv2_pin_protected  = 0u;
+static uint32_t g_sdv2_reveal         = 0u;
+static uint64_t g_sdv2_salt           = 0ULL;
+static uint64_t g_sdv2_rx_high_seq    = 0ULL;
+static uint64_t g_sdv2_rx_window      = 0ULL;
+static uint64_t g_sdv2_tx_seq         = 0ULL;
+static uint8_t  g_sdv2_u_rec[64];
+static uint32_t g_sdv2_u_rec_valid    = 0u;
+static uint32_t g_sdv2_active_slot    = 0xFFu; /* 0=_a, 1=_b, 0xFF=unknown */
+static uint64_t g_vault_gpt_b3        = 0ULL;
+static uint64_t g_boot_a_first_lba    = 0ULL;
+static uint64_t g_boot_a_last_lba     = 0ULL;
+static uint64_t g_boot_b_first_lba    = 0ULL;
+static uint64_t g_boot_b_last_lba     = 0ULL;
+static uint64_t g_misc_first_lba      = 0ULL;
+static uint64_t g_misc_last_lba       = 0ULL;
+
+static uint32_t g_wdev_cap_active     = 0u;
+static uint32_t g_wdev_cap_len        = 0u;
+static uint8_t  g_wdev_cap_buf[4096];
+static uint32_t g_wdev_svl1_cap_active = 0u;
+static uint32_t g_wdev_svl1_cap_len    = 0u;
+static uint32_t g_wdev_exec_pend      = 0u;
+static uint8_t  g_wdev_exec_q[64];
+static uint32_t g_wdev_exec_r         = 0u;
+static uint32_t g_wdev_exec_w         = 0u;
+static uint32_t g_wdev_exec_ip        = 0u;
+static uint16_t g_wdev_exec_port      = 0u;
+static uint16_t g_wdev_exec_mhi       = 0u;
+static uint32_t g_wdev_exec_mlo       = 0u;
+static uint64_t g_wdev_exec_seq       = 0ULL;
 #define SILO_EL1_FB_MAGIC    0x46314C454F4C4953ULL
 #define SILO_EL1_FB_MAX_LEN  0x00200000ULL
 #define SILO_EL1_FB_WIDTH    1344ULL
@@ -1392,6 +1448,12 @@ static int g_con_to_usb = 1;
 static int g_con_to_fb = 0;
 
 static void usb_ring_push(char c) {
+    if (g_wdev_cap_active) {
+        if (g_wdev_cap_len < (uint32_t)sizeof(g_wdev_cap_buf)) {
+            g_wdev_cap_buf[g_wdev_cap_len++] = (uint8_t)c;
+        }
+        return;
+    }
     uint32_t next = (g_usb_tx_head + 1u) & (USB_TX_RING_SIZE - 1u);
     if (next == g_usb_tx_tail) {
         g_usb_tx_tail = (g_usb_tx_tail + 1u) & (USB_TX_RING_SIZE - 1u); /* drop oldest */
@@ -1764,6 +1826,44 @@ uint32_t el2_net_tx_read8(uint32_t idx) {
 }
 lean_obj_res el2_net_tx_write8(uint32_t idx, uint32_t val) {
     if (idx < 1600u) g_net_tx_buf[idx] = (uint8_t)(val & 0xFFu);
+    return lean_box(0);
+}
+
+static inline int el2_ram_addr_ok(uint64_t addr, uint64_t sz) {
+    if (g_arena_base == 0ULL || addr < g_arena_base + 0x00080000ULL || sz == 0ULL || sz > 4ULL) return 0;
+    if (addr + sz < addr) return 0;
+    /* Permit kernel/data/bss/stack [0x00080000, 0x02000000) and upper arena/OTA [0x04000000, 0x0C000000). */
+    if (addr + sz <= g_arena_base + 0x02000000ULL) return 1;
+    if (addr >= g_arena_base + 0x04000000ULL && addr + sz <= g_arena_base + 0x0C000000ULL) return 1;
+    return 0;
+}
+
+uint32_t el2_tls_arena_read32(uint64_t off) {
+    if (g_arena_base == 0ULL || (off & 3ULL) != 0ULL || off + 4ULL > 0x10000ULL) return 0u;
+    return *(volatile uint32_t *)(uintptr_t)(g_arena_base + 0x04E40000ULL + off);
+}
+
+lean_obj_res el2_tls_arena_write32(uint64_t off, uint32_t val) {
+    if (g_arena_base != 0ULL && (off & 3ULL) == 0ULL && off + 4ULL <= 0x10000ULL) {
+        *(volatile uint32_t *)(uintptr_t)(g_arena_base + 0x04E40000ULL + off) = val;
+    }
+    return lean_box(0);
+}
+
+uint32_t el2_ram_read8(uint64_t addr) {
+    if (!el2_ram_addr_ok(addr, 1ULL)) return 0u;
+    return (uint32_t)*(volatile uint8_t *)(uintptr_t)addr;
+}
+
+uint32_t el2_ram_read32(uint64_t addr) {
+    if ((addr & 3ULL) != 0ULL || !el2_ram_addr_ok(addr, 4ULL)) return 0u;
+    return *(volatile uint32_t *)(uintptr_t)addr;
+}
+
+lean_obj_res el2_ram_write8(uint64_t addr, uint32_t val) {
+    if (el2_ram_addr_ok(addr, 1ULL)) {
+        *(volatile uint8_t *)(uintptr_t)addr = (uint8_t)(val & 0xFFu);
+    }
     return lean_box(0);
 }
 
@@ -11409,8 +11509,13 @@ static void ufs_gpt_audit_and_locate(uint64_t ufs_dma_phys, int log_usb) {
             }
             if (ufs_name_eq_ascii(name, nlen, "misc")) {
                 misc_first = first_lba; misc_last = last_lba; have_misc = 1;
+                g_misc_first_lba = first_lba; g_misc_last_lba = last_lba;
             } else if (ufs_name_eq_ascii(name, nlen, "klog")) {
                 klog_first = first_lba; klog_last = last_lba; have_klog = 1;
+            } else if (ufs_name_eq_ascii(name, nlen, "boot_a")) {
+                g_boot_a_first_lba = first_lba; g_boot_a_last_lba = last_lba;
+            } else if (ufs_name_eq_ascii(name, nlen, "boot_b")) {
+                g_boot_b_first_lba = first_lba; g_boot_b_last_lba = last_lba;
             }
         }
     }
@@ -11446,6 +11551,79 @@ static void ufs_gpt_audit_and_locate(uint64_t ufs_dma_phys, int log_usb) {
     }
 }
 
+static uint64_t sdv2_mask_word(uint32_t w, uint64_t salt, int pin_prot) {
+    if (pin_prot) {
+        return silo_vault_blake3_64(salt, g_secret_pin_packed, g_secret_pin_len,
+                                    (uint64_t)w, 0x53445632ULL, g_vault_gpt_b3,
+                                    0ULL, 0ULL, 32ULL, 0ULL);
+    }
+    return silo_vault_blake3_64(salt, g_vault_gpt_b3, (uint64_t)w,
+                                0x4E4F5049ULL, 0x53445632ULL, 0ULL,
+                                0ULL, 0ULL, 32ULL, 0ULL);
+}
+
+static uint64_t sdv2_key_mac64(uint32_t flags, uint64_t salt, const uint8_t key[32], int pin_prot) {
+    uint64_t k0 = le64_read(&key[0]), k1 = le64_read(&key[8]);
+    uint64_t k2 = le64_read(&key[16]), k3 = le64_read(&key[24]);
+    return silo_vault_blake3_64(k0, k1, k2, k3, (uint64_t)flags, salt,
+                                pin_prot ? g_vault_hw_salt : g_vault_gpt_b3,
+                                0x53445632ULL, 32ULL, 0ULL);
+}
+
+static int sdv2_try_unpack_record(const uint8_t rec[64], int allow_pin) {
+    uint64_t mag = le64_read(&rec[0u]);
+    if (mag != SILO_SDV2_UFS_MAGIC) return 0;
+    uint32_t fl  = le32_read(&rec[8u]);
+    uint32_t ver = le32_read(&rec[12u]);
+    if (ver != 1u || (fl & 2u) == 0u) return 0;
+    int pin_prot = ((fl & 4u) != 0u) ? 1 : 0;
+    if (pin_prot && !allow_pin) return 0;
+    uint64_t salt = le64_read(&rec[16u]);
+    uint8_t ktmp[32];
+    for (uint32_t w = 0u; w < 4u; w++) {
+        uint64_t cw = le64_read(&rec[24u + w * 8u]) ^ sdv2_mask_word(w, salt, pin_prot);
+        le64_write_buf(&ktmp[w * 8u], cw);
+    }
+    uint64_t exp_mac = sdv2_key_mac64(fl, salt, ktmp, pin_prot);
+    uint64_t got_mac = le64_read(&rec[56u]);
+    if ((exp_mac ^ got_mac) != 0ULL) {
+        silo_zero_volatile(ktmp, sizeof(ktmp));
+        return 0;
+    }
+    for (uint32_t i = 0u; i < 32u; i++) g_sdv2_key[i] = ktmp[i];
+    silo_zero_volatile(ktmp, sizeof(ktmp));
+    g_sdv2_enabled       = (fl & 1u) ? 1u : 0u;
+    g_sdv2_paired        = 1u;
+    g_sdv2_pin_protected = (uint32_t)pin_prot;
+    g_sdv2_salt          = salt;
+    g_sdv2_key_armed     = 1u;
+    g_wifi_dev_key       = le64_read(&g_sdv2_key[0]);
+    if (g_wifi_dev_key == 0ULL) g_wifi_dev_key = 0x534456325F4B4559ULL;
+    return 1;
+}
+
+static void silo_sdv2_unseal_after_unlock(void) {
+    if (!g_secret_unlocked || !g_sdv2_u_rec_valid) return;
+    if (sdv2_try_unpack_record(g_sdv2_u_rec, 1)) {
+        g_sdv2_u_rec_valid = 0u;
+    }
+}
+
+static void silo_sdv2_ensure_boot_key(void) {
+    if (g_sdv2_key_armed) return;
+    uint64_t cntk = modem_cntpct_now();
+    for (uint32_t w = 0u; w < 4u; w++) {
+        uint64_t kw = silo_vault_blake3_64(cntk, g_vault_gpt_b3, 0x53445632ULL,
+                                           g_arena_base, (uint64_t)w, 0ULL, 0ULL, 0ULL,
+                                           cntk ^ 0x53494C4FULL, 0x5111ULL + (uint64_t)w);
+        le64_write_buf(&g_sdv2_key[w * 8u], kw);
+    }
+    g_sdv2_key_armed     = 1u;
+    g_sdv2_salt          = cntk ^ 0xA55A5110ULL;
+    g_wifi_dev_key       = le64_read(&g_sdv2_key[0]);
+    if (g_wifi_dev_key == 0ULL) g_wifi_dev_key = 0x534456325F4B4559ULL;
+}
+
 static void silo_ufs_store_load(void) {
     if (g_hw.is_qemu_virt || !g_ufs_store_ready) return;
     int have_best = 0;
@@ -11463,7 +11641,7 @@ static void silo_ufs_store_load(void) {
                 best_seq   = seq;
                 best_occ   = occ;
                 best_nonce = nce;
-                for (uint32_t b = 0u; b < 1600u; b++) g_ufs_store_stage[b] = g_ufs_dma_buf[0x1000u + b];
+                for (uint32_t b = 0u; b < 1664u; b++) g_ufs_store_stage[b] = g_ufs_dma_buf[0x1000u + b];
             }
         }
     }
@@ -11519,7 +11697,15 @@ static void silo_ufs_store_load(void) {
             g_cfg_cell_apn_len = apn_len;
         }
         silo_zero_volatile(g_net_tx_buf, 64u);
-        silo_zero_volatile(g_ufs_store_stage, 1600u);
+        /* Unpack SILOSDV2 at [1600..1663] */
+        if (le64_read(&g_ufs_store_stage[1600u]) == SILO_SDV2_UFS_MAGIC) {
+            for (uint32_t i = 0u; i < 64u; i++) g_sdv2_u_rec[i] = g_ufs_store_stage[1600u + i];
+            g_sdv2_u_rec_valid = 1u;
+            if (sdv2_try_unpack_record(g_sdv2_u_rec, g_secret_unlocked ? 1 : 0)) {
+                g_sdv2_u_rec_valid = 0u;
+            }
+        }
+        silo_zero_volatile(g_ufs_store_stage, 1664u);
         g_secret_occ_mask  = (uint16_t)(best_occ & ((ver >= 3u) ? 0xFFFFu : 0xFFu));
         g_ufs_store_seq    = best_seq;
         g_secret_nonce_ctr = best_nonce + 16ULL;
@@ -11577,6 +11763,24 @@ static int silo_ufs_store_save(void) {
         for (uint32_t i = 0u; i < 64u; i++) g_ufs_store_stage[800u + i] = g_net_tx_buf[i];
     }
     silo_zero_volatile(g_net_tx_buf, 64u);
+    /* Write SILOSDV2 at [1600..1663] inside SILOVLT1 container */
+    if (g_sdv2_paired && g_sdv2_key_armed) {
+        int pin_prot = (!g_cfg_pin_off && g_secret_unlocked) ? 1 : 0;
+        uint32_t sfl = (g_sdv2_enabled ? 1u : 0u) | 2u | (pin_prot ? 4u : 0u);
+        if (g_sdv2_salt == 0ULL) g_sdv2_salt = modem_cntpct_now() ^ 0x53445632ULL;
+        le64_write_buf(&g_ufs_store_stage[1600u], SILO_SDV2_UFS_MAGIC);
+        le32_write_buf(&g_ufs_store_stage[1608u], sfl);
+        le32_write_buf(&g_ufs_store_stage[1612u], 1u);
+        le64_write_buf(&g_ufs_store_stage[1616u], g_sdv2_salt);
+        for (uint32_t w = 0u; w < 4u; w++) {
+            uint64_t kw = le64_read(&g_sdv2_key[w * 8u]) ^ sdv2_mask_word(w, g_sdv2_salt, pin_prot);
+            le64_write_buf(&g_ufs_store_stage[1624u + w * 8u], kw);
+        }
+        uint64_t kmac = sdv2_key_mac64(sfl, g_sdv2_salt, g_sdv2_key, pin_prot);
+        le64_write_buf(&g_ufs_store_stage[1656u], kmac);
+    } else if (g_sdv2_u_rec_valid) {
+        for (uint32_t i = 0u; i < 64u; i++) g_ufs_store_stage[1600u + i] = g_sdv2_u_rec[i];
+    }
     for (uint32_t i = 0u; i < 4096u; i++) g_ufs_dma_buf[0x1000u + i] = g_ufs_store_stage[i];
     uint64_t tag = silo_vault_hash_ufs_dma(0x1000ULL);
     le64_write_buf(&g_ufs_dma_buf[0x1000u + 4088u], tag);
@@ -11776,8 +11980,12 @@ static void handle_svl1_frame(uint32_t flen) {
         }
     }
     if (tx_n > 0u && tx_n <= 512u) {
-        for (uint32_t i = 0u; i < tx_n; i++) usb_ring_push((char)g_net_tx_buf[i]);
-        if (cmd == 5u) (void)silo_secret_zeroize_buf(0u, tx_n);
+        if (g_wdev_svl1_cap_active) {
+            g_wdev_svl1_cap_len = tx_n;
+        } else {
+            for (uint32_t i = 0u; i < tx_n; i++) usb_ring_push((char)g_net_tx_buf[i]);
+            if (cmd == 5u) (void)silo_secret_zeroize_buf(0u, tx_n);
+        }
     }
 }
 
@@ -17284,33 +17492,6 @@ static uint32_t wdev_hex64_app(char * dst, uint32_t pos, uint32_t cap, uint64_t 
     return pos;
 }
 
-static uint64_t wdev_auth64(uint64_t key, const uint8_t hdr20[20], const uint8_t * pay, uint32_t pay_len) {
-    uint8_t kblk[64];
-    for (uint32_t i = 0u; i < 64u; i++) kblk[i] = 0u;
-    wdev_wr64(kblk, key);
-
-    uint64_t ph = el2_fnv1a64(pay ? pay : (const uint8_t *)"", pay ? (size_t)pay_len : 0u);
-    for (uint32_t i = 0u; i < 64u; i++) g_net_rx_buf[i] = (uint8_t)(kblk[i] ^ 0x36u);
-    for (uint32_t i = 0u; i < 20u; i++) g_net_rx_buf[64u + i] = hdr20[i];
-    wdev_wr64(&g_net_rx_buf[84], ph);
-    (void)silo_sip_md5(92u);
-
-    uint8_t inner16[16];
-    for (uint32_t i = 0u; i < 16u; i++) inner16[i] = g_net_tx_buf[i];
-
-    for (uint32_t i = 0u; i < 64u; i++) g_net_rx_buf[i] = (uint8_t)(kblk[i] ^ 0x5Cu);
-    for (uint32_t i = 0u; i < 16u; i++) g_net_rx_buf[64u + i] = inner16[i];
-    (void)silo_sip_md5(80u);
-
-    uint8_t out8[8];
-    for (uint32_t i = 0u; i < 8u; i++) out8[i] = g_net_tx_buf[i];
-    silo_zero_volatile(kblk, sizeof(kblk));
-    silo_zero_volatile(inner16, sizeof(inner16));
-    silo_zero_volatile(g_net_rx_buf, 96u);
-    silo_zero_volatile(g_net_tx_buf, 48u);
-    return wdev_rd64(out8);
-}
-
 static uint8_t g_wdev_tx_eth[1536];
 
 static struct {
@@ -17319,50 +17500,94 @@ static struct {
     uint32_t total_len;
     uint32_t rx_max_off;
     uint64_t expected_hash;
+    uint8_t  expected_sha256[32];
     uint32_t el1_ready;
     uint32_t el1_len;
     uint64_t el1_hash;
     uint32_t kern_ready;
     uint32_t kern_len;
     uint64_t kern_hash;
+    uint32_t ota_ready;
+    uint32_t ota_len;
+    uint8_t  ota_sha256[32];
 } g_wdev_stage;
 
 static struct {
     uint32_t pending;
     uint8_t  cmd;
-    uint8_t  pad[3];
-    uint32_t seq;
+    uint8_t  pad;
+    uint16_t pay_len;
+    uint64_t seq;
     uint32_t arg0;
     uint32_t arg1;
     uint32_t peer_ip;
     uint16_t peer_port;
     uint16_t peer_mac_hi;
     uint32_t peer_mac_lo;
+    uint8_t  pay[512];
 } g_wdev_pend;
+
+static inline void wdev_wr64(uint8_t * p, uint64_t v);
+
+static void sdv2_build_nonce(uint8_t nonce[12], uint32_t dir_tag, uint64_t seq) {
+    nonce[0] = (uint8_t)((dir_tag >> 0) & 0xFFu);
+    nonce[1] = (uint8_t)((dir_tag >> 8) & 0xFFu);
+    nonce[2] = (uint8_t)((dir_tag >> 16) & 0xFFu);
+    nonce[3] = (uint8_t)((dir_tag >> 24) & 0xFFu);
+    wdev_wr64(nonce + 4u, seq);
+}
+
+static int sdv2_check_replay(uint64_t seq) {
+    if (seq == 0ULL) return 0;
+    if (seq > g_sdv2_rx_high_seq) {
+        uint64_t shift = seq - g_sdv2_rx_high_seq;
+        g_sdv2_rx_window = (shift >= 64ULL) ? 1ULL : ((g_sdv2_rx_window << shift) | 1ULL);
+        g_sdv2_rx_high_seq = seq;
+        return 1;
+    }
+    uint64_t diff = g_sdv2_rx_high_seq - seq;
+    if (diff >= 64ULL) return 0;
+    uint64_t bit = 1ULL << diff;
+    if (g_sdv2_rx_window & bit) return 0;
+    g_sdv2_rx_window |= bit;
+    return 1;
+}
+
+static uint32_t wdev_hex32_app(char * dst, uint32_t pos, uint32_t cap, const uint8_t * buf, uint32_t n) {
+    static const char hx[] = "0123456789abcdef";
+    for (uint32_t i = 0u; i < n && pos + 2u < cap; i++) {
+        dst[pos++] = hx[buf[i] >> 4];
+        dst[pos++] = hx[buf[i] & 0xFu];
+    }
+    if (pos < cap) dst[pos] = '\0';
+    return pos;
+}
 
 static void wifi_dev_send_udp_reply(uint32_t peer_ip, uint16_t peer_port,
                                     uint32_t peer_mac_hi, uint32_t peer_mac_lo,
-                                    uint8_t cmd, uint8_t flags, uint32_t seq,
+                                    uint8_t cmd, uint8_t flags, uint64_t req_seq,
                                     uint32_t arg0, uint32_t arg1,
                                     const uint8_t * pay, uint32_t pay_len) {
-    if (g_wifi_dhcp_ip == 0u || peer_ip == 0u || pay_len > 1024u) return;
+    if (!g_sdv2_key_armed || g_wifi_dhcp_ip == 0u || peer_ip == 0u || pay_len > 1024u) return;
     if ((peer_mac_hi | peer_mac_lo) == 0u) {
         peer_mac_hi = g_wifi_gw_mac_hi;
         peer_mac_lo = g_wifi_gw_mac_lo;
     }
     if ((peer_mac_hi | peer_mac_lo) == 0u) return;
 
-    uint8_t hdr20[20];
-    wdev_wr32(hdr20 + 0u, SILO_WDEV_MAGIC);
-    hdr20[4] = cmd;
-    hdr20[5] = flags;
-    wdev_wr16(hdr20 + 6u, (uint16_t)pay_len);
-    wdev_wr32(hdr20 + 8u, seq);
-    wdev_wr32(hdr20 + 12u, arg0);
-    wdev_wr32(hdr20 + 16u, arg1);
-    uint64_t auth64 = wdev_auth64(g_wifi_dev_key, hdr20, pay, pay_len);
+    uint64_t tx_seq = (req_seq != 0ULL) ? req_seq : (++g_sdv2_tx_seq);
+    uint8_t aad[24];
+    uint8_t nonce[12];
+    wdev_wr32(aad + 0u, SILO_SDV2_MAGIC);
+    aad[4] = cmd;
+    aad[5] = flags;
+    wdev_wr16(aad + 6u, (uint16_t)pay_len);
+    wdev_wr64(aad + 8u, tx_seq);
+    wdev_wr32(aad + 16u, arg0);
+    wdev_wr32(aad + 20u, arg1);
+    sdv2_build_nonce(nonce, 0x00483244u /* "D2H\0" LE */, tx_seq);
 
-    uint32_t udp_len = 8u + 28u + pay_len;
+    uint32_t udp_len = 8u + SILO_SDV2_HDR_LEN + pay_len;
     uint32_t ip_len  = 20u + udp_len;
     uint32_t eth_len = 14u + ip_len;
     uint8_t * e = g_wdev_tx_eth;
@@ -17376,7 +17601,7 @@ static void wifi_dev_send_udp_reply(uint32_t peer_ip, uint16_t peer_port,
     uint8_t * ip = e + 14u;
     ip[0] = 0x45u; ip[1] = 0x00u;
     wdev_be16(ip + 2u, (uint16_t)ip_len);
-    wdev_be16(ip + 4u, (uint16_t)(seq & 0xFFFFu));
+    wdev_be16(ip + 4u, (uint16_t)(tx_seq & 0xFFFFu));
     ip[6] = 0x40u; ip[7] = 0x00u;
     ip[8] = 64u;   ip[9] = 17u;
     ip[10] = 0u;   ip[11] = 0u;
@@ -17396,67 +17621,110 @@ static void wifi_dev_send_udp_reply(uint32_t peer_ip, uint16_t peer_port,
     wdev_be16(udp + 6u, 0u);
 
     uint8_t * sd = udp + 8u;
-    for (uint32_t i = 0u; i < 20u; i++) sd[i] = hdr20[i];
-    wdev_wr64(sd + 20u, auth64);
-    for (uint32_t i = 0u; i < pay_len; i++) sd[28u + i] = pay[i];
-
-    (void)wifi_flow_tx_eth_frame(2u, g_wdev_tx_eth, eth_len);
+    for (uint32_t i = 0u; i < 24u; i++) sd[i] = aad[i];
+    uint8_t empty_pt = 0u;
+    uint64_t ok = silo_aead_chacha20_poly1305_seal(
+        (uint64_t)(uintptr_t)g_sdv2_key,
+        (uint64_t)(uintptr_t)nonce,
+        (uint64_t)(uintptr_t)aad, 24ULL,
+        (uint64_t)(uintptr_t)(pay_len ? pay : &empty_pt), (uint64_t)pay_len,
+        (uint64_t)(uintptr_t)(sd + 40u),
+        (uint64_t)(uintptr_t)(sd + 24u));
+    if (ok == 1ULL) {
+        (void)wifi_flow_tx_eth_frame(2u, g_wdev_tx_eth, eth_len);
+    }
 }
 
 static int wifi_dev_try_rx_udp(const uint8_t * eth, uint32_t eth_len) {
-    if (g_wifi_dev_key == 0ULL || eth_len < 14u + 20u + 8u + 28u) return 0;
+    if (!g_sdv2_enabled || !g_sdv2_key_armed || eth_len < 14u + 20u + 8u + SILO_SDV2_HDR_LEN) return 0;
     if (eth[12] != 0x08u || eth[13] != 0x00u || eth[23] != 17u) return 0;
     uint32_t ihl = ((uint32_t)(eth[14] & 0x0Fu)) * 4u;
-    if (ihl < 20u || 14u + ihl + 8u + 28u > eth_len) return 0;
+    if (ihl < 20u || 14u + ihl + 8u + SILO_SDV2_HDR_LEN > eth_len) return 0;
     const uint8_t * udp = eth + 14u + ihl;
     uint16_t sport = (uint16_t)(((uint32_t)udp[0] << 8) | (uint32_t)udp[1]);
     uint16_t dport = (uint16_t)(((uint32_t)udp[2] << 8) | (uint32_t)udp[3]);
     uint16_t ulen  = (uint16_t)(((uint32_t)udp[4] << 8) | (uint32_t)udp[5]);
-    if (dport != SILO_WDEV_PORT || ulen < 8u + 28u || (uint32_t)14u + ihl + (uint32_t)ulen > eth_len) return 0;
+    if (dport != SILO_WDEV_PORT || ulen < 8u + SILO_SDV2_HDR_LEN || (uint32_t)14u + ihl + (uint32_t)ulen > eth_len) return 0;
 
     const uint8_t * sd = udp + 8u;
     uint32_t magic   = wdev_rd32(sd + 0u);
     uint8_t  cmd     = sd[4];
     uint8_t  flags   = sd[5];
     uint16_t pay_len = wdev_rd16(sd + 6u);
-    uint32_t seq     = wdev_rd32(sd + 8u);
-    uint32_t arg0    = wdev_rd32(sd + 12u);
-    uint32_t arg1    = wdev_rd32(sd + 16u);
-    uint64_t got_auth = wdev_rd64(sd + 20u);
-    if (magic != SILO_WDEV_MAGIC || flags != 0u || pay_len > 1024u || (uint32_t)ulen != 8u + 28u + (uint32_t)pay_len) {
+    uint64_t seq     = wdev_rd64(sd + 8u);
+    uint32_t arg0    = wdev_rd32(sd + 16u);
+    uint32_t arg1    = wdev_rd32(sd + 20u);
+    if (magic != SILO_SDV2_MAGIC || flags != 0u || pay_len > 1024u ||
+        (uint32_t)ulen != 8u + SILO_SDV2_HDR_LEN + (uint32_t)pay_len) {
         return 0;
     }
 
-    const uint8_t * pay = sd + 28u;
-    uint64_t exp_auth = wdev_auth64(g_wifi_dev_key, sd, pay, (uint32_t)pay_len);
-    if ((got_auth ^ exp_auth) != 0ULL) return 0;
+    uint8_t nonce[12];
+    sdv2_build_nonce(nonce, 0x00443248u /* "H2D\0" LE */, seq);
+    uint8_t pt_buf[1028];
+    uint8_t dummy = 0u;
+    if (silo_aead_chacha20_poly1305_open(
+            (uint64_t)(uintptr_t)g_sdv2_key,
+            (uint64_t)(uintptr_t)nonce,
+            (uint64_t)(uintptr_t)sd, 24ULL,
+            (uint64_t)(uintptr_t)(pay_len ? (sd + 40u) : &dummy), (uint64_t)pay_len,
+            (uint64_t)(uintptr_t)(sd + 24u),
+            (uint64_t)(uintptr_t)pt_buf) != 1ULL) {
+        silo_zero_volatile(pt_buf, sizeof(pt_buf));
+        return 0;
+    }
+    if (!sdv2_check_replay(seq)) {
+        silo_zero_volatile(pt_buf, sizeof(pt_buf));
+        return 0;
+    }
 
+    const uint8_t * pay = pt_buf;
     uint32_t peer_ip = ((uint32_t)eth[26] << 24) | ((uint32_t)eth[27] << 16)
                      | ((uint32_t)eth[28] << 8)  | (uint32_t)eth[29];
     uint16_t pmhi = (uint16_t)(((uint32_t)eth[6] << 8) | (uint32_t)eth[7]);
     uint32_t pmlo = ((uint32_t)eth[8] << 24) | ((uint32_t)eth[9] << 16)
                   | ((uint32_t)eth[10] << 8) | (uint32_t)eth[11];
 
-    char rbuf[160];
+    char rbuf[1024];
     uint32_t rp = 0u;
-    if (cmd == 0x01u) { /* PING */
+    if (cmd == 0x00u || cmd == 0x01u) { /* DISCOVER or PING */
         rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "OK board=");
         rp = wdev_str_app(rbuf, rp, sizeof(rbuf), is_stallion_board() ? "stallion" : "komodo");
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " sdv2=2 ip=");
+        {
+            char ipbuf[20];
+            uint32_t ip0 = (g_wifi_dhcp_ip >> 24) & 0xFFu, ip1 = (g_wifi_dhcp_ip >> 16) & 0xFFu;
+            uint32_t ip2 = (g_wifi_dhcp_ip >> 8) & 0xFFu, ip3 = g_wifi_dhcp_ip & 0xFFu;
+            uint32_t p = 0u;
+            p = wdev_dec_app(ipbuf, p, sizeof(ipbuf), ip0); ipbuf[p++] = '.';
+            p = wdev_dec_app(ipbuf, p, sizeof(ipbuf), ip1); ipbuf[p++] = '.';
+            p = wdev_dec_app(ipbuf, p, sizeof(ipbuf), ip2); ipbuf[p++] = '.';
+            p = wdev_dec_app(ipbuf, p, sizeof(ipbuf), ip3); ipbuf[p] = '\0';
+            rp = wdev_str_app(rbuf, rp, sizeof(rbuf), ipbuf);
+        }
         rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " kexec=");
         rp = wdev_dec_app(rbuf, rp, sizeof(rbuf), (uint64_t)g_kexec_boot_count);
         rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " faults=");
         rp = wdev_dec_app(rbuf, rp, sizeof(rbuf), (uint64_t)g_fault_total);
         rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " el1=");
         rp = wdev_dec_app(rbuf, rp, sizeof(rbuf), (uint64_t)g_el1_fb_ready);
-        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " nodes=");
-        rp = wdev_dec_app(rbuf, rp, sizeof(rbuf), g_el1_fb_nodes);
-        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " fb=");
-        rp = wdev_hex64_app(rbuf, rp, sizeof(rbuf), g_el1_fb_hash);
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " slot=");
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf),
+                          (g_sdv2_active_slot == 0u) ? "a" : ((g_sdv2_active_slot == 1u) ? "b" : "?"));
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " paired=");
+        rp = wdev_dec_app(rbuf, rp, sizeof(rbuf), (uint64_t)g_sdv2_paired);
         rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " loglen=");
         rp = wdev_dec_app(rbuf, rp, sizeof(rbuf), (uint64_t)g_boot_log_len);
-        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " key=1\n");
-        wifi_dev_send_udp_reply(peer_ip, sport, pmhi, pmlo, cmd, 1u, seq, g_kexec_boot_count, g_boot_log_len,
-                                (const uint8_t *)rbuf, rp);
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " fb=");
+        rp = wdev_hex64_app(rbuf, rp, sizeof(rbuf), g_el1_fb_hash);
+        if (cmd == 0x00u && pay_len >= 8u && rp + 24u < sizeof(rbuf)) {
+            rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " chal=");
+            rp = wdev_hex32_app(rbuf, rp, sizeof(rbuf), pay, 8u);
+        }
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "\n");
+        wifi_dev_send_udp_reply(peer_ip, sport, pmhi, pmlo, cmd, 1u, seq,
+                                (cmd == 0x00u) ? g_wifi_dhcp_ip : g_kexec_boot_count,
+                                g_boot_log_len, (const uint8_t *)rbuf, rp);
     } else if (cmd == 0x02u) { /* LOG_READ: arg0=off, arg1=req_len */
         uint32_t tot = g_boot_log_len;
         uint32_t off = (arg0 < tot) ? arg0 : tot;
@@ -17480,21 +17748,68 @@ static int wifi_dev_try_rx_udp(const uint8_t * eth, uint32_t eth_len) {
         rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "\n");
         wifi_dev_send_udp_reply(peer_ip, sport, pmhi, pmlo, cmd, 1u, seq, g_fault_total, s2h1,
                                 (const uint8_t *)rbuf, rp);
-    } else if (cmd == 0x10u) { /* STAGE_BEGIN: arg0=target(0=EL1,1=EL2), arg1=total_len, pay=exp_hash64 */
-        uint32_t max_sz = (arg0 == 0u) ? (uint32_t)SILO_KEXEC_EL1_MAX : (uint32_t)SILO_KEXEC_KERNEL_MAX;
-        if ((arg0 != 0u && arg0 != 1u) || arg1 < 64u || arg1 > max_sz || pay_len != 8u) {
+    } else if (cmd == 0x07u && arg0 == 0xFEu) { /* EXEC_CMD captured buffer chunk readback */
+        uint32_t tot = g_wdev_cap_len;
+        uint32_t off = (arg1 < tot) ? arg1 : tot;
+        uint32_t n   = tot - off;
+        if (n > 1024u) n = 1024u;
+        wifi_dev_send_udp_reply(peer_ip, sport, pmhi, pmlo, cmd, 1u, seq, tot, n,
+                                g_wdev_cap_buf + off, n);
+    } else if (cmd == 0x08u) { /* FB_CAPTURE: arg0=scale(1|2|4), arg1=chunk_idx (340 RGB24 px/pkt = 1020B) */
+        uint32_t sc = (arg0 == 1u || arg0 == 2u || arg0 == 4u) ? arg0 : 4u;
+        uint64_t fb_base = fb_target_base();
+        if (!fb_base || g_hw.fb_width == 0u || g_hw.fb_height == 0u || g_hw.fb_stride == 0u) {
+            rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "ERR no framebuffer\n");
+            wifi_dev_send_udp_reply(peer_ip, sport, pmhi, pmlo, cmd, 2u, seq, 0u, 0u, (const uint8_t *)rbuf, rp);
+        } else {
+            uint32_t out_w = g_hw.fb_width / sc;
+            uint32_t out_h = g_hw.fb_height / sc;
+            uint64_t tot_px = (uint64_t)out_w * (uint64_t)out_h;
+            uint32_t tot_chunks = (uint32_t)((tot_px + 339ULL) / 340ULL);
+            uint64_t start_px = (uint64_t)arg1 * 340ULL;
+            if (start_px >= tot_px) {
+                wifi_dev_send_udp_reply(peer_ip, sport, pmhi, pmlo, cmd, 1u, seq,
+                                        (out_w << 16) | (out_h & 0xFFFFu), tot_chunks,
+                                        (const uint8_t *)"", 0u);
+            } else {
+                uint64_t rem = tot_px - start_px;
+                uint32_t take = (rem > 340ULL) ? 340u : (uint32_t)rem;
+                uint32_t out_pos = 0u;
+                for (uint32_t i = 0u; i < take; i++) {
+                    uint64_t p = start_px + (uint64_t)i;
+                    uint32_t ox = (uint32_t)(p % out_w);
+                    uint32_t oy = (uint32_t)(p / out_w);
+                    uint32_t sx = ox * sc;
+                    uint32_t sy = oy * sc;
+                    const volatile uint32_t * row = (const volatile uint32_t *)(uintptr_t)(fb_base + (uint64_t)sy * g_hw.fb_stride);
+                    uint32_t px = row[sx]; /* 0xAARRGGBB */
+                    rbuf[out_pos++] = (char)((px >> 16) & 0xFFu);
+                    rbuf[out_pos++] = (char)((px >> 8) & 0xFFu);
+                    rbuf[out_pos++] = (char)(px & 0xFFu);
+                }
+                wifi_dev_send_udp_reply(peer_ip, sport, pmhi, pmlo, cmd, 1u, seq,
+                                        (out_w << 16) | (out_h & 0xFFFFu), tot_chunks,
+                                        (const uint8_t *)rbuf, out_pos);
+            }
+        }
+    } else if (cmd == 0x10u) { /* STAGE_BEGIN: arg0=target(0=EL1,1=EL2,2=OTA_BOOT_B), arg1=total_len, pay=sha256[32] */
+        uint32_t max_sz = (arg0 == 0u) ? (uint32_t)SILO_KEXEC_EL1_MAX :
+                          ((arg0 == 1u) ? (uint32_t)SILO_KEXEC_KERNEL_MAX : (uint32_t)SILO_OTA_STAGE_MAX);
+        if (arg0 > 2u || arg1 < 64u || arg1 > max_sz || pay_len != 32u) {
             rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "ERR STAGE_BEGIN bad args\n");
             wifi_dev_send_udp_reply(peer_ip, sport, pmhi, pmlo, cmd, 2u, seq, arg0, arg1,
                                     (const uint8_t *)rbuf, rp);
+            silo_zero_volatile(pt_buf, sizeof(pt_buf));
             return 1;
         }
-        g_wdev_stage.active        = 1u;
-        g_wdev_stage.target        = arg0;
-        g_wdev_stage.total_len     = arg1;
-        g_wdev_stage.rx_max_off    = 0u;
-        g_wdev_stage.expected_hash = wdev_rd64(pay);
-        if (arg0 == 0u) { g_wdev_stage.el1_ready = 0u; g_wdev_stage.el1_len = 0u; g_wdev_stage.el1_hash = 0ULL; }
-        else            { g_wdev_stage.kern_ready = 0u; g_wdev_stage.kern_len = 0u; g_wdev_stage.kern_hash = 0ULL; }
+        g_wdev_stage.active     = 1u;
+        g_wdev_stage.target     = arg0;
+        g_wdev_stage.total_len  = arg1;
+        g_wdev_stage.rx_max_off = 0u;
+        for (uint32_t i = 0u; i < 32u; i++) g_wdev_stage.expected_sha256[i] = pay[i];
+        if (arg0 == 0u)      { g_wdev_stage.el1_ready = 0u;  g_wdev_stage.el1_len = 0u;  g_wdev_stage.el1_hash = 0ULL; }
+        else if (arg0 == 1u) { g_wdev_stage.kern_ready = 0u; g_wdev_stage.kern_len = 0u; g_wdev_stage.kern_hash = 0ULL; }
+        else                 { g_wdev_stage.ota_ready = 0u;  g_wdev_stage.ota_len = 0u;  for (uint32_t i = 0u; i < 32u; i++) g_wdev_stage.ota_sha256[i] = 0u; }
         rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "OK STAGE_BEGIN\n");
         wifi_dev_send_udp_reply(peer_ip, sport, pmhi, pmlo, cmd, 1u, seq, arg0, arg1,
                                 (const uint8_t *)rbuf, rp);
@@ -17504,32 +17819,46 @@ static int wifi_dev_try_rx_udp(const uint8_t * eth, uint32_t eth_len) {
             rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "ERR STAGE_CHUNK bounds\n");
             wifi_dev_send_udp_reply(peer_ip, sport, pmhi, pmlo, cmd, 2u, seq, arg0, arg1,
                                     (const uint8_t *)rbuf, rp);
+            silo_zero_volatile(pt_buf, sizeof(pt_buf));
             return 1;
         }
-        uint64_t base_pa = (arg0 == 0u) ? SILO_KEXEC_EL1_PA : SILO_KEXEC_KERNEL_PA;
+        uint64_t base_pa = (arg0 == 0u) ? SILO_KEXEC_EL1_PA :
+                           ((arg0 == 1u) ? SILO_KEXEC_KERNEL_PA : SILO_OTA_STAGE_PA);
         uint8_t * dst = (uint8_t *)(uintptr_t)(base_pa + (uint64_t)arg1);
         for (uint32_t i = 0u; i < (uint32_t)pay_len; i++) dst[i] = pay[i];
         uint32_t end_off = arg1 + (uint32_t)pay_len;
         if (end_off > g_wdev_stage.rx_max_off) g_wdev_stage.rx_max_off = end_off;
         if (end_off == g_wdev_stage.total_len) {
-            uint64_t got_h = el2_fnv1a64((const uint8_t *)(uintptr_t)base_pa, (size_t)g_wdev_stage.total_len);
-            if (got_h == g_wdev_stage.expected_hash) {
-                if (arg0 == 0u) {
-                    g_wdev_stage.el1_ready = 1u;
-                    g_wdev_stage.el1_len   = g_wdev_stage.total_len;
-                    g_wdev_stage.el1_hash  = got_h;
-                } else {
-                    g_wdev_stage.kern_ready = 1u;
-                    g_wdev_stage.kern_len   = g_wdev_stage.total_len;
-                    g_wdev_stage.kern_hash  = got_h;
+            uint8_t sha[32];
+            if (silo_sha256_buf(base_pa, (uint64_t)g_wdev_stage.total_len, (uint64_t)(uintptr_t)sha) == 1ULL) {
+                uint32_t diff = 0u;
+                for (uint32_t i = 0u; i < 32u; i++) diff |= (uint32_t)(sha[i] ^ g_wdev_stage.expected_sha256[i]);
+                if (diff == 0u) {
+                    uint64_t fhash = el2_fnv1a64((const uint8_t *)(uintptr_t)base_pa, (size_t)g_wdev_stage.total_len);
+                    if (arg0 == 0u) {
+                        g_wdev_stage.el1_ready = 1u;
+                        g_wdev_stage.el1_len   = g_wdev_stage.total_len;
+                        g_wdev_stage.el1_hash  = fhash;
+                    } else if (arg0 == 1u) {
+                        g_wdev_stage.kern_ready = 1u;
+                        g_wdev_stage.kern_len   = g_wdev_stage.total_len;
+                        g_wdev_stage.kern_hash  = fhash;
+                    } else {
+                        g_wdev_stage.ota_ready = 1u;
+                        g_wdev_stage.ota_len   = g_wdev_stage.total_len;
+                        for (uint32_t i = 0u; i < 32u; i++) g_wdev_stage.ota_sha256[i] = sha[i];
+                    }
                 }
             }
         }
         wifi_dev_send_udp_reply(peer_ip, sport, pmhi, pmlo, cmd, 1u, seq, arg1, (uint32_t)pay_len,
                                 (const uint8_t *)"OK", 2u);
-    } else if (cmd == 0x04u || cmd == 0x05u || cmd == 0x12u || cmd == 0x13u) {
+    } else if (cmd == 0x04u || cmd == 0x05u || cmd == 0x06u || cmd == 0x07u ||
+               cmd == 0x09u || cmd == 0x12u || cmd == 0x13u || cmd == 0x14u ||
+               cmd == 0x15u || cmd == 0x16u) {
         g_wdev_pend.pending     = 1u;
         g_wdev_pend.cmd         = cmd;
+        g_wdev_pend.pay_len     = (pay_len <= 512u) ? pay_len : 512u;
         g_wdev_pend.seq         = seq;
         g_wdev_pend.arg0        = arg0;
         g_wdev_pend.arg1        = arg1;
@@ -17537,11 +17866,13 @@ static int wifi_dev_try_rx_udp(const uint8_t * eth, uint32_t eth_len) {
         g_wdev_pend.peer_port   = sport;
         g_wdev_pend.peer_mac_hi = pmhi;
         g_wdev_pend.peer_mac_lo = pmlo;
+        for (uint32_t i = 0u; i < (uint32_t)g_wdev_pend.pay_len; i++) g_wdev_pend.pay[i] = pay[i];
     } else {
         rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "ERR unknown cmd\n");
         wifi_dev_send_udp_reply(peer_ip, sport, pmhi, pmlo, cmd, 2u, seq, cmd, 0u,
                                 (const uint8_t *)rbuf, rp);
     }
+    silo_zero_volatile(pt_buf, sizeof(pt_buf));
     return 1;
 }
 
@@ -20129,6 +20460,7 @@ static void vault_hydrate_settings_from_slots(void) {
     if (sip_load_host_from_vault()) applied++;
     /* Slots 6 & 7: beeper_pub + beeper_pin (TLS 1.3 public failover) */
     if (beeper_load_public_from_vault()) applied++;
+    silo_sdv2_unseal_after_unlock();
 
     char m[64];
     uint32_t p = vlt_copy_str(m, sizeof(m), 0u, "APPLIED ");
@@ -21519,6 +21851,62 @@ _Static_assert(sizeof(struct el1_wifi_shm) <= (EL1_WIFI_JOIN_OFF - EL1_WIFI_SHM_
 _Static_assert(sizeof(struct el1_wifi_join_req) <= 128u,
                "el1_wifi_join_req must fit in shared_region_base + [1536, 1664)");
 
+#define EL1_TYPE_OFF        1664u
+#define EL1_SDV2_SHM_OFF    2048u
+#define EL1_SDV2_SHM_MAGIC  0x53445632u /* "SDV2" LE */
+
+struct el1_type_req {
+    uint8_t len;
+    uint8_t rsvd[3];
+    char    text[124];
+};
+
+struct el1_sdv2_shm {
+    uint32_t magic;
+    uint32_t gen;
+    uint32_t dhcp_ip;
+    uint16_t port;
+    uint8_t  enabled;
+    uint8_t  paired;
+    uint8_t  active_slot;
+    uint8_t  kexec_cnt;
+    uint8_t  reveal;
+    uint8_t  rsvd;
+    char     key_hex[68];
+};
+
+_Static_assert(sizeof(struct el1_type_req) <= 128u,
+               "el1_type_req must fit in shared_region_base + [1664, 1792)");
+_Static_assert(sizeof(struct el1_sdv2_shm) <= 256u,
+               "el1_sdv2_shm must fit in shared_region_base + [2048, 2304)");
+
+static void silo_sdv2_pair_or_rotate(int save_to_ufs) {
+    uint64_t cntk = modem_cntpct_now();
+    uint64_t prev0 = le64_read(&g_sdv2_key[0]);
+    uint64_t prev1 = le64_read(&g_sdv2_key[8]);
+    uint64_t prev2 = le64_read(&g_sdv2_key[16]);
+    uint64_t prev3 = le64_read(&g_sdv2_key[24]);
+    for (uint32_t w = 0u; w < 4u; w++) {
+        uint64_t kw = silo_vault_blake3_64(cntk, g_vault_gpt_b3, 0x5041495253445632ULL,
+                                           g_arena_base, prev0 ^ g_sdv2_salt, prev1, prev2, prev3,
+                                           cntk ^ (0x53445632ULL + (uint64_t)w), 0x5111ULL + (uint64_t)w);
+        le64_write_buf(&g_sdv2_key[w * 8u], kw);
+    }
+    g_sdv2_salt          = cntk ^ prev0 ^ 0xA55A5344ULL;
+    g_sdv2_key_armed     = 1u;
+    g_sdv2_paired        = 1u;
+    g_sdv2_enabled       = 1u;
+    g_sdv2_rx_high_seq   = 0ULL;
+    g_sdv2_rx_window     = 0ULL;
+    g_sdv2_tx_seq        = 0ULL;
+    g_sdv2_reveal        = 1u;
+    g_wifi_dev_key       = le64_read(&g_sdv2_key[0]);
+    if (g_wifi_dev_key == 0ULL) g_wifi_dev_key = 0x534456325F4B4559ULL;
+    if (save_to_ufs && g_ufs_store_ready && !g_hw.is_qemu_virt) {
+        (void)silo_ufs_store_save();
+    }
+}
+
 static uint32_t g_wifi_ui_gen = 0u;
 static uint8_t  g_wifi_ui_state = 0u;
 static char     g_wifi_ui_status[48] = "Tap Scan Wi-Fi";
@@ -21739,6 +22127,38 @@ static void el1_pack_hw_snapshot(volatile uint64_t * shm, uint32_t bat_pct,
         ws->aps[i].pad[0] = 0u;
         ws->aps[i].pad[1] = 0u;
         ws->aps[i].pad[2] = 0u;
+    }
+
+    struct el1_sdv2_shm * ss = (struct el1_sdv2_shm *)((uint8_t *)(uintptr_t)shm + EL1_SDV2_SHM_OFF);
+    ss->magic       = EL1_SDV2_SHM_MAGIC;
+    ss->gen         = g_wifi_ui_gen;
+    ss->dhcp_ip     = g_wifi_dhcp_ip;
+    ss->port        = (uint16_t)SILO_WDEV_PORT;
+    ss->enabled     = g_sdv2_enabled ? 1u : 0u;
+    ss->paired      = g_sdv2_paired ? 1u : 0u;
+    ss->active_slot = (uint8_t)(g_sdv2_active_slot & 0xFFu);
+    ss->kexec_cnt   = (uint8_t)(g_kexec_boot_count & 0xFFu);
+    ss->reveal      = (g_sdv2_reveal || !g_sdv2_paired) ? 1u : 0u;
+    ss->rsvd        = 0u;
+    static const char sdv2_hx[] = "0123456789abcdef";
+    for (uint32_t i = 0u; i < sizeof(ss->key_hex); i++) ss->key_hex[i] = '\0';
+    if (g_sdv2_key_armed) {
+        if (g_sdv2_reveal || !g_sdv2_paired) {
+            for (uint32_t i = 0u; i < 32u; i++) {
+                ss->key_hex[i * 2u]      = sdv2_hx[(g_sdv2_key[i] >> 4) & 0xFu];
+                ss->key_hex[i * 2u + 1u] = sdv2_hx[g_sdv2_key[i] & 0xFu];
+            }
+            ss->key_hex[64] = '\0';
+        } else {
+            const char * pfx = "paired fp=";
+            uint32_t p = 0u;
+            while (*pfx) ss->key_hex[p++] = *pfx++;
+            for (uint32_t i = 0u; i < 4u; i++) {
+                ss->key_hex[p++] = sdv2_hx[(g_sdv2_key[i] >> 4) & 0xFu];
+                ss->key_hex[p++] = sdv2_hx[g_sdv2_key[i] & 0xFu];
+            }
+            ss->key_hex[p] = '\0';
+        }
     }
 }
 
@@ -22014,9 +22434,21 @@ static int el1_fb_interactive_step(uint32_t ev_type, int32_t ev_x, int32_t ev_y,
             }
             g_wifi_ui_gen++;
             break;
+        case 16ULL: /* Toggle Wi-Fi Remote Control (SDV2) */
+            g_sdv2_enabled = g_sdv2_enabled ? 0u : 1u;
+            if (g_sdv2_paired && g_ufs_store_ready && !g_hw.is_qemu_virt) {
+                (void)silo_ufs_store_save();
+            }
+            settings_save_cfg3(g_sdv2_enabled ? "SDV2 ON" : "SDV2 OFF");
+            g_wifi_ui_gen++;
+            break;
+        case 17ULL: /* Pair / Rotate 256-bit SDV2 Key and persist in SILOVLT1 */
+            silo_sdv2_pair_or_rotate(1);
+            g_wifi_ui_gen++;
+            break;
         default: break;
     }
-    if (((act >= 1ULL && act <= 9ULL) || (act >= 13ULL && act <= 15ULL)) && g_el1_fb_view == 1u) {
+    if (((act >= 1ULL && act <= 9ULL) || (act >= 13ULL && act <= 17ULL)) && g_el1_fb_view == 1u) {
         uint64_t dt2 = 0ULL;
         (void)el1_fb_run_cmd1_once(0u, 0, 0, bat_pct, s2mpu_mode ? *s2mpu_mode : 0u,
                                    dial_state ? *dial_state : 0ULL,
@@ -22362,6 +22794,15 @@ struct silo_kexec_handoff {
     uint32_t        wifi_cur_ssid_len;
     uint32_t        wifi_ui_gen;
     char            wifi_ui_status[48];
+    uint8_t         sdv2_key[32];
+    uint32_t        sdv2_enabled;
+    uint32_t        sdv2_paired;
+    uint32_t        sdv2_pin_protected;
+    uint32_t        sdv2_key_armed;
+    uint64_t        sdv2_salt;
+    uint64_t        sdv2_rx_high_seq;
+    uint64_t        sdv2_rx_window;
+    uint64_t        sdv2_tx_seq;
     uint64_t        checksum;
 };
 
@@ -22375,7 +22816,7 @@ static void silo_kexec_capture_handoff(struct silo_kexec_handoff * h, uint32_t e
                                        uint64_t el1_len, uint64_t el1_hash) {
     memset(h, 0, sizeof(*h));
     h->magic            = SILO_KEXEC_MAGIC;
-    h->version          = 1u;
+    h->version          = 2u;
     h->struct_size      = (uint32_t)sizeof(*h);
     h->kexec_count      = g_kexec_boot_count + 1u;
     h->el1_staged       = el1_staged;
@@ -22438,6 +22879,15 @@ static void silo_kexec_capture_handoff(struct silo_kexec_handoff * h, uint32_t e
     h->wifi_ui_gen        = g_wifi_ui_gen;
     h->wifi_ui_state      = g_wifi_ui_state;
     for (uint32_t i = 0u; i < 48u; i++) h->wifi_ui_status[i] = g_wifi_ui_status[i];
+    for (uint32_t i = 0u; i < 32u; i++) h->sdv2_key[i] = g_sdv2_key[i];
+    h->sdv2_enabled       = g_sdv2_enabled;
+    h->sdv2_paired        = g_sdv2_paired;
+    h->sdv2_pin_protected = g_sdv2_pin_protected;
+    h->sdv2_key_armed     = g_sdv2_key_armed;
+    h->sdv2_salt          = g_sdv2_salt;
+    h->sdv2_rx_high_seq   = g_sdv2_rx_high_seq;
+    h->sdv2_rx_window     = g_sdv2_rx_window;
+    h->sdv2_tx_seq        = g_sdv2_tx_seq;
     h->checksum = silo_kexec_handoff_checksum(h);
 }
 
@@ -22446,7 +22896,7 @@ static int silo_kexec_try_restore_handoff(uint64_t * out_el1_plen) {
     el2_dcache_civac_range(SILO_KEXEC_HANDOFF_PA, 4096ULL);
     struct silo_kexec_handoff * h = (struct silo_kexec_handoff *)(uintptr_t)SILO_KEXEC_HANDOFF_PA;
     int valid = (h->magic == SILO_KEXEC_MAGIC &&
-                 h->version == 1u &&
+                 h->version == 2u &&
                  h->struct_size == (uint32_t)sizeof(*h) &&
                  h->checksum == silo_kexec_handoff_checksum(h)) ? 1 : 0;
     if (!valid) return 0;
@@ -22508,6 +22958,15 @@ static int silo_kexec_try_restore_handoff(uint64_t * out_el1_plen) {
     g_wifi_ui_gen        = h->wifi_ui_gen;
     g_wifi_ui_state      = h->wifi_ui_state;
     for (uint32_t i = 0u; i < 48u; i++) g_wifi_ui_status[i] = h->wifi_ui_status[i];
+    for (uint32_t i = 0u; i < 32u; i++) g_sdv2_key[i] = h->sdv2_key[i];
+    g_sdv2_enabled       = h->sdv2_enabled;
+    g_sdv2_paired        = h->sdv2_paired;
+    g_sdv2_pin_protected = h->sdv2_pin_protected;
+    g_sdv2_key_armed     = h->sdv2_key_armed;
+    g_sdv2_salt          = h->sdv2_salt;
+    g_sdv2_rx_high_seq   = h->sdv2_rx_high_seq;
+    g_sdv2_rx_window     = h->sdv2_rx_window;
+    g_sdv2_tx_seq        = h->sdv2_tx_seq;
 
     if (h->el1_staged && h->el1_len > 64ULL && h->el1_len <= SILO_KEXEC_EL1_MAX && g_guest_base != 0ULL) {
         el2_dcache_civac_range(SILO_KEXEC_EL1_PA, (h->el1_len + 63ULL) & ~63ULL);
@@ -22655,7 +23114,7 @@ static void wifi_dev_service_pending(uint32_t bat_pct, uint32_t * s2mpu_mode,
     if (!g_wdev_pend.pending) return;
     g_wdev_pend.pending = 0u;
     uint8_t  cmd   = g_wdev_pend.cmd;
-    uint32_t seq   = g_wdev_pend.seq;
+    uint64_t seq   = g_wdev_pend.seq;
     uint32_t arg0  = g_wdev_pend.arg0;
     uint32_t arg1  = g_wdev_pend.arg1;
     uint32_t pip   = g_wdev_pend.peer_ip;
@@ -22663,7 +23122,7 @@ static void wifi_dev_service_pending(uint32_t bat_pct, uint32_t * s2mpu_mode,
     uint16_t pmhi  = g_wdev_pend.peer_mac_hi;
     uint32_t pmlo  = g_wdev_pend.peer_mac_lo;
 
-    char rbuf[256];
+    char rbuf[320];
     uint32_t rp = 0u;
     rbuf[0] = '\0';
 
@@ -22721,6 +23180,104 @@ static void wifi_dev_service_pending(uint32_t bat_pct, uint32_t * s2mpu_mode,
         rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "\n");
         wifi_dev_send_udp_reply(pip, pport, pmhi, pmlo, cmd, (rc == 0) ? 1u : 2u, seq,
                                 (uint32_t)s_scr, (uint32_t)g_el1_fb_nodes, (const uint8_t *)rbuf, rp);
+    } else if (cmd == 0x06u) { /* TYPE_EL1 */
+        uint64_t y_tab = 0ULL, y_act = 0ULL, y_arg = 0ULL, y_scr = 0ULL, y_ms = 0ULL;
+        uint32_t tlen = (g_wdev_pend.pay_len <= 124u) ? (uint32_t)g_wdev_pend.pay_len : 124u;
+        int rc = -1;
+        if (g_el1_fb_ready && g_shared_base != 0ULL && tlen > 0u) {
+            struct el1_type_req * tr =
+                (struct el1_type_req *)((uint8_t *)(uintptr_t)g_shared_base + EL1_TYPE_OFF);
+            silo_zero_volatile((volatile uint8_t *)tr, (uint32_t)sizeof(*tr));
+            tr->len = (uint8_t)tlen;
+            for (uint32_t i = 0u; i < tlen; i++) tr->text[i] = (char)g_wdev_pend.pay[i];
+            el2_dcache_civac_range(g_shared_base + (uint64_t)EL1_TYPE_OFF, 128ULL);
+            rc = el1_fb_interactive_step(4u, (int32_t)tlen, 0,
+                                         bat_pct, s2mpu_mode, modem_word, wifi_word,
+                                         active_app, dial_state, ui_need_redraw,
+                                         &y_tab, &y_act, &y_arg, &y_scr, &y_ms);
+            silo_zero_volatile((volatile uint8_t *)tr, (uint32_t)sizeof(*tr));
+            el2_dcache_civac_range(g_shared_base + (uint64_t)EL1_TYPE_OFF, 128ULL);
+            if (rc == 0) {
+                el2_draw_trusted_top_band(bat_pct);
+                el2_composite_el1_fb_region(g_hw.fb_height);
+                fb_flush();
+                if (ui_need_redraw) *ui_need_redraw = 0;
+            }
+        }
+        silo_zero_volatile(g_wdev_pend.pay, tlen);
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "EL1 FB TYPE: n=");
+        rp = wdev_dec_app(rbuf, rp, sizeof(rbuf), (uint64_t)tlen);
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " tab=");
+        rp = wdev_dec_app(rbuf, rp, sizeof(rbuf), y_tab);
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " act=");
+        rp = wdev_dec_app(rbuf, rp, sizeof(rbuf), y_act);
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "\n");
+        wifi_dev_send_udp_reply(pip, pport, pmhi, pmlo, cmd, (rc == 0) ? 1u : 2u, seq,
+                                tlen, (uint32_t)y_act, (const uint8_t *)rbuf, rp);
+    } else if (cmd == 0x07u) { /* EXEC_CMD / Power Control */
+        if (arg0 == 1u) { /* PSCI cold reboot */
+            rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "OK REBOOT\n");
+            wifi_dev_send_udp_reply(pip, pport, pmhi, pmlo, cmd, 1u, seq, arg0, 0u, (const uint8_t *)rbuf, rp);
+            (void)wifi_flow_drain_tx_cmpl();
+            (void)el2_delay_ms(50ULL);
+            (void)el2_smc4_raw(0x84000009ULL, 0ULL, 0ULL, 0ULL);
+        } else if (arg0 == 2u) { /* reboot-fastboot */
+            rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "OK REBOOT-FB\n");
+            wifi_dev_send_udp_reply(pip, pport, pmhi, pmlo, cmd, 1u, seq, arg0, 0u, (const uint8_t *)rbuf, rp);
+            (void)wifi_flow_drain_tx_cmpl();
+            (void)el2_delay_ms(50ULL);
+            (void)silo_reboot_to_fastboot();
+            (void)el2_smc4_raw(0x84000009ULL, 0ULL, 0ULL, 0ULL);
+        } else if (arg0 == 3u) { /* poweroff */
+            rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "OK POWEROFF\n");
+            wifi_dev_send_udp_reply(pip, pport, pmhi, pmlo, cmd, 1u, seq, arg0, 0u, (const uint8_t *)rbuf, rp);
+            (void)wifi_flow_drain_tx_cmpl();
+            (void)el2_delay_ms(50ULL);
+            el2_psci_system_off();
+        } else { /* arg0 == 0: enqueue virtual EL2 console command bytes */
+            uint32_t qn = (g_wdev_pend.pay_len <= 64u) ? (uint32_t)g_wdev_pend.pay_len : 64u;
+            if (qn == 0u) {
+                rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "ERR empty cmd\n");
+                wifi_dev_send_udp_reply(pip, pport, pmhi, pmlo, cmd, 2u, seq, 0u, 0u, (const uint8_t *)rbuf, rp);
+                return;
+            }
+            for (uint32_t i = 0u; i < qn; i++) g_wdev_exec_q[i] = g_wdev_pend.pay[i];
+            g_wdev_exec_r    = 0u;
+            g_wdev_exec_w    = qn;
+            g_wdev_exec_ip   = pip;
+            g_wdev_exec_port = pport;
+            g_wdev_exec_mhi  = pmhi;
+            g_wdev_exec_mlo  = pmlo;
+            g_wdev_exec_seq  = seq;
+            g_wdev_cap_len   = 0u;
+            g_wdev_cap_active = 1u;
+            g_wdev_exec_pend = 1u;
+        }
+    } else if (cmd == 0x09u) { /* VAULT_SVL1 */
+        uint32_t slen = (uint32_t)g_wdev_pend.pay_len;
+        if (slen < 8u || slen > 512u) {
+            rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "ERR bad SVL1 len\n");
+            wifi_dev_send_udp_reply(pip, pport, pmhi, pmlo, cmd, 2u, seq, slen, 0u, (const uint8_t *)rbuf, rp);
+            silo_zero_volatile(g_wdev_pend.pay, slen);
+            return;
+        }
+        for (uint32_t i = 0u; i < slen; i++) g_net_rx_buf[i] = g_wdev_pend.pay[i];
+        silo_zero_volatile(g_wdev_pend.pay, slen);
+        g_wdev_svl1_cap_len    = 0u;
+        g_wdev_svl1_cap_active = 1u;
+        handle_svl1_frame(slen);
+        g_wdev_svl1_cap_active = 0u;
+        if (g_wdev_svl1_cap_len > 0u && g_wdev_svl1_cap_len <= 512u) {
+            wifi_dev_send_udp_reply(pip, pport, pmhi, pmlo, cmd, 1u, seq,
+                                    g_wdev_svl1_cap_len, (uint32_t)g_secret_unlocked,
+                                    g_net_tx_buf, g_wdev_svl1_cap_len);
+        } else {
+            rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "ERR SVL1 no reply\n");
+            wifi_dev_send_udp_reply(pip, pport, pmhi, pmlo, cmd, 2u, seq,
+                                    0u, (uint32_t)g_secret_unlocked, (const uint8_t *)rbuf, rp);
+        }
+        silo_zero_volatile((volatile uint8_t *)g_net_rx_buf, 512u);
+        silo_zero_volatile((volatile uint8_t *)g_net_tx_buf, 512u);
     } else if (cmd == 0x12u) { /* COMMIT_EL1 */
         int ok = wifi_dev_commit_el1_from_staging(bat_pct, s2mpu_mode, modem_word, wifi_word,
                                                   active_app, dial_state, ui_need_redraw,
@@ -22766,35 +23323,322 @@ static void wifi_dev_service_pending(uint32_t bat_pct, uint32_t * s2mpu_mode,
         (void)wifi_flow_drain_tx_cmpl();
         (void)el2_delay_ms(50ULL);
         silo_el2_kexec_now(use_el1);
+    } else if (cmd == 0x14u) { /* OTA_INFO */
+        if (!g_hw.is_qemu_virt && !g_ufs_gpt_ready) (void)stallion_ensure_ufs_ready();
+        uint64_t bp = 0ULL;
+        if (!g_hw.is_qemu_virt && g_ufs_gpt_ready && g_misc_first_lba > 0ULL &&
+            silo_ota_bcb_lba_allowed(g_misc_first_lba, g_misc_first_lba, g_misc_last_lba) == 1u) {
+            uint64_t rd = silo_ufs_read_block((uint64_t)(uintptr_t)g_ufs_dma_buf, 0ULL, g_misc_first_lba);
+            if ((rd >> 32) == 1ULL) {
+                bp = silo_ota_bcb_parse((uint64_t)(uintptr_t)&g_ufs_dma_buf[0x1000u]);
+            }
+        }
+        if (bp >> 63) {
+            g_sdv2_active_slot = (uint32_t)((bp >> 56) & 0x7FULL);
+        }
+        uint32_t slot = (bp >> 63) ? (uint32_t)((bp >> 56) & 0x7FULL) : g_sdv2_active_slot;
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "OTA slot=");
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), (slot == 0u) ? "_a" : ((slot == 1u) ? "_b" : "?"));
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " pA=");
+        rp = wdev_dec_app(rbuf, rp, sizeof(rbuf), bp & 0xFULL);
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " tA=");
+        rp = wdev_dec_app(rbuf, rp, sizeof(rbuf), (bp >> 32) & 0x7ULL);
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " okA=");
+        rp = wdev_dec_app(rbuf, rp, sizeof(rbuf), (bp >> 48) & 1ULL);
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " pB=");
+        rp = wdev_dec_app(rbuf, rp, sizeof(rbuf), (bp >> 16) & 0xFULL);
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " tB=");
+        rp = wdev_dec_app(rbuf, rp, sizeof(rbuf), (bp >> 40) & 0x7ULL);
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " okB=");
+        rp = wdev_dec_app(rbuf, rp, sizeof(rbuf), (bp >> 49) & 1ULL);
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " bA=");
+        rp = wdev_dec_app(rbuf, rp, sizeof(rbuf), g_boot_a_first_lba);
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "..");
+        rp = wdev_dec_app(rbuf, rp, sizeof(rbuf), g_boot_a_last_lba);
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " bB=");
+        rp = wdev_dec_app(rbuf, rp, sizeof(rbuf), g_boot_b_first_lba);
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "..");
+        rp = wdev_dec_app(rbuf, rp, sizeof(rbuf), g_boot_b_last_lba);
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " kexec=");
+        rp = wdev_dec_app(rbuf, rp, sizeof(rbuf), (uint64_t)g_kexec_boot_count);
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "\n");
+        wifi_dev_send_udp_reply(pip, pport, pmhi, pmlo, cmd, 1u, seq,
+                                slot, g_wdev_stage.ota_ready ? g_wdev_stage.ota_len : 0u,
+                                (const uint8_t *)rbuf, rp);
+    } else if (cmd == 0x15u) { /* OTA_FLASH_BOOT_B */
+        if (g_hw.is_qemu_virt) {
+            rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "ERR OTA qemu has no UFS\n");
+            wifi_dev_send_udp_reply(pip, pport, pmhi, pmlo, cmd, 2u, seq, 0u, 0u, (const uint8_t *)rbuf, rp);
+            return;
+        }
+        uint32_t ota_len = g_wdev_stage.ota_len;
+        uint64_t hdr = (g_wdev_stage.ota_ready && ota_len >= 4096u && ota_len <= (uint32_t)SILO_OTA_STAGE_MAX)
+                           ? silo_ota_validate_boot_v4_hdr(SILO_OTA_STAGE_PA, (uint64_t)ota_len)
+                           : 0ULL;
+        if ((hdr >> 63) == 0ULL) {
+            rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "ERR OTA invalid v4 boot img\n");
+            wifi_dev_send_udp_reply(pip, pport, pmhi, pmlo, cmd, 2u, seq, ota_len, 0u, (const uint8_t *)rbuf, rp);
+            return;
+        }
+        if (!stallion_ensure_ufs_ready() || g_boot_b_first_lba == 0ULL || g_boot_b_last_lba < g_boot_b_first_lba) {
+            rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "ERR OTA UFS/GPT not ready\n");
+            wifi_dev_send_udp_reply(pip, pport, pmhi, pmlo, cmd, 2u, seq, 0u, 0u, (const uint8_t *)rbuf, rp);
+            return;
+        }
+        uint64_t nblk = ((uint64_t)ota_len + 4095ULL) / 4096ULL;
+        uint64_t cap_blk = g_boot_b_last_lba - g_boot_b_first_lba + 1ULL;
+        if (nblk == 0ULL || nblk > cap_blk) {
+            rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "ERR OTA boot_b too small\n");
+            wifi_dev_send_udp_reply(pip, pport, pmhi, pmlo, cmd, 2u, seq, (uint32_t)nblk, (uint32_t)cap_blk,
+                                    (const uint8_t *)rbuf, rp);
+            return;
+        }
+        int wok = 1;
+        for (uint64_t b = 0ULL; b < nblk; b++) {
+            uint64_t lba = g_boot_b_first_lba + b;
+            if (silo_ota_boot_b_lba_allowed(lba, g_boot_a_first_lba, g_boot_a_last_lba,
+                                             g_boot_b_first_lba, g_boot_b_last_lba) != 1u) {
+                wok = 0; break;
+            }
+            uint64_t src_off = b * 4096ULL;
+            uint64_t avail = (uint64_t)ota_len - src_off;
+            uint64_t cp = (avail > 4096ULL) ? 4096ULL : avail;
+            const uint8_t * sp = (const uint8_t *)(uintptr_t)(SILO_OTA_STAGE_PA + src_off);
+            for (uint64_t k = 0ULL; k < cp; k++) g_ufs_dma_buf[0x1000u + k] = sp[k];
+            for (uint64_t k = cp; k < 4096ULL; k++) g_ufs_dma_buf[0x1000u + k] = 0u;
+            (void)silo_wdt_tame();
+            uint64_t wr = silo_ufs_write_block((uint64_t)(uintptr_t)g_ufs_dma_buf, 0ULL, lba);
+            if ((wr >> 32) != 1ULL || ((wr >> 24) & 0xFFu) != 0x21u ||
+                ((wr >> 16) & 0xFFu) != 0u || ((wr >> 8) & 0xFFu) != 0u) {
+                wok = 0; break;
+            }
+        }
+        if (wok) {
+            for (uint64_t b = 0ULL; b < nblk; b++) {
+                uint64_t lba = g_boot_b_first_lba + b;
+                (void)silo_wdt_tame();
+                uint64_t rd = silo_ufs_read_block((uint64_t)(uintptr_t)g_ufs_dma_buf, 0ULL, lba);
+                if ((rd >> 32) != 1ULL) { wok = 0; break; }
+                uint8_t * dp = (uint8_t *)(uintptr_t)(SILO_OTA_VERIFY_PA + b * 4096ULL);
+                for (uint64_t k = 0ULL; k < 4096ULL; k++) dp[k] = g_ufs_dma_buf[0x1000u + k];
+            }
+        }
+        uint8_t vsha[32];
+        uint32_t diff = 1u;
+        if (wok && silo_sha256_buf(SILO_OTA_VERIFY_PA, (uint64_t)ota_len, (uint64_t)(uintptr_t)vsha) == 1ULL) {
+            diff = 0u;
+            for (uint32_t i = 0u; i < 32u; i++) diff |= (uint32_t)(vsha[i] ^ g_wdev_stage.ota_sha256[i]);
+        }
+        if (!wok || diff != 0u) {
+            rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "ERR OTA write/verify failed\n");
+            wifi_dev_send_udp_reply(pip, pport, pmhi, pmlo, cmd, 2u, seq, ota_len, (uint32_t)nblk,
+                                    (const uint8_t *)rbuf, rp);
+            return;
+        }
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "OK OTA_FLASH_BOOT_B blks=");
+        rp = wdev_dec_app(rbuf, rp, sizeof(rbuf), nblk);
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " bytes=");
+        rp = wdev_dec_app(rbuf, rp, sizeof(rbuf), (uint64_t)ota_len);
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " sha=");
+        rp = wdev_hex32_app(rbuf, rp, sizeof(rbuf), vsha, 8u);
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "\n");
+        wifi_dev_send_udp_reply(pip, pport, pmhi, pmlo, cmd, 1u, seq, ota_len, (uint32_t)nblk,
+                                (const uint8_t *)rbuf, rp);
+    } else if (cmd == 0x16u) { /* OTA_SET_SLOT: arg0=0(_a)|1(_b)|2(ok), arg1&1=reboot */
+        uint32_t do_reboot = (arg1 & 1u) ? 1u : 0u;
+        if (g_hw.is_qemu_virt) {
+            rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "ERR SLOT qemu has no UFS\n");
+            wifi_dev_send_udp_reply(pip, pport, pmhi, pmlo, cmd, 2u, seq, arg0, 0u, (const uint8_t *)rbuf, rp);
+            return;
+        }
+        if (arg0 > 2u || !stallion_ensure_ufs_ready() ||
+            silo_ota_bcb_lba_allowed(g_misc_first_lba, g_misc_first_lba, g_misc_last_lba) != 1u) {
+            rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "ERR SLOT guard/UFS denied\n");
+            wifi_dev_send_udp_reply(pip, pport, pmhi, pmlo, cmd, 2u, seq, arg0, 0u, (const uint8_t *)rbuf, rp);
+            return;
+        }
+        uint64_t rd0 = silo_ufs_read_block((uint64_t)(uintptr_t)g_ufs_dma_buf, 0ULL, g_misc_first_lba);
+        if ((rd0 >> 32) != 1ULL ||
+            silo_ota_bcb_set_slot((uint64_t)(uintptr_t)&g_ufs_dma_buf[0x1000u], arg0) != 1ULL) {
+            rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "ERR SLOT BCB read/set failed\n");
+            wifi_dev_send_udp_reply(pip, pport, pmhi, pmlo, cmd, 2u, seq, arg0, 0u, (const uint8_t *)rbuf, rp);
+            return;
+        }
+        (void)silo_wdt_tame();
+        uint64_t wr = silo_ufs_write_block((uint64_t)(uintptr_t)g_ufs_dma_buf, 0ULL, g_misc_first_lba);
+        uint64_t rd1 = silo_ufs_read_block((uint64_t)(uintptr_t)g_ufs_dma_buf, 0ULL, g_misc_first_lba);
+        uint64_t bp = ((wr >> 32) == 1ULL && ((wr >> 24) & 0xFFu) == 0x21u &&
+                       ((wr >> 16) & 0xFFu) == 0u && ((wr >> 8) & 0xFFu) == 0u &&
+                       (rd1 >> 32) == 1ULL)
+                          ? silo_ota_bcb_parse((uint64_t)(uintptr_t)&g_ufs_dma_buf[0x1000u])
+                          : 0ULL;
+        int verify_ok = (bp >> 63) ? 1 : 0;
+        if (verify_ok && arg0 <= 1u && ((bp >> 56) & 0x7FULL) != (uint64_t)arg0) verify_ok = 0;
+        if (!verify_ok) {
+            rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "ERR SLOT BCB write/verify failed\n");
+            wifi_dev_send_udp_reply(pip, pport, pmhi, pmlo, cmd, 2u, seq, arg0, 0u, (const uint8_t *)rbuf, rp);
+            return;
+        }
+        g_sdv2_active_slot = (uint32_t)((bp >> 56) & 0x7FULL);
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "OK SLOT=");
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), (g_sdv2_active_slot == 0u) ? "_a" : "_b");
+        if (do_reboot) rp = wdev_str_app(rbuf, rp, sizeof(rbuf), " rebooting");
+        rp = wdev_str_app(rbuf, rp, sizeof(rbuf), "\n");
+        wifi_dev_send_udp_reply(pip, pport, pmhi, pmlo, cmd, 1u, seq, g_sdv2_active_slot, do_reboot,
+                                (const uint8_t *)rbuf, rp);
+        if (do_reboot) {
+            (void)wifi_flow_drain_tx_cmpl();
+            (void)el2_delay_ms(50ULL);
+            (void)el2_smc4_raw(0x84000009ULL, 0ULL, 0ULL, 0ULL);
+        }
     }
 }
 
+static __attribute__((aligned(16))) uint8_t s_ota_selftest_buf[12288];
+
 static void wifi_dev_qemu_selftest(void) {
-    uint8_t thdr[20];
-    wdev_wr32(thdr + 0u, SILO_WDEV_MAGIC);
-    thdr[4] = 0x01u;
-    thdr[5] = 0x00u;
-    wdev_wr16(thdr + 6u, 4u);
-    wdev_wr32(thdr + 8u, 1u);
-    wdev_wr32(thdr + 12u, 0u);
-    wdev_wr32(thdr + 16u, 0u);
-    uint64_t a0 = wdev_auth64(0x0123456789ABCDEFULL, thdr, (const uint8_t *)"PING", 4u);
-    thdr[8] ^= 1u;
-    uint64_t a1 = wdev_auth64(0x0123456789ABCDEFULL, thdr, (const uint8_t *)"PING", 4u);
+    /* 1. Kexec handoff + SDV2 ChaCha20-Poly1305 RFC 8439 §2.8.2 KAT */
+    static const uint8_t kat_key[32] = {
+        0x80,0x81,0x82,0x83,0x84,0x85,0x86,0x87, 0x88,0x89,0x8a,0x8b,0x8c,0x8d,0x8e,0x8f,
+        0x90,0x91,0x92,0x93,0x94,0x95,0x96,0x97, 0x98,0x99,0x9a,0x9b,0x9c,0x9d,0x9e,0x9f
+    };
+    static const uint8_t kat_nonce[12] = {
+        0x07,0x00,0x00,0x00, 0x40,0x41,0x42,0x43, 0x44,0x45,0x46,0x47
+    };
+    static const uint8_t kat_aad[12] = {
+        0x50,0x51,0x52,0x53, 0xc0,0xc1,0xc2,0xc3, 0xc4,0xc5,0xc6,0xc7
+    };
+    static const char kat_pt[] =
+        "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    static const uint8_t kat_tag_exp[16] = {
+        0x1a,0xe1,0x0b,0x59,0x4f,0x09,0xe2,0x6a,0x7e,0x90,0x2e,0xcb,0xd0,0x60,0x06,0x91
+    };
+    static const uint8_t sha_abc_exp[32] = {
+        0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea, 0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,
+        0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c, 0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad
+    };
+    uint8_t ct[128], pt_out[128], tag[16], sha[32];
+    memset(ct, 0, sizeof(ct));
+    memset(pt_out, 0xAA, sizeof(pt_out));
+    memset(tag, 0, sizeof(tag));
+    uint64_t seal_ok = silo_aead_chacha20_poly1305_seal(
+        (uint64_t)(uintptr_t)kat_key, (uint64_t)(uintptr_t)kat_nonce,
+        (uint64_t)(uintptr_t)kat_aad, 12ULL,
+        (uint64_t)(uintptr_t)kat_pt, 114ULL,
+        (uint64_t)(uintptr_t)ct, (uint64_t)(uintptr_t)tag);
+    int tag_ok = (seal_ok == 1ULL && ct[0] == 0xd3u && ct[1] == 0x1au && ct[2] == 0x8du && ct[3] == 0x34u) ? 1 : 0;
+    for (uint32_t i = 0u; i < 16u; i++) if (tag[i] != kat_tag_exp[i]) tag_ok = 0;
+
+    uint64_t open_ok = silo_aead_chacha20_poly1305_open(
+        (uint64_t)(uintptr_t)kat_key, (uint64_t)(uintptr_t)kat_nonce,
+        (uint64_t)(uintptr_t)kat_aad, 12ULL,
+        (uint64_t)(uintptr_t)ct, 114ULL,
+        (uint64_t)(uintptr_t)tag, (uint64_t)(uintptr_t)pt_out);
+    int pt_ok = (open_ok == 1ULL) ? 1 : 0;
+    for (uint32_t i = 0u; i < 114u; i++) if (pt_out[i] != kat_pt[i]) pt_ok = 0;
+
+    tag[0] ^= 1u;
+    uint64_t tamper_ok = silo_aead_chacha20_poly1305_open(
+        (uint64_t)(uintptr_t)kat_key, (uint64_t)(uintptr_t)kat_nonce,
+        (uint64_t)(uintptr_t)kat_aad, 12ULL,
+        (uint64_t)(uintptr_t)ct, 114ULL,
+        (uint64_t)(uintptr_t)tag, (uint64_t)(uintptr_t)pt_out);
+    int zero_ok = (tamper_ok == 0ULL) ? 1 : 0;
+    for (uint32_t i = 0u; i < 114u; i++) if (pt_out[i] != 0u) zero_ok = 0;
+
+    static const uint8_t abc_in[3] = { 'a', 'b', 'c' };
+    uint64_t sh_ok = silo_sha256_buf((uint64_t)(uintptr_t)abc_in, 3ULL, (uint64_t)(uintptr_t)sha);
+    int sha_kat_ok = (sh_ok == 1ULL) ? 1 : 0;
+    for (uint32_t i = 0u; i < 32u; i++) if (sha[i] != sha_abc_exp[i]) sha_kat_ok = 0;
+
+    uint64_t saved_hi = g_sdv2_rx_high_seq, saved_win = g_sdv2_rx_window;
+    g_sdv2_rx_high_seq = 0ULL; g_sdv2_rx_window = 0ULL;
+    int rep_ok = (sdv2_check_replay(0ULL) == 0 && sdv2_check_replay(10ULL) == 1 &&
+                  sdv2_check_replay(10ULL) == 0 && sdv2_check_replay(5ULL) == 1 &&
+                  sdv2_check_replay(5ULL) == 0 && sdv2_check_replay(100ULL) == 1 &&
+                  sdv2_check_replay(10ULL) == 0) ? 1 : 0;
+    g_sdv2_rx_high_seq = saved_hi; g_sdv2_rx_window = saved_win;
+
+    int lba_ok = (silo_ota_boot_b_lba_allowed(2000ULL, 100ULL, 1999ULL, 2000ULL, 18000ULL) == 1u &&
+                  silo_ota_boot_b_lba_allowed(100ULL,  100ULL, 1999ULL, 2000ULL, 18000ULL) == 0u &&
+                  silo_ota_boot_b_lba_allowed(500ULL,  100ULL, 1999ULL, 100ULL,  18000ULL) == 0u &&
+                  silo_ota_bcb_lba_allowed(50ULL, 50ULL, 79ULL) == 1u &&
+                  silo_ota_bcb_lba_allowed(78ULL, 50ULL, 79ULL) == 0u &&
+                  silo_ota_bcb_lba_allowed(79ULL, 50ULL, 79ULL) == 0u) ? 1 : 0;
+
+    memset(s_ota_selftest_buf, 0, sizeof(s_ota_selftest_buf));
+    const char * amag = "ANDROID!";
+    for (uint32_t i = 0u; i < 8u; i++) s_ota_selftest_buf[i] = (uint8_t)amag[i];
+    wdev_wr32(s_ota_selftest_buf + 8u, 64u);
+    wdev_wr32(s_ota_selftest_buf + 12u, 72u);
+    wdev_wr32(s_ota_selftest_buf + 16u, 0x1E000000u);
+    wdev_wr32(s_ota_selftest_buf + 20u, 1584u);
+    wdev_wr32(s_ota_selftest_buf + 40u, 4u);
+    wdev_wr32(s_ota_selftest_buf + 4096u + 0x38u, 0x644D5241u);
+    wdev_wr64(s_ota_selftest_buf + 8192u + 0u, SILO_EL1_FB_MAGIC);
+    wdev_wr64(s_ota_selftest_buf + 8192u + 8u, 8ULL);
+    for (uint32_t i = 0u; i < 8u; i++) s_ota_selftest_buf[8192u + 64u + i] = (uint8_t)(0x40u + i);
+    wdev_wr64(s_ota_selftest_buf + 8192u + 16u, el2_fnv1a64(s_ota_selftest_buf + 8192u + 64u, 8u));
+    uint64_t hdr_ok = silo_ota_validate_boot_v4_hdr((uint64_t)(uintptr_t)s_ota_selftest_buf, 12288ULL);
+    s_ota_selftest_buf[4096u + 0x38u] ^= 1u;
+    uint64_t hdr_bad = silo_ota_validate_boot_v4_hdr((uint64_t)(uintptr_t)s_ota_selftest_buf, 12288ULL);
+    int v4_ok = ((hdr_ok >> 63) == 1ULL && hdr_bad == 0ULL) ? 1 : 0;
+
+    memset(s_ota_selftest_buf, 0, 4096u);
+    uint64_t b1 = silo_ota_bcb_set_slot((uint64_t)(uintptr_t)s_ota_selftest_buf, 1u);
+    uint64_t p1 = silo_ota_bcb_parse((uint64_t)(uintptr_t)s_ota_selftest_buf);
+    uint64_t b2 = silo_ota_bcb_set_slot((uint64_t)(uintptr_t)s_ota_selftest_buf, 2u);
+    uint64_t p2 = silo_ota_bcb_parse((uint64_t)(uintptr_t)s_ota_selftest_buf);
+    uint64_t b0 = silo_ota_bcb_set_slot((uint64_t)(uintptr_t)s_ota_selftest_buf, 0u);
+    uint64_t p0 = silo_ota_bcb_parse((uint64_t)(uintptr_t)s_ota_selftest_buf);
+    int bcb_ok = (b1 == 1ULL && b2 == 1ULL && b0 == 1ULL &&
+                  (p1 >> 63) == 1ULL && ((p1 >> 56) & 0x7FULL) == 1ULL &&
+                  (p2 >> 63) == 1ULL && ((p2 >> 49) & 1ULL) == 1ULL &&
+                  (p0 >> 63) == 1ULL && ((p0 >> 56) & 0x7FULL) == 0ULL) ? 1 : 0;
+
     uint64_t tramp_sz = (uint64_t)((const uint8_t *)el2_kexec_trampoline_end -
                                    (const uint8_t *)(uintptr_t)el2_kexec_trampoline);
     struct silo_kexec_handoff kh;
     silo_kexec_capture_handoff(&kh, 0u, 0ULL, 0ULL);
-    int hok = (kh.magic == SILO_KEXEC_MAGIC && kh.checksum == silo_kexec_handoff_checksum(&kh)) ? 1 : 0;
-    if (a0 != 0ULL && a0 != a1 && tramp_sz > 0ULL && tramp_sz <= 256ULL && hok) {
-        con_puts("QEMU WiFiDev/Kexec : PASS auth="); con_puthex(a0);
+    int hok = (kh.magic == SILO_KEXEC_MAGIC && kh.version == 2u &&
+               kh.checksum == silo_kexec_handoff_checksum(&kh)) ? 1 : 0;
+
+    if (tag_ok && pt_ok && zero_ok && tramp_sz > 0ULL && tramp_sz <= 256ULL && hok) {
+        con_puts("QEMU WiFiDev/Kexec : PASS aead=SDV2");
         con_puts(" tramp="); con_putdec(tramp_sz);
         con_puts("B handoff="); con_putdec((uint64_t)sizeof(kh)); con_puts("B\n");
     } else {
-        con_puts("QEMU WiFiDev/Kexec : FAIL auth="); con_puthex(a0);
-        con_puts(" tramp="); con_putdec(tramp_sz);
+        con_puts("QEMU WiFiDev/Kexec : FAIL tag="); con_putdec((uint64_t)tag_ok);
+        con_puts(" pt="); con_putdec((uint64_t)pt_ok);
+        con_puts(" z="); con_putdec((uint64_t)zero_ok);
         con_puts(" hok="); con_putdec((uint64_t)hok); con_puts("\n");
     }
+    if (tag_ok && pt_ok && zero_ok && sha_kat_ok && rep_ok && lba_ok && v4_ok && bcb_ok) {
+        con_puts("QEMU SDV2/OTA      : PASS aead=RFC8439 sha256=KAT replay=64w bcb=CRC32 v4=OK\n");
+    } else {
+        con_puts("QEMU SDV2/OTA      : FAIL tag="); con_putdec((uint64_t)tag_ok);
+        con_puts(" pt="); con_putdec((uint64_t)pt_ok);
+        con_puts(" z="); con_putdec((uint64_t)zero_ok);
+        con_puts(" sha="); con_putdec((uint64_t)sha_kat_ok);
+        con_puts(" rep="); con_putdec((uint64_t)rep_ok);
+        con_puts(" lba="); con_putdec((uint64_t)lba_ok);
+        con_puts(" v4="); con_putdec((uint64_t)v4_ok);
+        con_puts(" bcb="); con_putdec((uint64_t)bcb_ok);
+        con_puts(" b1="); con_puthex(b1); con_puts(" p1="); con_puthex(p1);
+        con_puts(" b2="); con_puthex(b2); con_puts(" p2="); con_puthex(p2);
+        con_puts(" b0="); con_puthex(b0); con_puts(" p0="); con_puthex(p0);
+        con_puts("\n");
+    }
+}
+
+static inline uint64_t wdev_or_usb_next_rx(int usb_online) {
+    if (g_wdev_exec_pend) {
+        if (g_wdev_exec_r < g_wdev_exec_w) {
+            return 0x100ULL | (uint64_t)g_wdev_exec_q[g_wdev_exec_r++];
+        }
+        return 0ULL;
+    }
+    return usb_online ? silo_usb_rx_byte() : 0ULL;
 }
 
 /* ============================================================================
@@ -24481,7 +25325,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
 
             uint64_t ufs_st         = 0ULL;
             int      ufs_gpt_ok     = 0;
-            uint64_t g_vault_gpt_b3 = 0ULL;
+            g_vault_gpt_b3          = 0ULL;
             uint64_t touch_p        = 0ULL;
             uint32_t touch_max_x    = g_hw.fb_width ? (g_hw.fb_width - 1u) : 1343u;
             uint32_t touch_max_y    = g_hw.fb_height ? (g_hw.fb_height - 1u) : 2991u;
@@ -25522,14 +26366,26 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
             }
             g_boot_to_usb_ms = ((modem_cntpct_now() - boot_t0_cnt) * 1000ULL) / modem_cntfrq_hz();
             con_puts("Boot->USB-C ms     : "); con_putdec(g_boot_to_usb_ms); con_puts("\n");
-            if (g_wifi_dev_key == 0ULL) {
-                uint64_t cntk = modem_cntpct_now();
-                g_wifi_dev_key = silo_vault_blake3_64(cntk, g_vault_gpt_b3, 0x53445631ULL,
-                                                      g_arena_base, 0ULL, 0ULL, 0ULL, 0ULL,
-                                                      cntk ^ 0x53494C4FULL, 0x5111ULL);
-                if (g_wifi_dev_key == 0ULL) g_wifi_dev_key = 0x53494C4F57444556ULL;
+            silo_sdv2_ensure_boot_key();
+            if (g_sdv2_paired) {
+                static const char fp_hx[] = "0123456789abcdef";
+                char fp_s[9];
+                for (uint32_t i = 0u; i < 4u; i++) {
+                    fp_s[i * 2u]      = fp_hx[(g_sdv2_key[i] >> 4) & 0xFu];
+                    fp_s[i * 2u + 1u] = fp_hx[g_sdv2_key[i] & 0xFu];
+                }
+                fp_s[8] = '\0';
+                con_puts("WIFI DEV: SDV2 port=5111 paired=1 fp="); con_puts(fp_s);
+            } else {
+                static const char k_hx[] = "0123456789abcdef";
+                char k_s[65];
+                for (uint32_t i = 0u; i < 32u; i++) {
+                    k_s[i * 2u]      = k_hx[(g_sdv2_key[i] >> 4) & 0xFu];
+                    k_s[i * 2u + 1u] = k_hx[g_sdv2_key[i] & 0xFu];
+                }
+                k_s[64] = '\0';
+                con_puts("WIFI DEV: SDV2 port=5111 key="); con_puts(k_s);
             }
-            con_puts("WIFI DEV: port=5111 key="); con_puthex(g_wifi_dev_key);
             con_puts(" kexec="); con_putdec((uint64_t)g_kexec_boot_count); con_puts("\n");
             if (g_hw.is_qemu_virt) cell_bg_qemu_selftest();
             g_capture_boot_log = 0;
@@ -25737,15 +26593,17 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                 }
                 prev_btns = btns;
 
-                /* 2. Synopsys DWC3 USB-C Bulk Gadget: SBP1 + SNT1 + Console commands */
-                if (usb_online) {
-                    (void)silo_usb_poll();
-                    for (int td = 0; td < 8 && g_usb_tx_head != g_usb_tx_tail; td++) usb_tx_drain_chunk();
+                /* 2. Synopsys DWC3 USB-C Bulk Gadget + Virtual Wi-Fi EXEC_CMD Queue */
+                if (usb_online || g_wdev_exec_pend) {
+                    if (usb_online) {
+                        (void)silo_usb_poll();
+                        for (int td = 0; td < 8 && g_usb_tx_head != g_usb_tx_tail; td++) usb_tx_drain_chunk();
+                    }
                     for (int u = 0; u < 512; u++) {
-                        uint64_t rx = silo_usb_rx_byte();
+                        uint64_t rx = wdev_or_usb_next_rx(usb_online);
                         if (!(rx & 0x100ULL)) break;
                         uint64_t b = rx & 0xFFULL;
-                        usb_rx_total++;
+                        if (!g_wdev_exec_pend) usb_rx_total++;
                         if (g_sfp_rx_pos > 0u) {
                             if (g_sfp_rx_pos < 72u) g_usb_rx_buf[g_sfp_rx_pos++] = (uint8_t)b;
                             if (g_sfp_rx_pos == 6u) {
@@ -25970,7 +26828,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                             usb_push_str("\n");
                         } else if (b == 'W') {
                             /* Disambiguate 1-byte 'W' (FETCH WEB) vs >=8-byte "WF..." (SWF1)! */
-                            uint64_t next_rx = silo_usb_rx_byte();
+                            uint64_t next_rx = wdev_or_usb_next_rx(usb_online);
                             if ((next_rx & 0x100ULL) && ((next_rx & 0xFFULL) == 0x46ULL)) {
                                 g_usb_rx_buf[0] = 0x57u;
                                 g_usb_rx_buf[1] = 0x46u;
@@ -26067,7 +26925,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                             usb_push_str("CAM TAB OPENED LIVE\n");
                         } else if (b == 'C') {
                             /* Disambiguate 1-byte 'C' (CAM HW+CSIS OFF) vs >=8-byte "CM..." (SCM1)! */
-                            uint64_t next_rx = silo_usb_rx_byte();
+                            uint64_t next_rx = wdev_or_usb_next_rx(usb_online);
                             if ((next_rx & 0x100ULL) && ((next_rx & 0xFFULL) == 0x4DULL)) {
                                 g_usb_rx_buf[0] = 0x43u;
                                 g_usb_rx_buf[1] = 0x4Du;
@@ -26092,7 +26950,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                             ui_need_redraw = 1;
                         } else if (b == 'M') {
                             /* Disambiguate 1-byte 'M' (Modem wake) vs "MD..." (SMD1) vs "MC..." (SMIC)! */
-                            uint64_t next_rx = silo_usb_rx_byte();
+                            uint64_t next_rx = wdev_or_usb_next_rx(usb_online);
                             if ((next_rx & 0x100ULL) && ((next_rx & 0xFFULL) == 0x44ULL)) {
                                 g_usb_rx_buf[0] = 0x4Du;
                                 g_usb_rx_buf[1] = 0x44u;
@@ -26124,7 +26982,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                             active_app = 1u; ui_need_redraw = 1;
                         } else if (b == 'V') {
                             /* Disambiguate 1-byte 'V' (VAULT tab) vs >=8-byte "VL..." (SVL1 Secret Store)! */
-                            uint64_t next_rx = silo_usb_rx_byte();
+                            uint64_t next_rx = wdev_or_usb_next_rx(usb_online);
                             if ((next_rx & 0x100ULL) && ((next_rx & 0xFFULL) == 0x4CULL)) {
                                 g_usb_rx_buf[0] = 0x56u;
                                 g_usb_rx_buf[1] = 0x4Cu;
@@ -26135,7 +26993,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                             }
                         } else if (b == 'T') {
                             /* Disambiguate 1-byte 'T' (SYS tab) vs framed "TF..." (SFP1 Trusty TIPC)! */
-                            uint64_t next_rx = silo_usb_rx_byte();
+                            uint64_t next_rx = wdev_or_usb_next_rx(usb_online);
                             if ((next_rx & 0x100ULL) && ((next_rx & 0xFFULL) == 0x46ULL)) {
                                 g_usb_rx_buf[0] = 0x54u;
                                 g_usb_rx_buf[1] = 0x46u;
@@ -26209,7 +27067,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                             if (g_batt_soc_pct <= 100u) bat_pct = g_batt_soc_pct;
                             if (active_app == 4u && sys_subtab == 2u) ui_need_redraw = 1;
                         } else if (b == 'G') {
-                            uint64_t next_rx = silo_usb_rx_byte();
+                            uint64_t next_rx = wdev_or_usb_next_rx(usb_online);
                             if ((next_rx & 0x100ULL) && ((next_rx & 0xFFULL) == 0x46ULL)) {
                                 el1_fb_usb_receive_and_run(bat_pct, &s2mpu_mode, &modem_word,
                                                            &wifi_word, &active_app, &dial_state,
@@ -26655,7 +27513,17 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                             usb_ring_push((char)b);
                         }
                     }
-                    usb_tx_drain_chunk();
+                    if (g_wdev_exec_pend && g_wdev_exec_r >= g_wdev_exec_w) {
+                        g_wdev_exec_pend  = 0u;
+                        g_wdev_cap_active = 0u;
+                        uint32_t send_len = (g_wdev_cap_len <= 1024u) ? g_wdev_cap_len : 1024u;
+                        wifi_dev_send_udp_reply(g_wdev_exec_ip, g_wdev_exec_port,
+                                                g_wdev_exec_mhi, g_wdev_exec_mlo,
+                                                0x07u, 1u, g_wdev_exec_seq,
+                                                g_wdev_cap_len, send_len,
+                                                g_wdev_cap_buf, send_len);
+                    }
+                    if (usb_online) usb_tx_drain_chunk();
                 }
 
                 /* 3. Event-driven touch poll: S3908 (proto 1/2) or FocalTech FT3683U (proto 3) */

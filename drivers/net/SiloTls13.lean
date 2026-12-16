@@ -44,6 +44,21 @@ opaque hwRead32 (addr : UInt64) : BaseIO UInt32
 @[extern "el2_hw_write32"]
 opaque hwWrite32 (addr : UInt64) (val : UInt32) : BaseIO Unit
 
+@[extern "el2_tls_arena_read32"]
+opaque tlsArenaRead32 (off : UInt64) : BaseIO UInt32
+
+@[extern "el2_tls_arena_write32"]
+opaque tlsArenaWrite32 (off : UInt64) (val : UInt32) : BaseIO Unit
+
+@[extern "el2_ram_read8"]
+opaque ramRead8 (addr : UInt64) : BaseIO UInt32
+
+@[extern "el2_ram_read32"]
+opaque ramRead32 (addr : UInt64) : BaseIO UInt32
+
+@[extern "el2_ram_write8"]
+opaque ramWrite8 (addr : UInt64) (val : UInt32) : BaseIO Unit
+
 /-! ## 2. Constants, Error Codes & EL2 Arena Map (`0x84E40000..0x84E4FFFF`, 64 KiB) -/
 
 def arenaBase   : UInt64 := 0x84E40000
@@ -210,11 +225,11 @@ def oPBlk : UInt64 := oPolyBase + 0x90 -- 24 B partial block scratch
   netTxWrite8 i.toUInt32 (val &&& 0xFF).toUInt32
 
 @[inline] def aRead32 (off : UInt64) : BaseIO UInt64 := do
-  let v ← hwRead32 (arenaBase + (off &&& 0xFFFC))
+  let v ← tlsArenaRead32 (off &&& 0xFFFC)
   return v.toUInt64 &&& mask32
 
 @[inline] def aWrite32 (off val : UInt64) : BaseIO Unit :=
-  hwWrite32 (arenaBase + (off &&& 0xFFFC)) (val &&& mask32).toUInt32
+  tlsArenaWrite32 (off &&& 0xFFFC) (val &&& mask32).toUInt32
 
 @[inline] def aRead64 (off : UInt64) : BaseIO UInt64 := do
   let lo ← aRead32 off
@@ -1641,6 +1656,198 @@ def tlsBuildCloseNotify : BaseIO UInt64 := do
   copyArenaToTxLoop 0 oTxRecBuf recLen
   aWrite32 oState stClosed
   return recLen
+
+/-! ## 11b. Standalone RFC 8439 ChaCha20-Poly1305 & FIPS 180-4 SHA-256 RAM Exports (SDV2 & OTA) -/
+
+private partial def copyRamToArenaLoop (dst srcPa len : UInt64) : BaseIO Unit := do
+  if len == 0 then return ()
+  let b ← ramRead8 srcPa
+  aWrite8 dst b.toUInt64
+  copyRamToArenaLoop (dst + 1) (srcPa + 1) (len - 1)
+
+private partial def copyArenaToRamLoop (dstPa src len : UInt64) : BaseIO Unit := do
+  if len == 0 then return ()
+  let b ← aRead8 src
+  ramWrite8 dstPa b.toUInt32
+  copyArenaToRamLoop (dstPa + 1) (src + 1) (len - 1)
+
+private partial def zeroRamLoop (dstPa len : UInt64) : BaseIO Unit := do
+  if len == 0 then return ()
+  ramWrite8 dstPa 0
+  zeroRamLoop (dstPa + 1) (len - 1)
+
+private partial def polyFeedPaddedRamLoop (srcPa pos len : UInt64) : BaseIO Unit := do
+  if pos >= len then return ()
+  let rem := len - pos
+  if rem >= 16 then
+    copyRamToArenaLoop oPBlk (srcPa + pos) 16
+    polyBlock oPBlk 0
+    polyFeedPaddedRamLoop srcPa (pos + 16) len
+  else
+    aZeroLoop oPBlk 16
+    copyRamToArenaLoop oPBlk (srcPa + pos) rem
+    polyBlock oPBlk 0
+
+private partial def ctEqTagRamLoop (aArena bPa len acc : UInt64) : BaseIO UInt64 := do
+  if len == 0 then return acc
+  let ba ← aRead8 aArena
+  let bb ← ramRead8 bPa
+  ctEqTagRamLoop (aArena + 1) (bPa + 1) (len - 1) (acc ||| (ba ^^^ bb.toUInt64))
+
+/-- Seal `[ptPa..ptPa+ptLen)` with RFC 8439 ChaCha20-Poly1305 (`ptLen <= 1600`, `aadLen <= 256`).
+    Writes `ctOutPa[0..ptLen-1]` and `tagOutPa[0..15]`. Wipes key/OTK scratch; returns `1` on success, `0` on bad args. -/
+@[export silo_aead_chacha20_poly1305_seal]
+def aeadChacha20Poly1305Seal
+    (keyPa noncePa aadPa aadLen ptPa ptLen ctOutPa tagOutPa : UInt64) : BaseIO UInt64 := do
+  if keyPa == 0 || noncePa == 0 || ctOutPa == 0 || tagOutPa == 0 then return 0
+  if ptLen > 1600 || aadLen > 256 then return 0
+  if ptLen > 0 && ptPa == 0 then return 0
+  if aadLen > 0 && aadPa == 0 then return 0
+  copyRamToArenaLoop oD0 keyPa 32
+  copyRamToArenaLoop oCcNonce noncePa 12
+  if ptLen > 0 then
+    copyRamToArenaLoop oTxRecBuf ptPa ptLen
+    chacha20XorLoop oD0 oCcNonce oTxRecBuf 0 ptLen 1
+  chacha20Block oD0 0 oCcNonce
+  polyInit oCcStream
+  if aadLen > 0 then polyFeedPaddedRamLoop aadPa 0 aadLen
+  if ptLen > 0 then polyFeedPaddedLoop oTxRecBuf 0 ptLen
+  aZeroLoop oPBlk 16
+  aWriteU32LE (oPBlk + 0) (aadLen &&& mask32)
+  aWriteU32LE (oPBlk + 4) (aadLen >>> 32)
+  aWriteU32LE (oPBlk + 8) (ptLen &&& mask32)
+  aWriteU32LE (oPBlk + 12) (ptLen >>> 32)
+  polyBlock oPBlk 0
+  polyFinish oCcTag
+  if ptLen > 0 then copyArenaToRamLoop ctOutPa oTxRecBuf ptLen
+  copyArenaToRamLoop tagOutPa oCcTag 16
+  aZeroLoop oD0 32
+  aZeroLoop oCcStream 64
+  aZeroLoop oPolyBase 192
+  return 1
+
+/-- Open `[ctPa..ctPa+ctLen)` with RFC 8439 ChaCha20-Poly1305 (`ctLen <= 1600`, `aadLen <= 256`).
+    Verifies 16 B tag in constant time before decrypting; zeroes `ptOutPa[0..ctLen)` on failure. Returns `1` iff valid. -/
+@[export silo_aead_chacha20_poly1305_open]
+def aeadChacha20Poly1305Open
+    (keyPa noncePa aadPa aadLen ctPa ctLen tagPa ptOutPa : UInt64) : BaseIO UInt64 := do
+  if keyPa == 0 || noncePa == 0 || tagPa == 0 || ptOutPa == 0 then return 0
+  if ctLen > 1600 || aadLen > 256 then return 0
+  if ctLen > 0 && ctPa == 0 then return 0
+  if aadLen > 0 && aadPa == 0 then return 0
+  copyRamToArenaLoop oD0 keyPa 32
+  copyRamToArenaLoop oCcNonce noncePa 12
+  if ctLen > 0 then copyRamToArenaLoop oTxRecBuf ctPa ctLen
+  chacha20Block oD0 0 oCcNonce
+  polyInit oCcStream
+  if aadLen > 0 then polyFeedPaddedRamLoop aadPa 0 aadLen
+  if ctLen > 0 then polyFeedPaddedLoop oTxRecBuf 0 ctLen
+  aZeroLoop oPBlk 16
+  aWriteU32LE (oPBlk + 0) (aadLen &&& mask32)
+  aWriteU32LE (oPBlk + 4) (aadLen >>> 32)
+  aWriteU32LE (oPBlk + 8) (ctLen &&& mask32)
+  aWriteU32LE (oPBlk + 12) (ctLen >>> 32)
+  polyBlock oPBlk 0
+  polyFinish oCcTag
+  let diff ← ctEqTagRamLoop oCcTag tagPa 16 0
+  if diff != 0 then
+    if ctLen > 0 then
+      aZeroLoop oTxRecBuf ctLen
+      zeroRamLoop ptOutPa ctLen
+    aZeroLoop oD0 32
+    aZeroLoop oCcStream 64
+    aZeroLoop oPolyBase 192
+    return 0
+  if ctLen > 0 then
+    chacha20XorLoop oD0 oCcNonce oTxRecBuf 0 ctLen 1
+    copyArenaToRamLoop ptOutPa oTxRecBuf ctLen
+    aZeroLoop oTxRecBuf ctLen
+  aZeroLoop oD0 32
+  aZeroLoop oCcStream 64
+  aZeroLoop oPolyBase 192
+  return 1
+
+@[inline] private def bswap32 (w : UInt64) : UInt64 :=
+  ((w &&& 0xFF) <<< 24) |||
+  (((w >>> 8) &&& 0xFF) <<< 16) |||
+  (((w >>> 16) &&& 0xFF) <<< 8) |||
+  ((w >>> 24) &&& 0xFF)
+
+private partial def shaLoadWAlignedRamLoop (srcPa i : UInt64) : BaseIO Unit := do
+  if i >= 16 then return ()
+  let leW ← ramRead32 (srcPa + (i <<< 2))
+  aWrite32 (oShaW + (i <<< 2)) (bswap32 leW.toUInt64)
+  shaLoadWAlignedRamLoop srcPa (i + 1)
+
+private def shaCompressAlignedRamBlock (ctx srcPa : UInt64) : BaseIO Unit := do
+  shaLoadWAlignedRamLoop srcPa 0
+  shaExpandWLoop 16
+  let h0 ← aRead32 (ctx + shaHOff + 0);  aWrite32 (oFeT0 + 0) h0
+  let h1 ← aRead32 (ctx + shaHOff + 4);  aWrite32 (oFeT0 + 4) h1
+  let h2 ← aRead32 (ctx + shaHOff + 8);  aWrite32 (oFeT0 + 8) h2
+  let h3 ← aRead32 (ctx + shaHOff + 12); aWrite32 (oFeT0 + 12) h3
+  let h4 ← aRead32 (ctx + shaHOff + 16); aWrite32 (oFeT0 + 16) h4
+  let h5 ← aRead32 (ctx + shaHOff + 20); aWrite32 (oFeT0 + 20) h5
+  let h6 ← aRead32 (ctx + shaHOff + 24); aWrite32 (oFeT0 + 24) h6
+  let h7 ← aRead32 (ctx + shaHOff + 28); aWrite32 (oFeT0 + 28) h7
+  shaRoundArena 0
+  let a0 ← aRead32 (oFeT0 + 0);  aWrite32 (ctx + shaHOff + 0)  ((h0 + a0) &&& mask32)
+  let a1 ← aRead32 (oFeT0 + 4);  aWrite32 (ctx + shaHOff + 4)  ((h1 + a1) &&& mask32)
+  let a2 ← aRead32 (oFeT0 + 8);  aWrite32 (ctx + shaHOff + 8)  ((h2 + a2) &&& mask32)
+  let a3 ← aRead32 (oFeT0 + 12); aWrite32 (ctx + shaHOff + 12) ((h3 + a3) &&& mask32)
+  let a4 ← aRead32 (oFeT0 + 16); aWrite32 (ctx + shaHOff + 16) ((h4 + a4) &&& mask32)
+  let a5 ← aRead32 (oFeT0 + 20); aWrite32 (ctx + shaHOff + 20) ((h5 + a5) &&& mask32)
+  let a6 ← aRead32 (oFeT0 + 24); aWrite32 (ctx + shaHOff + 24) ((h6 + a6) &&& mask32)
+  let a7 ← aRead32 (oFeT0 + 28); aWrite32 (ctx + shaHOff + 28) ((h7 + a7) &&& mask32)
+
+private partial def shaUpdateAlignedRamFast (ctx srcPa len : UInt64) : BaseIO UInt64 := do
+  if len < 64 then return srcPa
+  shaCompressAlignedRamBlock ctx srcPa
+  let lo ← aRead32 (ctx + shaLenLo)
+  let hi ← aRead32 (ctx + shaLenHi)
+  let nlo := (lo + 64) &&& mask32
+  let nhi := if nlo < 64 then (hi + 1) &&& mask32 else hi
+  aWrite32 (ctx + shaLenLo) nlo
+  aWrite32 (ctx + shaLenHi) nhi
+  shaUpdateAlignedRamFast ctx (srcPa + 64) (len - 64)
+
+private partial def shaUpdateRamBytesLoop (ctx srcPa len : UInt64) : BaseIO Unit := do
+  if len == 0 then return ()
+  let bLen ← aRead32 (ctx + shaBufLen)
+  let b ← ramRead8 srcPa
+  aWrite8 (ctx + shaBlkOff + bLen) b.toUInt64
+  let newLen := bLen + 1
+  if newLen == 64 then
+    shaCompress ctx (ctx + shaBlkOff)
+    aWrite32 (ctx + shaBufLen) 0
+  else
+    aWrite32 (ctx + shaBufLen) newLen
+  let lo ← aRead32 (ctx + shaLenLo)
+  let hi ← aRead32 (ctx + shaLenHi)
+  let nlo := (lo + 1) &&& mask32
+  let nhi := if nlo == 0 then (hi + 1) &&& mask32 else hi
+  aWrite32 (ctx + shaLenLo) nlo
+  aWrite32 (ctx + shaLenHi) nhi
+  shaUpdateRamBytesLoop ctx (srcPa + 1) (len - 1)
+
+/-- FIPS 180-4 SHA-256 over arbitrary EL2 RAM buffer `[srcPa..srcPa+len)` (up to 16 MiB).
+    Uses fast aligned 64 B block loads when `(srcPa &&& 3) == 0`; writes 32 B digest to `out32Pa`. -/
+@[export silo_sha256_buf]
+def sha256Buf (srcPa len out32Pa : UInt64) : BaseIO UInt64 := do
+  if out32Pa == 0 || len > 0x01000000 then return 0
+  if len > 0 && srcPa == 0 then return 0
+  shaInit oShaTmp
+  if len > 0 then
+    if (srcPa &&& 3) == 0 && len >= 64 then
+      let endPa ← shaUpdateAlignedRamFast oShaTmp srcPa len
+      let rem := len &&& 63
+      if rem > 0 then shaUpdateRamBytesLoop oShaTmp endPa rem
+    else
+      shaUpdateRamBytesLoop oShaTmp srcPa len
+  shaFinal oShaTmp oD0
+  copyArenaToRamLoop out32Pa oD0 32
+  aZeroLoop oD0 32
+  return 1
 
 /-! ## 12. Pure Kernel-Checked `decide` KAT Proofs -/
 

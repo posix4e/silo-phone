@@ -61,6 +61,8 @@ abbrev gptTagPersist      : UInt64 := 2 -- "persist"
 abbrev gptTagEfs          : UInt64 := 3 -- "efs"
 abbrev gptTagVendorDlkmA  : UInt64 := 4 -- "vendor_dlkm_a"
 abbrev gptTagBootA        : UInt64 := 5 -- "boot_a"
+abbrev gptTagBootB        : UInt64 := 6 -- "boot_b"
+abbrev gptTagMisc         : UInt64 := 7 -- "misc"
 
 -- AOSP liblp Geometry & Header constants (`metadata_format.h`)
 abbrev lpGeometryMagic      : UInt64 := 0x616C4467 -- "gDla"
@@ -122,7 +124,9 @@ abbrev fsMagicAvb           : UInt64 := 4
     - `tag 2`: `"persist"`
     - `tag 3`: `"efs"`
     - `tag 4`: `"vendor_dlkm_a"`
-    - `tag 5`: `"boot_a"` -/
+    - `tag 5`: `"boot_a"`
+    - `tag 6`: `"boot_b"`
+    - `tag 7`: `"misc"` -/
 def matchGptNameWords (targetTag w0 w1 w2 w3 w4 w5 w6 : UInt64) : Bool :=
   if targetTag == gptTagSuper then
     -- "super\0" -> [0x00750073, 0x00650070, 0x00000072]
@@ -144,6 +148,12 @@ def matchGptNameWords (targetTag w0 w1 w2 w3 w4 w5 w6 : UInt64) : Bool :=
   else if targetTag == gptTagBootA then
     -- "boot_a\0" -> [0x006f0062, 0x0074006f, 0x0061005f, 0x0000]
     w0 == 0x006f0062 && w1 == 0x0074006f && w2 == 0x0061005f && (w3 &&& 0xFFFF) == 0
+  else if targetTag == gptTagBootB then
+    -- "boot_b\0" -> [0x006f0062, 0x0074006f, 0x0062005f, 0x0000]
+    w0 == 0x006f0062 && w1 == 0x0074006f && w2 == 0x0062005f && (w3 &&& 0xFFFF) == 0
+  else if targetTag == gptTagMisc then
+    -- "misc\0" -> [0x0069006d, 0x00630073, 0x0000]
+    w0 == 0x0069006d && w1 == 0x00630073 && (w2 &&& 0xFFFF) == 0
   else
     false
 
@@ -274,7 +284,7 @@ private partial def gptScanLoop (dmaOff limit targetTag idx : UInt64) : BaseIO U
 
 /-- Scans up to `min(numEntries, 32)` 128-byte GPT partition entries in `g_ufs_dma_buf[dmaOff ..]`
     (typically `dmaOff = 0x1000` after `silo_ufs_read_block` of GPT entry LBA 2, 3, ...).
-    - `targetTag`: `0="super"`, `1="vendor_a"`, `2="persist"`, `3="efs"`, `4="vendor_dlkm_a"`, `5="boot_a"`
+    - `targetTag`: `0="super"`, `1="vendor_a"`, `2="persist"`, `3="efs"`, `4="vendor_dlkm_a"`, `5="boot_a"`, `6="boot_b"`, `7="misc"`
     - Returns `(1 <<< 63) | (entryIdx <<< 56) | (firstLba & 0x00FFFFFFFFFFFFFF)` if found, else `0`. -/
 @[export silo_ufs_gpt_find_part]
 def gptFindPart (dmaOff : UInt64) (numEntries targetTag : UInt32) : BaseIO UInt64 := do
@@ -379,9 +389,14 @@ theorem gpt_utf16le_name_matching :
     matchGptNameWords gptTagEfs         0x00660065 0x00000073 0 0 0 0 0 = true ∧
     matchGptNameWords gptTagVendorDlkmA 0x00650076 0x0064006e 0x0072006f 0x0064005f 0x006b006c 0x005f006d 0x00000061 = true ∧
     matchGptNameWords gptTagBootA       0x006f0062 0x0074006f 0x0061005f 0 0 0 0 = true ∧
-    -- Strict NUL-termination rejects extensions like "super_" or "efs_backup" or "vendor_b"
+    matchGptNameWords gptTagBootB       0x006f0062 0x0074006f 0x0062005f 0 0 0 0 = true ∧
+    matchGptNameWords gptTagMisc        0x0069006d 0x00630073 0 0 0 0 0 = true ∧
+    -- Strict NUL-termination rejects extensions like "super_" or "efs_backup" or "vendor_b" or boot_a/boot_b swap
     matchGptNameWords gptTagSuper       0x00750073 0x00650070 0x005f0072 0 0 0 0 = false ∧
     matchGptNameWords gptTagEfs         0x00660065 0x005f0073 0 0 0 0 0 = false ∧
+    matchGptNameWords gptTagBootB       0x006f0062 0x0074006f 0x0061005f 0 0 0 0 = false ∧
+    matchGptNameWords gptTagBootA       0x006f0062 0x0074006f 0x0062005f 0 0 0 0 = false ∧
+    matchGptNameWords gptTagMisc        0x0069006d 0x00630073 0x0000005f 0 0 0 0 = false ∧
     matchGptNameWords gptTagVendorA     0x00650076 0x0064006e 0x0072006f 0x0062005f 0 0 0 = false := by decide
 
 /-- LP Geometry `0x616C4467` validation & bit-packing (A/B 2 slots, 64 KiB max, 52 B struct). -/

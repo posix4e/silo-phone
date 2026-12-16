@@ -1962,6 +1962,7 @@ static uint64_t g_sip_last_ring_draw   = 0ULL;
 static uint32_t g_sip_auto_switch_phone = 0u;
 static uint32_t g_wifi_join_ev[8]      = { 0 };
 static uint32_t g_wifi_join_ev_cnt     = 0u;
+static uint32_t g_wifi_last_join_diag  = 0u;
 static uint32_t g_wifi_cons_addr       = 0u;
 static uint32_t g_wifi_ram_base        = 0u;
 static uint32_t g_wifi_ram_end         = 0u;
@@ -2785,7 +2786,9 @@ static int wifi_join_direct(const uint8_t * ssid, uint32_t ssid_len,
                 step_mask |= 0x80u; status = 0u; link_st = 1u;
                 uint64_t r2_pa = silo_wifi_msgbuf_ring_base(WIFI_DMA_BASE, 2u);
                 uint64_t ev_ba = silo_wifi_msgbuf_ring_base(WIFI_DMA_BASE, 12u);
+                uint32_t bssid_seen = 0u;
                 for (uint32_t tries = 0u; tries < 26u && link_st == 1u; tries++) {
+                    (void)silo_wdt_tame();
                     for (uint32_t sub = 0u; sub < 25u; sub++) {
                         uint16_t wi = wifi_read_d2h_widx(0u);
                         while (g_wifi_d2h_ctrl_ridx != wi) {
@@ -2825,16 +2828,22 @@ static int wifi_join_direct(const uint8_t * ssid, uint32_t ssid_len,
                     memset(bssid_out, 0, sizeof(bssid_out));
                     int32_t bst = 0;
                     uint32_t blen = 0u;
+                    uint32_t nz = 0u;
                     if (wifi_msgbuf_ioctl_raw(23u, 0, 0u, 6u, 300u, bssid_out, 16u, &blen, &bst) == 1 && blen >= 6u) {
-                        uint32_t nz = 0u;
                         for (uint32_t k = 0u; k < 6u; k++) nz |= bssid_out[k];
-                        if (nz != 0u) {
+                    }
+                    if (nz != 0u) {
+                        if (psk_len > 0u && bssid_seen == 0u) {
+                            bssid_seen = 1u; /* drain one extra 200ms tick for WPA2 4-way key install */
+                        } else {
                             for (uint32_t k = 0u; k < 6u; k++) g_wifi_bssid[k] = bssid_out[k];
                             for (uint32_t k = 0u; k < ssid_len; k++) g_wifi_cur_ssid[k] = (char)tmp_ssid[k];
                             g_wifi_cur_ssid[ssid_len] = '\0';
                             g_wifi_cur_ssid_len = ssid_len;
                             link_st = 2u;
                         }
+                    } else {
+                        bssid_seen = 0u;
                     }
                 }
             } else {
@@ -11105,6 +11114,7 @@ static uint32_t g_ufs_store_loaded    = 0u;
 static uint32_t g_ufs_store_last_err  = 0u;
 static char     g_ufs_store_part[16]  = "NONE";
 static int      g_ufs_gpt_ready       = 0;
+static uint64_t g_vault_gpt_b3        = 0ULL;
 static uint32_t g_vault_custom_pin_set = 0u;
 static uint32_t g_cfg_pin_off          = 0u;
 static uint64_t g_vault_hw_salt        = 0ULL;
@@ -11643,12 +11653,20 @@ static int vault_verify_pin_any(uint64_t pin_packed, uint64_t pin_len, uint32_t 
     return 1;
 }
 
+static int stallion_ensure_ufs_ready(void);
+
 static void handle_svl1_frame(uint32_t flen) {
     uint64_t vr = silo_secret_svl1_validate_rx(flen);
     if (!(vr >> 63)) return;
     uint32_t cmd  = (uint32_t)(vr & 0xFFu);
     uint32_t seq  = (uint32_t)((vr >> 8) & 0xFFu);
     uint32_t tx_n = 0u;
+
+    if (is_stallion_board() && !g_hw.is_qemu_virt &&
+        (cmd == 2u || cmd == 4u || cmd == 6u || cmd == 9u) &&
+        (!g_ufs_gpt_ready || !g_ufs_store_ready)) {
+        (void)stallion_ensure_ufs_ready();
+    }
 
     if (cmd == 1u) { /* VL_CMD_STATUS */
         tx_n = silo_secret_svl1_build_status_ack(seq, g_secret_unlocked, (uint32_t)g_secret_occ_mask,
@@ -21568,11 +21586,26 @@ static void wifi_aps_sort_by_rssi(void) {
 }
 
 static int stallion_ensure_ufs_ready(void) {
-    if (g_ufs_gpt_ready) return 1;
     if (g_hw.is_qemu_virt) return 0;
     struct el2_guard_ctx uctx;
     volatile uint64_t uv = 0ULL, us = 0ULL, uf = 0ULL, uw = 0ULL;
     volatile int ut = 0;
+
+    if (g_ufs_gpt_ready) {
+        if (!g_ufs_store_ready) {
+            (void)silo_wdt_tame();
+            g_guard_subsys = 1u; g_guard_op = 15u;
+            if (el2_guard_enter(&uctx) == 0) {
+                ufs_gpt_audit_and_locate((uint64_t)(uintptr_t)g_ufs_dma_buf, 0);
+                if (g_ufs_store_ready && !g_ufs_store_loaded) silo_ufs_store_load();
+                el2_guard_leave(&uctx);
+            } else {
+                silo_fault_record((uint32_t)uctx.vec_kind, 1u, 15u,
+                                  uctx.esr, uctx.elr, uctx.far, uctx.fault_lr, uctx.fault_sp, 0x13200000ULL);
+            }
+        }
+        return 1;
+    }
 
     (void)silo_wdt_tame();
     g_guard_subsys = 1u; g_guard_op = 10u;
@@ -21651,8 +21684,19 @@ static int stallion_ensure_ufs_ready(void) {
     if (ut || (ugpt >> 32) != 1ULL) return 0;
 
     g_ufs_gpt_ready = 1;
+    g_vault_gpt_b3 = silo_vault_hash_ufs_dma(0x1000ULL);
     (void)silo_wdt_tame();
     probe_ufs_super_wifi_fw((uint64_t)(uintptr_t)g_ufs_dma_buf);
+    (void)silo_wdt_tame();
+    ut = 0; g_guard_subsys = 1u; g_guard_op = 15u;
+    if (el2_guard_enter(&uctx) == 0) {
+        ufs_gpt_audit_and_locate((uint64_t)(uintptr_t)g_ufs_dma_buf, 0);
+        if (g_ufs_store_ready && !g_ufs_store_loaded) silo_ufs_store_load();
+        el2_guard_leave(&uctx);
+    } else {
+        silo_fault_record((uint32_t)uctx.vec_kind, 1u, 15u,
+                          uctx.esr, uctx.elr, uctx.far, uctx.fault_lr, uctx.fault_sp, 0x13200000ULL);
+    }
     return 1;
 }
 
@@ -21949,6 +21993,10 @@ static int el1_fb_interactive_step(uint32_t ev_type, int32_t ev_x, int32_t ev_y,
                         }
                     } else {
                         (void)wifi_join_direct(j_ssid, j_slen, j_psk, j_plen, &sm, &js, &ls, &fe);
+                    }
+                    if (!j_trap && ls == 2u && g_secret_unlocked && g_ufs_store_ready && !g_hw.is_qemu_virt) {
+                        (void)settings_save_wifi_to_vault((const char *)j_ssid, j_slen,
+                                                          (const char *)j_psk, j_plen);
                     }
                     silo_zero_volatile(j_psk, sizeof(j_psk));
                     if (j_trap) {
@@ -23027,7 +23075,7 @@ static void cell_bg_draw_status_strip_if_dirty(uint32_t bat_pct) {
 }
 
 static void auto_net_run_wifi_once(uint64_t * wifi_word_io, int * ui_need_redraw, int allow_fullscreen_splash) {
-    if (g_hw.is_qemu_virt || is_stallion_board()) return;
+    if (g_hw.is_qemu_virt) return;
     if (g_cfg_airplane || !g_cfg_wifi_en || g_saved_wifi_mask == 0u || g_wifi_dhcp_ip != 0u) return;
     (void)silo_wdt_tame();
     if (allow_fullscreen_splash && !g_screen_blanked && !(g_el1_fb_view == 1u && g_el1_fb_ready == 1u)) {
@@ -23038,34 +23086,59 @@ static void auto_net_run_wifi_once(uint64_t * wifi_word_io, int * ui_need_redraw
         cell_bg_set_status("WIFI SCAN...");
         cell_bg_draw_status_strip_if_dirty(0xFFu);
     }
-    if (!g_wifi_booted) (void)wifi_boot_from_ufs(wifi_word_io);
+    int fresh_boot = !g_wifi_booted ? 1 : 0;
+    if (!g_wifi_booted) {
+        if (is_stallion_board()) (void)stallion_ensure_wifi_ready(wifi_word_io);
+        else                     (void)wifi_boot_from_ufs(wifi_word_io);
+    }
     if (!g_wifi_booted) return;
-    uint8_t st = 0u; uint16_t fl = 0u;
-    (void)wifi_escan_collect(0, 0, &st, &fl);
+    if (fresh_boot) {
+        (void)silo_wdt_tame();
+        (void)el2_delay_ms(500ULL);
+        wifi_flow_drain_ctrl_events();
+    }
     uint32_t chosen_prof = 0xFFu;
-    if (g_wifi_ap_cnt > 0u) {
-        /* Stage up to 4 saved SSIDs at g_net_rx_buf[slot*33] */
-        silo_zero_volatile(g_net_rx_buf, 680u);
-        for (uint32_t s = 0u; s < 4u; s++) {
-            if (g_saved_wifi_mask & (1u << s)) {
-                uint32_t sl = (g_saved_wifi_ssid_lens[s] <= 32u) ? g_saved_wifi_ssid_lens[s] : 32u;
-                g_net_rx_buf[s * 33u] = (uint8_t)sl;
-                for (uint32_t k = 0u; k < sl; k++) g_net_rx_buf[s * 33u + 1u + k] = (uint8_t)g_saved_wifi_ssids[s][k];
+    int multi_saved = ((g_saved_wifi_mask & (g_saved_wifi_mask - 1u)) != 0u) ? 1 : 0;
+    if (multi_saved) {
+        uint8_t st = 0u; uint16_t fl = 0u;
+        if (is_stallion_board()) {
+            (void)silo_wdt_tame();
+            struct el2_guard_ctx sctx;
+            g_guard_subsys = 4u; g_guard_op = 3u;
+            if (el2_guard_enter(&sctx) == 0) {
+                (void)wifi_escan_collect(0, 0, &st, &fl);
+                el2_guard_leave(&sctx);
+            } else {
+                silo_fault_record((uint32_t)sctx.vec_kind, 4u, 3u,
+                                  sctx.esr, sctx.elr, sctx.far, sctx.fault_lr, sctx.fault_sp, 0x13120000ULL);
             }
+        } else {
+            (void)wifi_escan_collect(0, 0, &st, &fl);
         }
-        uint32_t ap_n = (g_wifi_ap_cnt <= 8u) ? g_wifi_ap_cnt : 8u;
-        for (uint32_t a = 0u; a < ap_n; a++) {
-            uint32_t base = 132u + a * 34u;
-            uint32_t al = (g_wifi_aps[a].ssid_len <= 32u) ? g_wifi_aps[a].ssid_len : 32u;
-            g_net_rx_buf[base] = (uint8_t)al;
-            g_net_rx_buf[base + 1u] = (uint8_t)g_wifi_aps[a].rssi;
-            for (uint32_t k = 0u; k < al; k++) g_net_rx_buf[base + 2u + k] = (uint8_t)g_wifi_aps[a].ssid[k];
+        if (g_wifi_ap_cnt > 0u) {
+            /* Stage up to 4 saved SSIDs at g_net_rx_buf[slot*33] */
+            silo_zero_volatile(g_net_rx_buf, 680u);
+            for (uint32_t s = 0u; s < 4u; s++) {
+                if (g_saved_wifi_mask & (1u << s)) {
+                    uint32_t sl = (g_saved_wifi_ssid_lens[s] <= 32u) ? g_saved_wifi_ssid_lens[s] : 32u;
+                    g_net_rx_buf[s * 33u] = (uint8_t)sl;
+                    for (uint32_t k = 0u; k < sl; k++) g_net_rx_buf[s * 33u + 1u + k] = (uint8_t)g_saved_wifi_ssids[s][k];
+                }
+            }
+            uint32_t ap_n = (g_wifi_ap_cnt <= 8u) ? g_wifi_ap_cnt : 8u;
+            for (uint32_t a = 0u; a < ap_n; a++) {
+                uint32_t base = 132u + a * 34u;
+                uint32_t al = (g_wifi_aps[a].ssid_len <= 32u) ? g_wifi_aps[a].ssid_len : 32u;
+                g_net_rx_buf[base] = (uint8_t)al;
+                g_net_rx_buf[base + 1u] = (uint8_t)g_wifi_aps[a].rssi;
+                for (uint32_t k = 0u; k < al; k++) g_net_rx_buf[base + 2u + k] = (uint8_t)g_wifi_aps[a].ssid[k];
+            }
+            uint64_t sel = silo_wifinet_select_best_saved_ap(4u, ap_n);
+            if (sel >> 63) chosen_prof = (uint32_t)(sel & 0xFFULL);
         }
-        uint64_t sel = silo_wifinet_select_best_saved_ap(4u, ap_n);
-        if (sel >> 63) chosen_prof = (uint32_t)(sel & 0xFFULL);
     }
     if (chosen_prof >= 4u) {
-        /* Fallback for hidden SSID or empty scan: first saved slot */
+        /* Fallback for single saved profile, hidden SSID, or empty scan */
         for (uint32_t s = 0u; s < 4u; s++) {
             if (g_saved_wifi_mask & (1u << s)) { chosen_prof = s; break; }
         }
@@ -23076,23 +23149,91 @@ static void auto_net_run_wifi_once(uint64_t * wifi_word_io, int * ui_need_redraw
     uint8_t psk_tmp[64];
     uint32_t plen = (p_slot < 16u) ? secret_read_slot_plain(p_slot, psk_tmp, 48u) : 0u;
     uint32_t smask = 0u, jst = 0u, lst = 0u; int32_t ferr = 0;
-    int ok = wifi_join_direct((const uint8_t *)g_saved_wifi_ssids[chosen_prof],
-                              g_saved_wifi_ssid_lens[chosen_prof],
-                              plen ? psk_tmp : 0, plen,
-                              &smask, &jst, &lst, &ferr);
-    silo_zero_volatile(psk_tmp, sizeof(psk_tmp));
-    if (ok) {
-        wifi_run_dhcp_and_ping();
-        if (g_wifi_dhcp_ip != 0u) {
-            char sync_msg[64];
-            (void)beeper_wifi_sync_any(ui_need_redraw, sync_msg, sizeof(sync_msg));
-            vault_set_msg(sync_msg);
-            settings_set_msg(sync_msg);
+    volatile int ok = 0;
+    volatile int j_trap = 0;
+    int max_tries = 1;
+    for (int attempt = 0; attempt < max_tries && !ok && !j_trap; attempt++) {
+        if (attempt > 0) {
+            (void)silo_wdt_tame();
+            (void)el2_delay_ms(600ULL);
+            wifi_flow_drain_ctrl_events();
+        }
+        if (is_stallion_board()) {
+            (void)silo_wdt_tame();
+            struct el2_guard_ctx jctx;
+            g_guard_subsys = 4u; g_guard_op = 4u;
+            if (el2_guard_enter(&jctx) == 0) {
+                ok = wifi_join_direct((const uint8_t *)g_saved_wifi_ssids[chosen_prof],
+                                      g_saved_wifi_ssid_lens[chosen_prof],
+                                      plen ? psk_tmp : 0, plen,
+                                      &smask, &jst, &lst, &ferr);
+                el2_guard_leave(&jctx);
+            } else {
+                j_trap = 1;
+                silo_fault_record((uint32_t)jctx.vec_kind, 4u, 4u,
+                                  jctx.esr, jctx.elr, jctx.far, jctx.fault_lr, jctx.fault_sp, 0x13120000ULL);
+            }
         } else {
-            vault_set_msg("AUTO-NET: DHCP PENDING");
+            ok = wifi_join_direct((const uint8_t *)g_saved_wifi_ssids[chosen_prof],
+                                  g_saved_wifi_ssid_lens[chosen_prof],
+                                  plen ? psk_tmp : 0, plen,
+                                  &smask, &jst, &lst, &ferr);
+        }
+        g_wifi_last_join_diag = ((smask & 0xFFu) << 24) | ((jst & 0xFu) << 20) |
+                                ((lst & 0xFu) << 16) | ((uint32_t)ferr & 0xFFFFu);
+    }
+    silo_zero_volatile(psk_tmp, sizeof(psk_tmp));
+    if (ok && !j_trap) {
+        g_wifi_d2h_rx_ridx = wifi_read_d2h_widx(2u);
+        g_wifi_d2h_tx_ridx = wifi_read_d2h_widx(1u);
+        volatile int d_trap = 0;
+        if (is_stallion_board()) {
+            (void)silo_wdt_tame();
+            struct el2_guard_ctx dctx;
+            g_guard_subsys = 4u; g_guard_op = 5u;
+            if (el2_guard_enter(&dctx) == 0) {
+                wifi_run_dhcp_and_ping();
+                el2_guard_leave(&dctx);
+            } else {
+                d_trap = 1;
+                silo_fault_record((uint32_t)dctx.vec_kind, 4u, 5u,
+                                  dctx.esr, dctx.elr, dctx.far, dctx.fault_lr, dctx.fault_sp, 0x13120000ULL);
+            }
+        } else {
+            wifi_run_dhcp_and_ping();
+        }
+        if (!d_trap && g_wifi_dhcp_ip != 0u) {
+            if (g_wifi_cur_ssid_len == 0u) {
+                uint32_t csl = (g_saved_wifi_ssid_lens[chosen_prof] <= 32u) ? g_saved_wifi_ssid_lens[chosen_prof] : 32u;
+                for (uint32_t k = 0u; k < csl; k++) g_wifi_cur_ssid[k] = g_saved_wifi_ssids[chosen_prof][k];
+                g_wifi_cur_ssid[csl] = '\0';
+                g_wifi_cur_ssid_len = csl;
+            }
+            for (int ga = 0; ga < 2; ga++) {
+                if (silo_wifinet_build_arp_req(g_wifi_my_mac_hi, g_wifi_my_mac_lo, g_wifi_dhcp_ip, g_wifi_dhcp_ip) == 42ULL) {
+                    (void)wifi_flow_tx_eth_frame(2u, g_net_tx_buf, 42u);
+                }
+            }
+            wifi_ui_set_status(3u, "Connected!");
+            g_wifi_ui_gen++;
+            if (!is_stallion_board() || g_beeper_direct_ip != 0u || g_beeper_pub_host_len > 0u) {
+                char sync_msg[64];
+                (void)beeper_wifi_sync_any(ui_need_redraw, sync_msg, sizeof(sync_msg));
+                vault_set_msg(sync_msg);
+                settings_set_msg(sync_msg);
+            } else {
+                vault_set_msg("AUTO-NET: WIFI READY");
+                settings_set_msg("AUTO-NET: WIFI READY");
+            }
+        } else {
+            wifi_ui_set_status(4u, d_trap ? "DHCP trapped" : "Linked - tap DHCP");
+            g_wifi_ui_gen++;
+            vault_set_msg(d_trap ? "AUTO-NET: DHCP TRAP" : "AUTO-NET: DHCP PENDING");
         }
     } else {
-        vault_set_msg("AUTO-NET: WIFI JOIN FAIL");
+        wifi_ui_set_status(4u, j_trap ? "Join trapped" : "Join failed - check pw");
+        g_wifi_ui_gen++;
+        vault_set_msg(j_trap ? "AUTO-NET: WIFI TRAP" : "AUTO-NET: WIFI JOIN FAIL");
     }
     if (ui_need_redraw) *ui_need_redraw = 1;
 }
@@ -24481,7 +24622,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
 
             uint64_t ufs_st         = 0ULL;
             int      ufs_gpt_ok     = 0;
-            uint64_t g_vault_gpt_b3 = 0ULL;
+            g_vault_gpt_b3          = 0ULL;
             uint64_t touch_p        = 0ULL;
             uint32_t touch_max_x    = g_hw.fb_width ? (g_hw.fb_width - 1u) : 1343u;
             uint32_t touch_max_y    = g_hw.fb_height ? (g_hw.fb_height - 1u) : 2991u;
@@ -25640,6 +25781,10 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                 g_lock_state = 0u;
                 ui_need_redraw = 1;
             }
+            uint32_t stallion_cold_vault_pend = (!g_hw.is_qemu_virt && is_stallion_board() && !g_wifi_booted) ? 1u : 0u;
+            uint64_t stallion_cold_vault_at   = start_cnt + freq * 2ULL;
+            uint32_t stallion_wifi_retry_pend = 0u;
+            uint64_t stallion_wifi_retry_at   = 0ULL;
             shield_init_boot(g_vault_gpt_b3);
             uint32_t last_lock_clk = 0xFFFFFFFFu;
             uint64_t pwr_hold_start = 0ULL;
@@ -25862,6 +26007,10 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                 usb_push_str(" ev69="); usb_push_hex64((uint64_t)g_wifi_scan_ev69_cnt);
                                 usb_push_str(" bver="); usb_push_hex64((uint64_t)g_wifi_scan_last_ver);
                                 usb_push_str(" blen="); usb_push_hex64((uint64_t)g_wifi_scan_last_blen);
+                                usb_push_str(" jdiag="); usb_push_hex64((uint64_t)g_wifi_last_join_diag);
+                                usb_push_str(" jev="); usb_push_dec((uint64_t)g_wifi_join_ev_cnt);
+                                usb_push_str(" jev0="); usb_push_hex64((uint64_t)g_wifi_join_ev[0]);
+                                usb_push_str(" jev1="); usb_push_hex64((uint64_t)g_wifi_join_ev[1]);
                                 if (g_wifi_dhcp_ip != 0u) {
                                     usb_push_str(" ip="); usb_push_ipv4(g_wifi_dhcp_ip);
                                     usb_push_str(" gw="); usb_push_ipv4(g_wifi_gw_ip);
@@ -26383,6 +26532,9 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                         } else if (b == 'e') {
                             ufs_probe_hs_gear_cmd();
                         } else if (b == 'l') {
+                            if (is_stallion_board() && !g_hw.is_qemu_virt && (!g_ufs_gpt_ready || !g_ufs_store_ready)) {
+                                (void)stallion_ensure_ufs_ready();
+                            }
                             if (!g_secret_unlocked) {
                                 usb_push_str("PIN LOCK: DENIED (LOCKED)\n");
                             } else {
@@ -26390,6 +26542,22 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                 vault_fp32 = g_secret_fp32;
                                 usb_push_str("PIN LOCK: ");
                                 usb_push_str(g_cfg_pin_off ? "OFF" : "ON");
+                                usb_push_str(" (seq="); usb_push_dec((uint64_t)g_ufs_store_seq);
+                                usb_push_str(")\n");
+                                ui_need_redraw = 1;
+                            }
+                        } else if (b == '=') {
+                            if (is_stallion_board() && !g_hw.is_qemu_virt && (!g_ufs_gpt_ready || !g_ufs_store_ready)) {
+                                (void)stallion_ensure_ufs_ready();
+                            }
+                            if (!g_secret_unlocked) {
+                                usb_push_str("CFG3 RESET: DENIED (LOCKED)\n");
+                            } else {
+                                silo_cfg3_apply_meta64(silo_secret_cfg3_default_meta());
+                                settings_save_cfg3("CFG3 DEFAULTS");
+                                usb_push_str("CFG3 RESET: autoNet="); usb_push_dec((uint64_t)g_vault_auto_net);
+                                usb_push_str(" wifiEn="); usb_push_dec((uint64_t)g_cfg_wifi_en);
+                                usb_push_str(" cellEn="); usb_push_dec((uint64_t)g_cfg_cell_en);
                                 usb_push_str(" (seq="); usb_push_dec((uint64_t)g_ufs_store_seq);
                                 usb_push_str(")\n");
                                 ui_need_redraw = 1;
@@ -28077,6 +28245,31 @@ after_touch_dispatch:
                     ui_need_redraw = 1;
                 }
 
+                if (stallion_cold_vault_pend && now >= stallion_cold_vault_at) {
+                    stallion_cold_vault_pend = 0u;
+                    if (stallion_ensure_ufs_ready()) {
+                        if (g_ufs_store_loaded && !g_secret_unlocked && g_cfg_pin_off != 0u && !g_vault_custom_pin_set) {
+                            uint32_t vfp = 0u;
+                            if (vault_verify_pin_any(0x1337ULL, 4ULL, &vfp)) {
+                                uint64_t fp = silo_secret_kdf_fingerprint(0x1337ULL, 4ULL);
+                                vault_unlocked      = 1u;
+                                vault_fp32          = (fp >> 32) ? (uint32_t)(fp & 0xFFFFFFFFULL) : vfp;
+                                g_secret_pin_packed = 0x1337ULL;
+                                g_secret_pin_len    = 4ULL;
+                                g_secret_unlocked   = 1u;
+                                g_secret_fp32       = vault_fp32;
+                                vault_hydrate_settings_from_slots();
+                            }
+                        }
+                        if (g_secret_unlocked && g_vault_auto_net && !g_auto_net_ran &&
+                            g_saved_wifi_mask != 0u && g_cfg_wifi_en && !g_cfg_airplane && g_wifi_dhcp_ip == 0u) {
+                            g_auto_net_not_before    = now;
+                            g_post_pin_auto_net_pend = 1u;
+                        }
+                    }
+                    ui_need_redraw = 1;
+                }
+
                 /* 3d. Non-blocking post-PIN dual-radio bring-up: show live EL1 UI immediately,
                  * run Cellular cooperatively in the background, and overlap Wi-Fi during the 13 s settle. */
                 if (g_lock_state == 0u && g_post_pin_auto_net_pend != 0u && g_secret_unlocked != 0u && now >= g_auto_net_not_before) {
@@ -28084,22 +28277,54 @@ after_touch_dispatch:
                     g_auto_net_not_before = 0ULL;
                     if (g_el1_fb_ready && g_call_state == 0u) g_el1_fb_view = 1u;
                     ui_need_redraw = 1;
-                    if (!g_cfg_airplane && g_cfg_cell_en && !g_cell_data_up && !g_hw.is_qemu_virt) {
+                    if (!is_stallion_board() && !g_cfg_airplane && g_cfg_cell_en && !g_cell_data_up && !g_hw.is_qemu_virt) {
                         (void)silo_wdt_tame();
                         /* Keep g_auto_net_ran == 0 until cell_bg reaches terminal (AoC ordering invariant). */
                         cell_bg_start(1);
                     } else {
                         auto_net_run_wifi_once(&wifi_word, &ui_need_redraw, 0);
                         g_auto_net_ran = 1u;
+                        if (is_stallion_board() && !g_hw.is_qemu_virt && g_wifi_booted &&
+                            g_wifi_dhcp_ip == 0u && g_saved_wifi_mask != 0u && g_cfg_wifi_en && !g_cfg_airplane) {
+                            stallion_wifi_retry_pend = 1u;
+                            stallion_wifi_retry_at   = now + freq * 8ULL;
+                        }
                         usb_push_str("[AUTO-NET] DONE wifi="); usb_push_ipv4(g_wifi_dhcp_ip);
                         usb_push_str(" cell="); usb_push_dec((uint64_t)g_cell_data_up);
                         usb_push_str("\n");
                         usb_flush_tx_ms(20u);
                         /* Auto-start AoC strictly post-AUTO-NET + enable DMIC rails (CS35L41 stays muted 0xA678/0x10!) */
-                        if (!g_hw.is_qemu_virt && !g_aoc_ready_for_audio && g_vendor_ext4.valid) {
+                        if (!is_stallion_board() && !g_hw.is_qemu_virt && !g_aoc_ready_for_audio && g_vendor_ext4.valid) {
                             aoc_bringup_run(1);
                             if (g_aoc_ready_for_audio) (void)silo_mic_enable_rails(1u);
                         }
+                    }
+                }
+                if (stallion_wifi_retry_pend && now >= stallion_wifi_retry_at) {
+                    stallion_wifi_retry_pend = 0u;
+                    if (g_wifi_booted && g_wifi_dhcp_ip == 0u && g_secret_unlocked &&
+                        g_saved_wifi_mask != 0u && g_cfg_wifi_en && !g_cfg_airplane) {
+                        struct el2_guard_ctx rctx;
+                        g_guard_subsys = 4u; g_guard_op = 6u;
+                        if (el2_guard_enter(&rctx) == 0) {
+                            wifi_rejoin_saved_if_unassoc();
+                            if (g_wifi_dhcp_ip == 0u) wifi_run_dhcp_and_ping();
+                            if (g_wifi_dhcp_ip != 0u) {
+                                for (int ga = 0; ga < 2; ga++) {
+                                    if (silo_wifinet_build_arp_req(g_wifi_my_mac_hi, g_wifi_my_mac_lo,
+                                                                   g_wifi_dhcp_ip, g_wifi_dhcp_ip) == 42ULL) {
+                                        (void)wifi_flow_tx_eth_frame(2u, g_net_tx_buf, 42u);
+                                    }
+                                }
+                                wifi_ui_set_status(3u, "Connected!");
+                                g_wifi_ui_gen++;
+                            }
+                            el2_guard_leave(&rctx);
+                        } else {
+                            silo_fault_record((uint32_t)rctx.vec_kind, 4u, 6u,
+                                              rctx.esr, rctx.elr, rctx.far, rctx.fault_lr, rctx.fault_sp, 0x13120000ULL);
+                        }
+                        ui_need_redraw = 1;
                     }
                 }
                 if (cell_bg_is_active()) {

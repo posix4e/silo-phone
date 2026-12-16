@@ -620,6 +620,11 @@ def packCfg3Meta (autoNet wifiEn cellEn cellSlot cellPdp cellRat hapticLvl homeT
 def defaultCfg3Meta : UInt64 :=
   packCfg3Meta 1 1 1 cfg3DefaultSlot cfg3DefaultPdp cfg3RatLte cfg3DefaultHaptic cfg3DefaultHome
 
+abbrev defaultCfg3MetaLit : UInt64 := 0x0100000080010107
+
+theorem defaultCfg3Meta_eq_lit : defaultCfg3Meta = defaultCfg3MetaLit := by
+  decide
+
 @[inline]
 private def validApnByte (b : UInt64) : Bool :=
   b >= 0x21 && b <= 0x7E
@@ -898,7 +903,7 @@ def cfg3PackMetaExport
     cell_slot=1, cell_pdp=1 (IP), cell_rat=0x00000080 (LTE), haptic_lvl=1, home_tab=0`). -/
 @[export silo_secret_cfg3_default_meta]
 def cfg3DefaultMetaExport : BaseIO UInt64 :=
-  return defaultCfg3Meta
+  return defaultCfg3MetaLit
 
 /-- Serializes a 64-byte `SILOCFG3` record into `tx_buf[0..63]` (for `SILOVLT1[800..863]`).
     Reads `cell_apn[0..apnLen-1]` from `rx_buf[0..apnLen-1]` (sanitized printable non-space ASCII;

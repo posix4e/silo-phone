@@ -28,7 +28,7 @@ import time
 
 # Silo EL2 High-Speed USB-C Bulk Gadget (SiloUsb.lean)
 VID = 0x18D1
-PID = 0x5110
+PID = int(os.environ.get("SILO_USB_PID", "0x5110"), 0)
 EP_OUT = 0x01
 EP_IN = 0x81
 

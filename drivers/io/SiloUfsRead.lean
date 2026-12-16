@@ -147,8 +147,10 @@ def upiuTxnResponse : UInt64 := 0x21
 def upiuTxnQueryRsp : UInt64 := 0x36
 def upiuFlagsRead   : UInt64 := 0x40
 def upiuFlagsWrite  : UInt64 := 0x20
-def scsiOpRead10    : UInt64 := 0x28
-def scsiOpWrite10   : UInt64 := 0x2A
+def scsiOpRead10      : UInt64 := 0x28
+def scsiOpWrite10     : UInt64 := 0x2A
+def scsiOpSyncCache10 : UInt64 := 0x35
+def scsiWrite10Fua    : UInt64 := 0x08  -- FUA=1 (Force Unit Access) in WRITE(10) CDB byte 1
 
 -- UFS Query Request constants (`ufs.h`: `fDeviceInit` flag bring-up after HW reset)
 def queryFuncStdRead  : UInt32 := 0x00000100 -- DW1 byte 1 = 0x01 (`UPIU_QUERY_FUNC_STANDARD_READ_REQUEST`)
@@ -195,7 +197,8 @@ def nopOutUpiuDw0   : UInt32 := 0x00000000
 def queryReqUpiuDw0 : UInt32 := 0x00000016
 def ufsBlockSizeBe  : UInt32 := 0x00100000
 def prdtDbc4096     : UInt32 := 0x00000FFF
-def read10CdbDw6One : UInt32 := 0x00000001
+def read10CdbDw6One   : UInt32 := 0x00000001
+def syncCache10CdbDw4 : UInt32 := 0x00000035
 
 /-! ## 6. Pure Wire-Order Encoders, Validators & Static Proofs -/
 
@@ -219,9 +222,9 @@ def cmdUpiuDw0 (txn flags lun tag : UInt64) : UInt32 :=
 def read10CdbDw4 (lba : UInt64) : UInt32 :=
   packBytes4 scsiOpRead10 0 (lba >>> 24) (lba >>> 16)
 
-/-- SCSI `WRITE(10)` CDB DW4 (`cdb[0..3] = [0x2A, 0x00, lba[31:24], lba[23:16]]`). -/
+/-- SCSI `WRITE(10)` CDB DW4 (`cdb[0..3] = [0x2A, 0x08 (FUA), lba[31:24], lba[23:16]]`). -/
 def write10CdbDw4 (lba : UInt64) : UInt32 :=
-  packBytes4 scsiOpWrite10 0 (lba >>> 24) (lba >>> 16)
+  packBytes4 scsiOpWrite10 scsiWrite10Fua (lba >>> 24) (lba >>> 16)
 
 /-- SCSI `READ(10)` CDB DW5 (`cdb[4..7] = [lba[15:8], lba[7:0], 0x00, blocks[15:8]]`). -/
 def read10CdbDw5 (lba blocks : UInt64) : UInt32 :=
@@ -293,7 +296,9 @@ theorem read10_128blk_wire_encoding :
 
 theorem write10_wire_encoding :
     cmdUpiuDw0 upiuTxnCommand upiuFlagsWrite 0 0 = 0x00002001 ∧
-    write10CdbDw4 1 = 0x0000002A ∧
+    cmdUpiuDw0 upiuTxnCommand 0 0 0 = 0x00000001 ∧
+    write10CdbDw4 1 = 0x0000082A ∧
+    packBytes4 scsiOpSyncCache10 0 0 0 = syncCache10CdbDw4 ∧
     utrdDw0Write10 = 0x13000000 := by
   decide
 
@@ -921,13 +926,86 @@ private partial def writeBlockRetry (dmaPhysBase lun lba tries : UInt64) : BaseI
            ((hcs.toUInt64 &&& 0xFF) <<< 8) |||
            (res &&& 0xFF)
 
-/-- Writes 1 logical block (4096 bytes) from `dmaPhysBase + 0x1000` to `(lun, lba)` via SCSI `WRITE(10)`.
+/-- Prepares and submits SCSI `SYNCHRONIZE CACHE(10)` (`0x35`, `IMMED=0`, whole LUN)
+    to commit volatile UFS write-cache blocks to non-volatile NAND before returning. -/
+private def syncCacheOnce (dmaPhysBase lun : UInt64) : BaseIO UInt64 := do
+  dmaZeroWords dmaUtrdOff 8
+  dmaZeroWords dmaCmdUpiuOff 16
+  dmaZeroWords dmaRspUpiuOff 16
+  dmaZeroWords dmaPrdtOff 32
+
+  let ucdPhys := dmaPhysBase + dmaUcdOff
+  dmaWrite32 (dmaUtrdOff + 0x00) utrdDw0NopOut
+  dmaWrite32 (dmaUtrdOff + 0x04) 0
+  dmaWrite32 (dmaUtrdOff + 0x08) utrdOcsInvalid
+  dmaWrite32 (dmaUtrdOff + 0x0C) 0
+  dmaWrite32 (dmaUtrdOff + 0x10) (ucdPhys &&& 0xFFFFFFFF).toUInt32
+  dmaWrite32 (dmaUtrdOff + 0x14) (ucdPhys >>> 32).toUInt32
+  dmaWrite32 (dmaUtrdOff + 0x18) utrdDw6Rsp
+  dmaWrite32 (dmaUtrdOff + 0x1C) utrdDw7Prdt0
+
+  dmaWrite32 (dmaCmdUpiuOff + 0x00) (cmdUpiuDw0 upiuTxnCommand 0 lun 0)
+  dmaWrite32 (dmaCmdUpiuOff + 0x04) 0
+  dmaWrite32 (dmaCmdUpiuOff + 0x08) 0
+  dmaWrite32 (dmaCmdUpiuOff + 0x0C) 0
+  dmaWrite32 (dmaCmdUpiuOff + 0x10) syncCache10CdbDw4
+  dmaWrite32 (dmaCmdUpiuOff + 0x14) 0
+  dmaWrite32 (dmaCmdUpiuOff + 0x18) 0
+  dmaWrite32 (dmaCmdUpiuOff + 0x1C) 0
+
+  submitSlot0 dmaPhysBase true
+
+private partial def syncCacheRetry (dmaPhysBase lun tries : UInt64) : BaseIO UInt64 := do
+  let res ← syncCacheOnce dmaPhysBase lun
+  if (res >>> 32) != 1 then
+    return res
+  let txn  := (res >>> 24) &&& 0xFF
+  let rc   := (res >>> 16) &&& 0xFF
+  let stat := (res >>> 8) &&& 0xFF
+  if txn == upiuTxnResponse && rc == 0 && stat == 0 then
+    return res
+  if stat == 0x02 && tries > 1 then
+    delayMs 10
+    syncCacheRetry dmaPhysBase lun (tries - 1)
+  else
+    let wKey ← dmaRead32 (dmaRspUpiuOff + 0x24)
+    let wAsc ← dmaRead32 (dmaRspUpiuOff + 0x2C)
+    let hcs  ← hciRead32 regHcs
+    let senseKey := wKey.toUInt64 &&& 0x0F
+    let senseAsc := (wAsc.toUInt64 >>> 16) &&& 0xFF
+    return ((0xE7 : UInt64) <<< 56) |||
+           (senseAsc <<< 48) |||
+           (senseKey <<< 40) |||
+           (txn <<< 32) |||
+           (rc <<< 24) |||
+           (stat <<< 16) |||
+           ((hcs.toUInt64 &&& 0xFF) <<< 8) |||
+           (res &&& 0xFF)
+
+/-- Writes 1 logical block (4096 bytes) from `dmaPhysBase + 0x1000` to `(lun, lba)` via SCSI `WRITE(10)` (`FUA=1`)
+    followed by `SYNCHRONIZE CACHE(10)` so data is durable across warm/cold resets.
     Hard safety guard: strictly refuses any write outside `LUN 0` or inside GPT header/entries (`LBA < 34`). -/
 @[export silo_ufs_write_block]
 def writeBlock (dmaPhysBase lun lba : UInt64) : BaseIO UInt64 := do
   if lun != 0 || lba < 34 then
     return ((0xEC : UInt64) <<< 56) ||| (lun <<< 32) ||| (lba &&& 0xFFFFFFFF)
-  writeBlockRetry dmaPhysBase lun lba 6
+  let wr ← writeBlockRetry dmaPhysBase lun lba 6
+  if (wr >>> 32) != 1 then
+    return wr
+  let txn  := (wr >>> 24) &&& 0xFF
+  let rc   := (wr >>> 16) &&& 0xFF
+  let stat := (wr >>> 8) &&& 0xFF
+  if txn != upiuTxnResponse || rc != 0 || stat != 0 then
+    return wr
+  let sy ← syncCacheRetry dmaPhysBase lun 4
+  if (sy >>> 32) != 1 then
+    return sy
+  let stxn  := (sy >>> 24) &&& 0xFF
+  let src   := (sy >>> 16) &&& 0xFF
+  let sstat := (sy >>> 8) &&& 0xFF
+  if stxn == upiuTxnResponse && src == 0 && sstat == 0 then
+    return wr
+  return sy
 
 /-- Pure-Lean GPT Header Validator:
     Issues SCSI `READ(10)` of LUN 0 LBA 1 (4096 bytes) into `dmaPhysBase + 0x1000`,

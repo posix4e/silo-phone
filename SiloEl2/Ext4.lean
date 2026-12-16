@@ -598,6 +598,10 @@ structure WifiFwInfo where
   calSize  : UInt64 := 0
   calScore : UInt64 := 0
   calName  : String := ""
+  clmIno   : UInt64 := 0
+  clmSize  : UInt64 := 0
+  clmScore : UInt64 := 0
+  clmName  : String := ""
 
 @[inline] private def asciiLowerByte (b : UInt8) : UInt8 :=
   if b >= 65 && b <= 90 then b + 32 else b
@@ -651,7 +655,16 @@ private def scoreWifiEntry (name : String) (fileSz : UInt64) (isStallion : Bool)
         (if hasCalExt then 4 else 0) +
         (if hasBcmdhd then 2 else 0)
     else 0
-  if calScoreCand > acc'.calScore then { acc' with calScore := calScoreCand, calSize := fileSz, calName := name } else acc'
+  let acc1 := if calScoreCand > acc'.calScore then { acc' with calScore := calScoreCand, calSize := fileSz, calName := name } else acc'
+  let hasClm := strContainsCi name "clm"
+  let clmScoreCand : UInt64 :=
+    if !isMfg && !isApsta && fileSz >= 1024 && fileSz <= 262144 && hasClm then
+      (2 : UInt64) +
+        (if isStallion && strContainsCi name "4383" then 10 else 0) +
+        (if !isStallion && strContainsCi name "4390" then 10 else 0) +
+        (if strContainsCi name "bcmdhd_clm" then 6 else 0)
+    else 0
+  if clmScoreCand > acc1.clmScore then { acc1 with clmScore := clmScoreCand, clmSize := fileSz, clmName := name } else acc1
 
 private partial def scanDirBlockEntries
     (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
@@ -675,11 +688,13 @@ private partial def scanDirBlockEntries
         let fSz := fInfo &&& 0xFFFFFFFF
         let prevFw := nextAcc.fwScore
         let prevCal := nextAcc.calScore
+        let prevClm := nextAcc.clmScore
         let scored := scoreWifiEntry name fSz isStallion nextAcc
         nextAcc := {
           scored with
           fwIno  := if scored.fwScore  > prevFw  then ino else nextAcc.fwIno
           calIno := if scored.calScore > prevCal then ino else nextAcc.calIno
+          clmIno := if scored.clmScore > prevClm then ino else nextAcc.clmIno
         }
   scanDirBlockEntries isQemuVirt arena ramImgBase partStartLba sb dirBlkPa workBlkPa fInoBlkPa isStallion (idx + 1) nextAcc
 

@@ -166,7 +166,8 @@ private def runLiveUfsProbe (scratchBase : UInt64) (isStallion : Bool) : BaseIO 
     " sup=" ++ fmtOptSpan sup ++ " lp_va=" ++ fmtOptSpan lpVa ++
     " sb=" ++ (if fwInfo.superOk then "1" else "0") ++
     " fw=" ++ fwInfo.fwName ++ "(" ++ Nat.repr fwInfo.fwSize.toNat ++ ")" ++
-    " cal=" ++ fwInfo.calName ++ "(" ++ Nat.repr fwInfo.calSize.toNat ++ ")\n"
+    " cal=" ++ fwInfo.calName ++ "(" ++ Nat.repr fwInfo.calSize.toNat ++ ")" ++
+    " clm=" ++ fwInfo.clmName ++ "(" ++ Nat.repr fwInfo.clmSize.toNat ++ ")\n"
 
 private def runLivePcieProbe (scratchBase : UInt64) : BaseIO String := do
   let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
@@ -181,13 +182,18 @@ private def runLivePcieProbe (scratchBase : UInt64) : BaseIO String := do
 
 private partial def runHwInteractiveLoop
     (fb : @& Hal.FbSurface) (touchBus : @& Hal.SpiTouchBus) (usbArena : @& Hal.UsbDmaArena)
-    (stRef : IO.Ref Stage2.TrapState) (scratchBase sharedBase guestBase touchCrcMode : UInt64)
+    (stRef : IO.Ref Stage2.TrapState) (wRef : IO.Ref WifiKexec.WdevState)
+    (scratchBase sharedBase guestBase touchCrcMode : UInt64)
     (touchOnline isStallion : Bool)
     (onExtraCmd : UInt8 → BaseIO String)
     (onEl1Loaded : UInt64 → UInt64 → BaseIO String)
+    (onWifiJoin : UInt64 → ByteArray → ByteArray → BaseIO String)
     (taps : UInt64) : BaseIO Unit := do
   let stNow ← stRef.get
-  Usb.pollConsoleOnce usbArena false isStallion scratchBase stNow.faultTotal guestBase onExtraCmd onEl1Loaded
+  Usb.pollConsoleOnce usbArena false isStallion scratchBase stNow.faultTotal guestBase onExtraCmd onEl1Loaded onWifiJoin
+  let wNow ← wRef.get
+  if wNow.active && wNow.booted then
+    WifiKexec.pollWifiDevOnce wRef stRef
   if ← Usb.isVolDownPressed false then
     let _ ← Usb.rebootToFastboot false
     return ()
@@ -207,8 +213,8 @@ private partial def runHwInteractiveLoop
         pure taps
     else
       pure taps
-  Hal.delayMs 2
-  runHwInteractiveLoop fb touchBus usbArena stRef scratchBase sharedBase guestBase touchCrcMode touchOnline isStallion onExtraCmd onEl1Loaded nextTaps
+  Hal.delayMs (if wNow.active then 1 else 2)
+  runHwInteractiveLoop fb touchBus usbArena stRef wRef scratchBase sharedBase guestBase touchCrcMode touchOnline isStallion onExtraCmd onEl1Loaded onWifiJoin nextTaps
 
 @[export silo_el2_lean_main]
 def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
@@ -400,15 +406,33 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       else if c == 0x77 then -- 'w'
         runLivePcieProbe dashCtx.scratchBase
       else if c == 0x57 then -- 'W'
-        WifiBoot.bootWifiFromUfs dashCtx.scratchBase isStallion
+        WifiBoot.bootWifiFromUfs dashCtx.scratchBase isStallion wRef
+      else if c == 0x53 then -- 'S'
+        WifiBoot.scanWifiDiag wRef
+      else if c == 0x44 then -- 'D'
+        WifiBoot.checkLinkDiag wRef
       else
         return ""
     let onEl1Loaded : UInt64 → UInt64 → BaseIO String := handleHotLoadedEl1 dashCtx
-    runHwInteractiveLoop dashCtx.fb touchBus usbArena stRef dashCtx.scratchBase dashCtx.sharedBase dashCtx.guestBase touchCrcMode touchOnline isStallion onExtraCmd onEl1Loaded 0
+    let onWifiJoin : UInt64 → ByteArray → ByteArray → BaseIO String := fun devKey ssid psk => do
+      let msg ← WifiBoot.joinWifiAndDhcp dashCtx.scratchBase isStallion wRef stRef devKey ssid psk
+      let wUp ← wRef.get
+      if wUp.active && wUp.dhcpIp != 0 then
+        let ipStr := "WIFI SDV1 :5111 IP=" ++
+          Nat.repr ((wUp.dhcpIp >>> 24) &&& 0xFF).toNat ++ "." ++
+          Nat.repr ((wUp.dhcpIp >>> 16) &&& 0xFF).toNat ++ "." ++
+          Nat.repr ((wUp.dhcpIp >>> 8) &&& 0xFF).toNat ++ "." ++
+          Nat.repr (wUp.dhcpIp &&& 0xFF).toNat
+        Oled.drawBootDashboard dashCtx.fb dashCtx.boardTag dashCtx.pinGateOk true dashCtx.ufsCap dashCtx.pcieWord dashCtx.touchWord dashCtx.usbProbe ipStr
+      return msg
+    runHwInteractiveLoop dashCtx.fb touchBus usbArena stRef wRef dashCtx.scratchBase dashCtx.sharedBase dashCtx.guestBase touchCrcMode touchOnline isStallion onExtraCmd onEl1Loaded onWifiJoin 0
     return ()
 
   let w ← wRef.get
   Console.puts scratchBase "WIFI DEV: handed off kexec="; Console.putDec scratchBase w.kexecCount.toUInt64; Console.println scratchBase ""
+  Oled.drawTrustedTopBar fb boardTag false true 0
+  Oled.drawBootDashboard fb boardTag pinGateOk true (if w.booted then 1 else 0) (if w.active then 1 else 0) 0 0
+    ("WIFI KEXEC #" ++ Nat.repr w.kexecCount.toNat)
   let touchBus := Touch.mkStallionTouchBus ()
   let acpmOk := isStallion && (← Hal.probeRd32 0x1511002C) != 0xDEADFA17 && (← Hal.probeRd32 0x1100101C) != 0xDEADFA17
   let _ ← if acpmOk then Touch.acpmPowerOnTouch false touchBus else pure 0xDEADFA17
@@ -420,7 +444,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   let _ ← Usb.usbInit usbArena false isStallion
   let hwTick : BaseIO Unit := do
     let stNow ← stRef.get
-    Usb.pollConsoleOnce usbArena false isStallion scratchBase stNow.faultTotal
+    Usb.pollConsoleOnce usbArena false isStallion scratchBase stNow.faultTotal guestBase (fun _ => pure "") (fun _ _ => pure "")
     if touchOnline then
       let ev ← Touch.focalPoll false touchBus touchCrcMode
       let stCode := ev >>> 32

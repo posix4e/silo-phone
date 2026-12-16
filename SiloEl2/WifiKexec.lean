@@ -126,6 +126,13 @@ structure WdevState where
   pendPort     : UInt16 := 0
   pendMacHi    : UInt32 := 0
   pendMacLo    : UInt32 := 0
+  rxFrames     : UInt32 := 0
+  arpRx        : UInt32 := 0
+  arpTx        : UInt32 := 0
+  sdvRx        : UInt32 := 0
+  sdvAuthOk    : UInt32 := 0
+  sdvTx        : UInt32 := 0
+  lastEtype    : UInt16 := 0
 
 initialize rawHandoffRef : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
 
@@ -245,11 +252,28 @@ private def saveHandoffForKexec (w : WdevState) (useEl1 : Bool) : BaseIO Unit :=
   Hal.wr64LeMem (kexecHandoffPa + hoDevKey) w.devKey
   Hal.wr64LeMem (kexecHandoffPa + hoEl1Len) (if useEl1 then w.el1Len.toUInt64 else 0)
   Hal.wr64LeMem (kexecHandoffPa + hoEl1Hash) (if useEl1 then w.el1Hash else 0)
+  Hal.wr64LeMem (kexecHandoffPa + hoPcie2Core) w.pcie2Core
+  Hal.wr32LeMem (kexecHandoffPa + hoBooted) (if w.booted then 1 else 0)
+  Hal.wr32LeMem (kexecHandoffPa + hoH2dWidxTcm) w.h2dWidxTcm
+  Hal.wr32LeMem (kexecHandoffPa + hoD2hWidxTcm) w.d2hWidxTcm
+  Hal.wr32LeMem (kexecHandoffPa + hoD2hRidxTcm) w.d2hRidxTcm
+  Hal.wr32LeMem (kexecHandoffPa + hoDmaIdx) (if w.dmaIdx then 1 else 0)
+  Hal.wr32LeMem (kexecHandoffPa + hoIdx2b) (if w.idx2b then 1 else 0)
+  Hal.wr32LeMem (kexecHandoffPa + hoRev7) (if w.rev7 then 1 else 0)
+  Hal.wr32LeMem (kexecHandoffPa + hoRxOffset) w.dmaRxOffset
   Hal.wr16LeMem (kexecHandoffPa + hoRxpostWidx) w.rxpostWidx
   Hal.wr16LeMem (kexecHandoffPa + hoD2hTxRidx) w.d2hTxRidx
   Hal.wr16LeMem (kexecHandoffPa + hoD2hRxRidx) w.d2hRxRidx
   Hal.wr16LeMem (kexecHandoffPa + hoFlowWidx0) w.flowWidx0
   Hal.wr32LeMem (kexecHandoffPa + hoTxSlot) w.txSlot
+  Hal.wr32LeMem (kexecHandoffPa + hoDhcpIp) w.dhcpIp
+  Hal.wr32LeMem (kexecHandoffPa + hoDhcpMask) w.dhcpMask
+  Hal.wr32LeMem (kexecHandoffPa + hoGwIp) w.gwIp
+  Hal.wr32LeMem (kexecHandoffPa + hoDnsIp) w.dnsIp
+  Hal.wr32LeMem (kexecHandoffPa + hoMyMacHi) w.myMacHi
+  Hal.wr32LeMem (kexecHandoffPa + hoMyMacLo) w.myMacLo
+  Hal.wr32LeMem (kexecHandoffPa + hoGwMacHi) w.gwMacHi
+  Hal.wr32LeMem (kexecHandoffPa + hoGwMacLo) w.gwMacLo
   let csum ← Hal.fnv1a64Mem kexecHandoffPa 704
   Hal.wr64LeMem (kexecHandoffPa + hoChecksum) csum
   Hal.dcacheCivac kexecHandoffPa 4096
@@ -443,6 +467,11 @@ def pollRxEth (wRef : IO.Ref WdevState) : BaseIO (Option ByteArray) := do
   postOneRx wRef slot
   return out
 
+def postRxPool (wRef : IO.Ref WdevState) (count : UInt32) : BaseIO Unit := do
+  let n := if count <= 256 then count.toNat else 256
+  for i in [:n] do
+    postOneRx wRef i.toUInt32
+
 -- ============================================================================
 -- Shared EL1 L2 Ring Push/Pop (`ln_spsc_l2_rx` / `ln_spsc_l2_tx`)
 -- ============================================================================
@@ -496,6 +525,7 @@ private def maybeReplyArp (wRef : IO.Ref WdevState) (eth : @& ByteArray) : BaseI
   ⟩
   if !SiloPlatform.ethHdrSrcMatch ethHdr 0x0806 then return ()
   let w ← wRef.get
+  wRef.set { w with arpRx := w.arpRx + 1 }
   let arpHdr : SiloPlatform.ArpHdr := ⟨
     SiloPlatform.read16Be eth 20, SiloPlatform.read16Be eth 22, SiloPlatform.read32Be eth 24,
     SiloPlatform.read32Be eth 28, SiloPlatform.read32Be eth 38
@@ -517,7 +547,46 @@ private def maybeReplyArp (wRef : IO.Ref WdevState) (eth : @& ByteArray) : BaseI
   let rep := SiloPlatform.pushBe16 rep arpHdr.shaHi
   let rep := SiloPlatform.pushBe32 rep arpHdr.shaLo
   let rep := SiloPlatform.pushBe32 rep arpHdr.spa
-  let _ ← txEthFrame wRef rep
+  if ← txEthFrame wRef rep then
+    let w2 ← wRef.get
+    wRef.set { w2 with arpTx := w2.arpTx + 1 }
+
+def sendGratuitousArp (wRef : IO.Ref WdevState) : BaseIO Unit := do
+  let w ← wRef.get
+  if !w.booted || w.dhcpIp == 0 then return ()
+  let rep := ByteArray.emptyWithCapacity 42
+  let rep := SiloPlatform.pushBe16 rep 0xFFFF
+  let rep := SiloPlatform.pushBe32 rep 0xFFFFFFFF
+  let rep := SiloPlatform.pushBe16 rep w.myMacHi.toUInt16
+  let rep := SiloPlatform.pushBe32 rep w.myMacLo
+  let rep := SiloPlatform.pushBe16 rep 0x0806
+  let rep := SiloPlatform.pushBe16 rep 1
+  let rep := SiloPlatform.pushBe16 rep 0x0800
+  let rep := (rep.push 6).push 4
+  let rep := SiloPlatform.pushBe16 rep 1
+  let rep := SiloPlatform.pushBe16 rep w.myMacHi.toUInt16
+  let rep := SiloPlatform.pushBe32 rep w.myMacLo
+  let rep := SiloPlatform.pushBe32 rep w.dhcpIp
+  let rep := SiloPlatform.pushBe16 rep 0
+  let rep := SiloPlatform.pushBe32 rep 0
+  let rep := SiloPlatform.pushBe32 rep w.dhcpIp
+  if ← txEthFrame wRef rep then
+    let w2 ← wRef.get
+    wRef.set { w2 with arpTx := w2.arpTx + 1 }
+
+def diagStatus (wRef : IO.Ref WdevState) : BaseIO String := do
+  let w ← wRef.get
+  let r4w ← if w.booted then readD2hWidx w 2 else pure 0
+  let r3w ← if w.booted then readD2hWidx w 1 else pure 0
+  return "WIFI DIAG: act=" ++ (if w.active then "1" else "0") ++
+    " boot=" ++ (if w.booted then "1" else "0") ++
+    " r4r=" ++ Nat.repr w.d2hRxRidx.toNat ++ " r4w=" ++ Nat.repr r4w.toNat ++
+    " r3r=" ++ Nat.repr w.d2hTxRidx.toNat ++ " r3w=" ++ Nat.repr r3w.toNat ++
+    " flw=" ++ Nat.repr w.flowWidx0.toNat ++
+    " rx=" ++ Nat.repr w.rxFrames.toNat ++
+    " arp=" ++ Nat.repr w.arpRx.toNat ++ "/" ++ Nat.repr w.arpTx.toNat ++
+    " sdv=" ++ Nat.repr w.sdvRx.toNat ++ "/" ++ Nat.repr w.sdvAuthOk.toNat ++ "/" ++ Nat.repr w.sdvTx.toNat ++
+    " etype=" ++ Console.hex64Str w.lastEtype.toUInt64 ++ "\n"
 
 private def sendSdv1Reply (wRef : IO.Ref WdevState)
     (peerIp : UInt32) (peerPort : UInt16) (pmhi pmlo : UInt32)
@@ -567,7 +636,9 @@ private def sendSdv1Reply (wRef : IO.Ref WdevState)
   for i in [:20] do eth := eth.push (h20.get! i)
   eth := SiloPlatform.pushLe64 eth auth64
   for i in [:pay.size] do eth := eth.push (pay.get! i)
-  let _ ← txEthFrame wRef eth
+  if ← txEthFrame wRef eth then
+    let w2 ← wRef.get
+    wRef.set { w2 with sdvTx := w2.sdvTx + 1 }
 
 private def tryHandleSdv1 (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapState) (eth : @& ByteArray) : BaseIO Bool := do
   let w ← wRef.get
@@ -591,6 +662,7 @@ private def tryHandleSdv1 (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapS
     SiloPlatform.read16Be eth (udpOff + 4)
   ⟩
   if !SiloPlatform.ipv4IsUdpFor ipHdr udpHdr sdv1Port then return false
+  wRef.set { w with sdvRx := w.sdvRx + 1 }
   let ulen := udpHdr.len.toNat
   if ulen < 36 || 14 + ihl + ulen > eth.size then return false
 
@@ -614,6 +686,8 @@ private def tryHandleSdv1 (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapS
   for i in [:hdr.payLen.toNat] do pay := pay.push (eth.get! (sdOff + 28 + i))
   let ph := Hal.fnv1a64Bytes pay pay.size
   if !Vault.verifySdv1 w.devKey h20 ph gotAuth then return false
+  let wAuth ← wRef.get
+  wRef.set { wAuth with sdvAuthOk := wAuth.sdvAuthOk + 1 }
 
   let peerIp := ipHdr.srcIp
   let pmhi := ethHdr.srcHi.toUInt32
@@ -707,9 +781,7 @@ def pumpL2Once (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapState) (pump
           if eth.size >= 42 then
             l2PushRx st.sharedBase eth
 
-partial def runWifiDevLoop (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapState)
-    (tickFn : BaseIO Unit := pure ()) : BaseIO Unit := do
-  tickFn
+def pollWifiDevOnce (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapState) : BaseIO Unit := do
   let w0 ← wRef.get
   if !w0.active || !w0.booted then return ()
   let _ ← drainTxCmpl wRef
@@ -717,6 +789,9 @@ partial def runWifiDevLoop (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.Trap
     match ← pollRxEth wRef with
     | none => break
     | some eth =>
+      let w1 ← wRef.get
+      let et : UInt16 := if eth.size >= 14 then SiloPlatform.read16Be eth 12 else w1.lastEtype
+      wRef.set { w1 with rxFrames := w1.rxFrames + 1, lastEtype := et }
       maybeReplyArp wRef eth
       let _ ← tryHandleSdv1 wRef stRef eth
   let w ← wRef.get
@@ -780,6 +855,13 @@ partial def runWifiDevLoop (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.Trap
         Hal.dcacheCivac wifiDmaBase 0x00200000
         if useEl1 then Hal.dcacheCivac kexecEl1Pa ((wFinal.el1Len.toUInt64 + 63) &&& (~~~(63 : UInt64)))
         Hal.kexecJump kexecKernelPa wFinal.runtimeBase ((wFinal.kernLen.toUInt64 + 7) &&& (~~~(7 : UInt64))) wFinal.fdtPa 0x00200000
+
+partial def runWifiDevLoop (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapState)
+    (tickFn : BaseIO Unit := pure ()) : BaseIO Unit := do
+  tickFn
+  let w0 ← wRef.get
+  if !w0.active || !w0.booted then return ()
+  pollWifiDevOnce wRef stRef
   runWifiDevLoop wRef stRef tickFn
 
 end WifiKexec

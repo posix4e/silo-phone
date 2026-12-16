@@ -261,12 +261,18 @@ def parse_wifi_env_file(path: str):
 
 
 class SiloWifiClient:
-    def __init__(self, ip: str, port: int, key_u64: int):
+    def __init__(self, ip: str, port: int, key_u64: int, iface: str = ""):
         self.ip = ip
         self.port = port
         self.key = key_u64
         self.seq = 1
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        if iface:
+            if sys.platform == "darwin" and hasattr(socket, "if_nametoindex"):
+                idx = socket.if_nametoindex(iface)
+                self.sock.setsockopt(socket.IPPROTO_IP, 25, struct.pack("I", idx))  # IP_BOUND_IF
+            elif hasattr(socket, "SO_BINDTODEVICE"):
+                self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, iface.encode("utf-8"))
 
     def close(self):
         self.sock.close()
@@ -540,11 +546,13 @@ def main():
     wifi_ip = os.environ.get("SILO_WIFI_IP", "").strip()
     wifi_port = int(os.environ.get("SILO_WIFI_PORT", str(SDV1_DEFAULT_PORT)), 0)
     wifi_key_s = os.environ.get("SILO_WIFI_KEY", "").strip()
+    wifi_iface = os.environ.get("SILO_WIFI_IFACE", "").strip()
     wifi_env_path = os.environ.get("SILO_WIFI_ENV", "").strip()
 
     cli_wifi_ip = None
     cli_wifi_port = None
     cli_wifi_key = None
+    cli_wifi_iface = None
     i = 0
     while i < len(argv):
         tok = argv[i]
@@ -558,6 +566,9 @@ def main():
             i += 2
         elif tok == "--key" and i + 1 < len(argv):
             cli_wifi_key = argv[i + 1]
+            i += 2
+        elif tok == "--iface" and i + 1 < len(argv):
+            cli_wifi_iface = argv[i + 1]
             i += 2
         elif tok == "--wifi-env" and i + 1 < len(argv):
             wifi_env_path = argv[i + 1]
@@ -574,6 +585,7 @@ def main():
         if "SILO_WIFI_PORT" in ev:
             wifi_port = int(ev["SILO_WIFI_PORT"], 0)
         wifi_key_s = ev.get("SILO_WIFI_KEY", wifi_key_s)
+        wifi_iface = ev.get("SILO_WIFI_IFACE", wifi_iface)
 
     if cli_wifi_ip is not None:
         wifi_ip = cli_wifi_ip
@@ -581,6 +593,8 @@ def main():
         wifi_port = cli_wifi_port
     if cli_wifi_key is not None:
         wifi_key_s = cli_wifi_key
+    if cli_wifi_iface is not None:
+        wifi_iface = cli_wifi_iface
 
     pos = argv[i:]
     cmd = pos[0] if pos else "log"
@@ -593,7 +607,7 @@ def main():
             print("ERROR: --wifi requires --key 0x<hex>, SILO_WIFI_KEY, or --wifi-env", file=sys.stderr)
             return 1
         key_u64 = int(wifi_key_s, 16) if not wifi_key_s.lower().startswith("0x") else int(wifi_key_s, 0)
-        client = SiloWifiClient(wifi_ip, wifi_port, key_u64)
+        client = SiloWifiClient(wifi_ip, wifi_port, key_u64, iface=wifi_iface)
         try:
             return run_wifi_cli(client, cmd, args)
         finally:

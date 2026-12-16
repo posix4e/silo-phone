@@ -9,7 +9,9 @@ Commands:
   dialer             Send 'U' over USB-C to toggle Console <-> Pure-Lean Phone Dialer UI.
   cell-up [--timeout S]  Send 'D' over USB-C and stream standalone LTE bring-up + ping/DNS.
   load-el1-fb [path] Stream wrapped SILOEL1F app over USB-C ("GF") into disjoint 32 MiB EL1 cage and run.
-  --self-test        Offline unit test for SILOEL1F header parsing, FNV-1a64, and 512 B chunking.
+  tap-el1 <x> <y>    Send live tap ("GT" + u16 LE x, y) to interactive EL1 SiloPhone UI.
+  scroll-el1 <dy>    Send live scroll ("GS" + i16 LE dy) to interactive EL1 SiloPhone UI.
+  --self-test        Offline unit test for SILOEL1F header parsing, FNV-1a64, 512 B chunking, GT/GS packing.
   deploy             If running Silo EL2, send 'F' -> wait for fastboot -> RAM-boot image -> wait for 18d1:5110 -> print full boot log!
 """
 import ctypes, json, os, struct, subprocess, sys, time
@@ -23,7 +25,7 @@ DEFAULT_EL1_FB_IMG = os.path.normpath(
 EXPECTED_PARITY_STR = "fb=0xc3acec6511402486 owner=0xac49e30eed757a05 nodes=32 glyphs=343 issues=0"
 
 VID = 0x18D1
-PID = 0x5110
+PID = int(os.environ.get("SILO_USB_PID", "0x5110"), 0)
 SERIAL = os.environ.get("ANDROID_SERIAL", "").strip()
 DEFAULT_IMG = os.path.normpath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "build", "silo-pixel-boot.img")
@@ -172,6 +174,18 @@ def chunk_el1_fb_stream(img_bytes: bytes, chunk_size: int = 512):
     return [stream[i:i + chunk_size] for i in range(0, len(stream), chunk_size)]
 
 
+def pack_tap_el1(x: int, y: int) -> bytes:
+    if not (0 <= x <= 65535 and 0 <= y <= 65535):
+        raise ValueError(f"tap-el1 coordinates out of range: ({x}, {y})")
+    return b"GT" + struct.pack("<HH", x, y)
+
+
+def pack_scroll_el1(dy: int) -> bytes:
+    if not (-32768 <= dy <= 32767):
+        raise ValueError(f"scroll-el1 dy out of range: {dy}")
+    return b"GS" + struct.pack("<h", dy)
+
+
 def run_self_test() -> int:
     sample = bytes((i * 37 + 13) & 0xFF for i in range(1200))
     digest = _fnv1a64(sample)
@@ -190,7 +204,11 @@ def run_self_test() -> int:
     except ValueError:
         failed = True
     assert failed, "Corrupted SILOEL1F image must fail verification"
-    print("ALL silo_ctl.py --self-test checks PASSED! (SILOEL1F parse, FNV-1a64, 512B chunking)")
+    tp = pack_tap_el1(168, 2890)
+    assert len(tp) == 6 and tp[:2] == b"GT" and struct.unpack_from("<HH", tp, 2) == (168, 2890)
+    sp = pack_scroll_el1(-300)
+    assert len(sp) == 4 and sp[:2] == b"GS" and struct.unpack_from("<h", sp, 2)[0] == -300
+    print("ALL silo_ctl.py --self-test checks PASSED! (SILOEL1F parse, FNV-1a64, 512B chunking, GT/GS)")
     return 0
 
 
@@ -232,6 +250,7 @@ def load_el1_fb(h, img_path: str) -> int:
         "EL1 FB LOAD: OK" in txt
         and "passed=8/8" in txt
         and EXPECTED_PARITY_STR in txt
+        and "el2_verify=MATCH" in txt
         and "EL1 FB VIEW:" in txt
     )
     if not ok:
@@ -250,7 +269,7 @@ def main():
         if cmd == "log":
             h, dt = open_silo(ctx, 10.0)
             if not h:
-                print("ERROR: 18d1:5110 not found", file=sys.stderr)
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
                 return 1
             print(read_boot_log(h))
             lib.libusb_release_interface(h, 0)
@@ -263,7 +282,7 @@ def main():
             payload = sys.argv[2].encode("latin-1")
             h, _ = open_silo(ctx, 5.0)
             if not h:
-                print("ERROR: 18d1:5110 not found", file=sys.stderr)
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
                 return 1
             try:
                 txt = send_payload_read_text(h, payload)
@@ -280,9 +299,9 @@ def main():
         elif cmd == "gpt":
             h, _ = open_silo(ctx, 5.0)
             if not h:
-                print("ERROR: 18d1:5110 not found", file=sys.stderr)
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
                 return 1
-            txt = send_payload_read_text(h, b"g", timeout_s=5.0, idle_stop_s=0.5, initial_wait_s=1.5)
+            txt = send_payload_read_text(h, b"g", timeout_s=15.0, idle_stop_s=0.8, initial_wait_s=1.5)
             lib.libusb_release_interface(h, 0)
             lib.libusb_close(h)
             sys.stdout.write(txt if txt.endswith("\n") or not txt else txt + "\n")
@@ -293,7 +312,7 @@ def main():
                 log_path = sys.argv[3]
             h, _ = open_silo(ctx, 5.0)
             if not h:
-                print("ERROR: 18d1:5110 not found", file=sys.stderr)
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
                 return 1
             txt = send_payload_read_text(h, b"E", timeout_s=3.0, idle_stop_s=0.35, initial_wait_s=1.0)
             lib.libusb_release_interface(h, 0)
@@ -309,7 +328,7 @@ def main():
         elif cmd == "fault-test":
             h, _ = open_silo(ctx, 5.0)
             if not h:
-                print("ERROR: 18d1:5110 not found", file=sys.stderr)
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
                 return 1
             txt = send_payload_read_text(h, b"!", timeout_s=3.0, idle_stop_s=0.35, initial_wait_s=1.0)
             lib.libusb_release_interface(h, 0)
@@ -320,7 +339,7 @@ def main():
         elif cmd == "dialer":
             h, _ = open_silo(ctx, 5.0)
             if not h:
-                print("ERROR: 18d1:5110 not found", file=sys.stderr)
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
                 return 1
             send_cmd(h, "U")
             print("Toggled Dialer UI over USB-C!")
@@ -333,7 +352,7 @@ def main():
                 timeout_s = float(sys.argv[3])
             h, _ = open_silo(ctx, 5.0)
             if not h:
-                print("ERROR: 18d1:5110 not found", file=sys.stderr)
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
                 return 1
             buf = (ctypes.c_ubyte * 512)()
             for _ in range(32):
@@ -388,13 +407,45 @@ def main():
             img_path = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_EL1_FB_IMG
             h, _ = open_silo(ctx, 5.0)
             if not h:
-                print("ERROR: 18d1:5110 not found", file=sys.stderr)
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
                 return 1
             try:
                 return load_el1_fb(h, img_path)
             finally:
                 lib.libusb_release_interface(h, 0)
                 lib.libusb_close(h)
+        elif cmd == "tap-el1":
+            if len(sys.argv) < 4:
+                print("Usage: silo_ctl.py tap-el1 <x> <y>", file=sys.stderr)
+                return 1
+            payload = pack_tap_el1(int(sys.argv[2]), int(sys.argv[3]))
+            h, _ = open_silo(ctx, 5.0)
+            if not h:
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
+                return 1
+            try:
+                txt = send_payload_read_text(h, payload, timeout_s=4.0, idle_stop_s=0.35, initial_wait_s=2.0)
+            finally:
+                lib.libusb_release_interface(h, 0)
+                lib.libusb_close(h)
+            sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
+            return 0 if "EL1 FB TAP: x=" in txt else 1
+        elif cmd == "scroll-el1":
+            if len(sys.argv) < 3:
+                print("Usage: silo_ctl.py scroll-el1 <dy>", file=sys.stderr)
+                return 1
+            payload = pack_scroll_el1(int(sys.argv[2]))
+            h, _ = open_silo(ctx, 5.0)
+            if not h:
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
+                return 1
+            try:
+                txt = send_payload_read_text(h, payload, timeout_s=4.0, idle_stop_s=0.35, initial_wait_s=2.0)
+            finally:
+                lib.libusb_release_interface(h, 0)
+                lib.libusb_close(h)
+            sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
+            return 0 if "EL1 FB SCROLL: dy=" in txt else 1
         elif cmd == "deploy":
             img = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_IMG
             out = subprocess.check_output(["fastboot", "devices"], text=True).strip()
@@ -414,9 +465,9 @@ def main():
             subprocess.check_call(fb_cmd)
             h, dt = open_silo(ctx, 30.0)
             if not h:
-                print("ERROR: 18d1:5110 did not enumerate within 30s", file=sys.stderr)
+                print(f"ERROR: 18d1:{PID:04x} did not enumerate within 30s", file=sys.stderr)
                 return 1
-            print(f"=== CONNECTED TO 18d1:5110 OVER USB-C IN {dt:.1f}s ===", flush=True)
+            print(f"=== CONNECTED TO 18d1:{PID:04x} OVER USB-C IN {dt:.1f}s ===", flush=True)
             print(read_boot_log(h), flush=True)
             lib.libusb_release_interface(h, 0)
             lib.libusb_close(h)

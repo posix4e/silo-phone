@@ -5,9 +5,36 @@
 #include "ln_fb_core.h"
 #include "SiloPhoneWire.h"
 
-#define SILO_SECRET_CANARY 0xDEADBEEFCAFE5110ULL
-#define FB_STR_ARENA_CAP   65536u
-#define FB_ARENA_OFFSET    0x00300000ULL
+#define SILO_SECRET_CANARY   0xDEADBEEFCAFE5110ULL
+#define FB_STR_ARENA_CAP     65536u
+#define FB_GLYPH_CACHE_BYTES (2u * 1024u * 1024u)
+#define EL1_STATE_OFFSET     0x00200000ULL
+#define EL1_STATE_MAX_BYTES  65536u
+#define FB_ARENA_OFFSET      0x00300000ULL
+#define EL1_UI_STATE_MAGIC   0x53494C4F55493130ULL /* "SILOUI10" */
+#define EL1_JSON_BUF_CAP     4096u
+
+/* Persistent interactive UI state placed at guest_base + 0x0020_0000
+ * (outside .bss, strictly below EL1 stack at 0x0021_0000..0x0030_0000). */
+struct el1_ui_state {
+    uint64_t    magic;
+    uint64_t    vp_packed;
+    uint32_t    selected_tab;   /* 0=Phone, 1=Beeper, 2=Vault, 3=Settings */
+    int32_t     scroll_px;
+    uint32_t    call_route;     /* 0=WI-FI 7 SIP/RTP, 1=5G MODEM SIT */
+    uint32_t    wifi_prof_idx;
+    uint64_t    last_flags;
+    uint64_t    last_dial_bcd;
+    uint64_t    last_pack70;
+    uint64_t    last_pack71;
+    uint32_t    last_tab;
+    uint32_t    last_route;
+    ln_fb_ctx_t ctx;
+    char        json_buf[EL1_JSON_BUF_CAP];
+};
+
+_Static_assert(sizeof(struct el1_ui_state) <= EL1_STATE_MAX_BYTES,
+               "el1_ui_state must fit below EL1 stack (<= 65536 B)");
 
 /* Fast aligned 64-bit freestanding memory primitives (-mstrict-align safe) */
 void * memcpy(void * dst, const void * src, size_t n) {
@@ -99,6 +126,18 @@ static uint64_t fnv1a64(const void * data, size_t len) {
     return h;
 }
 
+/* Fast 64-bit word hash for interactive cmd=1 frames (non-zero) */
+static uint64_t fb_hash_fast_u64(const void * data, size_t len) {
+    const uint64_t * w = (const uint64_t *)data;
+    size_t n = len >> 3;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= w[i];
+        h *= 1099511628211ULL;
+    }
+    return (h == 0ULL) ? 1ULL : h;
+}
+
 static int str_eq_el1(const char * a, const char * b) {
     while (*a && *b) {
         if (*a != *b) return 0;
@@ -134,10 +173,693 @@ static uint64_t try_steal_silo_ram(uint64_t addr) {
     return x0;
 }
 
+/* ============================================================================
+ * Arena & Persistent State Helpers
+ * ============================================================================ */
+
+struct el1_arena {
+    uint32_t *          fb;
+    uint16_t *          owner;
+    ln_fb_glyph_t *     glyphs;
+    ln_fb_node_t *      nodes;
+    ln_fb_json_node_t * json_nodes;
+    char *              str_arena;
+    ln_ttf_scratch_t *  ttf_scratch;
+    ln_fb_issue_t *     issues;
+    void *              glyph_cache;
+    size_t              fb_bytes;
+    size_t              owner_bytes;
+    size_t              glyphs_bytes;
+    size_t              nodes_bytes;
+    size_t              jnodes_bytes;
+    size_t              str_bytes;
+    size_t              scratch_bytes;
+    size_t              issues_bytes;
+    size_t              glyph_cache_bytes;
+    int                 ok;
+};
+
+static void fill_default_cfg(ln_fb_config_t * cfg) {
+    ln_fb_default_config(cfg);
+    cfg->width_px = LN_SIM_FB_WIDTH_PX;
+    cfg->height_px = LN_SIM_FB_HEIGHT_PX;
+    cfg->scale = LN_SIM_FB_SCALE;
+    cfg->safe_top_px = LN_SIM_FB_SAFE_TOP_PX;
+    cfg->safe_bottom_px = LN_SIM_FB_SAFE_BOTTOM_PX;
+    cfg->dark = LN_SIM_FB_DARK;
+    cfg->text_scale = 1.0f;
+}
+
+static void layout_arena(const ln_fb_config_t * cfg, uint64_t guest_base, uint64_t guest_limit,
+                         struct el1_arena * a) {
+    size_t npx = (size_t)cfg->width_px * (size_t)cfg->height_px;
+    a->fb_bytes      = npx * sizeof(uint32_t);
+    a->owner_bytes   = npx * sizeof(uint16_t);
+    a->glyphs_bytes  = (size_t)LN_FB_MAX_GLYPHS * sizeof(ln_fb_glyph_t);
+    a->nodes_bytes   = (size_t)LN_FB_MAX_NODES * sizeof(ln_fb_node_t);
+    a->jnodes_bytes  = (size_t)LN_FB_MAX_JSON_NODES * sizeof(ln_fb_json_node_t);
+    a->str_bytes     = (size_t)FB_STR_ARENA_CAP;
+    a->scratch_bytes     = sizeof(ln_ttf_scratch_t);
+    a->issues_bytes      = (size_t)LN_FB_MAX_ISSUES * sizeof(ln_fb_issue_t);
+    a->glyph_cache_bytes = (size_t)FB_GLYPH_CACHE_BYTES;
+
+    uintptr_t limit = (uintptr_t)guest_limit;
+    uintptr_t cur = align16((uintptr_t)(guest_base + FB_ARENA_OFFSET));
+    a->fb          = (uint32_t *)cur;          cur = align16(cur + a->fb_bytes);
+    a->owner       = (uint16_t *)cur;          cur = align16(cur + a->owner_bytes);
+    a->glyphs      = (ln_fb_glyph_t *)cur;     cur = align16(cur + a->glyphs_bytes);
+    a->nodes       = (ln_fb_node_t *)cur;      cur = align16(cur + a->nodes_bytes);
+    a->json_nodes  = (ln_fb_json_node_t *)cur; cur = align16(cur + a->jnodes_bytes);
+    a->str_arena   = (char *)cur;              cur = align16(cur + a->str_bytes);
+    a->ttf_scratch = (ln_ttf_scratch_t *)cur;  cur = align16(cur + a->scratch_bytes);
+    a->issues      = (ln_fb_issue_t *)cur;     cur = align16(cur + a->issues_bytes);
+    a->glyph_cache = (void *)cur;              cur = align16(cur + a->glyph_cache_bytes);
+
+    a->ok = (cur >= (uintptr_t)guest_base && cur <= limit);
+}
+
+static int init_ctx_in_arena(ln_fb_ctx_t * ctx, const ln_fb_config_t * cfg,
+                             const struct el1_arena * a) {
+    int rc = ln_fb_init(ctx, cfg, a->fb, a->owner,
+                        a->glyphs, LN_FB_MAX_GLYPHS,
+                        a->nodes, LN_FB_MAX_NODES,
+                        a->json_nodes, LN_FB_MAX_JSON_NODES,
+                        a->str_arena, (int)FB_STR_ARENA_CAP,
+                        a->ttf_scratch);
+    if (rc == 0) {
+        ln_fb_set_glyph_cache(ctx, a->glyph_cache, a->glyph_cache_bytes);
+    }
+    return rc;
+}
+
+static void fill_cfg_for_vp(ln_fb_config_t * cfg, uint64_t vp_packed) {
+    if (vp_packed == ((1080ULL << 16) | 2424ULL)) {
+        ln_fb_default_config(cfg);
+        cfg->width_px = 1080;
+        cfg->height_px = 2424;
+        cfg->scale = 2.625f;
+        cfg->safe_top_px = 152;
+        cfg->safe_bottom_px = 2424;
+        cfg->dark = 1;
+        cfg->text_scale = 1.0f;
+    } else {
+        fill_default_cfg(cfg);
+    }
+}
+
+static int init_persistent_state(struct el1_ui_state * st, const ln_fb_config_t * cfg,
+                                 const struct el1_arena * a) {
+    st->magic = EL1_UI_STATE_MAGIC;
+    st->vp_packed = ((uint64_t)cfg->width_px << 16) | (uint64_t)cfg->height_px;
+    st->selected_tab = 3u; /* Settings */
+    st->scroll_px = 0;
+    st->call_route = 0u;
+    st->wifi_prof_idx = 0u;
+    st->last_flags = ~0ULL;
+    st->last_dial_bcd = 0ULL;
+    st->last_pack70 = 0ULL;
+    st->last_pack71 = 0ULL;
+    st->last_tab = 0xFFu;
+    st->last_route = 0xFFu;
+    memset(st->json_buf, 0, sizeof(st->json_buf));
+    return init_ctx_in_arena(&st->ctx, cfg, a);
+}
+
+/* ============================================================================
+ * Zero-Heap, Zero-Libc Wire JSON Builder (matches SiloPhone.view schema)
+ * ============================================================================ */
+
+struct jbuf {
+    char * buf;
+    int    len;
+    int    cap;
+    int    overflow;
+};
+
+static void jb_ch(struct jbuf * j, char c) {
+    if (j->len + 1 >= j->cap) {
+        j->overflow = 1;
+        return;
+    }
+    j->buf[j->len++] = c;
+    j->buf[j->len] = '\0';
+}
+
+static void jb_raw(struct jbuf * j, const char * s) {
+    while (*s) {
+        jb_ch(j, *s++);
+        if (j->overflow) return;
+    }
+}
+
+static void jb_qstr(struct jbuf * j, const char * s) {
+    jb_ch(j, '"');
+    while (*s && !j->overflow) {
+        char c = *s++;
+        if (c == '"' || c == '\\') {
+            jb_ch(j, '\\');
+            jb_ch(j, c);
+        } else if ((unsigned char)c >= 0x20u && (unsigned char)c <= 0x7Eu) {
+            jb_ch(j, c);
+        } else {
+            jb_ch(j, ' ');
+        }
+    }
+    jb_ch(j, '"');
+}
+
+static void jb_u64(struct jbuf * j, uint64_t v) {
+    char tmp[24];
+    int n = 0;
+    if (v == 0ULL) {
+        jb_ch(j, '0');
+        return;
+    }
+    while (v > 0ULL && n < 24) {
+        tmp[n++] = (char)('0' + (v % 10ULL));
+        v /= 10ULL;
+    }
+    while (n > 0) jb_ch(j, tmp[--n]);
+}
+
+static void jb_u2(struct jbuf * j, uint32_t v) {
+    if (v > 99u) v = 99u;
+    jb_ch(j, (char)('0' + (v / 10u)));
+    jb_ch(j, (char)('0' + (v % 10u)));
+}
+
+static void jb_bool(struct jbuf * j, int v) {
+    jb_raw(j, v ? "true" : "false");
+}
+
+static void jb_text_decor(struct jbuf * j, const char * s, const char * style,
+                          const char * tone, int centered, int mono, int badge) {
+    jb_raw(j, "{\"decor\":{\"badge\":"); jb_bool(j, badge);
+    jb_raw(j, ",\"centered\":"); jb_bool(j, centered);
+    jb_raw(j, ",\"chevron\":false,\"key\":\"\",\"menu\":false,\"mono\":"); jb_bool(j, mono);
+    jb_raw(j, ",\"pointer\":\"\",\"selectable\":false,\"selected\":false,\"swipe\":\"none\",\"symbol\":\"\",\"tone\":");
+    jb_qstr(j, tone);
+    jb_raw(j, "},\"s\":"); jb_qstr(j, s);
+    jb_raw(j, ",\"style\":"); jb_qstr(j, style);
+    jb_raw(j, ",\"t\":\"text\"}");
+}
+
+static void jb_labeled(struct jbuf * j, const char * label, const char * value) {
+    jb_raw(j, "{\"label\":"); jb_qstr(j, label);
+    jb_raw(j, ",\"t\":\"labeled\",\"value\":"); jb_qstr(j, value);
+    jb_ch(j, '}');
+}
+
+static void jb_toggle(struct jbuf * j, const char * label, int on) {
+    jb_raw(j, "{\"label\":"); jb_qstr(j, label);
+    jb_raw(j, ",\"on\":"); jb_bool(j, on);
+    jb_raw(j, ",\"t\":\"toggle\"}");
+}
+
+static void jb_button(struct jbuf * j, const char * label, const char * role, int enabled) {
+    jb_raw(j, "{\"enabled\":"); jb_bool(j, enabled);
+    jb_raw(j, ",\"label\":"); jb_qstr(j, label);
+    jb_raw(j, ",\"role\":"); jb_qstr(j, role);
+    jb_raw(j, ",\"t\":\"button\"}");
+}
+
+static const char * s2mpu_label(uint32_t code) {
+    if (code == 1u) return "CAGED 2MB";
+    if (code == 2u) return "OPEN";
+    return "DENY";
+}
+
+static void format_dial_bcd(uint64_t bcd, uint32_t len, char out[20]) {
+    if (len > 15u) len = 15u;
+    if (len == 0u) {
+        out[0] = '-'; out[1] = '\0';
+        return;
+    }
+    for (uint32_t i = 0u; i < len; i++) {
+        uint32_t shift = (len - 1u - i) << 2;
+        uint32_t nib = (uint32_t)((bcd >> shift) & 0xFu);
+        if (nib <= 9u) out[i] = (char)('0' + nib);
+        else if (nib == 10u) out[i] = '*';
+        else if (nib == 11u) out[i] = '#';
+        else out[i] = '?';
+    }
+    out[len] = '\0';
+}
+
+static void format_len_ratio(uint32_t len, char out[16]) {
+    if (len > 15u) len = 15u;
+    out[0] = (char)('0' + (len / 10u));
+    out[1] = (char)('0' + (len % 10u));
+    out[2] = '/'; out[3] = '1'; out[4] = '5'; out[5] = '\0';
+}
+
+static void format_mmss(uint32_t sec, char out[16]) {
+    if (sec > 5999u) sec = 5999u;
+    uint32_t m = sec / 60u;
+    uint32_t s = sec % 60u;
+    out[0] = (char)('0' + (m / 10u));
+    out[1] = (char)('0' + (m % 10u));
+    out[2] = ':';
+    out[3] = (char)('0' + (s / 10u));
+    out[4] = (char)('0' + (s % 10u));
+    out[5] = '\0';
+}
+
+static void build_net_summary(uint32_t cell_up, uint32_t wifi_ready, uint32_t ping_rtt_ms,
+                              uint32_t http_status, struct jbuf * j) {
+    jb_raw(j, "{\"label\":\"Network\",\"t\":\"labeled\",\"value\":\"");
+    if (http_status == 200u && cell_up) {
+        jb_raw(j, "HTTP 200 | LTE ");
+        jb_u64(j, ping_rtt_ms);
+        jb_raw(j, "ms");
+    } else if (http_status == 200u) {
+        jb_raw(j, "HTTP 200");
+    } else if (cell_up && ping_rtt_ms > 0u) {
+        jb_raw(j, "LTE Up | ");
+        jb_u64(j, ping_rtt_ms);
+        jb_raw(j, "ms");
+    } else if (cell_up) {
+        jb_raw(j, "LTE Up");
+    } else if (wifi_ready) {
+        jb_raw(j, "Wi-Fi Ready");
+    } else {
+        jb_raw(j, "Idle");
+    }
+    jb_raw(j, "\"}");
+}
+
+static void build_settings_screen(struct jbuf * j, uint64_t flags, uint64_t pack70, uint64_t pack71) {
+    int lockdown   = (int)((flags >> 0) & 1ULL);
+    int airplane   = (int)((flags >> 1) & 1ULL);
+    int wifi_en    = (int)((flags >> 2) & 1ULL);
+    int cell_en    = (int)((flags >> 3) & 1ULL);
+    uint32_t cell_up    = (uint32_t)((flags >> 4) & 1ULL);
+    uint32_t wifi_ready = (uint32_t)((flags >> 5) & 1ULL);
+    uint32_t aoc_ready  = (uint32_t)((flags >> 6) & 1ULL);
+    uint32_t sip_ok     = (uint32_t)((flags >> 7) & 1ULL);
+    uint32_t bat_pct    = (uint32_t)((flags >> 24) & 0xFFULL);
+
+    uint32_t s2_modem = (uint32_t)((pack70 >> 32) & 0xFULL);
+    uint32_t s2_wifi  = (uint32_t)((pack70 >> 36) & 0xFULL);
+    uint32_t s2_cam   = (uint32_t)((pack70 >> 40) & 0xFULL);
+    uint32_t s2_usb   = (uint32_t)((pack70 >> 44) & 0xFULL);
+    uint32_t s2_disp  = (uint32_t)((pack70 >> 48) & 0xFULL);
+
+    uint32_t ping_rtt = (uint32_t)(pack71 & 0xFFFFULL);
+    uint32_t http_st  = (uint32_t)((pack71 >> 16) & 0xFFFFULL);
+
+    jb_raw(j, "{\"back\":false,\"c\":[{\"c\":[");
+
+    /* Section 1: Security */
+    jb_raw(j, "{\"c\":[");
+    jb_text_decor(j, lockdown ? "Shield: Lockdown OK" : "Shield: Standard",
+                  "title3", lockdown ? "positive" : "standard", 0, 0, 0);
+    jb_ch(j, ',');
+    jb_toggle(j, "Lockdown (Shield)", lockdown);
+    jb_raw(j, "],\"footer\":\"Hardware-enforced Silo Shield controls\",\"header\":\"Security\",\"t\":\"section\"},");
+
+    /* Section 2: Radios */
+    jb_raw(j, "{\"c\":[");
+    jb_toggle(j, "Airplane Mode", airplane);
+    jb_ch(j, ',');
+    if (airplane) {
+        jb_labeled(j, "Wi-Fi Radio", "Disabled (Airplane)");
+        jb_ch(j, ',');
+        jb_labeled(j, "Cellular Radio", "Disabled (Airplane)");
+    } else {
+        jb_toggle(j, "Wi-Fi", wifi_en);
+        jb_ch(j, ',');
+        jb_labeled(j, "Wi-Fi Status", wifi_ready ? "Connected" : (wifi_en ? "Searching" : "Off"));
+        jb_ch(j, ',');
+        jb_toggle(j, "Cellular", cell_en);
+    }
+    jb_raw(j, "],\"footer\":\"Airplane Mode disables radio toggles while preserving preferences\",\"header\":\"Radios\",\"t\":\"section\"},");
+
+    /* Section 3: Radio & S2MPU */
+    jb_raw(j, "{\"c\":[");
+    jb_labeled(j, "MODEM", s2mpu_label(s2_modem)); jb_ch(j, ',');
+    jb_labeled(j, "WIFI",  s2mpu_label(s2_wifi));  jb_ch(j, ',');
+    jb_labeled(j, "CAM",   s2mpu_label(s2_cam));   jb_ch(j, ',');
+    jb_labeled(j, "USB",   s2mpu_label(s2_usb));   jb_ch(j, ',');
+    jb_labeled(j, "DISP",  s2mpu_label(s2_disp));  jb_ch(j, ',');
+    jb_labeled(j, "SIP Trunk", sip_ok ? "SIP REG OK" : (wifi_ready ? "Standby" : "Offline")); jb_ch(j, ',');
+    jb_labeled(j, "AoC Audio", aoc_ready ? "Ready" : "Muted / Init"); jb_ch(j, ',');
+    jb_raw(j, "{\"label\":\"Battery\",\"t\":\"labeled\",\"value\":\"");
+    if (bat_pct <= 100u) { jb_u64(j, bat_pct); jb_ch(j, '%'); }
+    else { jb_raw(j, "--"); }
+    jb_raw(j, "\"},{\"t\":\"divider\"},{\"c\":[");
+    jb_button(j, "Boot 5G Modem", "primary", !airplane);
+    jb_raw(j, ",{\"t\":\"spacer\"},");
+    jb_button(j, "Lock Modem", "plain", 1);
+    jb_raw(j, "],\"t\":\"row\"},");
+    build_net_summary(cell_up, wifi_ready, ping_rtt, http_st, j);
+    jb_ch(j, ',');
+    jb_button(j, "Fetch Web", "secondary", 1);
+    jb_raw(j, ",{\"t\":\"divider\"},");
+    jb_button(j, "Open Legacy EL2 UI", "plain", 1);
+    jb_raw(j, "],\"footer\":\"Live Stage-2 peripheral isolation status\",\"header\":\"Radio & S2MPU\",\"t\":\"section\"}");
+
+    jb_raw(j, "],\"t\":\"list\"}],\"depth\":0,\"largeTitle\":true,\"refreshable\":false,\"t\":\"screen\",\"title\":\"Settings\"}");
+}
+
+static void build_digit_row(struct jbuf * j, const char * d0, const char * d1, const char * d2) {
+    jb_raw(j, "{\"c\":[");
+    jb_button(j, d0, "secondary", 1); jb_ch(j, ',');
+    jb_button(j, d1, "secondary", 1); jb_ch(j, ',');
+    jb_button(j, d2, "secondary", 1);
+    jb_raw(j, "],\"t\":\"row\"}");
+}
+
+static void build_phone_screen(struct jbuf * j, const struct el1_ui_state * st,
+                               uint64_t flags, uint64_t dial_bcd, uint64_t pack70, uint64_t pack71) {
+    uint32_t sip_ok     = (uint32_t)((flags >> 7) & 1ULL);
+    uint32_t in_call    = (uint32_t)((flags >> 8) & 1ULL);
+    uint32_t call_state = (uint32_t)((flags >> 9) & 0x7ULL);
+    uint32_t aoc_ready  = (uint32_t)((flags >> 6) & 1ULL);
+    uint32_t dial_len   = (uint32_t)(pack70 & 0xFFULL);
+    uint32_t elapsed    = (uint32_t)((pack70 >> 8) & 0xFFFFULL);
+    uint32_t rtp_pkts   = (uint32_t)((pack71 >> 32) & 0xFFFFFFFFULL);
+
+    char dial_str[20];
+    char len_str[16];
+    format_dial_bcd(dial_bcd, dial_len, dial_str);
+    format_len_ratio(dial_len, len_str);
+
+    jb_raw(j, "{\"back\":false,\"c\":[{\"c\":[");
+
+    /* Section 1: Dialer / Live Call Status */
+    jb_raw(j, "{\"c\":[");
+    jb_raw(j, "{\"label\":\"Call Route\",\"options\":[\"WI-FI 7 SIP/RTP\",\"5G MODEM SIT\"],\"selected\":");
+    jb_u64(j, st->call_route & 1u);
+    jb_raw(j, ",\"t\":\"picker\"},");
+    if (in_call || call_state == 5u) {
+        char mmss[16];
+        format_mmss(elapsed, mmss);
+        jb_labeled(j, "Status", (call_state == 5u) ? "Incoming Call" : "Active Call");
+        jb_ch(j, ',');
+        jb_labeled(j, "Elapsed", mmss);
+        jb_ch(j, ',');
+        jb_raw(j, "{\"label\":\"RTP\",\"t\":\"labeled\",\"value\":\"");
+        jb_u64(j, rtp_pkts);
+        jb_raw(j, " pkts\"}");
+    } else {
+        jb_labeled(j, "Dialed", dial_str);
+        jb_ch(j, ',');
+        jb_labeled(j, "Length", len_str);
+        jb_ch(j, ',');
+        jb_labeled(j, "SIP Status", sip_ok ? "SIP REG OK" : "Standby");
+    }
+    jb_raw(j, "],\"footer\":\"");
+    jb_raw(j, aoc_ready ? "AoC PCMU 8K voice channel ready" : "Hardware-isolated voice channel");
+    jb_raw(j, "\",\"header\":\"Dialer\",\"t\":\"section\"},");
+
+    /* Section 2: Keypad */
+    jb_raw(j, "{\"c\":[");
+    build_digit_row(j, "1", "2", "3"); jb_ch(j, ',');
+    build_digit_row(j, "4", "5", "6"); jb_ch(j, ',');
+    build_digit_row(j, "7", "8", "9"); jb_ch(j, ',');
+    jb_raw(j, "{\"c\":[");
+    jb_button(j, "DEL", "plain", dial_len > 0u); jb_ch(j, ',');
+    jb_button(j, "0", "secondary", 1); jb_ch(j, ',');
+    jb_button(j, "CALL", "primary", dial_len > 0u);
+    jb_raw(j, "],\"t\":\"row\"}],\"footer\":\"\",\"header\":\"Keypad\",\"t\":\"section\"}");
+
+    jb_raw(j, "],\"t\":\"list\"}],\"depth\":0,\"largeTitle\":true,\"refreshable\":false,\"t\":\"screen\",\"title\":\"Phone\"}");
+}
+
+static void build_beeper_screen(struct jbuf * j, uint64_t flags, uint64_t pack71) {
+    uint32_t unread    = (uint32_t)((flags >> 16) & 0xFFULL);
+    uint32_t cell_up   = (uint32_t)((flags >> 4) & 1ULL);
+    uint32_t wifi_rdy  = (uint32_t)((flags >> 5) & 1ULL);
+    uint32_t http_st   = (uint32_t)((pack71 >> 16) & 0xFFFFULL);
+    uint32_t ping_rtt  = (uint32_t)(pack71 & 0xFFFFULL);
+
+    jb_raw(j, "{\"back\":false,\"c\":[{\"c\":[");
+    jb_raw(j, "{\"c\":[");
+    jb_text_decor(j, "Beeper Direct Sync", "title3", "standard", 0, 0, 0);
+    jb_ch(j, ',');
+    jb_raw(j, "{\"label\":\"Unread\",\"t\":\"labeled\",\"value\":\"");
+    jb_u2(j, unread);
+    jb_raw(j, "\"},");
+    build_net_summary(cell_up, wifi_rdy, ping_rtt, http_st, j);
+    jb_raw(j, ",{\"t\":\"divider\"},");
+    jb_button(j, "Open Live Beeper", "primary", 1);
+    jb_raw(j, "],\"footer\":\"Open full EL2 Inbox, Thread View, and QWERTY composer\",\"header\":\"Inbox\",\"t\":\"section\"}");
+    jb_raw(j, "],\"t\":\"list\"}],\"depth\":0,\"largeTitle\":true,\"refreshable\":false,\"t\":\"screen\",\"title\":\"Beeper\"}");
+}
+
+static void build_vault_screen(struct jbuf * j, uint64_t flags, uint64_t pack70) {
+    int lockdown       = (int)((flags >> 0) & 1ULL);
+    int aoc_ready      = (int)((flags >> 6) & 1ULL);
+    uint32_t bat_pct   = (uint32_t)((flags >> 24) & 0xFFULL);
+    uint32_t s2_modem  = (uint32_t)((pack70 >> 32) & 0xFULL);
+    uint32_t s2_wifi   = (uint32_t)((pack70 >> 36) & 0xFULL);
+    uint32_t s2_cam    = (uint32_t)((pack70 >> 40) & 0xFULL);
+    uint32_t s2_usb    = (uint32_t)((pack70 >> 44) & 0xFULL);
+
+    jb_raw(j, "{\"back\":false,\"c\":[{\"c\":[");
+    jb_raw(j, "{\"c\":[");
+    jb_labeled(j, "Shield", lockdown ? "Lockdown OK" : "Standard"); jb_ch(j, ',');
+    jb_labeled(j, "EL1 Cage", "32 MiB (Disjoint)"); jb_ch(j, ',');
+    jb_labeled(j, "AoC Audio", aoc_ready ? "Ready" : "Muted / Init"); jb_ch(j, ',');
+    jb_raw(j, "{\"label\":\"Battery\",\"t\":\"labeled\",\"value\":\"");
+    if (bat_pct <= 100u) { jb_u64(j, bat_pct); jb_ch(j, '%'); }
+    else { jb_raw(j, "--"); }
+    jb_raw(j, "\"},");
+    jb_labeled(j, "MODEM", s2mpu_label(s2_modem)); jb_ch(j, ',');
+    jb_labeled(j, "WIFI",  s2mpu_label(s2_wifi));  jb_ch(j, ',');
+    jb_labeled(j, "CAM",   s2mpu_label(s2_cam));   jb_ch(j, ',');
+    jb_labeled(j, "USB",   s2mpu_label(s2_usb));
+    jb_raw(j, "],\"footer\":\"Hardware-enforced Stage-2 isolation summary\",\"header\":\"Hardware Vault\",\"t\":\"section\"},");
+
+    jb_raw(j, "{\"c\":[");
+    jb_button(j, "Open Vault & Keys", "primary", 1); jb_ch(j, ',');
+    jb_button(j, "Open Live Camera", "secondary", 1);
+    jb_raw(j, "],\"footer\":\"Launch native EL2 Vault or Rear UW Camera view\",\"header\":\"Device Apps\",\"t\":\"section\"},");
+
+    jb_raw(j, "{\"c\":[");
+    jb_button(j, "Lock Device", "destructive", 1);
+    jb_raw(j, "],\"footer\":\"Zero active session and return to BFU Lock\",\"header\":\"Session\",\"t\":\"section\"}");
+
+    jb_raw(j, "],\"t\":\"list\"}],\"depth\":0,\"largeTitle\":true,\"refreshable\":false,\"t\":\"screen\",\"title\":\"Vault\"}");
+}
+
+static int build_live_wire_json(struct el1_ui_state * st,
+                                uint64_t flags, uint64_t dial_bcd,
+                                uint64_t pack70, uint64_t pack71) {
+    struct jbuf j;
+    j.buf = st->json_buf;
+    j.len = 0;
+    j.cap = (int)EL1_JSON_BUF_CAP;
+    j.overflow = 0;
+    j.buf[0] = '\0';
+
+    jb_raw(&j, "{\"c\":[");
+    if (st->selected_tab == 0u) {
+        build_phone_screen(&j, st, flags, dial_bcd, pack70, pack71);
+    } else if (st->selected_tab == 1u) {
+        build_beeper_screen(&j, flags, pack71);
+    } else if (st->selected_tab == 2u) {
+        build_vault_screen(&j, flags, pack70);
+    } else {
+        st->selected_tab = 3u;
+        build_settings_screen(&j, flags, pack70, pack71);
+    }
+    jb_raw(&j, "],\"icons\":[\"phone\",\"bubble.left.and.bubble.right\",\"lock.shield\",\"gear\"],"
+               "\"labels\":[\"Phone\",\"Beeper\",\"Vault\",\"Settings\"],"
+               "\"selected\":");
+    jb_u64(&j, st->selected_tab);
+    jb_raw(&j, ",\"t\":\"tabs\"}");
+
+    return j.overflow ? -1 : j.len;
+}
+
+/* ============================================================================
+ * Interactive Hit Dispatch (cmd = 1, ev_type = 1)
+ * ============================================================================ */
+
+static void dispatch_tap(struct el1_ui_state * st, int px, int py,
+                         uint64_t * out_action_id, uint64_t * out_action_arg,
+                         int * out_tab_switched) {
+    *out_action_id = 0ULL;
+    *out_action_arg = 0ULL;
+    *out_tab_switched = 0;
+    if (st->ctx.frame_id == 0u) return;
+
+    int idx = ln_fb_hit_test(&st->ctx, px, py);
+    if (idx < 0 || idx >= st->ctx.node_count) return;
+    const char * lbl = st->ctx.nodes[idx].label;
+
+    /* Bottom 4 tabs */
+    int new_tab = -1;
+    if (str_eq_el1(lbl, "Phone"))         new_tab = 0;
+    else if (str_eq_el1(lbl, "Beeper"))   new_tab = 1;
+    else if (str_eq_el1(lbl, "Vault"))    new_tab = 2;
+    else if (str_eq_el1(lbl, "Settings")) new_tab = 3;
+
+    if (new_tab >= 0) {
+        int old_scroll = st->scroll_px;
+        st->selected_tab = (uint32_t)new_tab;
+        st->scroll_px = 0;
+        if (old_scroll != 0) {
+            (void)ln_fb_set_scroll(&st->ctx, -old_scroll);
+        }
+        *out_tab_switched = 1;
+        return;
+    }
+
+    if (st->selected_tab == 3u) {
+        if (str_eq_el1(lbl, "Lockdown (Shield)"))       { *out_action_id = 1ULL; }
+        else if (str_eq_el1(lbl, "Airplane Mode"))      { *out_action_id = 2ULL; }
+        else if (str_eq_el1(lbl, "Wi-Fi"))              { *out_action_id = 3ULL; }
+        else if (str_eq_el1(lbl, "Cellular"))           { *out_action_id = 4ULL; }
+        else if (str_eq_el1(lbl, "Boot 5G Modem"))      { *out_action_id = 5ULL; }
+        else if (str_eq_el1(lbl, "Lock Modem"))         { *out_action_id = 6ULL; }
+        else if (str_eq_el1(lbl, "Fetch Web"))          { *out_action_id = 7ULL; }
+        else if (str_eq_el1(lbl, "Open Legacy EL2 UI")) { *out_action_id = 11ULL; *out_action_arg = 4ULL; }
+    } else if (st->selected_tab == 0u) {
+        if (lbl[0] >= '0' && lbl[0] <= '9' && lbl[1] == '\0') {
+            *out_action_id = 8ULL;
+            *out_action_arg = (uint64_t)(lbl[0] - '0');
+        } else if (str_eq_el1(lbl, "DEL")) {
+            *out_action_id = 9ULL;
+        } else if (str_eq_el1(lbl, "CALL")) {
+            *out_action_id = 10ULL;
+        } else if (str_eq_el1(lbl, "Call Route")) {
+            st->call_route ^= 1u;
+        }
+    } else if (st->selected_tab == 1u) {
+        if (str_eq_el1(lbl, "Open Live Beeper")) {
+            *out_action_id = 11ULL;
+            *out_action_arg = 1ULL;
+        }
+    } else if (st->selected_tab == 2u) {
+        if (str_eq_el1(lbl, "Open Vault & Keys"))     { *out_action_id = 11ULL; *out_action_arg = 3ULL; }
+        else if (str_eq_el1(lbl, "Open Live Camera")) { *out_action_id = 11ULL; *out_action_arg = 2ULL; }
+        else if (str_eq_el1(lbl, "Lock Device"))      { *out_action_id = 12ULL; }
+    }
+}
+
+static void run_interactive_cmd(volatile uint64_t * shm, uint64_t guest_base, uint64_t guest_limit) {
+    uint64_t ev_type  = shm[65];
+    uint64_t ev_x     = shm[66];
+    uint64_t ev_y     = shm[67];
+    uint64_t flags    = shm[68];
+    uint64_t dial_bcd = shm[69];
+    uint64_t pack70   = shm[70];
+    uint64_t pack71   = shm[71];
+
+    shm[80] = 0ULL;
+    shm[81] = 0ULL;
+    shm[82] = 0ULL;
+    shm[83] = 0ULL;
+
+    uint64_t vp_req = shm[72];
+    if (vp_req == 0ULL) {
+        vp_req = ((uint64_t)LN_SIM_FB_WIDTH_PX << 16) | (uint64_t)LN_SIM_FB_HEIGHT_PX;
+    }
+    ln_fb_config_t cfg;
+    fill_cfg_for_vp(&cfg, vp_req);
+    uint64_t vp_out = ((uint64_t)cfg.width_px << 16) | (uint64_t)cfg.height_px;
+    struct el1_arena arena;
+    layout_arena(&cfg, guest_base, guest_limit, &arena);
+    if (!arena.ok) {
+        call_hvc(4, 0, 0, 0);
+        for (;;) __asm__ __volatile__("wfe");
+    }
+
+    struct el1_ui_state * st = (struct el1_ui_state *)(uintptr_t)(guest_base + EL1_STATE_OFFSET);
+    if (st->magic != EL1_UI_STATE_MAGIC || st->vp_packed != vp_req) {
+        if (st->vp_packed != vp_req) {
+            memset(arena.fb, 0, arena.fb_bytes);
+            memset(arena.owner, 0, arena.owner_bytes);
+            memset(arena.glyph_cache, 0, arena.glyph_cache_bytes);
+        }
+        if (init_persistent_state(st, &cfg, &arena) != 0) {
+            call_hvc(4, 0, 0, 0);
+            for (;;) __asm__ __volatile__("wfe");
+        }
+    }
+
+    uint64_t action_id = 0ULL;
+    uint64_t action_arg = 0ULL;
+    int tab_switched = 0;
+    int did_scroll_render = 0;
+
+    if (ev_type == 1ULL) {
+        dispatch_tap(st, (int)ev_x, (int)ev_y, &action_id, &action_arg, &tab_switched);
+    } else if (ev_type == 2ULL) {
+        int prev_scroll = st->ctx.scroll_y_px;
+        st->scroll_px = ln_fb_set_scroll(&st->ctx, (int)(int64_t)ev_x);
+        if (st->scroll_px != prev_scroll) {
+            did_scroll_render = 1;
+        }
+    } else if (ev_type == 3ULL) {
+        st->selected_tab = (st->selected_tab + 1u) & 3u;
+        st->scroll_px = 0;
+        if (st->ctx.scroll_y_px != 0) {
+            (void)ln_fb_set_scroll(&st->ctx, -st->ctx.scroll_y_px);
+        }
+        tab_switched = 1;
+    }
+
+    int snap_changed = (st->last_flags != flags ||
+                        st->last_dial_bcd != dial_bcd ||
+                        st->last_pack70 != pack70 ||
+                        st->last_pack71 != pack71 ||
+                        st->last_tab != st->selected_tab ||
+                        st->last_route != st->call_route);
+
+    int render_ok = 1;
+    if (!did_scroll_render || snap_changed || tab_switched) {
+        int jlen = build_live_wire_json(st, flags, dial_bcd, pack70, pack71);
+        if (jlen <= 0 || ln_fb_render_wire_json(&st->ctx, st->json_buf, jlen) != 0) {
+            render_ok = 0;
+        } else {
+            st->scroll_px = st->ctx.scroll_y_px;
+            st->last_flags = flags;
+            st->last_dial_bcd = dial_bcd;
+            st->last_pack70 = pack70;
+            st->last_pack71 = pack71;
+            st->last_tab = st->selected_tab;
+            st->last_route = st->call_route;
+        }
+    }
+
+    uint64_t fb_hash_fast = render_ok ? fb_hash_fast_u64(st->ctx.fb, arena.fb_bytes) : 0ULL;
+
+    shm[40] = 1ULL; /* owner_hash_fast */
+    shm[41] = render_ok ? 0ULL : 1ULL;
+    shm[42] = (uint64_t)st->ctx.node_count;
+    shm[43] = (uint64_t)st->ctx.glyph_count;
+    shm[44] = (uint64_t)(uintptr_t)st->ctx.fb;
+    shm[45] = (uint64_t)arena.fb_bytes;
+    shm[46] = 1ULL; /* fast interactive mode */
+    shm[80] = action_id;
+    shm[81] = action_arg;
+    shm[82] = (uint64_t)st->selected_tab;
+    shm[83] = (uint64_t)(int64_t)st->scroll_px;
+    __asm__ __volatile__("dmb ish" ::: "memory");
+
+    if (render_ok) {
+        (void)call_hvc(5, fb_hash_fast, (uint64_t)cfg.safe_top_px, vp_out);
+    }
+    call_hvc(4, render_ok ? 1ULL : 0ULL, 0, 0);
+    for (;;) __asm__ __volatile__("wfe");
+}
+
 /* PIE EL1 FramebufferShell payload.
- * Zero UART MMIO dependencies: reports test status via HVC op=0 identically to pixel_blob_vm.c. */
+ *   shm[64] == 0: Boot/Load Self-Test mode (Tests 1-8 bit-for-bit identical, initializes persistent state)
+ *   shm[64] == 1: Interactive 4-Tab Live SiloPhone Render / Touch / Scroll mode
+ * Zero UART MMIO dependencies: reports status via HVC op=0 / op=4 / op=5. */
 void pixel_el1_fb_main(uint64_t silo_secret_addr, uint64_t shared_region_base,
                        uint64_t guest_base, uint64_t guest_limit) {
+    volatile uint64_t * shm = (volatile uint64_t *)(uintptr_t)shared_region_base;
+    if (shm[64] == 1ULL) {
+        run_interactive_cmd(shm, guest_base, guest_limit);
+        return;
+    }
+
     uint64_t el = 0;
     __asm__ __volatile__("mrs %0, CurrentEL" : "=r"(el));
     el >>= 2;
@@ -164,7 +886,6 @@ void pixel_el1_fb_main(uint64_t silo_secret_addr, uint64_t shared_region_base,
     }
 
     /* TEST 3: Modem SMS / Beeper IPC over shared DeviceRegion */
-    volatile uint64_t * shm = (volatile uint64_t *)(uintptr_t)shared_region_base;
     shm[0] = 0x534D535F45564E54ULL;
     shm[1] = 0x000000015550199ULL;
     __asm__ __volatile__("dmb ish" ::: "memory");
@@ -230,56 +951,24 @@ void pixel_el1_fb_main(uint64_t silo_secret_addr, uint64_t shared_region_base,
     /* TEST 7: Real FramebufferShell + OFL fonts in 30 MiB Pixel cage */
     {
         ln_fb_config_t cfg;
-        ln_fb_default_config(&cfg);
-        cfg.width_px = LN_SIM_FB_WIDTH_PX;
-        cfg.height_px = LN_SIM_FB_HEIGHT_PX;
-        cfg.scale = LN_SIM_FB_SCALE;
-        cfg.safe_top_px = LN_SIM_FB_SAFE_TOP_PX;
-        cfg.safe_bottom_px = LN_SIM_FB_SAFE_BOTTOM_PX;
-        cfg.dark = LN_SIM_FB_DARK;
-        cfg.text_scale = 1.0f;
+        fill_default_cfg(&cfg);
+        struct el1_arena arena;
+        layout_arena(&cfg, guest_base, guest_limit, &arena);
 
-        size_t npx = (size_t)cfg.width_px * (size_t)cfg.height_px;
-        size_t fb_bytes = npx * sizeof(uint32_t);
-        size_t owner_bytes = npx * sizeof(uint16_t);
-        size_t glyphs_bytes = (size_t)LN_FB_MAX_GLYPHS * sizeof(ln_fb_glyph_t);
-        size_t nodes_bytes = (size_t)LN_FB_MAX_NODES * sizeof(ln_fb_node_t);
-        size_t jnodes_bytes = (size_t)LN_FB_MAX_JSON_NODES * sizeof(ln_fb_json_node_t);
-        size_t str_bytes = (size_t)FB_STR_ARENA_CAP;
-        size_t scratch_bytes = sizeof(ln_ttf_scratch_t);
-        size_t issues_bytes = (size_t)LN_FB_MAX_ISSUES * sizeof(ln_fb_issue_t);
-
-        uintptr_t limit = (uintptr_t)guest_limit;
-        uintptr_t cur = align16((uintptr_t)(guest_base + FB_ARENA_OFFSET));
-        uint32_t * fb = (uint32_t *)cur; cur = align16(cur + fb_bytes);
-        uint16_t * owner = (uint16_t *)cur; cur = align16(cur + owner_bytes);
-        ln_fb_glyph_t * glyphs = (ln_fb_glyph_t *)cur; cur = align16(cur + glyphs_bytes);
-        ln_fb_node_t * nodes = (ln_fb_node_t *)cur; cur = align16(cur + nodes_bytes);
-        ln_fb_json_node_t * json_nodes = (ln_fb_json_node_t *)cur; cur = align16(cur + jnodes_bytes);
-        char * str_arena = (char *)cur; cur = align16(cur + str_bytes);
-        ln_ttf_scratch_t * ttf_scratch = (ln_ttf_scratch_t *)cur; cur = align16(cur + scratch_bytes);
-        ln_fb_issue_t * issues = (ln_fb_issue_t *)cur; cur = align16(cur + issues_bytes);
-
-        int arena_ok = (cur >= (uintptr_t)guest_base && cur <= limit);
-        if (!arena_ok) {
-            call_hvc(0, 8, 0, (uint64_t)cur);
+        if (!arena.ok) {
+            call_hvc(0, 8, 0, (uint64_t)guest_limit);
         } else {
-            memset(fb, 0, fb_bytes);
-            memset(owner, 0, owner_bytes);
-            memset(glyphs, 0, glyphs_bytes);
-            memset(nodes, 0, nodes_bytes);
-            memset(json_nodes, 0, jnodes_bytes);
-            memset(str_arena, 0, str_bytes);
-            memset(ttf_scratch, 0, scratch_bytes);
-            memset(issues, 0, issues_bytes);
+            memset(arena.fb, 0, arena.fb_bytes);
+            memset(arena.owner, 0, arena.owner_bytes);
+            memset(arena.glyphs, 0, arena.glyphs_bytes);
+            memset(arena.nodes, 0, arena.nodes_bytes);
+            memset(arena.json_nodes, 0, arena.jnodes_bytes);
+            memset(arena.str_arena, 0, arena.str_bytes);
+            memset(arena.ttf_scratch, 0, arena.scratch_bytes);
+            memset(arena.issues, 0, arena.issues_bytes);
 
             ln_fb_ctx_t ctx;
-            int init_rc = ln_fb_init(&ctx, &cfg, fb, owner,
-                                     glyphs, LN_FB_MAX_GLYPHS,
-                                     nodes, LN_FB_MAX_NODES,
-                                     json_nodes, LN_FB_MAX_JSON_NODES,
-                                     str_arena, (int)FB_STR_ARENA_CAP,
-                                     ttf_scratch);
+            int init_rc = init_ctx_in_arena(&ctx, &cfg, &arena);
             int render_rc = (init_rc == 0)
                 ? ln_fb_render_wire_json(&ctx, (const char *)kSiloPhoneSettingsWireBytes,
                                          kSiloPhoneSettingsWireLen)
@@ -298,7 +987,7 @@ void pixel_el1_fb_main(uint64_t silo_secret_addr, uint64_t shared_region_base,
                 ln_fb_audit_rules_t rules;
                 ln_fb_default_audit_rules(&ctx, &rules);
                 rules.min_contrast_x10 = 45;
-                issue_cnt = ln_fb_audit_visual(&ctx, &rules, issues, LN_FB_MAX_ISSUES);
+                issue_cnt = ln_fb_audit_visual(&ctx, &rules, arena.issues, LN_FB_MAX_ISSUES);
 
                 for (int i = 0; i < ctx.node_count; i++) {
                     const ln_fb_node_t * n = &ctx.nodes[i];
@@ -316,8 +1005,8 @@ void pixel_el1_fb_main(uint64_t silo_secret_addr, uint64_t shared_region_base,
                     hit_idx = ln_fb_hit_test(&ctx, cx, cy);
                 }
 
-                fb_hash = fnv1a64(fb, fb_bytes);
-                owner_hash = fnv1a64(owner, owner_bytes);
+                fb_hash = fnv1a64(arena.fb, arena.fb_bytes);
+                owner_hash = fnv1a64(arena.owner, arena.owner_bytes);
 
                 uint64_t vp = ((uint64_t)LN_SIM_FB_WIDTH_PX << 16) | (uint64_t)LN_SIM_FB_HEIGHT_PX;
                 /* Negative check: claim min_y=40 inside EL2's trusted top band [0, 170) */
@@ -328,8 +1017,9 @@ void pixel_el1_fb_main(uint64_t silo_secret_addr, uint64_t shared_region_base,
                 shm[41] = (uint64_t)(issue_cnt >= 0 ? issue_cnt : 999);
                 shm[42] = (uint64_t)ctx.node_count;
                 shm[43] = (uint64_t)ctx.glyph_count;
-                shm[44] = (uint64_t)(uintptr_t)fb;
-                shm[45] = (uint64_t)fb_bytes;
+                shm[44] = (uint64_t)(uintptr_t)arena.fb;
+                shm[45] = (uint64_t)arena.fb_bytes;
+                shm[46] = 0ULL; /* boot/load self-test mode */
                 __asm__ __volatile__("dmb ish" ::: "memory");
                 good_fb = call_hvc(5, fb_hash, (uint64_t)min_y, vp);
             }
@@ -338,6 +1028,9 @@ void pixel_el1_fb_main(uint64_t silo_secret_addr, uint64_t shared_region_base,
                 && min_y >= LN_SIM_FB_SAFE_TOP_PX
                 && target_idx >= 0 && hit_idx == target_idx && cy >= LN_SIM_FB_SAFE_TOP_PX
                 && bad_fb == 0xFFFFFFFFFFFFFFFFULL && good_fb == 1ULL) {
+                /* Initialize persistent interactive state for subsequent shm[64]==1 calls */
+                struct el1_ui_state * st = (struct el1_ui_state *)(uintptr_t)(guest_base + EL1_STATE_OFFSET);
+                (void)init_persistent_state(st, &cfg, &arena);
                 call_hvc(0, 8, 1, good_fb);
                 passed++;
             } else {

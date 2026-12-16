@@ -38,6 +38,12 @@ struct hw_info {
     char     chosen_cfg_props[96];
     uint64_t initrd_start;
     uint64_t initrd_end;
+    uint32_t aoc_board_id;
+    uint32_t aoc_board_rev;
+    uint32_t tas_addr_mask;
+    char     touch_compat[48];
+    char     amp_compat[48];
+    char     wifi_compat[48];
 };
 
 void fdt_discover(uint64_t fdt_pa, struct hw_info * out);

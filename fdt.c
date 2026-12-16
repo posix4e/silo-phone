@@ -243,6 +243,26 @@ static void read_reg_pair(const uint8_t * data, uint32_t len, uint32_t addr_cell
     else if (size_cells == 1 && len >= off + 4) { *size = be32(data + off); }
 }
 
+static void copy_first_compat(const uint8_t * data, uint32_t len, char * dst, size_t dst_cap) {
+    if (dst[0] != '\0' || dst_cap == 0) return;
+    uint32_t n = 0;
+    while (n < len && data[n] != 0 && n + 1 < dst_cap) {
+        dst[n] = (char)data[n];
+        n++;
+    }
+    dst[n] = '\0';
+}
+
+static void add_tas_addr(struct hw_info * out, uint32_t addr) {
+    uint32_t a = addr & 0xFFu;
+    if (a == 0u) return;
+    uint32_t a0 = out->tas_addr_mask & 0xFFu;
+    uint32_t a1 = (out->tas_addr_mask >> 8) & 0xFFu;
+    if (a0 == 0u) { out->tas_addr_mask = a; return; }
+    if (a0 == a) return;
+    if (a1 == 0u) { out->tas_addr_mask |= (a << 8); }
+}
+
 void fdt_discover(uint64_t fdt_pa, struct hw_info * out) {
     out->fdt_base = fdt_pa;
     out->fb_base = 0;
@@ -279,6 +299,12 @@ void fdt_discover(uint64_t fdt_pa, struct hw_info * out) {
     for (size_t i = 0; i < sizeof(out->chosen_cfg_props); i++) out->chosen_cfg_props[i] = '\0';
     out->initrd_start = 0ULL;
     out->initrd_end = 0ULL;
+    out->aoc_board_id = 0u;
+    out->aoc_board_rev = 0u;
+    out->tas_addr_mask = 0u;
+    out->touch_compat[0] = '\0';
+    out->amp_compat[0] = '\0';
+    out->wifi_compat[0] = '\0';
 
     if (fdt_pa == 0 || (fdt_pa & 3ULL) != 0) return;
 
@@ -307,6 +333,8 @@ void fdt_discover(uint64_t fdt_pa, struct hw_info * out) {
     int cur_is_decon = 0;
     int cur_is_dpp = 0;
     int cur_is_pl011 = 0;
+    int cur_is_aoc = 0;
+    int cur_is_tas = 0;
     uint64_t cur_reg_base = 0, cur_reg_size = 0;
     uint32_t cur_w = 0, cur_h = 0, cur_stride = 0;
     uint32_t plat_seen = 0u;
@@ -337,6 +365,8 @@ void fdt_discover(uint64_t fdt_pa, struct hw_info * out) {
                            str_contains(name, "decon@");
             cur_is_dpp = str_contains(name, "drmdpp@");
             cur_is_pl011 = str_contains(name, "pl011");
+            cur_is_aoc = str_contains(name, "aoc");
+            cur_is_tas = str_contains(name, "tas25");
             cur_reg_base = 0;
             cur_reg_size = 0;
             cur_w = 0; cur_h = 0; cur_stride = 0;
@@ -362,7 +392,7 @@ void fdt_discover(uint64_t fdt_pa, struct hw_info * out) {
                 out->uart_pl011_base = cur_reg_base;
             }
             if (depth > 0) depth--;
-            cur_is_simplefb = cur_is_splash = cur_is_decon = cur_is_dpp = cur_is_pl011 = 0;
+            cur_is_simplefb = cur_is_splash = cur_is_decon = cur_is_dpp = cur_is_pl011 = cur_is_aoc = cur_is_tas = 0;
         } else if (tok == FDT_PROP) {
             if (p + 8 > end) break;
             uint32_t plen = be32(p);
@@ -395,7 +425,25 @@ void fdt_discover(uint64_t fdt_pa, struct hw_info * out) {
                 if (prop_list_contains(data, plen, "simple-framebuffer")) cur_is_simplefb = 1;
                 if (prop_list_contains(data, plen, "decon")) cur_is_decon = 1;
                 if (prop_list_contains(data, plen, "arm,pl011")) cur_is_pl011 = 1;
+                if (prop_list_contains(data, plen, "tas25")) {
+                    cur_is_tas = 1;
+                    copy_first_compat(data, plen, out->amp_compat, sizeof(out->amp_compat));
+                } else if (prop_list_contains(data, plen, "cs35l41")) {
+                    copy_first_compat(data, plen, out->amp_compat, sizeof(out->amp_compat));
+                }
+                if (prop_list_contains(data, plen, "focal") || prop_list_contains(data, plen, "ftm") ||
+                    prop_list_contains(data, plen, "syna") || prop_list_contains(data, plen, "goodix")) {
+                    copy_first_compat(data, plen, out->touch_compat, sizeof(out->touch_compat));
+                }
+                if (prop_list_contains(data, plen, "bcmdhd") || prop_list_contains(data, plen, "bcm43")) {
+                    copy_first_compat(data, plen, out->wifi_compat, sizeof(out->wifi_compat));
+                }
+            } else if (cur_is_aoc && str_eq(pname, "aoc-board-id") && plen == 4u) {
+                out->aoc_board_id = be32(data);
+            } else if (cur_is_aoc && str_eq(pname, "aoc-board-rev") && plen == 4u) {
+                out->aoc_board_rev = be32(data);
             } else if (str_eq(pname, "reg")) {
+                if (cur_is_tas && plen == 4u) add_tas_addr(out, be32(data));
                 read_reg_pair(data, plen, pac, psc, &cur_reg_base, &cur_reg_size);
             } else if (str_eq(pname, "width") && plen == 4) {
                 cur_w = be32(data);

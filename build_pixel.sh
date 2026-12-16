@@ -42,7 +42,7 @@ if [ "${SILO_REGEN_HVC:-0}" = "1" ] || [ ! -f build/LNHvcCaps.h ] || [ ! -f buil
   (cd tests/qemu_journey && lake exe gen-hvc ../../build/LNHvcCaps.h)
 fi
 
-echo "1. Compiling Pure-Lean 4 drivers with lean4-secret-handles (52 drivers: incremental, set FORCE_CLEAN=1 to rebuild all)..."
+echo "1. Compiling Pure-Lean 4 drivers with lean4-secret-handles (53 drivers: incremental, set FORCE_CLEAN=1 to rebuild all)..."
 compile_lean() {
   local mod="$1" src="$2"
   if [ "${FORCE_CLEAN:-0}" = "1" ] || [ ! -f "build/${mod}.o" ] || [ "$src" -nt "build/${mod}.o" ] || [ "include/lean/lean.h" -nt "build/${mod}.o" ]; then
@@ -59,6 +59,7 @@ compile_lean SiloUfsRead drivers/io/SiloUfsRead.lean
 compile_lean SiloUfsScan drivers/io/SiloUfsScan.lean
 compile_lean SiloExt4 drivers/io/SiloExt4.lean
 compile_lean SiloTouch drivers/touch/SiloTouch.lean
+compile_lean SiloTouchFocal drivers/touch/SiloTouchFocal.lean
 compile_lean SiloAcpm drivers/touch/SiloAcpm.lean
 compile_lean SiloUsb drivers/usb/SiloUsb.lean
 compile_lean SiloS2mpu drivers/security/SiloS2mpu.lean
@@ -174,7 +175,7 @@ echo "3. Building position-independent ARM64 EL2 Silo Image..."
 "$LD" -pie -nostdlib --no-dynamic-linker --gc-sections --oformat binary -T pixel.ld \
   -o build/silo-pixel.Image \
   build/pixel_boot.o build/fdt.o build/pixel_main.o \
-  build/SiloEl2.o build/SiloGpio.o build/SiloUfs.o build/SiloUfsRead.o build/SiloUfsScan.o build/SiloExt4.o build/SiloTouch.o \
+  build/SiloEl2.o build/SiloGpio.o build/SiloUfs.o build/SiloUfsRead.o build/SiloUfsScan.o build/SiloExt4.o build/SiloTouch.o build/SiloTouchFocal.o \
   build/SiloAcpm.o build/SiloUsb.o build/SiloS2mpu.o build/SiloSecElem.o build/SiloTrustyTipc.o build/SiloQfs4008.o build/SiloShield.o build/SiloPhoneUi.o \
   build/SiloShell.o build/SiloKeyboard.o build/SiloRadioUi.o build/SiloCallUi.o build/SiloHwDash.o build/SiloSettingsUi.o build/SiloHaptics.o build/SiloAudio.o build/SiloMic.o \
   build/SiloBeeper.o build/SiloBeeperHttp.o build/SiloXhci.o build/SiloCamera.o build/SiloCameraHw.o build/SiloCameraCsis.o build/SiloCameraSensor.o build/SiloCameraDebayer.o build/SiloCameraOps.o build/SiloVault.o build/SiloSecretStore.o build/SiloNet.o build/SiloTls13.o build/SiloSipPhone.o build/SiloBluetooth.o build/SiloNfcFp.o build/SiloSensors.o \

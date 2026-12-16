@@ -181,6 +181,7 @@ def stLastSetupW0      : UInt64 := 0x1C3C
 def stEp0InRscIdx      : UInt64 := 0x1C40
 def stResetCount       : UInt64 := 0x1C44
 def stBulkOutActive    : UInt64 := 0x1C48
+def stBoardId          : UInt64 := 0x1C50
 
 -- EP0 State Machine Values
 def ep0StateSetup        : UInt64 := 0
@@ -244,6 +245,9 @@ def mkDepCfgParam1 (epNum enableXferNrdy : UInt64) : UInt32 :=
 /-- Device Descriptor word 2 (`idVendor = 0x18D1`, `idProduct = 0x5110`). -/
 def descDevW2 : UInt32 := 0x511018D1
 
+/-- Device Descriptor word 2 for Pixel 10a (`stallion`: `idVendor = 0x18D1`, `idProduct = 0x5111`). -/
+def descDevW2Stallion : UInt32 := 0x511118D1
+
 /-- Configuration Descriptor word 0 (`bLength = 9`, `bDescType = 2`, `wTotalLength = 32`). -/
 def descCfgW0 : UInt32 := 0x00200209
 
@@ -288,6 +292,11 @@ theorem vid_pid_and_cfg_len_correct :
     (descDevW2.toUInt64 &&& 0xFFFF) = 0x18D1 ∧
     ((descDevW2.toUInt64 >>> 16) &&& 0xFFFF) = 0x5110 ∧
     ((descCfgW0.toUInt64 >>> 16) &&& 0xFFFF) = 32 := by
+  decide
+
+theorem stallion_vid_pid_correct :
+    (descDevW2Stallion.toUInt64 &&& 0xFFFF) = 0x18D1 ∧
+    ((descDevW2Stallion.toUInt64 >>> 16) &&& 0xFFFF) = 0x5111 := by
   decide
 
 /-! ## 5. Low-Level DWC3 Register, State & Command Helpers -/
@@ -468,7 +477,9 @@ private def loadDescriptor (descType descIdx : UInt64) : BaseIO UInt64 := do
     let w1 : UInt32 := if isSs then 0x09000000 else 0x40000000
     dmaWrite32 (dmaEp0DataBufOff + 0x00) w0
     dmaWrite32 (dmaEp0DataBufOff + 0x04) w1
-    dmaWrite32 (dmaEp0DataBufOff + 0x08) descDevW2
+    let bid ← stRead stBoardId
+    let devW2 : UInt32 := if bid == 1 then descDevW2Stallion else descDevW2
+    dmaWrite32 (dmaEp0DataBufOff + 0x08) devW2
     dmaWrite32 (dmaEp0DataBufOff + 0x0C) 0x02010100
     dmaWrite32 (dmaEp0DataBufOff + 0x10) 0x00000103
     return 18
@@ -547,14 +558,26 @@ private def loadDescriptor (descType descIdx : UInt64) : BaseIO UInt64 := do
       dmaWrite32 (dmaEp0DataBufOff + 0x20) 0x00000065
       return 34
     else if descIdx == 3 then
-      -- "KOMODO-EL2" (UTF-16LE), 22 bytes
-      dmaWrite32 (dmaEp0DataBufOff + 0x00) 0x004B0316
-      dmaWrite32 (dmaEp0DataBufOff + 0x04) 0x004D004F
-      dmaWrite32 (dmaEp0DataBufOff + 0x08) 0x0044004F
-      dmaWrite32 (dmaEp0DataBufOff + 0x0C) 0x002D004F
-      dmaWrite32 (dmaEp0DataBufOff + 0x10) 0x004C0045
-      dmaWrite32 (dmaEp0DataBufOff + 0x14) 0x00000032
-      return 22
+      let bid ← stRead stBoardId
+      if bid == 1 then
+        -- "STALLION-EL2" (UTF-16LE), 26 bytes
+        dmaWrite32 (dmaEp0DataBufOff + 0x00) 0x0053031A
+        dmaWrite32 (dmaEp0DataBufOff + 0x04) 0x00410054
+        dmaWrite32 (dmaEp0DataBufOff + 0x08) 0x004C004C
+        dmaWrite32 (dmaEp0DataBufOff + 0x0C) 0x004F0049
+        dmaWrite32 (dmaEp0DataBufOff + 0x10) 0x002D004E
+        dmaWrite32 (dmaEp0DataBufOff + 0x14) 0x004C0045
+        dmaWrite32 (dmaEp0DataBufOff + 0x18) 0x00000032
+        return 26
+      else
+        -- "KOMODO-EL2" (UTF-16LE), 22 bytes
+        dmaWrite32 (dmaEp0DataBufOff + 0x00) 0x004B0316
+        dmaWrite32 (dmaEp0DataBufOff + 0x04) 0x004D004F
+        dmaWrite32 (dmaEp0DataBufOff + 0x08) 0x0044004F
+        dmaWrite32 (dmaEp0DataBufOff + 0x0C) 0x002D004F
+        dmaWrite32 (dmaEp0DataBufOff + 0x10) 0x004C0045
+        dmaWrite32 (dmaEp0DataBufOff + 0x14) 0x00000032
+        return 22
     else
       return 0
   else
@@ -929,6 +952,10 @@ def usbInit (dmaPhysBase : UInt64) : BaseIO UInt64 := do
   let dsts ← usbRead32 regDsts
   let diagBits : UInt64 := (rstOk <<< 31) ||| (eusbWasOn <<< 30)
   return (gsnpsid.toUInt64 <<< 32) ||| (dsts.toUInt64 &&& 0x3FFFFFFF) ||| diagBits
+
+@[export silo_usb_set_board]
+def usbSetBoard (boardId : UInt64) : BaseIO Unit :=
+  stWrite stBoardId boardId
 
 /-- Polls DWC3 Event Buffer 0 (non-blocking, up to 16 events per call) and runs the EP0 + Bulk state machines.
     Returns `(eventsProcessed <<< 32) | ((devAddr & 0x7F) <<< 8) | (bulkInBusy <<< 2) | (bulkOutReady <<< 1) | configured`. -/

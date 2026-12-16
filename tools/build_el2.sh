@@ -50,7 +50,9 @@ EL2_COMMON_CFLAGS=(
 
 echo "2. Compiling pixel_boot.S + el2_hal.c + ln_unikernel_rt.c + EL2 Lean IR..."
 EMBED_EL1_FLAG=()
-if [ -f "build/mirage_DnsHttpClient.img" ]; then
+if [ -f "build/pixel_el1_fb.img" ]; then
+  EMBED_EL1_FLAG+=("-DSILO_EMBED_EL1_IMG=\"build/pixel_el1_fb.img\"")
+elif [ -f "build/mirage_DnsHttpClient.img" ]; then
   EMBED_EL1_FLAG+=("-DSILO_EMBED_EL1_IMG=\"build/mirage_DnsHttpClient.img\"")
 fi
 "$CC" -c "${EL2_COMMON_CFLAGS[@]}" "${EMBED_EL1_FLAG[@]}" -Oz -o build/el2/pixel_boot.o pixel_boot.S
@@ -219,7 +221,9 @@ print(f"   x86_64 Sym: {[s['symbol'] for s in kept]}")
 PY
 "$BINCHECK" sail-audit --manifest build/vault_x86_64.secret.json --binary build/vault_x86_64.elf --strict
 
-if [ -f "build/mirage_DnsHttpClient.img" ]; then
+if [ -f "build/pixel_el1_fb.img" ]; then
+  python3 mkbootv4.py build/silo-lean-el2.Image build/silo-lean-el2-boot.img --ramdisk build/pixel_el1_fb.img
+elif [ -f "build/mirage_DnsHttpClient.img" ]; then
   python3 mkbootv4.py build/silo-lean-el2.Image build/silo-lean-el2-boot.img --ramdisk build/mirage_DnsHttpClient.img
 fi
 

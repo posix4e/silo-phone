@@ -64,7 +64,7 @@ initialize tlsErrRef : IO.Ref UInt32 ← IO.mkRef 0
 -- Push notification & background diff-sync refs (kept scalar outside BeeperState)
 def sbpnPort : UInt16 := 5113
 initialize lastSyncMsRef      : IO.Ref UInt64 ← IO.mkRef 0
-initialize lastDigestRef      : IO.Ref UInt64 ← IO.mkRef 0
+initialize lastTopSigRef      : IO.Ref UInt64 ← IO.mkRef 0
 initialize hasBaselineRef     : IO.Ref Bool   ← IO.mkRef false
 initialize pushRxCntRef       : IO.Ref UInt32 ← IO.mkRef 0
 initialize lastPushSeqRef     : IO.Ref UInt32 ← IO.mkRef 0
@@ -76,6 +76,7 @@ initialize notifDirtyRef      : IO.Ref Bool   ← IO.mkRef false
 initialize notifUnreadRef     : IO.Ref UInt8  ← IO.mkRef 0
 initialize notifTitleRef      : IO.Ref String ← IO.mkRef ""
 initialize notifPreviewRef    : IO.Ref String ← IO.mkRef ""
+initialize bgChangedRef       : IO.Ref Bool   ← IO.mkRef false
 
 private def nextEphemPort : BaseIO UInt16 := do
   let p ← ephemPortRef.get
@@ -872,7 +873,7 @@ private def handleTlsRxSegment
     acc := { acc with done := true }
   else if (seg.flags &&& 0x04) != 0 then
     acc := { acc with done := true }
-  else if (seg.flags &&& 0x01) != 0 then
+  else if (seg.flags &&& 0x01) != 0 && (seg.seq + seg.len.toUInt32 == acc.srvSeq) then
     let srv' := acc.srvSeq + 1
     let empty := ByteArray.emptyWithCapacity 0
     let finAck := buildIpv4TcpFrame dstMacHi dstMacLo w.myMacHi w.myMacLo w.dhcpIp dstIp
@@ -992,7 +993,10 @@ private def httpsRequestToPhysBufOnce
         return (0, 0, 0)
       if acc.hdrEnd == 0 || acc.rxLen <= acc.hdrEnd then
         tlsErrRef.set (if acc.sentReq then 94 else 93)
-        return (acc.status, 0, 0)
+        return (0, 0, 0)
+      if acc.hasCl && acc.rxLen < acc.hdrEnd + acc.clVal then
+        tlsErrRef.set 95
+        return (0, 0, 0)
       return (acc.status, acc.hdrEnd, acc.rxLen - acc.hdrEnd)
 
 private def httpsRequestToPhysBuf
@@ -1464,8 +1468,7 @@ def syncChats (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO
   let tokCopy := copyBytes b0.token
   let hostHdr := buildHostHdr tlsMode hostIp hostPort pubHost
   let req := buildBeeperGetReq hostHdr "/v1/chats?limit=6" tokCopy
-  beeperRef.set { b0 with state := 1, statusMsg := (if tlsMode then "Syncing CF..." else "Syncing chats..."), gen := b0.gen + 1 }
-  syncEl1BeeperShm sharedBase
+  lastSyncMsRef.set (← Hal.timeMs)
   let (st, bOff, bLen, resolvedIp) ← runBeeperTransport wRef tlsMode hostIp wanIp hostPort pubHost spkiPin req
   if st != 200 || bLen == 0 then
     let eMsg ← errStatusText st tlsMode
@@ -1473,6 +1476,7 @@ def syncChats (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO
     let bErr ← beeperRef.get
     beeperRef.set { bErr with httpStatus := st, hostIp := (if resolvedIp != 0 then resolvedIp else bErr.hostIp), state := 3, statusMsg := eMsg, gen := bErr.gen + 1 }
     syncEl1BeeperShm sharedBase
+    bgChangedRef.set true
     return "BEEPER SYNC: ERR http=" ++ Nat.repr st.toNat ++ " tls=" ++ Nat.repr te.toNat ++ " len=" ++ Nat.repr bLen ++ "\n"
 
   let chats ← parseChatsFromMem (hwRxBufPa + bOff.toUInt64) bLen
@@ -1480,8 +1484,19 @@ def syncChats (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO
   for c in chats do
     totUnread := totUnread + c.unread.toNat
   let u8 : UInt8 := if totUnread > 255 then 255 else totUnread.toUInt8
+  let mut topSig : UInt64 := 14695981039346656037
+  match chats with
+  | c0 :: _ =>
+    for i in [:c0.chatId.size] do
+      topSig := (topSig ^^^ (c0.chatId.get! i).toUInt64) * 1099511628211
+    for i in [:c0.preview.size] do
+      topSig := (topSig ^^^ (c0.preview.get! i).toUInt64) * 1099511628211
+  | [] => pure ()
   let bDone ← beeperRef.get
   let prevUnread := bDone.totalUnread
+  let hadBase ← hasBaselineRef.get
+  let prevTopSig ← lastTopSigRef.get
+  let changed := !hadBase || u8 != prevUnread || (chats.length > 0 && topSig != prevTopSig) || bDone.state != 2
   beeperRef.set { bDone with
     httpStatus := st
     hostIp := (if resolvedIp != 0 then resolvedIp else bDone.hostIp)
@@ -1489,23 +1504,16 @@ def syncChats (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO
     chats := chats
     totalUnread := u8
     statusMsg := "Synced " ++ Nat.repr chats.length ++ (if tlsMode then " (CF)" else " chats")
-    gen := bDone.gen + 1
+    gen := if changed then bDone.gen + 1 else bDone.gen
   }
-  syncEl1BeeperShm sharedBase
+  if changed then
+    syncEl1BeeperShm sharedBase
+  bgChangedRef.set changed
   let now ← Hal.timeMs
   lastSyncMsRef.set now
-  let mut digest : UInt64 := 14695981039346656037
-  for c in chats do
-    for i in [:c.chatId.size] do
-      digest := (digest ^^^ (c.chatId.get! i).toUInt64) * 1099511628211
-    for i in [:c.preview.size] do
-      digest := (digest ^^^ (c.preview.get! i).toUInt64) * 1099511628211
-    digest := (digest ^^^ c.unread.toUInt64) * 1099511628211
-  let hadBase ← hasBaselineRef.get
-  let prevDig ← lastDigestRef.get
-  lastDigestRef.set digest
+  lastTopSigRef.set topSig
   hasBaselineRef.set true
-  if hadBase && (u8 > prevUnread || digest != prevDig) then
+  if hadBase && u8 > prevUnread && !(← notifActiveRef.get) then
     let (nTitle, nPrev) :=
       match chats with
       | c0 :: _ =>
@@ -1516,8 +1524,8 @@ def syncChats (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO
     notifCntRef.set ((← notifCntRef.get) + 1)
     notifTitleRef.set nTitle
     notifPreviewRef.set nPrev
-    notifUnreadRef.set (if u8 > 0 then u8 else 1)
-    notifUntilMsRef.set (now + 8000)
+    notifUnreadRef.set u8
+    notifUntilMsRef.set (now + 5000)
     notifActiveRef.set true
     notifDirtyRef.set true
   return "BEEPER SYNC: OK http=" ++ Nat.repr st.toNat ++ " chats=" ++ Nat.repr chats.length ++
@@ -1639,6 +1647,8 @@ def provision
     statusMsg := "Configured"
     gen := b0.gen + 1
   }
+  hasBaselineRef.set false
+  lastTopSigRef.set 0
   syncEl1BeeperShm sharedBase
   let w ← wRef.get
   if w.active && w.dhcpIp != 0 then
@@ -1672,6 +1682,8 @@ def provisionPublic
     statusMsg := "Configured CF:" ++ hostStr
     gen := b0.gen + 1
   }
+  hasBaselineRef.set false
+  lastTopSigRef.set 0
   syncEl1BeeperShm sharedBase
   let w ← wRef.get
   if w.active && w.dhcpIp != 0 then
@@ -1752,15 +1764,16 @@ def tick (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) (canSync : Bo
     let b0 ← beeperRef.get
     if b0.configured && b0.token.size > 0 then
       let pend ← pushPendingSyncRef.get
-      let duePoll := now - (← lastSyncMsRef.get) >= 15000
+      let duePoll := now - (← lastSyncMsRef.get) >= 60000
       if pend || duePoll then
         pushPendingSyncRef.set false
         let _ ← syncChats sharedBase wRef
-        if ← notifDirtyRef.get then
+        if ← bgChangedRef.get then
+          bgChangedRef.set false
           let bAfter ← beeperRef.get
           if bAfter.activeChatIdx != 0xFF && bAfter.activeChatIdx.toNat < bAfter.chats.length then
             let _ ← syncMessages sharedBase wRef bAfter.activeChatIdx
-        dirty := true
+          dirty := true
   let newNotif ← notifDirtyRef.get
   if newNotif then
     notifDirtyRef.set false
@@ -1797,11 +1810,11 @@ def selfTestBeeper (scratchBase : UInt64) : BaseIO Bool := do
   let escOk := asciiEqBytes esc "hi \\\"a\\\"\\\\b c"
 
   let dnsQOk :=
-    match buildDnsQueryA 0x5301 "silo.wuli.nu".toUTF8 with
+    match buildDnsQueryA 0x5301 "test.host.io".toUTF8 with
     | some q => q.size == 30 && q.get! 12 == 4 && q.get! 17 == 4 && q.get! 22 == 2
     | none => false
   let dnsAnsOk :=
-    match buildDnsQueryA 0x5301 "silo.wuli.nu".toUTF8 with
+    match buildDnsQueryA 0x5301 "test.host.io".toUTF8 with
     | some q => Id.run do
       if q.size != 30 then return false
       let mut full := ((q.set! 2 0x81).set! 3 0x80).set! 7 1

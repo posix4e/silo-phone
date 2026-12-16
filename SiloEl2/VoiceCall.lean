@@ -57,6 +57,7 @@ initialize uiDirtyRef         : IO.Ref Bool   ← IO.mkRef false
 initialize autoSwitchPhoneRef : IO.Ref Bool   ← IO.mkRef false
 initialize audioInitDoneRef   : IO.Ref Bool   ← IO.mkRef false
 initialize audioMaskRef       : IO.Ref UInt64 ← IO.mkRef 0
+initialize hapticsEnabledRef  : IO.Ref Bool   ← IO.mkRef false
 
 private def buildArpRequestFrame (myMacHi myMacLo myIp targetIp : UInt32) : ByteArray := Id.run do
   let mut f := ByteArray.emptyWithCapacity 42
@@ -171,19 +172,14 @@ def probeAudio (isStallion : Bool) : BaseIO String := do
   return "AUDIO: init=" ++ Console.hex64Str initWord ++ "\n"
 
 private def pulseRing (isStallion : Bool) : BaseIO Unit := do
-  if isStallion then return ()
-  if !(← audioInitDoneRef.get) then return ()
+  if isStallion || !(← hapticsEnabledRef.get) || !(← audioInitDoneRef.get) then return ()
   let _ ← Audio.audioRingtone 0
 
 private def pulseClick (isStallion : Bool) : BaseIO Unit := do
-  if isStallion then return ()
-  if !(← audioInitDoneRef.get) then return ()
+  if isStallion || !(← hapticsEnabledRef.get) || !(← audioInitDoneRef.get) then return ()
   let _ ← Audio.audioDtmfTone 1
 
-def pulseMsgNotif (isStallion : Bool) : BaseIO Unit := do
-  if isStallion then return ()
-  if !(← audioInitDoneRef.get) then return ()
-  let _ ← Audio.audioRingtone 2
+def pulseMsgNotif (_isStallion : Bool) : BaseIO Unit := pure ()
 
 def sendRegister (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
   let gwIp ← gwIpRef.get

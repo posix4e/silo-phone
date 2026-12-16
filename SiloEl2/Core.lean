@@ -86,8 +86,8 @@ private def stageEl1Initrd (initrdS initrdE guestBase : UInt64) : BaseIO UInt64 
   Hal.dcacheCivac (initrdS + rawStart) tailWin
   let p4 ← scanRangeForEl1 initrdS initrdE guestBase startAligned limit (if (initrdS &&& 3) == 0 then 4 else 1)
   if p4 > 0 then return p4
-  -- 3. Unaligned 1-byte fallback over final 128 KiB if vendor ramdisk size wasn't 4-byte aligned
-  let unalOff := if limit > 0x00020000 then limit - 0x00020000 else 0
+  -- 3. Unaligned 1-byte fallback over final 768 KiB if vendor ramdisk size wasn't 4-byte aligned
+  let unalOff := if limit > 0x000C0000 then limit - 0x000C0000 else 0
   scanRangeForEl1 initrdS initrdE guestBase unalOff limit 1
 
 @[export silo_el2_lean_trap]
@@ -627,6 +627,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       else stageEl1Initrd (← Hal.embedEl1Start) (← Hal.embedEl1End) guestBase
     let stagedLen := if initrdLen > 0 then initrdLen else embedLen
     let stagedLenRef ← IO.mkRef stagedLen
+    let stPreEl1 ← stRef.get
     let mirageLine ←
       if stagedLen > 0 then do
         if initrdLen > 0 then
@@ -644,6 +645,11 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
           Console.puts scratchBase "EL1 initrd miss   : hdr0="; Console.putHex64 scratchBase h0
           Console.puts scratchBase " tail0="; Console.putHex64 scratchBase tailGuess; Console.println scratchBase ""
         pure "EL1 MirageOS: no initrd ramdisk"
+    let stPostEl1 ← stRef.get
+    let bootEl1FbOk :=
+      stagedLen > 0 &&
+      (stPostEl1.trapsFbAccepted > stPreEl1.trapsFbAccepted) &&
+      (← Oled.getEl1FbStatus).el2Verified
     let tInitrd ← Hal.timeMs
 
     let ufsProbe ← Hal.probeRd32 0x13200000
@@ -676,7 +682,8 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
 
     let tPreOled ← Hal.timeMs
     Oled.drawTrustedTopBar fb boardTag false true 0
-    Oled.drawBootDashboard fb boardTag pinGateOk true ufsCap pcieWord touchInitWord usbProbe.toUInt64 mirageLine
+    if !bootEl1FbOk then
+      Oled.drawBootDashboard fb boardTag pinGateOk true ufsCap pcieWord touchInitWord usbProbe.toUInt64 mirageLine
     let tOled ← Hal.timeMs
     Console.puts scratchBase "Boot Timing (ms)  : fdt="; Console.putDec scratchBase (tFdt - t0)
     Console.puts scratchBase " initrd="; Console.putDec scratchBase (tInitrd - tFdt)
@@ -687,8 +694,8 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       if usbProbe != 0xDEADFA17 then Usb.usbInit usbArena false isStallion
       else pure 0xDEADFA17
     Console.puts scratchBase "HW Usb DWC3       : "; Console.putHex64 scratchBase usbInitWord; Console.println scratchBase ""
-    let el1FbReadyRef ← IO.mkRef false
-    let el1FbViewRef ← IO.mkRef false
+    let el1FbReadyRef ← IO.mkRef bootEl1FbOk
+    let el1FbViewRef ← IO.mkRef bootEl1FbOk
     let lastTouchDownRef ← IO.mkRef false
     let touchDownXRef ← IO.mkRef (0 : UInt32)
     let touchDownYRef ← IO.mkRef (0 : UInt32)
@@ -727,6 +734,8 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       dialBcdRef := dialBcdRef
       dialLenRef := dialLenRef
     }
+    if bootEl1FbOk then
+      let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
     let onExtraCmd : UInt8 → BaseIO String := fun c => do
       if c == 0x4D then -- 'M'
         let curLen ← dashCtx.stagedLenRef.get

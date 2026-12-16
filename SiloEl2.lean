@@ -28,4 +28,5 @@ import SiloEl2.CameraCsis
 import SiloEl2.CameraDebayer
 import SiloEl2.Camera
 import SiloEl2.NvConfig
+import SiloEl2.WinnowHost
 import SiloEl2.Core

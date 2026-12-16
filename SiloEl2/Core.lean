@@ -28,6 +28,7 @@ import SiloEl2.CameraCsis
 import SiloEl2.CameraDebayer
 import SiloEl2.Camera
 import SiloEl2.NvConfig
+import SiloEl2.WinnowHost
 
 /-! Top-Level 3-Layer Pure Lean 4 Silo EL2 Core (`silo_el2_lean_main`, `silo_el2_lean_trap`). -/
 
@@ -55,8 +56,10 @@ private def checkMagicAt (initrdS initrdE off guestBase : UInt64) : BaseIO UInt6
   if magic != WifiKexec.el1FbMagic then return 0
   let plen ← Hal.rd64LeMem (hdr + 8)
   let ehash ← Hal.rd64LeMem (hdr + 16)
+  let tag ← Hal.rd64LeMem (hdr + 24)
   let initrdLen := initrdE - initrdS
-  if plen == 0 || plen > WifiKexec.kexecEl1Max || off + 64 + plen > initrdLen then return 0
+  let maxLen := if tag == WinnowHost.winnowTagMagic then WinnowHost.winnowEl1Max else WifiKexec.kexecEl1Max
+  if plen == 0 || plen > maxLen || off + 64 + plen > initrdLen then return 0
   let got ← Hal.fnv1a64Mem (hdr + 64) plen.toNat
   if got != ehash then return 0
   Hal.memmove guestBase (hdr + 64) plen
@@ -104,7 +107,10 @@ def el2LeanTrap (tfPa esr far : UInt64) : BaseIO Unit := do
     match ← trapWifiSlot.get with
     | some wRef => WifiKexec.pumpL2Once wRef stRef true
     | none => pure ()
-  Stage2.handleTrap stRef pumpFn tfPa esr far
+  let winnowFn : UInt64 → UInt64 → UInt64 → UInt64 → BaseIO UInt64 := fun op a0 a1 a2 => do
+    let st ← stRef.get
+    WinnowHost.handleWinnowHvc (← trapWifiSlot.get) st.sharedBase op a0 a1 a2
+  Stage2.handleTrap stRef pumpFn winnowFn tfPa esr far
 
 private def trimCtrlTail (s : String) : String :=
   let utf := s.toUTF8
@@ -121,17 +127,20 @@ private def trimCtrlTail (s : String) : String :=
       chars := Char.ofNat b.toNat :: chars
     return String.ofList chars.reverse
 
-private def runStagedEl1 (scratchBase sharedBase guestBase stagedLen : UInt64) : BaseIO String := do
+private def runStagedEl1WithSp (scratchBase sharedBase guestBase spOff stagedLen : UInt64) : BaseIO String := do
   if stagedLen == 0 then return "EL1 MirageOS: nothing staged"
   Console.clearEl1Capture scratchBase
   Hal.dcacheCivac guestBase stagedLen
   Hal.icIallu
-  let rc ← Hal.callEl1 guestBase (guestBase + 0x00300000) 0 sharedBase guestBase (guestBase + Stage2.guestSize)
+  let rc ← Hal.callEl1 guestBase (guestBase + spOff) 0 sharedBase guestBase (guestBase + Stage2.guestSize)
   let cap ← Console.readEl1Capture scratchBase
   let raw := match String.fromUTF8? cap with
     | some s => trimCtrlTail s
     | none => ""
   return if raw == "" then "EL1 MirageOS rc=" ++ Nat.repr rc.toNat else raw
+
+private def runStagedEl1 (scratchBase sharedBase guestBase stagedLen : UInt64) : BaseIO String :=
+  runStagedEl1WithSp scratchBase sharedBase guestBase WinnowHost.silophoneEl1SpOff stagedLen
 
 private structure HwDashCtx where
   fb               : Hal.FbSurface
@@ -145,9 +154,12 @@ private structure HwDashCtx where
   scratchBase      : UInt64
   sharedBase       : UInt64
   guestBase        : UInt64
+  fdtInitrdS       : UInt64
+  fdtInitrdE       : UInt64
   stRef            : IO.Ref Stage2.TrapState
   wRef             : IO.Ref WifiKexec.WdevState
   stagedLenRef     : IO.Ref UInt64
+  winnowActiveRef  : IO.Ref Bool
   el1FbReadyRef    : IO.Ref Bool
   el1FbViewRef     : IO.Ref Bool
   lastTouchDownRef : IO.Ref Bool
@@ -216,8 +228,10 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
   Hal.wr64 (ctx.sharedBase + 568) pack71
   Hal.wr64 (ctx.sharedBase + 576) ((ctx.fb.width.toUInt64 <<< 16) ||| ctx.fb.height.toUInt64)
   Hal.dcacheCivac ctx.sharedBase 1024
+  let isWinnow ← ctx.winnowActiveRef.get
+  let spOff := if isWinnow then WinnowHost.winnowEl1SpOff else WinnowHost.silophoneEl1SpOff
   let t0 ← Hal.timeMs
-  let rc ← Hal.callEl1 ctx.guestBase (ctx.guestBase + 0x00300000) (ctx.scratchBase + 0x7F00)
+  let rc ← Hal.callEl1 ctx.guestBase (ctx.guestBase + spOff) (ctx.scratchBase + 0x7F00)
     ctx.sharedBase ctx.guestBase (ctx.guestBase + Stage2.guestSize)
   let t1 ← Hal.timeMs
   Hal.dcacheCivac (ctx.sharedBase + 640) 64
@@ -227,7 +241,53 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
   let scrollPx ← Hal.rd64 (ctx.sharedBase + 664)
   return (rc, tab, actId, actArg, scrollPx, t1 - t0)
 
+private def switchToWinnow (ctx : HwDashCtx) : BaseIO Bool := do
+  WinnowHost.setWinnowActive false
+  ctx.winnowActiveRef.set false
+  WinnowHost.wipeTransientShm ctx.sharedBase
+  Hal.memzero ctx.guestBase Stage2.guestSize
+  Hal.dcacheCivac ctx.guestBase Stage2.guestSize
+  let wLen ← stageEl1Initrd (← Hal.embedWinnowStart) (← Hal.embedWinnowEnd) ctx.guestBase
+  if wLen == 0 then
+    -- Fallback: re-stage SiloPhone cleanly so UI never blacks out
+    let sLen ← stageEl1Initrd ctx.fdtInitrdS ctx.fdtInitrdE ctx.guestBase
+    let sLen' ← if sLen > 0 then pure sLen else stageEl1Initrd (← Hal.embedEl1Start) (← Hal.embedEl1End) ctx.guestBase
+    if sLen' > 0 then
+      ctx.stagedLenRef.set sLen'
+      let _ ← runStagedEl1WithSp ctx.scratchBase ctx.sharedBase ctx.guestBase WinnowHost.silophoneEl1SpOff sLen'
+    return false
+  ctx.stagedLenRef.set wLen
+  WinnowHost.setWinnowActive true
+  ctx.winnowActiveRef.set true
+  Hal.wr64 (ctx.sharedBase + 512) 0
+  Hal.wr64 (ctx.sharedBase + 576) ((ctx.fb.width.toUInt64 <<< 16) ||| ctx.fb.height.toUInt64)
+  Hal.dcacheCivac ctx.sharedBase 1024
+  let _ ← runStagedEl1WithSp ctx.scratchBase ctx.sharedBase ctx.guestBase WinnowHost.winnowEl1SpOff wLen
+  Console.println ctx.scratchBase ("[EL2/SILO] Switched guest -> Winnow Signet EL1 (" ++ Nat.repr wLen.toNat ++ " B)")
+  return true
+
+private def switchBackToSilo (ctx : HwDashCtx) : BaseIO Bool := do
+  WinnowHost.setWinnowActive false
+  ctx.winnowActiveRef.set false
+  WinnowHost.wipeTransientShm ctx.sharedBase
+  Hal.memzero ctx.guestBase Stage2.guestSize
+  Hal.dcacheCivac ctx.guestBase Stage2.guestSize
+  let sLen ← stageEl1Initrd ctx.fdtInitrdS ctx.fdtInitrdE ctx.guestBase
+  let sLen' ← if sLen > 0 then pure sLen else stageEl1Initrd (← Hal.embedEl1Start) (← Hal.embedEl1End) ctx.guestBase
+  if sLen' == 0 then return false
+  ctx.stagedLenRef.set sLen'
+  Hal.wr64 (ctx.sharedBase + 512) 0
+  Hal.wr64 (ctx.sharedBase + 576) ((ctx.fb.width.toUInt64 <<< 16) ||| ctx.fb.height.toUInt64)
+  Hal.dcacheCivac ctx.sharedBase 1024
+  let _ ← runStagedEl1WithSp ctx.scratchBase ctx.sharedBase ctx.guestBase WinnowHost.silophoneEl1SpOff sLen'
+  Console.println ctx.scratchBase ("[EL2/SILO] Switched guest -> SiloPhone EL1 (" ++ Nat.repr sLen'.toNat ++ " B)")
+  return true
+
 private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO Bool := do
+  if actId == 26 then
+    return (← switchToWinnow ctx)
+  if actId == 27 then
+    return (← switchBackToSilo ctx)
   if actId == 13 then
     let _ ← WifiBoot.scanWifiForUi ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef
     return true
@@ -305,14 +365,20 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
 
 private def handleHotLoadedEl1 (ctx : HwDashCtx) (plen ehash : UInt64) : BaseIO String := do
   ctx.stagedLenRef.set plen
+  let hdrTag ← Hal.rd64LeMem (ctx.scratchBase + 0x5818)
+  let isWinnow := hdrTag == WinnowHost.winnowTagMagic
+  WinnowHost.setWinnowActive isWinnow
+  ctx.winnowActiveRef.set isWinnow
+  let spOff := if isWinnow then WinnowHost.winnowEl1SpOff else WinnowHost.silophoneEl1SpOff
   Hal.wr64 (ctx.sharedBase + 512) 0
+  Hal.wr64 (ctx.sharedBase + 576) ((ctx.fb.width.toUInt64 <<< 16) ||| ctx.fb.height.toUInt64)
   Hal.dcacheCivac ctx.sharedBase 1024
   let stBefore ← ctx.stRef.get
   Console.clearEl1Capture ctx.scratchBase
   Hal.dcacheCivac ctx.guestBase plen
   Hal.icIallu
   let t0 ← Hal.timeMs
-  let rc ← Hal.callEl1 ctx.guestBase (ctx.guestBase + 0x00300000) (ctx.scratchBase + 0x7F00)
+  let rc ← Hal.callEl1 ctx.guestBase (ctx.guestBase + spOff) (ctx.scratchBase + 0x7F00)
     ctx.sharedBase ctx.guestBase (ctx.guestBase + Stage2.guestSize)
   let t1 ← Hal.timeMs
   let stAfter ← ctx.stRef.get
@@ -709,10 +775,13 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
 
     let stagedLen ← stageEl1Initrd fdt.initrdStart fdt.initrdEnd guestBase
     if stagedLen > 0 then
+      let qemuWinnow := (← Hal.rd64LeMem (fdt.initrdStart + 24)) == WinnowHost.winnowTagMagic
+      WinnowHost.setWinnowActive qemuWinnow
+      let qemuSpOff := if qemuWinnow then WinnowHost.winnowEl1SpOff else WinnowHost.silophoneEl1SpOff
       Console.puts scratchBase "EL1 INITRD -> STAGED payload="; Console.putDec scratchBase stagedLen; Console.println scratchBase " B"
       Console.println scratchBase "[EL2/SILO] Dropping into caged EL1 MirageOS Unikernel...\n"
       Hal.icIallu
-      Hal.enterEl1 guestBase (guestBase + 0x00300000) 0 sharedBase guestBase (guestBase + Stage2.guestSize)
+      Hal.enterEl1 guestBase (guestBase + qemuSpOff) 0 sharedBase guestBase (guestBase + Stage2.guestSize)
       return ()
     Hal.psciOff
     return ()
@@ -802,6 +871,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     Console.puts scratchBase "HW Usb DWC3       : "; Console.putHex64 scratchBase usbInitWord; Console.println scratchBase ""
     let el1FbReadyRef ← IO.mkRef bootEl1FbOk
     let el1FbViewRef ← IO.mkRef bootEl1FbOk
+    let winnowActiveRef ← IO.mkRef false
     let lastTouchDownRef ← IO.mkRef false
     let touchDownXRef ← IO.mkRef (0 : UInt32)
     let touchDownYRef ← IO.mkRef (0 : UInt32)
@@ -824,9 +894,12 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       scratchBase := scratchBase
       sharedBase := sharedBase
       guestBase := guestBase
+      fdtInitrdS := fdt.initrdStart
+      fdtInitrdE := fdt.initrdEnd
       stRef := stRef
       wRef := wRef
       stagedLenRef := stagedLenRef
+      winnowActiveRef := winnowActiveRef
       el1FbReadyRef := el1FbReadyRef
       el1FbViewRef := el1FbViewRef
       lastTouchDownRef := lastTouchDownRef

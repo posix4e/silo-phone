@@ -29,6 +29,9 @@ private def hvcYield        : UInt64 := 7
 private def hvcNetKick      : UInt64 := 8
 private def hvcTimeMs       : UInt64 := 9
 private def hvcConsoleWrite : UInt64 := 10
+private def hvcWinnowRng    : UInt64 := 11
+private def hvcWinnowKv     : UInt64 := 12
+private def hvcWinnowNet    : UInt64 := 13
 
 structure TrapState where
   scratchBase        : UInt64
@@ -136,7 +139,9 @@ def resetSharedAndSentinel (sharedBase guestBase : UInt64) : BaseIO Unit := do
 private def isPrintableOrTabNl (b : UInt8) : Bool :=
   (b >= 0x20 && b <= 0x7E) || b == 10 || b == 13 || b == 9
 
-def handleTrap (stateRef : IO.Ref TrapState) (pumpNetFn : BaseIO Unit) (tfPa esr far : UInt64) : BaseIO Unit := do
+def handleTrap (stateRef : IO.Ref TrapState) (pumpNetFn : BaseIO Unit)
+    (winnowHvcFn : UInt64 → UInt64 → UInt64 → UInt64 → BaseIO UInt64)
+    (tfPa esr far : UInt64) : BaseIO Unit := do
   let ec := (esr >>> 26) &&& 0x3F
   let st ← stateRef.get
   let sc := st.scratchBase
@@ -243,6 +248,11 @@ def handleTrap (stateRef : IO.Ref TrapState) (pumpNetFn : BaseIO Unit) (tfPa esr
 
     if op == hvcTimeMs then
       Hal.wr64 tfPa (← Hal.timeMs)
+      return ()
+
+    if op == hvcWinnowRng || op == hvcWinnowKv || op == hvcWinnowNet then
+      let a2 ← Hal.rd64 (tfPa + 24)
+      Hal.wr64 tfPa (← winnowHvcFn op a0 a1 a2)
       return ()
 
     if op == hvcYield || op == hvcNetKick then

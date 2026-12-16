@@ -888,7 +888,9 @@ static void build_settings_screen(struct jbuf * j, const struct el1_ui_state * s
                   "title3", lockdown ? "positive" : "standard", 0, 0, 0);
     jb_ch(j, ',');
     jb_toggle(j, "Lockdown (Shield)", lockdown);
-    jb_raw(j, "],\"footer\":\"Hardware-enforced Silo Shield controls\",\"header\":\"Security\",\"t\":\"section\"},");
+    jb_ch(j, ',');
+    jb_button(j, "Winnow", "primary", 1);
+    jb_raw(j, "],\"footer\":\"Hardware-enforced Silo Shield & EL1 apps\",\"header\":\"Security\",\"t\":\"section\"},");
 
     /* Section 2: Radios */
     jb_raw(j, "{\"c\":[");
@@ -1243,11 +1245,13 @@ static void build_vault_screen(struct jbuf * j, uint64_t flags, uint64_t pack70,
     jb_labeled(j, "USB",   s2mpu_label(s2_usb));
     jb_raw(j, "],\"footer\":\"Hardware-enforced Stage-2 isolation summary\",\"header\":\"Hardware Vault\",\"t\":\"section\"},");
 
+    jb_raw(j, "{\"c\":[");
     if (has_camera) {
-        jb_raw(j, "{\"c\":[");
         jb_button(j, "Open Live Camera", "secondary", 1);
-        jb_raw(j, "],\"footer\":\"Launch Rear UW Camera view\",\"header\":\"Device Apps\",\"t\":\"section\"},");
+        jb_ch(j, ',');
     }
+    jb_button(j, "Winnow", "primary", 1);
+    jb_raw(j, "],\"footer\":\"Launch isolated EL1 apps (Winnow Signet Wallet)\",\"header\":\"Device Apps\",\"t\":\"section\"},");
 
     jb_raw(j, "{\"c\":[");
     jb_button(j, "Lock Device", "destructive", 1);
@@ -1452,6 +1456,7 @@ static void dispatch_tap(struct el1_ui_state * st, volatile uint64_t * shm,
         else if (str_eq_el1(lbl, "Boot 5G Modem"))      { *out_action_id = 5ULL; }
         else if (str_eq_el1(lbl, "Lock Modem"))         { *out_action_id = 6ULL; }
         else if (str_eq_el1(lbl, "Fetch Web"))          { *out_action_id = 7ULL; }
+        else if (str_eq_el1(lbl, "Winnow"))             { *out_action_id = 26ULL; }
     } else if (st->selected_tab == 0u) {
         if (lbl[0] >= '0' && lbl[0] <= '9' && lbl[1] == '\0') {
             *out_action_id = 8ULL;
@@ -1613,6 +1618,7 @@ static void dispatch_tap(struct el1_ui_state * st, volatile uint64_t * shm,
         }
     } else if (st->selected_tab == 2u) {
         if (str_eq_el1(lbl, "Open Live Camera")) { *out_action_id = 11ULL; *out_action_arg = 2ULL; }
+        else if (str_eq_el1(lbl, "Winnow")) { *out_action_id = 26ULL; }
         else if (str_eq_el1(lbl, "Lock Device")) { *out_action_id = 12ULL; }
     }
 }

@@ -685,6 +685,18 @@ el2_hal_embed_el1_end:
     add  x0, x0, :lo12:silo_embedded_el1_end
     ret
 
+.globl el2_hal_embed_winnow_start
+el2_hal_embed_winnow_start:
+    adrp x0, silo_embedded_winnow_start
+    add  x0, x0, :lo12:silo_embedded_winnow_start
+    ret
+
+.globl el2_hal_embed_winnow_end
+el2_hal_embed_winnow_end:
+    adrp x0, silo_embedded_winnow_end
+    add  x0, x0, :lo12:silo_embedded_winnow_end
+    ret
+
 .section .rodata, "a"
 .balign 64
 .globl silo_embedded_el1_start
@@ -694,3 +706,12 @@ silo_embedded_el1_start:
     .incbin SILO_EMBED_EL1_IMG
 #endif
 silo_embedded_el1_end:
+
+.balign 64
+.globl silo_embedded_winnow_start
+.globl silo_embedded_winnow_end
+silo_embedded_winnow_start:
+#ifdef SILO_EMBED_WINNOW_IMG
+    .incbin SILO_EMBED_WINNOW_IMG
+#endif
+silo_embedded_winnow_end:

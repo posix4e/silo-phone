@@ -540,7 +540,7 @@ private def httpRequestAfterSyn
     return (acc.status, 0, 0)
   return (acc.status, acc.hdrEnd, acc.rxLen - acc.hdrEnd)
 
-private def httpRequestToPhysBufOnce
+def httpRequestToPhysBufOnce
     (wRef : IO.Ref WifiKexec.WdevState) (dstIp : UInt32) (dstPort : UInt16)
     (reqBytes : @& ByteArray) (rxBufPa : UInt64) (rxCap : Nat) : BaseIO (UInt16 × Nat × Nat) := do
   if reqBytes.size == 0 || reqBytes.size > 1460 then return (0, 0, 0)
@@ -562,7 +562,7 @@ private def httpRequestToPhysBufOnce
     | some srvSeq0 =>
       httpRequestAfterSyn wRef dstMacHi dstMacLo dstIp myIp sport dstPort mySeq0 srvSeq0 reqBytes rxBufPa rxCap
 
-private def httpRequestToPhysBuf
+def httpRequestToPhysBuf
     (wRef : IO.Ref WifiKexec.WdevState) (dstIp : UInt32) (dstPort : UInt16)
     (reqBytes : @& ByteArray) (rxBufPa : UInt64) (rxCap : Nat) : BaseIO (UInt16 × Nat × Nat) := do
   let r1 ← httpRequestToPhysBufOnce wRef dstIp dstPort reqBytes rxBufPa rxCap
@@ -936,7 +936,7 @@ private partial def rxTlsHttpLoop
     Hal.delayMs 2
     rxTlsHttpLoop wRef dstMacHi dstMacLo dstIp myIp sport dstPort reqBytes rxBufPa rxCap t0 lastRxMs acc (rem - 1)
 
-private def httpsRequestToPhysBufOnce
+def httpsRequestToPhysBufOnce
     (wRef : IO.Ref WifiKexec.WdevState) (dstIp : UInt32) (dstPort : UInt16)
     (pubHost spkiPin reqBytes : @& ByteArray) (rxBufPa : UInt64) (rxCap : Nat) :
     BaseIO (UInt16 × Nat × Nat) := do
@@ -1029,7 +1029,7 @@ private def httpsRequestToPhysBufOnce
         return (0, 0, 0)
       return (acc.status, acc.hdrEnd, acc.rxLen - acc.hdrEnd)
 
-private def httpsRequestToPhysBuf
+def httpsRequestToPhysBuf
     (wRef : IO.Ref WifiKexec.WdevState) (dstIp : UInt32) (dstPort : UInt16)
     (pubHost spkiPin reqBytes : @& ByteArray) (rxBufPa : UInt64) (rxCap : Nat) :
     BaseIO (UInt16 × Nat × Nat) := do

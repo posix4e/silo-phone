@@ -978,7 +978,9 @@ private def receiveEl1OverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
   if magic != 0x46314C454F4C4953 then return none -- "SILOEL1F" LE
   let plen ← Hal.rd64LeMem (hdrPa + 8)
   let ehash ← Hal.rd64LeMem (hdrPa + 16)
-  if plen == 0 || plen > 0x00200000 then return none
+  let tag ← Hal.rd64LeMem (hdrPa + 24)
+  let maxLen : UInt64 := if tag == 0x3130574F4E4E4957 then 0x00380000 else 0x00200000
+  if plen == 0 || plen > maxLen then return none
   if !(← usbRxExactToMem arena isQemuVirt guestBase plen 15000) then return none
   let got ← Hal.fnv1a64Mem guestBase plen.toNat
   if got != ehash then return none

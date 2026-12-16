@@ -239,6 +239,7 @@ need = [
     "EL1 FB PARITY: fb=0xc3acec6511402486 owner=0xac49e30eed757a05 nodes=32 glyphs=343 issues=0",
     "Blob VM finished: 8/8 passed",
     "STATUS: ALL CHECKS PASSED!",
+    "QEMU CellBG/Slab   : PASS",
 ]
 missing = [s for s in need if s not in out]
 if missing:

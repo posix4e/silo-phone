@@ -5494,6 +5494,103 @@ static void probe_ufs_super_wifi_fw(uint64_t ufs_dma_phys) {
 #define MODEM_RFCFG_RAW_MAX   0x00800000u
 #define MODEM_RFCFG_GZ_BASE   0x86800000ULL /* 4 MiB compressed RF_CFG.gz UFS read DRAM */
 #define MODEM_RFCFG_GZ_MAX    0x00400000u
+#define MODEM_UDL_SLAB_BASE   MODEM_RFCFG_GZ_BASE /* Reused after RF_CFG gunzip completes (zero .bss!) */
+#define MODEM_UDL_SLAB_SIZE   0x00080000u         /* 512 KiB = 8 x 64 KiB aligned UFS READ(10) bursts */
+
+typedef uint32_t (*modem_slab_fill_fn)(void * ctx, uint32_t off, uint8_t * dst, uint32_t len);
+
+typedef struct {
+    uint8_t *    buf;
+    uint32_t     cap;
+    const void * tag_fs;
+    uint32_t     tag_ino;
+    uint32_t     base_off;
+    uint32_t     valid_len;
+    uint32_t     hits;
+    uint32_t     misses;
+} modem_udl_slab_t;
+
+static modem_udl_slab_t g_udl_slab;
+
+static void modem_udl_slab_invalidate(modem_udl_slab_t * s) {
+    if (!s) return;
+    s->tag_fs    = NULL;
+    s->tag_ino   = 0u;
+    s->base_off  = 0u;
+    s->valid_len = 0u;
+}
+
+static void modem_udl_slab_reset(modem_udl_slab_t * s, uint8_t * buf, uint32_t cap) {
+    if (!s) return;
+    s->buf       = buf;
+    s->cap       = cap;
+    s->tag_fs    = NULL;
+    s->tag_ino   = 0u;
+    s->base_off  = 0u;
+    s->valid_len = 0u;
+    s->hits      = 0u;
+    s->misses    = 0u;
+}
+
+static void modem_udl_slab_bind(modem_udl_slab_t * s, uint8_t * buf, uint32_t cap) {
+    if (!s) return;
+    if (s->buf != buf || s->cap != cap) {
+        modem_udl_slab_reset(s, buf, cap);
+    }
+}
+
+static uint32_t modem_udl_slab_read(modem_udl_slab_t * s, const void * tag_fs, uint32_t tag_ino,
+                                    modem_slab_fill_fn fill_fn, void * fill_ctx,
+                                    uint32_t file_off, uint8_t * dst, uint32_t len) {
+    if (!fill_fn || !dst || len == 0u) return 0u;
+    if (!s || !s->buf || s->cap < 4096u) {
+        return fill_fn(fill_ctx, file_off, dst, len);
+    }
+    uint32_t copied = 0u;
+    uint32_t cur    = file_off;
+    while (copied < len) {
+        int hit = (s->tag_fs == tag_fs && s->tag_ino == tag_ino &&
+                   cur >= s->base_off && cur < (s->base_off + s->valid_len));
+        if (!hit) {
+            uint32_t aligned_off = cur & ~0xFFFu;
+            uint32_t got = fill_fn(fill_ctx, aligned_off, s->buf, s->cap);
+            s->tag_fs    = tag_fs;
+            s->tag_ino   = tag_ino;
+            s->base_off  = aligned_off;
+            s->valid_len = got;
+            s->misses++;
+            if (got == 0u || cur >= (aligned_off + got)) break;
+        } else {
+            s->hits++;
+        }
+        uint32_t rel   = cur - s->base_off;
+        uint32_t avail = s->valid_len - rel;
+        uint32_t take  = len - copied;
+        if (take > avail) take = avail;
+        memcpy(dst + copied, s->buf + rel, take);
+        copied += take;
+        cur    += take;
+    }
+    return copied;
+}
+
+typedef struct {
+    ext4_file_cache_t * fc;
+    uint64_t            ufs_dma;
+} modem_ext4_slab_ctx_t;
+
+static uint32_t modem_ext4_slab_fill(void * ctx, uint32_t off, uint8_t * dst, uint32_t len) {
+    modem_ext4_slab_ctx_t * ec = (modem_ext4_slab_ctx_t *)ctx;
+    return ext4_read_cached_bytes(ec->fc, ec->ufs_dma, off, dst, len);
+}
+
+static uint32_t modem_udl_slab_read_ext4(modem_udl_slab_t * s, ext4_file_cache_t * fc,
+                                         uint64_t ufs_dma, uint32_t file_off,
+                                         uint8_t * dst, uint32_t len) {
+    modem_ext4_slab_ctx_t ec = { fc, ufs_dma };
+    return modem_udl_slab_read(s, (const void *)fc->fs, fc->ino,
+                               modem_ext4_slab_fill, &ec, file_off, dst, len);
+}
 #define MODEM_FMT_TXQ_HEAD    (MODEM_IPC_BASE + 0x08ULL)
 #define MODEM_FMT_TXQ_TAIL    (MODEM_IPC_BASE + 0x0CULL)
 #define MODEM_FMT_RXQ_HEAD    (MODEM_IPC_BASE + 0x10ULL)
@@ -8288,6 +8385,9 @@ static uint32_t modem_udl_lookup_toc(uint32_t stage_id, uint32_t * out_boff,
 }
 
 static uint32_t g_cell_bringup_active = 0u;
+static int  cell_bg_is_active(void);
+static void cell_bg_abort(const char * reason);
+static const char * cell_bg_status_text(uint32_t * out_color);
 
 static void modem_cell_oled_progress(const char * label, uint32_t pct) {
     if (!g_hw.is_qemu_virt && g_hw.fb_base) {
@@ -8423,6 +8523,14 @@ static void modem_udl_run_stage(uint32_t stage_id, uint32_t flags, uint32_t src_
 
             if (src_fs && src_ino != 0u) {
                 ext4_open_file_cache(&g_modem_file_cache, src_fs, ufs_dma, src_ino);
+                if (!g_hw.is_qemu_virt && g_modem_rfcfg_raw_valid != 0u) {
+                    modem_udl_slab_bind(&g_udl_slab, (uint8_t *)(uintptr_t)MODEM_UDL_SLAB_BASE,
+                                        MODEM_UDL_SLAB_SIZE);
+                } else {
+                    modem_udl_slab_reset(&g_udl_slab, NULL, 0u);
+                }
+                g_udl_slab.hits   = 0u;
+                g_udl_slab.misses = 0u;
             }
 
             uint32_t off = 0u;
@@ -8442,8 +8550,8 @@ static void modem_udl_run_stage(uint32_t stage_id, uint32_t flags, uint32_t src_
                 if (src_fs && src_ino != 0u && off < src_lim) {
                     uint64_t tu0 = modem_cntpct_now();
                     uint32_t rd_len = (src_lim - off < chunk) ? (src_lim - off) : chunk;
-                    uint32_t got    = ext4_read_cached_bytes(&g_modem_file_cache, ufs_dma,
-                                                             src_off + off, &g_modem_udl_frame[24], rd_len);
+                    uint32_t got    = modem_udl_slab_read_ext4(&g_udl_slab, &g_modem_file_cache, ufs_dma,
+                                                               src_off + off, &g_modem_udl_frame[24], rd_len);
                     ufs_tk += (modem_cntpct_now() - tu0);
                     if (src_kind == 0u && got != chunk) {
                         status = 12u;
@@ -8538,6 +8646,8 @@ done:
         usb_push_str(" tx="); usb_push_dec((tx_tk * 1000ULL) / frq);
         usb_push_str(" rx="); usb_push_dec((rx_tk * 1000ULL) / frq);
         usb_push_str(" multi="); usb_push_dec((uint64_t)(g_ufs_multi_state == 1 ? 1 : 0));
+        usb_push_str(" hits="); usb_push_dec((uint64_t)g_udl_slab.hits);
+        usb_push_str(" misses="); usb_push_dec((uint64_t)g_udl_slab.misses);
         usb_push_str("\n");
         usb_flush_tx_ms(10u);
     }
@@ -9242,6 +9352,48 @@ static uint32_t modem_raw_rx_poll_ch(
 static uint32_t g_cell_seen_4601      = 0u;
 static uint32_t g_cell_seen_4601_mask = 0u; /* bit 0 = ch 245 (Slot 0), bit 1 = ch 246 (Slot 1) */
 
+static uint32_t modem_fmt_drain_step_nb(uint32_t max_frames) {
+    if (g_hw.is_qemu_virt || max_frames == 0u) return 0u;
+    volatile uint32_t * ipc = (volatile uint32_t *)(uintptr_t)MODEM_IPC_BASE;
+    uint32_t popped = 0u;
+    while (popped < max_frames) {
+        el2_dcache_civac_range(MODEM_IPC_BASE, 0x40ULL);
+        if (ipc[0] == 0xDEADDEADu) break;
+        if (((silo_modem_probe_sim_det() >> 8) & 0x4u) == 0u) break;
+        uint32_t rx_h  = ipc[0x10u / 4u];
+        uint32_t rx_t  = ipc[0x14u / 4u];
+        uint32_t usage = silo_modem_udl_circ_usage(MODEM_FMT_RXQ_SIZE, rx_h, rx_t);
+        if (usage < 12u) break;
+        uint8_t hdr[12];
+        modem_udl_ring_copy_out(MODEM_FMT_RXQ_BUFF, MODEM_FMT_RXQ_SIZE, rx_t, hdr, 12u);
+        uint16_t sync = (uint16_t)hdr[0] | ((uint16_t)hdr[1] << 8);
+        uint16_t flen = (uint16_t)hdr[6] | ((uint16_t)hdr[7] << 8);
+        if (sync != 0xABCDu || flen < 12u || (uint32_t)flen > MODEM_FMT_RXQ_SIZE) break;
+        uint32_t tot = (uint32_t)flen + silo_modem_udl_pad8((uint32_t)flen);
+        if (usage < tot) break;
+        if (flen >= 20u && flen <= 1400u && (hdr[8] == 245u || hdr[8] == 246u)) {
+            uint8_t rcm[12];
+            uint32_t rcm_len_cp = (flen >= 24u) ? 12u : 8u;
+            modem_udl_ring_copy_out(MODEM_FMT_RXQ_BUFF, MODEM_FMT_RXQ_SIZE,
+                                    (rx_t + 12u) % MODEM_FMT_RXQ_SIZE, rcm, rcm_len_cp);
+            uint16_t rmid = (uint16_t)rcm[2] | ((uint16_t)rcm[3] << 8);
+            if (rcm[0] == 2u && rmid == 0x4601u) {
+                g_cell_seen_4601_mask |= (hdr[8] == 245u) ? 1u : 2u;
+                if (hdr[8] == ((g_cfg_cell_slot == 0u) ? 245u : 246u)) g_cell_seen_4601 = 1u;
+            } else if (flen >= 24u && rcm[0] == 2u && rmid == 0x0905u) {
+                modem_udl_ring_copy_out(MODEM_FMT_RXQ_BUFF, MODEM_FMT_RXQ_SIZE, rx_t, g_net_rx_buf, flen);
+                silo_nitz_capture_buf(flen);
+            }
+        }
+        el2_dcache_civac_range(MODEM_IPC_BASE, 0x40ULL);
+        ipc[0x14u / 4u] = silo_modem_udl_circ_advance(MODEM_FMT_RXQ_SIZE, rx_t, tot);
+        el2_dcache_civac_range(MODEM_IPC_BASE, 0x40ULL);
+        __asm__ __volatile__("dsb sy" ::: "memory");
+        popped++;
+    }
+    return popped;
+}
+
 static void modem_fmt_drain_ind(uint32_t duration_ms, uint32_t quiet_ms) {
     if (g_hw.is_qemu_virt) return;
     volatile uint32_t * ipc = (volatile uint32_t *)(uintptr_t)MODEM_IPC_BASE;
@@ -9445,6 +9597,7 @@ static uint32_t modem_cell_tx_lean_wait(uint32_t ch_id, uint32_t msg_id, uint32_
 
 static void modem_ensure_rfcfg_raw(int log_usb) {
     if (g_modem_rfcfg_raw_valid || g_hw.is_qemu_virt) return;
+    modem_udl_slab_invalidate(&g_udl_slab);
     if (!g_modem_ext4.valid || g_modem_rfcfg_ino == 0u ||
         g_modem_rfcfg_size < 18u || g_modem_rfcfg_size > MODEM_RFCFG_GZ_MAX) return;
     uint64_t ufs_dma = (uint64_t)(uintptr_t)g_ufs_dma_buf;
@@ -9490,6 +9643,9 @@ static void modem_cell_log_abort_diag(const char * tag, uint32_t idx, uint32_t r
 }
 
 static void modem_standalone_cell_bringup(int log_usb, uint32_t * s2mpu_mode_out, uint64_t * modem_word_out) {
+    if (cell_bg_is_active()) {
+        cell_bg_abort("MANUAL");
+    }
     g_cell_data_up     = 0u;
     g_cell_reg_state   = 0u;
     g_cell_rat         = 0u;
@@ -11183,7 +11339,7 @@ static void handle_svl1_frame(uint32_t flen) {
             g_lock_state        = 0u;
             g_screen_blanked    = 0u;
             g_lock_fp_status    = 3u;
-            if (!g_auto_net_ran && g_vault_auto_net) g_post_pin_auto_net_pend = 1u;
+            if (!g_auto_net_ran && !cell_bg_is_active() && g_vault_auto_net) g_post_pin_auto_net_pend = 1u;
             vault_hydrate_settings_from_slots();
             tx_n = silo_secret_svl1_build_ack8(0x82u, seq, 1u, g_secret_fp32);
         } else {
@@ -19499,6 +19655,7 @@ static void shield_apply_wifi(int on) {
 static void shield_apply_cellular(int on) {
     g_cfg_cell_en = on ? 1u : 0u;
     if (!on) {
+        cell_bg_abort("CELL_OFF");
         g_cell_data_up = 0u;
         if (!g_hw.is_qemu_virt) {
             (void)silo_modem_power_off_s5400();
@@ -19515,6 +19672,7 @@ static void shield_apply_airplane(int on) {
     /* Independent from Lockdown! Never modifies g_cfg_lockdown or g_cfg_wifi_en / g_cfg_cell_en. */
     g_cfg_airplane = on ? 1u : 0u;
     if (on) {
+        cell_bg_abort("AIRPLANE");
         g_cell_data_up = 0u;
         if (!g_hw.is_qemu_virt) {
             (void)silo_modem_power_off_s5400();
@@ -20507,6 +20665,11 @@ static void el2_draw_trusted_top_band(uint32_t bat_pct) {
     }
     bstr[p] = '\0';
     fb_draw_str_scaled(1080u, 74u, bstr, 3u, FB_GREEN, 0xFF0A101Du);
+    uint32_t st_col = FB_AMBER;
+    const char * st_txt = cell_bg_status_text(&st_col);
+    if (st_txt && st_txt[0] != '\0') {
+        fb_draw_str_scaled(56u, 126u, st_txt, 2u, st_col, 0xFF0A101Du);
+    }
 }
 
 /* Split-trust compositor: copies ONLY y in [170, y_end) from verified EL1 FB cage.
@@ -20525,6 +20688,1518 @@ static void el2_composite_el1_fb_region(uint32_t y_end) {
         const uint64_t * s = (const uint64_t *)(uintptr_t)(g_el1_fb_pa + (uint64_t)y * src_stride);
         uint64_t       * d = (uint64_t *)(uintptr_t)(dst_base + (uint64_t)y * g_hw.fb_stride);
         for (uint32_t w = 0u; w < qwords; w++) d[w] = s[w];
+    }
+}
+
+/* ============================================================================
+ * Non-Blocking Cooperative Background Modem Bring-Up & Parallel Wi-Fi
+ * ============================================================================ */
+typedef enum {
+    CELL_BG_IDLE = 0,
+    CELL_BG_RFCFG,
+    CELL_BG_WAKE_S1_S2,
+    CELL_BG_UDL_STAGE_INIT,
+    CELL_BG_UDL_CHUNK,
+    CELL_BG_UDL_STAGE_FINISH,
+    CELL_BG_ONLINE_WAIT_C1,
+    CELL_BG_ONLINE_WAIT_C8,
+    CELL_BG_ONLINE_SETTLE_ACT,
+    CELL_BG_SETTLE_WAIT,
+    CELL_BG_DRAIN_PRE_DSDS,
+    CELL_BG_DSDS_STEP,
+    CELL_BG_DRAIN_4601,
+    CELL_BG_NW_STEP,
+    CELL_BG_DRAIN_POST_NW,
+    CELL_BG_PRE_ATTACH_POLL,
+    CELL_BG_RADIO_CYCLE,
+    CELL_BG_ATTACH_POLL,
+    CELL_BG_NITZ_AND_PDP,
+    CELL_BG_PING_TX,
+    CELL_BG_PING_WAIT,
+    CELL_BG_DNS_TX,
+    CELL_BG_DNS_WAIT,
+    CELL_BG_HANDLE_FAIL,
+    CELL_BG_RETRY_WAKE_PROBE,
+    CELL_BG_RETRY_WAIT,
+    CELL_BG_FINISH_OK,
+    CELL_BG_FINISH_FAIL,
+    CELL_BG_DONE,
+    CELL_BG_FAILED
+} cell_bg_state_t;
+
+typedef struct {
+    cell_bg_state_t        state;
+    uint8_t                log_usb;
+    uint8_t                mock_mode;
+    uint8_t                retry_cnt;
+    uint8_t                wifi_kicked;
+    uint8_t                aoc_fired;
+    uint8_t                status_dirty;
+    uint8_t                status_pct;
+    uint8_t                last_pct_logged;
+    uint8_t                last_pct_ui;
+    uint8_t                stage_idx;
+    uint8_t                dsds_step;
+    uint8_t                nw_step;
+    uint8_t                cyc_step;
+    uint8_t                poll_idx;
+    uint8_t                ping_seq;
+    uint8_t                retry_is_soft;
+    uint8_t                have_time;
+    uint8_t                m4600_head;
+    uint8_t                udl_src_kind;
+    uint8_t                udl_flags;
+    uint8_t                raw_reg;
+    uint8_t                rej;
+    uint8_t                sit_rat;
+    uint8_t                data_ch_slot;
+    uint8_t                other_slot;
+    uint8_t                data_cid;
+    uint8_t                pref_modem;
+    uint8_t                pdp_type;
+    uint8_t                rat_id;
+    uint8_t                mock_udl_ticks;
+    uint16_t               tac_lo;
+    uint32_t               rat_bm;
+    uint32_t               udl_stage_id;
+    uint32_t               udl_tmo_ms;
+    uint32_t               udl_crc;
+    uint32_t               udl_total;
+    uint32_t               udl_off;
+    uint32_t               udl_src_off;
+    uint32_t               udl_src_lim;
+    uint32_t               udl_src_ino;
+    uint32_t               udl_creq;
+    uint32_t               udl_cexp;
+    uint32_t               udl_chunks;
+    uint32_t               udl_bytes;
+    uint32_t               t_src, t_yr, t_mo, t_dy, t_hr, t_mi, t_sc;
+    uint32_t               r0[6];
+    uint32_t               r1[10];
+    uint32_t               r2[2];
+    uint32_t               rcyc[5];
+    uint32_t               last_sec_disp;
+    uint64_t               t_stage0;
+    uint64_t               t_start;
+    uint64_t               t_deadline;
+    uint64_t               t_next_step;
+    uint64_t               t_next_wdt;
+    uint64_t               t_last_rx;
+    uint64_t               t_ping_tx;
+    uint64_t               ufs_tk, tx_tk, rx_tk;
+    const ext4_ctx_t *     udl_src_fs;
+    const f2fs_ro_ctx_t *  udl_src_f2fs;
+    const f2fs_ro_file_t * udl_src_ffile;
+    const uint8_t *        udl_src_mem;
+    char                   status_txt[32];
+} cell_bg_ctx_t;
+
+static cell_bg_ctx_t g_cell_bg;
+
+static void cell_bg_set_status(const char * s) {
+    uint32_t i = 0u;
+    int changed = 0;
+    if (s) {
+        while (s[i] != '\0' && i < (uint32_t)(sizeof(g_cell_bg.status_txt) - 1u)) {
+            if (g_cell_bg.status_txt[i] != s[i]) changed = 1;
+            g_cell_bg.status_txt[i] = s[i];
+            i++;
+        }
+    }
+    if (g_cell_bg.status_txt[i] != '\0') changed = 1;
+    g_cell_bg.status_txt[i] = '\0';
+    if (changed) g_cell_bg.status_dirty = 1u;
+}
+
+static void cell_bg_set_status_u32(const char * prefix, uint32_t val, const char * suffix) {
+    char buf[32];
+    uint32_t p = 0u;
+    if (prefix) {
+        while (prefix[p] != '\0' && p < 24u) { buf[p] = prefix[p]; p++; }
+    }
+    char digits[10];
+    uint32_t dn = 0u;
+    uint32_t v = val;
+    do { digits[dn++] = (char)('0' + (v % 10u)); v /= 10u; } while (v != 0u && dn < 10u);
+    while (dn > 0u && p < 30u) buf[p++] = digits[--dn];
+    if (suffix) {
+        uint32_t k = 0u;
+        while (suffix[k] != '\0' && p < 31u) buf[p++] = suffix[k++];
+    }
+    buf[p] = '\0';
+    cell_bg_set_status(buf);
+}
+
+static void cell_bg_set_status_udl(uint32_t stage_id, uint32_t pct) {
+    char buf[32] = "CELL UDL 00 ";
+    buf[9]  = (char)('0' + ((stage_id / 10u) % 10u));
+    buf[10] = (char)('0' + (stage_id % 10u));
+    uint32_t p = 12u;
+    if (pct > 100u) pct = 100u;
+    if (pct >= 100u) buf[p++] = '1';
+    if (pct >= 10u)  buf[p++] = (char)('0' + ((pct / 10u) % 10u));
+    buf[p++] = (char)('0' + (pct % 10u));
+    buf[p++] = '%';
+    buf[p] = '\0';
+    cell_bg_set_status(buf);
+}
+
+static int cell_bg_is_active(void) {
+    return (g_cell_bg.state != CELL_BG_IDLE &&
+            g_cell_bg.state != CELL_BG_DONE &&
+            g_cell_bg.state != CELL_BG_FAILED) ? 1 : 0;
+}
+
+static const char * cell_bg_status_text(uint32_t * out_color) {
+    uint32_t col = FB_AMBER;
+    if (g_cell_bg.state == CELL_BG_IDLE) {
+        if (g_cell_data_up != 0u && g_wifi_dhcp_ip != 0u) {
+            col = FB_GREEN;
+            if (out_color) *out_color = col;
+            return "CELL+WIFI OK";
+        }
+        if (g_cell_data_up != 0u) {
+            col = FB_GREEN;
+            if (out_color) *out_color = col;
+            return "CELL OK";
+        }
+        if (g_wifi_dhcp_ip != 0u) {
+            col = FB_GREEN;
+            if (out_color) *out_color = col;
+            return "WIFI OK";
+        }
+        return "";
+    }
+    if (g_cell_bg.state == CELL_BG_DONE) {
+        col = FB_GREEN;
+        if (out_color) *out_color = col;
+        if (g_cell_data_up != 0u && g_wifi_dhcp_ip != 0u) return "CELL+WIFI OK";
+        if (g_cell_data_up != 0u) return "CELL OK";
+        return g_cell_bg.status_txt[0] ? g_cell_bg.status_txt : "CELL DONE";
+    }
+    if (g_cell_bg.state == CELL_BG_FAILED) {
+        col = (g_wifi_dhcp_ip != 0u) ? FB_AMBER : FB_RED;
+        if (out_color) *out_color = col;
+        if (g_wifi_dhcp_ip != 0u) return "WIFI OK / CELL --";
+        return g_cell_bg.status_txt[0] ? g_cell_bg.status_txt : "CELL FAIL";
+    }
+    if (out_color) *out_color = col;
+    return g_cell_bg.status_txt;
+}
+
+static void cell_bg_abort(const char * reason) {
+    if (!cell_bg_is_active()) return;
+    uint32_t was_mock = g_cell_bg.mock_mode;
+    if (g_cell_bg.log_usb && !was_mock) {
+        usb_push_str("[CELL-BG] ABORT reason=");
+        usb_push_str(reason ? reason : "?");
+        usb_push_str(" st="); usb_push_dec((uint64_t)g_cell_bg.state);
+        usb_push_str("\n"); usb_flush_tx_ms(10u);
+    }
+    g_cell_bg.state       = CELL_BG_IDLE;
+    g_cell_bg.mock_mode   = 0u;
+    g_cell_bringup_active = 0u;
+    cell_bg_set_status("");
+}
+
+static void cell_bg_draw_status_strip_if_dirty(uint32_t bat_pct) {
+    if (!g_cell_bg.status_dirty) return;
+    g_cell_bg.status_dirty = 0u;
+    if (g_hw.is_qemu_virt || !g_hw.fb_base || g_screen_blanked || g_lock_state != 0u) return;
+    if (g_el1_fb_view == 1u && g_el1_fb_ready == 1u && g_call_state == 0u) {
+        el2_draw_trusted_top_band(bat_pct);
+        fb_flush_rows(0u, (uint32_t)SILO_TRUSTED_TOP_BAND_PX);
+    } else if (g_hw.fb_height >= 160u) {
+        uint32_t col = FB_AMBER;
+        const char * txt = cell_bg_status_text(&col);
+        fb_fill_rect(48u, 120u, 820u, 36u, 0xFF0A101Du);
+        if (txt && txt[0] != '\0') {
+            fb_draw_str_scaled(56u, 126u, txt, 2u, col, 0xFF0A101Du);
+        }
+        fb_flush_rows(120u, 36u);
+    }
+}
+
+static void auto_net_run_wifi_once(uint64_t * wifi_word_io, int * ui_need_redraw, int allow_fullscreen_splash) {
+    if (g_hw.is_qemu_virt) return;
+    if (g_cfg_airplane || !g_cfg_wifi_en || g_saved_wifi_mask == 0u || g_wifi_dhcp_ip != 0u) return;
+    (void)silo_wdt_tame();
+    if (allow_fullscreen_splash && !g_screen_blanked && !(g_el1_fb_view == 1u && g_el1_fb_ready == 1u)) {
+        fb_clear(FB_BG);
+        fb_draw_str_scaled(80u, 1400u, "AUTO-NET: SCANNING SAVED WI-FI...", 4u, FB_CYAN, FB_BG);
+        fb_flush();
+    } else if (!g_screen_blanked && g_lock_state == 0u) {
+        cell_bg_set_status("WIFI SCAN...");
+        cell_bg_draw_status_strip_if_dirty(0xFFu);
+    }
+    if (!g_wifi_booted) (void)wifi_boot_from_ufs(wifi_word_io);
+    if (!g_wifi_booted) return;
+    uint8_t st = 0u; uint16_t fl = 0u;
+    (void)wifi_escan_collect(0, 0, &st, &fl);
+    uint32_t chosen_prof = 0xFFu;
+    if (g_wifi_ap_cnt > 0u) {
+        /* Stage up to 4 saved SSIDs at g_net_rx_buf[slot*33] */
+        silo_zero_volatile(g_net_rx_buf, 680u);
+        for (uint32_t s = 0u; s < 4u; s++) {
+            if (g_saved_wifi_mask & (1u << s)) {
+                uint32_t sl = (g_saved_wifi_ssid_lens[s] <= 32u) ? g_saved_wifi_ssid_lens[s] : 32u;
+                g_net_rx_buf[s * 33u] = (uint8_t)sl;
+                for (uint32_t k = 0u; k < sl; k++) g_net_rx_buf[s * 33u + 1u + k] = (uint8_t)g_saved_wifi_ssids[s][k];
+            }
+        }
+        uint32_t ap_n = (g_wifi_ap_cnt <= 8u) ? g_wifi_ap_cnt : 8u;
+        for (uint32_t a = 0u; a < ap_n; a++) {
+            uint32_t base = 132u + a * 34u;
+            uint32_t al = (g_wifi_aps[a].ssid_len <= 32u) ? g_wifi_aps[a].ssid_len : 32u;
+            g_net_rx_buf[base] = (uint8_t)al;
+            g_net_rx_buf[base + 1u] = (uint8_t)g_wifi_aps[a].rssi;
+            for (uint32_t k = 0u; k < al; k++) g_net_rx_buf[base + 2u + k] = (uint8_t)g_wifi_aps[a].ssid[k];
+        }
+        uint64_t sel = silo_wifinet_select_best_saved_ap(4u, ap_n);
+        if (sel >> 63) chosen_prof = (uint32_t)(sel & 0xFFULL);
+    }
+    if (chosen_prof >= 4u) {
+        /* Fallback for hidden SSID or empty scan: first saved slot */
+        for (uint32_t s = 0u; s < 4u; s++) {
+            if (g_saved_wifi_mask & (1u << s)) { chosen_prof = s; break; }
+        }
+    }
+    if (chosen_prof >= 4u) return;
+    uint32_t pair = silo_secret_wifi_slot_pair(chosen_prof);
+    uint32_t p_slot = (pair >> 8) & 0xFFu;
+    uint8_t psk_tmp[64];
+    uint32_t plen = (p_slot < 16u) ? secret_read_slot_plain(p_slot, psk_tmp, 48u) : 0u;
+    uint32_t smask = 0u, jst = 0u, lst = 0u; int32_t ferr = 0;
+    int ok = wifi_join_direct((const uint8_t *)g_saved_wifi_ssids[chosen_prof],
+                              g_saved_wifi_ssid_lens[chosen_prof],
+                              plen ? psk_tmp : 0, plen,
+                              &smask, &jst, &lst, &ferr);
+    silo_zero_volatile(psk_tmp, sizeof(psk_tmp));
+    if (ok) {
+        wifi_run_dhcp_and_ping();
+        if (g_wifi_dhcp_ip != 0u) {
+            char sync_msg[64];
+            (void)beeper_wifi_sync_any(ui_need_redraw, sync_msg, sizeof(sync_msg));
+            vault_set_msg(sync_msg);
+            settings_set_msg(sync_msg);
+        } else {
+            vault_set_msg("AUTO-NET: DHCP PENDING");
+        }
+    } else {
+        vault_set_msg("AUTO-NET: WIFI JOIN FAIL");
+    }
+    if (ui_need_redraw) *ui_need_redraw = 1;
+}
+
+static void cell_bg_reset_cell_globals(void) {
+    g_cell_data_up     = 0u;
+    g_cell_reg_state   = 0u;
+    g_cell_rat         = 0u;
+    g_cell_cid         = 0u;
+    g_cell_active      = 0u;
+    g_cell_ip_be       = 0u;
+    g_cell_ping_ok     = 0u;
+    g_cell_ping_rtt_ms = 0u;
+    g_cell_ping_ttl    = 0u;
+    g_cell_dns_ok      = 0u;
+    g_cell_dns_ip_be   = 0u;
+    g_cell_dns_rtt_ms  = 0u;
+    g_cell_has_v6      = 0u;
+    for (uint32_t i = 0u; i < 16u; i++) { g_cell_ipv6[i] = 0u; g_cell_dns_v6[i] = 0u; }
+    g_cell_seen_4601      = 0u;
+    g_cell_seen_4601_mask = 0u;
+}
+
+static void cell_bg_init_attempt_params(void) {
+    g_cell_bg.data_ch_slot  = (g_cfg_cell_slot == 0u) ? 245u : 246u;
+    g_cell_bg.other_slot    = (g_cell_bg.data_ch_slot == 246u) ? 245u : 246u;
+    g_cell_bg.data_cid      = (g_cfg_cell_slot == 0u) ? 1u : 17u;
+    g_cell_bg.pref_modem    = (g_cfg_cell_slot == 0u) ? 0u : 1u;
+    g_cell_bg.pdp_type      = (uint8_t)((g_cfg_cell_pdp == 2u || g_cfg_cell_pdp == 3u) ? g_cfg_cell_pdp : 1u);
+    g_cell_bg.rat_bm        = (g_cfg_cell_rat == 0x000403FEu) ? 0x000403FEu : 0x00000080u;
+    g_cell_bg.rat_id        = (g_cell_bg.rat_bm == 0x000403FEu) ? 20u : 14u;
+    g_cell_bg.stage_idx     = 0u;
+    g_cell_bg.dsds_step     = 0u;
+    g_cell_bg.nw_step       = 0u;
+    g_cell_bg.cyc_step      = 0u;
+    g_cell_bg.poll_idx      = 0u;
+    g_cell_bg.ping_seq      = 1u;
+    g_cell_bg.raw_reg       = 0u;
+    g_cell_bg.rej           = 0u;
+    g_cell_bg.sit_rat       = 0u;
+    g_cell_bg.tac_lo        = 0u;
+    g_cell_bg.m4600_head    = 0xFFu;
+    g_cell_bg.last_sec_disp = 0xFFFFFFFFu;
+    for (uint32_t i = 0u; i < 6u; i++) g_cell_bg.r0[i] = 0u;
+    for (uint32_t i = 0u; i < 10u; i++) g_cell_bg.r1[i] = 0u;
+    g_cell_bg.r2[0] = 0u; g_cell_bg.r2[1] = 99u;
+    for (uint32_t i = 0u; i < 5u; i++) g_cell_bg.rcyc[i] = 0u;
+}
+
+static void cell_bg_start(int log_usb) {
+    memset(&g_cell_bg, 0, sizeof(g_cell_bg));
+    cell_bg_reset_cell_globals();
+    cell_bg_init_attempt_params();
+    g_cell_bg.log_usb     = log_usb ? 1u : 0u;
+    g_cell_bg.state       = CELL_BG_RFCFG;
+    g_cell_bringup_active = 1u;
+    cell_bg_set_status("CELL INIT...");
+}
+
+static void cell_bg_start_qemu_mock(void) {
+    memset(&g_cell_bg, 0, sizeof(g_cell_bg));
+    cell_bg_init_attempt_params();
+    g_cell_bg.mock_mode   = 1u;
+    g_cell_bg.state       = CELL_BG_RFCFG;
+    g_cell_bringup_active = 1u;
+    cell_bg_set_status("CELL MOCK...");
+}
+
+static void cell_bg_finish_common(int ok, uint64_t * wifi_word_io, int * ui_need_redraw) {
+    g_cell_bringup_active = 0u;
+    if (!g_cell_bg.wifi_kicked) {
+        g_cell_bg.wifi_kicked = 1u;
+        if (!g_cell_bg.mock_mode) {
+            auto_net_run_wifi_once(wifi_word_io, ui_need_redraw, 0);
+        }
+    }
+    if (g_cell_bg.log_usb && !g_cell_bg.mock_mode) {
+        usb_push_str("[AUTO-NET] DONE wifi="); usb_push_ipv4(g_wifi_dhcp_ip);
+        usb_push_str(" cell="); usb_push_dec((uint64_t)g_cell_data_up);
+        usb_push_str("\n");
+        usb_flush_tx_ms(20u);
+    }
+    g_auto_net_ran = 1u;
+    /* CRITICAL: AoC strictly post-Cellular terminal (AOC_BRINGUP_NOTES.md §1). */
+    if (g_cell_bg.mock_mode) {
+        g_cell_bg.aoc_fired = 1u;
+    } else if (!g_hw.is_qemu_virt && !g_aoc_ready_for_audio && g_vendor_ext4.valid) {
+        aoc_bringup_run(1);
+        if (g_aoc_ready_for_audio) (void)silo_mic_enable_rails(1u);
+    }
+    if (ok) {
+        cell_bg_set_status(g_wifi_dhcp_ip != 0u ? "CELL+WIFI OK" : "CELL OK");
+        g_cell_bg.state = CELL_BG_DONE;
+    } else {
+        cell_bg_set_status(g_wifi_dhcp_ip != 0u ? "WIFI OK / CELL --" : "CELL FAIL");
+        g_cell_bg.state = CELL_BG_FAILED;
+    }
+    if (ui_need_redraw) *ui_need_redraw = 1;
+}
+
+static void cell_bg_tick(uint32_t * s2mpu_mode_out, uint64_t * modem_word_out,
+                         uint64_t * wifi_word_io, int * ui_need_redraw) {
+    static const uint32_t udl_st[11] = { 1u,2u,3u,4u,5u,6u,7u,8u,9u,10u,15u };
+    static const uint32_t udl_fl[11] = { 0x0Bu,0x0Bu,0x0Fu,0x0Fu,0x0Fu,0x0Fu,0x0Bu,0x0Bu,0x0Bu,0x0Bu,0x01u };
+    static const uint32_t udl_sk[11] = { 0u,0u,0u,0u,0u,0u,2u,3u,4u,5u,0u };
+    cell_bg_ctx_t * c = &g_cell_bg;
+    if (!cell_bg_is_active()) return;
+
+    if (c->mock_mode) {
+        switch (c->state) {
+        case CELL_BG_RFCFG:             c->state = CELL_BG_WAKE_S1_S2; break;
+        case CELL_BG_WAKE_S1_S2:        c->state = CELL_BG_UDL_STAGE_INIT; break;
+        case CELL_BG_UDL_STAGE_INIT:    c->mock_udl_ticks = 0u; c->state = CELL_BG_UDL_CHUNK; break;
+        case CELL_BG_UDL_CHUNK:
+            c->mock_udl_ticks++;
+            if (c->mock_udl_ticks >= 2u) c->state = CELL_BG_UDL_STAGE_FINISH;
+            break;
+        case CELL_BG_UDL_STAGE_FINISH:  c->state = CELL_BG_ONLINE_WAIT_C1; break;
+        case CELL_BG_ONLINE_WAIT_C1:    c->state = CELL_BG_ONLINE_WAIT_C8; break;
+        case CELL_BG_ONLINE_WAIT_C8:    c->state = CELL_BG_ONLINE_SETTLE_ACT; break;
+        case CELL_BG_ONLINE_SETTLE_ACT: c->state = CELL_BG_SETTLE_WAIT; break;
+        case CELL_BG_SETTLE_WAIT:
+            if (!c->wifi_kicked) c->wifi_kicked = 1u;
+            c->state = CELL_BG_DRAIN_PRE_DSDS;
+            break;
+        case CELL_BG_DRAIN_PRE_DSDS:    c->state = CELL_BG_DSDS_STEP; break;
+        case CELL_BG_DSDS_STEP:         c->state = CELL_BG_DRAIN_4601; break;
+        case CELL_BG_DRAIN_4601:        c->state = CELL_BG_NW_STEP; break;
+        case CELL_BG_NW_STEP:           c->state = CELL_BG_PRE_ATTACH_POLL; break;
+        case CELL_BG_PRE_ATTACH_POLL:   c->state = CELL_BG_NITZ_AND_PDP; break;
+        case CELL_BG_NITZ_AND_PDP:      c->state = CELL_BG_PING_TX; break;
+        case CELL_BG_PING_TX:           c->state = CELL_BG_FINISH_OK; break;
+        case CELL_BG_FINISH_OK:         cell_bg_finish_common(1, wifi_word_io, ui_need_redraw); break;
+        case CELL_BG_FINISH_FAIL:       cell_bg_finish_common(0, wifi_word_io, ui_need_redraw); break;
+        default:                        c->state = CELL_BG_IDLE; break;
+        }
+        return;
+    }
+
+    if (g_hw.is_qemu_virt) {
+        cell_bg_finish_common(0, wifi_word_io, ui_need_redraw);
+        return;
+    }
+
+    uint64_t frq = modem_cntfrq_hz();
+    uint64_t ms_tk = frq / 1000ULL;
+    uint64_t now = modem_cntpct_now();
+    volatile uint32_t * ipc = (volatile uint32_t *)(uintptr_t)MODEM_IPC_BASE;
+
+    switch (c->state) {
+    case CELL_BG_RFCFG: {
+        cell_bg_reset_cell_globals();
+        cell_bg_init_attempt_params();
+        el2_dcache_civac_range(MODEM_IPC_BASE, 0x40ULL);
+        uint32_t already_online = ((((g_modem_pcie_word >> 56) & 0xFFu) == 0x06u) &&
+                                   (ipc[0] == 0x000000AAu) &&
+                                   (((silo_modem_probe_sim_det() >> 8) & 0x4u) != 0u)) ? 1u : 0u;
+        if (already_online) {
+            if (!c->wifi_kicked) {
+                c->wifi_kicked = 1u;
+                auto_net_run_wifi_once(wifi_word_io, ui_need_redraw, 0);
+            }
+            if (c->log_usb) {
+                usb_push_str("[CELL-UP] 1/5 Modem already online -> draining FMT RXQ...\n");
+                usb_flush_tx_ms(10u);
+            }
+            cell_bg_set_status("CELL ONLINE DRAIN...");
+            c->t_start    = now;
+            c->t_last_rx  = now;
+            c->t_deadline = now + ms_tk * 600ULL;
+            c->state      = CELL_BG_DRAIN_PRE_DSDS;
+            break;
+        }
+        cell_bg_set_status("CELL 1/5 RF_CFG...");
+        modem_ensure_rfcfg_raw(c->log_usb);
+        if (c->log_usb) {
+            usb_push_str("[CELL-UP] rfcfgOk="); usb_push_dec((uint64_t)g_modem_rfcfg_raw_valid);
+            usb_push_str(" rfcfgSz="); usb_push_dec((uint64_t)g_modem_rfcfg_raw_size);
+            usb_push_str("\n"); usb_flush_tx_ms(10u);
+        }
+        c->state = CELL_BG_WAKE_S1_S2;
+        break;
+    }
+
+    case CELL_BG_WAKE_S1_S2: {
+        cell_bg_set_status("CELL 1/5 WAKE/S1/S2...");
+        if (c->log_usb) { usb_push_str("[CELL-UP] 1/5 Wake + Stage1 + Stage2a + UDL (BG)...\n"); usb_flush_tx_ms(15u); }
+        (void)silo_modem_power_off_s5400();
+        modem_wake_and_probe(1u, s2mpu_mode_out, modem_word_out);
+        if (g_modem_toc_count <= 1u) {
+            if (c->log_usb) { usb_push_str("[CELL-UP] FAIL no modem TOC\n"); usb_flush_tx_ms(20u); }
+            c->state = CELL_BG_HANDLE_FAIL;
+            break;
+        }
+        uint32_t boff = 0x410u, bsz = 0x21C00u;
+        for (uint32_t i = 0u; i < g_modem_toc_count; i++) {
+            if (g_modem_toc_entries[i].tag == 1u || (i == 1u && g_modem_toc_entries[i].size > 0u)) {
+                boff = g_modem_toc_entries[i].b_off;
+                bsz  = g_modem_toc_entries[i].size;
+                break;
+            }
+        }
+        uint32_t s1sz = (modem_toc_has_psp() && bsz > 0xB400u) ? 0xB400u : bsz;
+        uint64_t st1  = modem_exec_staged_handoff(1u, boff, s1sz, s1sz, silo_modem_pcie0_boot_stage1);
+        if ((st1 >> 48) == 0x54FAULL) {
+            if (c->log_usb) { usb_push_str("[CELL-UP] FAIL stage1="); usb_push_hex64(st1); usb_push_str("\n"); usb_flush_tx_ms(20u); }
+            c->state = CELL_BG_HANDLE_FAIL;
+            break;
+        }
+        uint32_t s2off = (modem_toc_has_psp() && bsz > 0xB400u) ? (boff + 0xB400u) : boff;
+        uint32_t s2sz  = (modem_toc_has_psp() && bsz > 0xB400u) ? (bsz - 0xB400u) : bsz;
+        uint64_t st2   = modem_exec_staged_handoff(2u, s2off, s2sz, s2sz | 0x80000000u,
+                                                   silo_modem_pcie0_boot_stage2_psp);
+        if ((st2 >> 48) != 0x5420ULL) {
+            if (c->log_usb) { usb_push_str("[CELL-UP] FAIL stage2="); usb_push_hex64(st2); usb_push_str("\n"); usb_flush_tx_ms(20u); }
+            c->state = CELL_BG_HANDLE_FAIL;
+            break;
+        }
+        g_modem_bar_word = silo_modem_pcie0_enum_bars();
+        if (g_modem_rfcfg_raw_valid != 0u) {
+            modem_udl_slab_reset(&g_udl_slab, (uint8_t *)(uintptr_t)MODEM_UDL_SLAB_BASE, MODEM_UDL_SLAB_SIZE);
+        } else {
+            modem_udl_slab_reset(&g_udl_slab, NULL, 0u);
+        }
+        c->stage_idx = 0u;
+        c->state     = CELL_BG_UDL_STAGE_INIT;
+        break;
+    }
+
+    case CELL_BG_UDL_STAGE_INIT: {
+        if (c->stage_idx >= 11u) {
+            cell_bg_set_status("CELL 1/5 HANDSHAKE...");
+            c->t_deadline = now + ms_tk * 15000ULL;
+            c->state      = CELL_BG_ONLINE_WAIT_C1;
+            break;
+        }
+        uint32_t stage_id = udl_st[c->stage_idx];
+        uint32_t flags    = udl_fl[c->stage_idx];
+        uint32_t src_kind = udl_sk[c->stage_idx];
+        uint32_t tmo      = (stage_id == 3u) ? 10000u : 3000u;
+        c->udl_stage_id    = stage_id;
+        c->udl_flags       = (uint8_t)flags;
+        c->udl_src_kind    = (uint8_t)src_kind;
+        c->udl_tmo_ms      = tmo;
+        c->udl_off         = 0u;
+        c->udl_total       = 0u;
+        c->udl_crc         = 0u;
+        c->udl_chunks      = 0u;
+        c->udl_bytes       = 0u;
+        c->udl_src_fs      = NULL;
+        c->udl_src_f2fs    = NULL;
+        c->udl_src_ffile   = NULL;
+        c->udl_src_mem     = NULL;
+        c->udl_src_ino     = 0u;
+        c->udl_src_off     = 0u;
+        c->udl_src_lim     = 0u;
+        c->last_pct_logged = 0u;
+        c->last_pct_ui     = 0u;
+        c->t_stage0        = now;
+        c->ufs_tk = 0ULL; c->tx_tk = 0ULL; c->rx_tk = 0ULL;
+
+        uint32_t boff = 0u, total_sz = 0u, crc = 0u;
+        if ((flags & 0x06u) != 0u) {
+            if (src_kind > 5u || !modem_udl_lookup_toc(stage_id, &boff, &total_sz, &crc)) {
+                if (c->log_usb) { usb_push_str("[CELL-UP] FAIL udl_toc st="); usb_push_dec((uint64_t)stage_id); usb_push_str("\n"); usb_flush_tx_ms(20u); }
+                c->state = CELL_BG_HANDLE_FAIL;
+                break;
+            }
+            if ((flags & 0x02u) && total_sz == 0u) {
+                c->state = CELL_BG_HANDLE_FAIL;
+                break;
+            }
+        }
+        c->udl_crc   = crc;
+        c->udl_total = total_sz;
+        c->udl_src_lim = total_sz;
+        if (flags & 0x01u) {
+            uint32_t req = 0u, exp = 0u, rx = 0u;
+            uint32_t r = modem_udl_send_ctrl_step(0u, stage_id, 0u, 0u, 0u, tmo, &req, &exp, &rx);
+            if (r != 0u) {
+                if (c->log_usb) { usb_push_str("[CELL-UP] FAIL udl_start st="); usb_push_dec((uint64_t)stage_id); usb_push_str(" r="); usb_push_dec((uint64_t)r); usb_push_str("\n"); usb_flush_tx_ms(20u); }
+                c->state = CELL_BG_HANDLE_FAIL;
+                break;
+            }
+        }
+        if (!(flags & 0x02u)) {
+            c->state = CELL_BG_UDL_STAGE_FINISH;
+            break;
+        }
+        uint64_t cpair = silo_modem_udl_cmd_pair(1u, stage_id, 0u);
+        c->udl_creq = (uint32_t)(cpair & 0xFFFFFFFFULL);
+        c->udl_cexp = (uint32_t)(cpair >> 32);
+        if (src_kind == 0u) {
+            if (!g_modem_ext4.valid || g_modem_bin_ino == 0u) { c->state = CELL_BG_HANDLE_FAIL; break; }
+            c->udl_src_fs  = &g_modem_ext4;
+            c->udl_src_ino = g_modem_bin_ino;
+            c->udl_src_off = boff;
+        } else if (src_kind == 2u) {
+            if (g_modem_rfcfg_raw_valid && g_modem_rfcfg_raw_size > 0u) {
+                c->udl_src_mem = (const uint8_t *)(uintptr_t)MODEM_RFCFG_RAW_BASE;
+                if (g_modem_rfcfg_raw_size <= c->udl_total) {
+                    c->udl_total   = g_modem_rfcfg_raw_size;
+                    c->udl_src_lim = g_modem_rfcfg_raw_size;
+                }
+            } else {
+                if (!g_modem_ext4.valid || g_modem_rfcfg_ino == 0u) { c->state = CELL_BG_HANDLE_FAIL; break; }
+                c->udl_src_fs  = &g_modem_ext4;
+                c->udl_src_ino = g_modem_rfcfg_ino;
+                if (g_modem_rfcfg_size > 0u && g_modem_rfcfg_size <= c->udl_total) {
+                    c->udl_total   = g_modem_rfcfg_size;
+                    c->udl_src_lim = g_modem_rfcfg_size;
+                }
+            }
+        } else if (src_kind == 3u) {
+            if (g_efs_ext4.valid && g_efs_nv_norm_ino != 0u) {
+                c->udl_src_fs  = &g_efs_ext4;
+                c->udl_src_ino = g_efs_nv_norm_ino;
+                if (g_efs_nv_norm_size < c->udl_src_lim) c->udl_src_lim = g_efs_nv_norm_size;
+            } else if (g_efs_f2fs.valid && g_f2fs_nv_norm.valid) {
+                c->udl_src_f2fs  = &g_efs_f2fs;
+                c->udl_src_ffile = &g_f2fs_nv_norm;
+                if (g_f2fs_nv_norm.size < (uint64_t)c->udl_src_lim) c->udl_src_lim = (uint32_t)g_f2fs_nv_norm.size;
+            }
+        } else if (src_kind == 4u) {
+            if (g_efs_ext4.valid && g_efs_nv_prot_ino != 0u) {
+                c->udl_src_fs  = &g_efs_ext4;
+                c->udl_src_ino = g_efs_nv_prot_ino;
+                if (g_efs_nv_prot_size < c->udl_src_lim) c->udl_src_lim = g_efs_nv_prot_size;
+            } else if (g_efs_f2fs.valid && g_f2fs_nv_prot.valid) {
+                c->udl_src_f2fs  = &g_efs_f2fs;
+                c->udl_src_ffile = &g_f2fs_nv_prot;
+                if (g_f2fs_nv_prot.size < (uint64_t)c->udl_src_lim) c->udl_src_lim = (uint32_t)g_f2fs_nv_prot.size;
+            }
+        } else if (src_kind == 5u) {
+            if (g_udata_ext4.valid && g_udata_replay_ino != 0u) {
+                c->udl_src_fs  = &g_udata_ext4;
+                c->udl_src_ino = g_udata_replay_ino;
+                if (g_udata_replay_size < c->udl_src_lim) c->udl_src_lim = g_udata_replay_size;
+            } else if (g_udata_f2fs.valid && g_f2fs_replay.valid) {
+                c->udl_src_f2fs  = &g_udata_f2fs;
+                c->udl_src_ffile = &g_f2fs_replay;
+                if (g_f2fs_replay.size < (uint64_t)c->udl_src_lim) c->udl_src_lim = (uint32_t)g_f2fs_replay.size;
+            }
+        }
+        if (c->udl_src_fs && c->udl_src_ino != 0u) {
+            ext4_open_file_cache(&g_modem_file_cache, c->udl_src_fs, (uint64_t)(uintptr_t)g_ufs_dma_buf, c->udl_src_ino);
+            if (g_modem_rfcfg_raw_valid != 0u) {
+                modem_udl_slab_bind(&g_udl_slab, (uint8_t *)(uintptr_t)MODEM_UDL_SLAB_BASE, MODEM_UDL_SLAB_SIZE);
+            } else {
+                modem_udl_slab_reset(&g_udl_slab, NULL, 0u);
+            }
+            g_udl_slab.hits   = 0u;
+            g_udl_slab.misses = 0u;
+        }
+        cell_bg_set_status_udl(stage_id, 0u);
+        c->state = CELL_BG_UDL_CHUNK;
+        break;
+    }
+
+    case CELL_BG_UDL_CHUNK: {
+        uint64_t ufs_dma = (uint64_t)(uintptr_t)g_ufs_dma_buf;
+        uint32_t mss = 0xC000u;
+        for (uint32_t step = 0u; step < 2u && c->udl_off < c->udl_total; step++) {
+            uint32_t chunk = c->udl_total - c->udl_off;
+            if (chunk > mss) chunk = mss;
+            u16_write_le(&g_modem_udl_frame[12], (uint16_t)c->udl_creq);
+            u16_write_le(&g_modem_udl_frame[14], (uint16_t)(chunk + 8u));
+            u32_write_le(&g_modem_udl_frame[16], c->udl_total);
+            u32_write_le(&g_modem_udl_frame[20], c->udl_off);
+            if (c->udl_src_fs && c->udl_src_ino != 0u && c->udl_off < c->udl_src_lim) {
+                uint64_t tu0 = modem_cntpct_now();
+                uint32_t rd_len = (c->udl_src_lim - c->udl_off < chunk) ? (c->udl_src_lim - c->udl_off) : chunk;
+                uint32_t got = modem_udl_slab_read_ext4(&g_udl_slab, &g_modem_file_cache, ufs_dma,
+                                                        c->udl_src_off + c->udl_off,
+                                                        &g_modem_udl_frame[24], rd_len);
+                c->ufs_tk += (modem_cntpct_now() - tu0);
+                if (c->udl_src_kind == 0u && got != chunk) {
+                    c->state = CELL_BG_HANDLE_FAIL;
+                    return;
+                }
+                if (got < chunk) memset(&g_modem_udl_frame[24u + got], 0, chunk - got);
+            } else if (c->udl_src_f2fs && c->udl_src_ffile && c->udl_off < c->udl_src_lim) {
+                uint64_t tu0 = modem_cntpct_now();
+                uint32_t rd_len = (c->udl_src_lim - c->udl_off < chunk) ? (c->udl_src_lim - c->udl_off) : chunk;
+                uint32_t got = f2fs_ro_read_bytes(c->udl_src_f2fs, c->udl_src_ffile, ufs_dma,
+                                                  (uint64_t)(c->udl_src_off + c->udl_off),
+                                                  &g_modem_udl_frame[24], rd_len);
+                c->ufs_tk += (modem_cntpct_now() - tu0);
+                if (got < chunk) memset(&g_modem_udl_frame[24u + got], 0, chunk - got);
+            } else if (c->udl_src_mem && c->udl_off < c->udl_src_lim) {
+                uint32_t rd_len = (c->udl_src_lim - c->udl_off < chunk) ? (c->udl_src_lim - c->udl_off) : chunk;
+                memcpy(&g_modem_udl_frame[24], c->udl_src_mem + c->udl_off, rd_len);
+                if (rd_len < chunk) memset(&g_modem_udl_frame[24u + rd_len], 0, chunk - rd_len);
+            } else {
+                memset(&g_modem_udl_frame[24], 0, chunk);
+            }
+            uint64_t tt0 = modem_cntpct_now();
+            if (!modem_udl_tx_frame(&g_modem_udl_frame[12], 12u + chunk, c->udl_tmo_ms)) {
+                c->tx_tk += (modem_cntpct_now() - tt0);
+                c->state = CELL_BG_HANDLE_FAIL;
+                return;
+            }
+            c->tx_tk += (modem_cntpct_now() - tt0);
+            uint32_t last_rx = 0xFFFFFFFFu;
+            uint64_t tr0 = modem_cntpct_now();
+            uint32_t rr = modem_udl_rx_u32(&last_rx, c->udl_tmo_ms);
+            c->rx_tk += (modem_cntpct_now() - tr0);
+            if (rr != 1u || last_rx != c->udl_cexp) {
+                c->state = CELL_BG_HANDLE_FAIL;
+                return;
+            }
+            c->udl_chunks++;
+            c->udl_bytes += chunk;
+            c->udl_off   += chunk;
+        }
+        if (c->udl_total >= 0x100000u) {
+            uint32_t pct = (uint32_t)(((uint64_t)c->udl_off * 100ULL) / (uint64_t)c->udl_total);
+            if (pct > 100u) pct = 100u;
+            c->status_pct = (uint8_t)pct;
+            if ((pct / 5u) > (c->last_pct_ui / 5u) || c->udl_off >= c->udl_total) {
+                c->last_pct_ui = (uint8_t)pct;
+                cell_bg_set_status_udl(c->udl_stage_id, pct);
+            }
+            if ((pct / 10u) > c->last_pct_logged && c->log_usb) {
+                c->last_pct_logged = (uint8_t)(pct / 10u);
+                usb_push_str("[CELL-UP]   UDL st="); usb_push_dec((uint64_t)c->udl_stage_id);
+                usb_push_str(" "); usb_push_dec((uint64_t)pct); usb_push_str("%\n");
+                usb_flush_tx_ms(5u);
+            }
+        }
+        if (c->udl_off >= c->udl_total) {
+            if (c->log_usb && c->udl_bytes >= 0x100000u) {
+                uint64_t elapsed_ms = ((modem_cntpct_now() - c->t_stage0) * 1000ULL) / frq;
+                usb_push_str("[CELL-UP]   UDL st="); usb_push_dec((uint64_t)c->udl_stage_id);
+                usb_push_str(" ms="); usb_push_dec(elapsed_ms);
+                usb_push_str(" ufs="); usb_push_dec((c->ufs_tk * 1000ULL) / frq);
+                usb_push_str(" tx="); usb_push_dec((c->tx_tk * 1000ULL) / frq);
+                usb_push_str(" rx="); usb_push_dec((c->rx_tk * 1000ULL) / frq);
+                usb_push_str(" multi="); usb_push_dec((uint64_t)(g_ufs_multi_state == 1 ? 1 : 0));
+                usb_push_str(" hits="); usb_push_dec((uint64_t)g_udl_slab.hits);
+                usb_push_str(" misses="); usb_push_dec((uint64_t)g_udl_slab.misses);
+                usb_push_str("\n"); usb_flush_tx_ms(10u);
+            }
+            c->state = CELL_BG_UDL_STAGE_FINISH;
+        }
+        break;
+    }
+
+    case CELL_BG_UDL_STAGE_FINISH: {
+        uint32_t req = 0u, exp = 0u, rx = 0u;
+        if (c->udl_flags & 0x04u) {
+            uint32_t crc_tmo = (c->udl_tmo_ms < 8000u) ? 8000u : c->udl_tmo_ms;
+            uint32_t r = modem_udl_send_ctrl_step(2u, c->udl_stage_id, 0u, 1u, c->udl_crc, crc_tmo, &req, &exp, &rx);
+            if (r != 0u) {
+                if (c->log_usb) { usb_push_str("[CELL-UP] FAIL udl_crc st="); usb_push_dec((uint64_t)c->udl_stage_id); usb_push_str("\n"); usb_flush_tx_ms(20u); }
+                c->state = CELL_BG_HANDLE_FAIL;
+                break;
+            }
+        }
+        if (c->udl_flags & 0x08u) {
+            uint32_t is_boot = (c->udl_flags >> 4) & 1u;
+            uint32_t r = modem_udl_send_ctrl_step(3u, c->udl_stage_id, is_boot, 0u, 0u, c->udl_tmo_ms, &req, &exp, &rx);
+            if (r != 0u) {
+                if (c->log_usb) { usb_push_str("[CELL-UP] FAIL udl_done st="); usb_push_dec((uint64_t)c->udl_stage_id); usb_push_str("\n"); usb_flush_tx_ms(20u); }
+                c->state = CELL_BG_HANDLE_FAIL;
+                break;
+            }
+        }
+        if (c->log_usb) {
+            usb_push_str("[CELL-UP]   UDL st="); usb_push_dec((uint64_t)c->udl_stage_id);
+            usb_push_str(" rc=0\n"); usb_flush_tx_ms(10u);
+        }
+        c->stage_idx++;
+        c->state = CELL_BG_UDL_STAGE_INIT;
+        break;
+    }
+
+    case CELL_BG_ONLINE_WAIT_C1: {
+        el2_dcache_civac_range(MODEM_IPC_BASE, 0x1000ULL);
+        uint32_t magic = ipc[0x0000u / 4u];
+        uint32_t msg   = ipc[0x0804u / 4u];
+        if (magic == 0xDEADDEADu || now >= c->t_deadline) {
+            if (c->log_usb) { usb_push_str("[CELL-UP] FAIL online_c1 magic="); usb_push_hex64((uint64_t)magic); usb_push_str("\n"); usb_flush_tx_ms(20u); }
+            c->state = CELL_BG_HANDLE_FAIL;
+            break;
+        }
+        if (msg == 0x00C1u) {
+            modem_init_pktproc_dl();
+            modem_init_pktproc_ul(0u);
+            ipc[0x00A0u / 4u] = 0x00000003u;
+            ipc[0x00A8u / 4u] = 0u;
+            ipc[0x0824u / 4u] = modem_kerneltime_word(frq);
+            ipc[0x0800u / 4u] = 0x00CDu; /* CMD_PIF_INIT_DONE */
+            el2_dcache_clean_range(MODEM_IPC_BASE, 0x1000ULL);
+            __asm__ __volatile__("dsb sy" ::: "memory");
+            (void)silo_modem_write_bar0(0u, 0x00010000u);
+            (void)silo_modem_read_bar0(0u);
+            c->t_deadline = now + ms_tk * 15000ULL;
+            c->state      = CELL_BG_ONLINE_WAIT_C8;
+        } else if (msg == 0x00C8u) {
+            c->state = CELL_BG_ONLINE_WAIT_C8;
+        }
+        break;
+    }
+
+    case CELL_BG_ONLINE_WAIT_C8: {
+        el2_dcache_civac_range(MODEM_IPC_BASE, 0x1000ULL);
+        uint32_t magic = ipc[0x0000u / 4u];
+        uint32_t msg   = ipc[0x0804u / 4u];
+        if (magic == 0xDEADDEADu || now >= c->t_deadline) {
+            if (c->log_usb) { usb_push_str("[CELL-UP] FAIL online_c8 magic="); usb_push_hex64((uint64_t)magic); usb_push_str("\n"); usb_flush_tx_ms(20u); }
+            c->state = CELL_BG_HANDLE_FAIL;
+            break;
+        }
+        if (msg == 0x00C8u) {
+            modem_init_pktproc_ul(1u);
+            ipc[0x0000u / 4u] = 0u;
+            ipc[0x0004u / 4u] = 0u;
+            for (uint32_t off = 0x08u; off <= 0x24u; off += 4u) ipc[off / 4u] = 0u;
+            g_modem_udl_frame_seq = 0u;
+            g_modem_udl_ch_seq    = 0u;
+            g_modem_fmt_frame_seq = 0u;
+            g_modem_fmt_ch_seq    = 0u;
+            el2_dcache_clean_range(MODEM_IPC_BASE, 0x1000ULL);
+            __asm__ __volatile__("dsb sy" ::: "memory");
+            ipc[0x0000u / 4u] = 0x000000AAu;
+            ipc[0x0004u / 4u] = 1u;
+            ipc[0x0808u / 4u] = (1u << 5) | (1u << 14);
+            ipc[0x0824u / 4u] = modem_kerneltime_word(frq);
+            ipc[0x0800u / 4u] = 0x00C2u; /* CMD_INIT_END */
+            el2_dcache_clean_range(MODEM_IPC_BASE, 0x1000ULL);
+            __asm__ __volatile__("dsb sy" ::: "memory");
+            (void)silo_modem_write_bar0(0u, 0x00010000u);
+            (void)silo_modem_read_bar0(0u);
+            c->t_start    = now;
+            c->t_deadline = now + ms_tk * 1000ULL;
+            c->state      = CELL_BG_ONLINE_SETTLE_ACT;
+        }
+        break;
+    }
+
+    case CELL_BG_ONLINE_SETTLE_ACT: {
+        el2_dcache_civac_range(MODEM_IPC_BASE, 0x1000ULL);
+        uint32_t magic = ipc[0x0000u / 4u];
+        uint32_t gpa5  = (uint32_t)((silo_modem_probe_sim_det() >> 8) & 0x7u);
+        if (magic == 0xDEADDEADu) {
+            c->state = CELL_BG_HANDLE_FAIL;
+            break;
+        }
+        if (((gpa5 & 0x4u) != 0u && (now - c->t_start) >= ms_tk * 200ULL) || now >= c->t_deadline) {
+            if (magic != 0x000000AAu) {
+                if (c->log_usb) { usb_push_str("[CELL-UP] FAIL boot_online magic="); usb_push_hex64((uint64_t)magic); usb_push_str("\n"); usb_flush_tx_ms(20u); }
+                c->state = CELL_BG_HANDLE_FAIL;
+                break;
+            }
+            if (c->log_usb) { usb_push_str("[CELL-UP] 1/5 settle 13s (parallel Wi-Fi)...\n"); usb_flush_tx_ms(15u); }
+            c->t_start       = now;
+            c->t_deadline    = now + ms_tk * 13000ULL;
+            c->t_next_wdt    = now + ms_tk * 2000ULL;
+            c->last_sec_disp = 0xFFFFFFFFu;
+            cell_bg_set_status("CELL SETTLE 13s");
+            c->state         = CELL_BG_SETTLE_WAIT;
+        }
+        break;
+    }
+
+    case CELL_BG_SETTLE_WAIT: {
+        if (!c->wifi_kicked) {
+            c->wifi_kicked = 1u;
+            auto_net_run_wifi_once(wifi_word_io, ui_need_redraw, 0);
+            now = modem_cntpct_now();
+        }
+        el2_dcache_civac_range(MODEM_IPC_BASE, 0x40ULL);
+        if (ipc[0] == 0xDEADDEADu) {
+            if (c->log_usb) modem_cell_log_abort_diag("13s_settle", 0xFFFFFFFFu, 0xFFFFFFFFu);
+            c->state = CELL_BG_HANDLE_FAIL;
+            break;
+        }
+        if (now >= c->t_next_wdt) {
+            (void)silo_wdt_tame();
+            c->t_next_wdt = now + ms_tk * 2000ULL;
+        }
+        if (now < c->t_deadline) {
+            uint32_t rem_s = (uint32_t)(((c->t_deadline - now) + (frq - 1ULL)) / frq);
+            if (rem_s != c->last_sec_disp) {
+                c->last_sec_disp = rem_s;
+                cell_bg_set_status_u32("CELL SETTLE ", rem_s, "s");
+            }
+            break;
+        }
+        if (((silo_modem_probe_sim_det() >> 8) & 0x4u) == 0u) {
+            if (c->log_usb) modem_cell_log_abort_diag("13s_settle", 0xFFFFFFFFu, 0xFFFFFFFFu);
+            c->state = CELL_BG_HANDLE_FAIL;
+            break;
+        }
+        c->t_start    = now;
+        c->t_last_rx  = now;
+        c->t_deadline = now + ms_tk * 1500ULL;
+        c->state      = CELL_BG_DRAIN_PRE_DSDS;
+        break;
+    }
+
+    case CELL_BG_DRAIN_PRE_DSDS: {
+        uint32_t quiet_ms = (c->retry_cnt == 0u) ? 400u : 200u;
+        uint32_t popped = modem_fmt_drain_step_nb(16u);
+        if (popped > 0u) c->t_last_rx = modem_cntpct_now();
+        now = modem_cntpct_now();
+        if (now >= c->t_deadline || (now - c->t_last_rx) >= ms_tk * (uint64_t)quiet_ms) {
+            c->have_time = (uint8_t)(silo_time_read_live(&c->t_src, &c->t_yr, &c->t_mo,
+                                                         &c->t_dy, &c->t_hr, &c->t_mi, &c->t_sc) ? 1u : 0u);
+            c->dsds_step = 0u;
+            cell_bg_set_status("CELL 2/5 CARRIER/RADIO");
+            c->state = CELL_BG_DSDS_STEP;
+        }
+        break;
+    }
+
+    case CELL_BG_DSDS_STEP: {
+        uint32_t rx_len = 0u, rc = 0u;
+        uint32_t yoff = (c->have_time && c->t_yr >= 1900u) ? (c->t_yr - 1900u) : 0u;
+        uint32_t mon0 = (c->have_time && c->t_mo >= 1u) ? (c->t_mo - 1u) : 0u;
+        uint32_t s = c->dsds_step;
+        if (s == 0u) {
+            rc = c->have_time ? modem_cell_tx_lean_wait(c->other_slot, 0x0949u, 0x401u, silo_modem_build_ap_time(0x401u, yoff, mon0, c->t_dy, c->t_hr, c->t_mi, c->t_sc), 5000u, &rx_len) : 0u;
+            c->r0[0] = rc;
+        } else if (s == 1u) {
+            rc = c->have_time ? modem_cell_tx_lean_wait(c->data_ch_slot, 0x0949u, 0x411u, silo_modem_build_ap_time(0x411u, yoff, mon0, c->t_dy, c->t_hr, c->t_mi, c->t_sc), 5000u, &rx_len) : 0u;
+            c->r1[0] = rc;
+        } else if (s == 2u) {
+            rc = modem_cell_tx_lean_wait(c->other_slot, 0x0922u, 0x402u, silo_modem_build_dev_info(0x402u), 5000u, &rx_len); c->r0[1] = rc;
+        } else if (s == 3u) {
+            rc = modem_cell_tx_lean_wait(c->data_ch_slot, 0x0922u, 0x412u, silo_modem_build_dev_info(0x412u), 5000u, &rx_len); c->r1[1] = rc;
+        } else if (s == 4u) {
+            rc = modem_cell_tx_lean_wait(c->other_slot, 0x093Fu, 0x403u, silo_modem_build_modems_config(0x403u, 2u), 5000u, &rx_len); c->r0[2] = rc;
+        } else if (s == 5u) {
+            rc = modem_cell_tx_lean_wait(c->other_slot, 0x0928u, 0x404u, silo_modem_build_unsol_filter(0x404u, 0x1Eu), 5000u, &rx_len); c->r0[3] = rc;
+        } else if (s == 6u) {
+            rc = modem_cell_tx_lean_wait(c->data_ch_slot, 0x0928u, 0x413u, silo_modem_build_unsol_filter(0x413u, 0x1Eu), 5000u, &rx_len); c->r1[2] = rc;
+        } else if (s == 7u) {
+            rc = modem_cell_tx_lean_wait(c->other_slot, 0x0902u, 0x405u, silo_modem_build_screen_state(0x405u, 1u), 5000u, &rx_len); c->r0[4] = rc;
+        } else if (s == 8u) {
+            rc = modem_cell_tx_lean_wait(c->data_ch_slot, 0x0902u, 0x414u, silo_modem_build_screen_state(0x414u, 1u), 8000u, &rx_len); c->r1[3] = rc;
+        } else if (s == 9u) {
+            rc = modem_cell_tx_lean_wait(c->other_slot, 0x0740u, 0x406u, silo_modem_build_pref_data(0x406u, c->pref_modem), 5000u, &rx_len); c->r0[5] = rc;
+        } else if (s == 10u) {
+            rc = modem_cell_tx_lean_wait(c->data_ch_slot, 0x0249u, 0x415u, silo_modem_build_uicc_sub(0x415u, 1u), 8000u, &rx_len); c->r1[4] = rc;
+        } else if (s == 11u) {
+            rc = modem_cell_tx_lean_wait(c->data_ch_slot, 0x0710u, 0x416u, silo_modem_build_ps_service(0x416u, 1u), 5000u, &rx_len); c->r1[5] = rc;
+        } else if (s == 12u) {
+            rc = modem_cell_tx_lean_wait(c->data_ch_slot, 0x0625u, 0x417u, silo_modem_build_mobile_data(0x417u, 1u, 1u), 5000u, &rx_len); c->r1[6] = rc;
+        } else if (s == 13u) {
+            rc = modem_cell_tx_lean_wait(c->data_ch_slot, 0x0800u, 0x418u, silo_modem_build_radio_power(0x418u, 1u), 25000u, &rx_len); c->r1[7] = rc;
+        } else if (s == 14u) {
+            rc = modem_cell_tx_lean_wait(c->data_ch_slot, 0x4605u, 0x419u, silo_modem_build_sgc_val(0x419u), 10000u, &rx_len); c->r1[8] = rc;
+        } else {
+            g_cell_seen_4601 = 0u;
+            rc = modem_cell_tx_lean_wait(c->data_ch_slot, 0x4600u, 0x41Au, silo_modem_build_carrier_manifest_fi(0x41Au), 10000u, &rx_len);
+            c->r1[9] = rc;
+            c->m4600_head = (uint8_t)((rc == 0u && rx_len >= 25u) ? g_net_rx_buf[24] : 0xFFu);
+        }
+        if (rc == 3u || rc == 6u) {
+            if (c->log_usb) modem_cell_log_abort_diag("Stage2_bg", s, rc);
+            c->state = CELL_BG_HANDLE_FAIL;
+            break;
+        }
+        c->dsds_step++;
+        if (c->dsds_step >= 16u) {
+            c->t_start    = modem_cntpct_now();
+            c->t_deadline = c->t_start + ms_tk * 1200ULL;
+            c->state      = CELL_BG_DRAIN_4601;
+        }
+        break;
+    }
+
+    case CELL_BG_DRAIN_4601: {
+        (void)modem_fmt_drain_step_nb(16u);
+        if (modem_cntpct_now() >= c->t_deadline) {
+            (void)silo_wdt_tame();
+            c->nw_step = 0u;
+            c->state   = CELL_BG_NW_STEP;
+        }
+        break;
+    }
+
+    case CELL_BG_NW_STEP: {
+        uint32_t rx_len = 0u;
+        if (c->nw_step == 0u) {
+            c->r2[0] = modem_cell_tx_lean_wait(c->data_ch_slot, 0x074Fu, 0x41Bu, silo_modem_build_allowed_ntw(0x41Bu, c->rat_bm), 6000u, &rx_len);
+            c->nw_step = 1u;
+            if (c->r2[0] == 3u || c->r2[0] == 6u) {
+                if (c->log_usb) modem_cell_log_abort_diag("Stage3_NW", 0u, c->r2[0]);
+                c->state = CELL_BG_HANDLE_FAIL;
+                break;
+            }
+            if (c->r2[0] == 0u) break; /* Run 0x0704 on next tick */
+        } else {
+            c->r2[1] = modem_cell_tx_lean_wait(c->data_ch_slot, 0x0704u, 0x41Cu, silo_modem_build_simple_req(0x0704u, 0x41Cu), 10000u, &rx_len);
+        }
+        (void)silo_wdt_tame();
+        uint32_t cp_act = ((silo_modem_probe_sim_det() >> 8) & 0x4u) ? 1u : 0u;
+        if (c->log_usb) {
+            usb_push_str("[CELL-UP] 2/5 DSDS+CC slot="); usb_push_dec((uint64_t)g_cfg_cell_slot);
+            usb_push_str(" m4600="); usb_push_dec((uint64_t)c->m4600_head);
+            usb_push_str(" seen4601="); usb_push_dec((uint64_t)g_cell_seen_4601);
+            usb_push_str(" cpAct="); usb_push_dec((uint64_t)cp_act);
+            usb_push_str(" rc3="); usb_push_dec((uint64_t)c->r2[0]); usb_ring_push('/'); usb_push_dec((uint64_t)c->r2[1]);
+            usb_push_str("\n"); usb_flush_tx_ms(15u);
+        }
+        if (c->r2[1] == 3u || c->r2[1] == 6u) {
+            if (c->log_usb) modem_cell_log_abort_diag("Stage3_NW", 1u, c->r2[1]);
+            c->state = CELL_BG_HANDLE_FAIL;
+            break;
+        }
+        cell_bg_set_status("CELL 3/5 ATTACH...");
+        c->t_last_rx  = modem_cntpct_now();
+        c->t_deadline = c->t_last_rx + ms_tk * 400ULL;
+        c->state      = CELL_BG_DRAIN_POST_NW;
+        break;
+    }
+
+    case CELL_BG_DRAIN_POST_NW: {
+        uint32_t popped = modem_fmt_drain_step_nb(16u);
+        if (popped > 0u) c->t_last_rx = modem_cntpct_now();
+        now = modem_cntpct_now();
+        if (now >= c->t_deadline || (now - c->t_last_rx) >= ms_tk * 200ULL) {
+            c->poll_idx    = 0u;
+            c->t_next_step = now;
+            c->state       = CELL_BG_PRE_ATTACH_POLL;
+        }
+        break;
+    }
+
+    case CELL_BG_PRE_ATTACH_POLL: {
+        if (now < c->t_next_step) break;
+        uint32_t rx_len = 0u;
+        uint32_t tok = 0x420u + (uint32_t)c->poll_idx;
+        uint32_t rc = modem_cell_tx_lean_wait(c->data_ch_slot, 0x0701u, tok, silo_modem_build_simple_req(0x0701u, tok), 5000u, &rx_len);
+        if (rc == 3u || rc == 6u) {
+            if (c->log_usb) modem_cell_log_abort_diag("Stage3_pre_ps_reg", c->poll_idx, rc);
+            c->state = CELL_BG_HANDLE_FAIL;
+            break;
+        }
+        if (rc == 0u) {
+            uint64_t pr = silo_modem_parse_ps_reg(rx_len);
+            if ((pr >> 63) != 0ULL) {
+                c->raw_reg = (uint8_t)((pr >> 32) & 0xFFULL);
+                c->rej     = (uint8_t)((pr >> 24) & 0xFFULL);
+                c->sit_rat = (uint8_t)((pr >> 16) & 0xFFULL);
+                c->tac_lo  = (uint16_t)(pr & 0xFFFFULL);
+                if (c->raw_reg == 1u || c->raw_reg == 5u) {
+                    c->state = CELL_BG_NITZ_AND_PDP;
+                    break;
+                }
+            }
+        }
+        c->poll_idx++;
+        if (c->poll_idx >= 3u) {
+            if (c->log_usb) {
+                usb_push_str("[CELL-UP] 3/5 radio 0->1 + IA APN cycle...\n");
+                usb_flush_tx_ms(15u);
+            }
+            cell_bg_set_status("CELL 3/5 RADIO CYC...");
+            c->cyc_step    = 0u;
+            c->t_next_step = modem_cntpct_now();
+            c->state       = CELL_BG_RADIO_CYCLE;
+        } else {
+            c->t_next_step = modem_cntpct_now() + ms_tk * 1000ULL;
+        }
+        break;
+    }
+
+    case CELL_BG_RADIO_CYCLE: {
+        if (now < c->t_next_step) break;
+        uint32_t rx_len = 0u, rc = 0u;
+        uint32_t s = c->cyc_step;
+        if (s == 0u) {
+            rc = modem_cell_tx_lean_wait(c->data_ch_slot, 0x0800u, 0x428u, silo_modem_build_radio_power(0x428u, 0u), 20000u, &rx_len);
+            c->rcyc[0] = rc;
+            if (rc == 0u) c->t_next_step = modem_cntpct_now() + ms_tk * 500ULL;
+        } else if (s == 1u) {
+            rc = modem_cell_tx_lean_wait(c->data_ch_slot, 0x074Fu, 0x429u, silo_modem_build_allowed_ntw(0x429u, c->rat_bm), 12000u, &rx_len);
+            c->rcyc[1] = rc;
+        } else if (s == 2u) {
+            uint32_t apn_len = silo_cfg3_stage_apn_rx();
+            rc = modem_cell_tx_lean_wait(c->data_ch_slot, 0x0603u, 0x42Au, silo_modem_build_ia_apn(0x42Au, c->data_cid, c->pdp_type, c->pdp_type, apn_len), 12000u, &rx_len);
+            c->rcyc[2] = rc;
+        } else if (s == 3u) {
+            rc = modem_cell_tx_lean_wait(c->data_ch_slot, 0x0800u, 0x42Bu, silo_modem_build_radio_power(0x42Bu, 1u), 25000u, &rx_len);
+            c->rcyc[3] = rc;
+            if (rc == 0u) c->t_next_step = modem_cntpct_now() + ms_tk * 500ULL;
+        } else {
+            rc = modem_cell_tx_lean_wait(c->data_ch_slot, 0x0710u, 0x42Cu, silo_modem_build_ps_service(0x42Cu, 1u), 8000u, &rx_len);
+            c->rcyc[4] = rc;
+        }
+        if (rc == 3u || rc == 6u) {
+            if (c->log_usb) modem_cell_log_abort_diag("Stage3_radio_cyc", s, rc);
+            c->state = CELL_BG_HANDLE_FAIL;
+            break;
+        }
+        c->cyc_step++;
+        if (c->cyc_step >= 5u) {
+            c->poll_idx    = 0u;
+            c->t_next_step = modem_cntpct_now();
+            cell_bg_set_status("CELL ATTACH 0/25");
+            c->state       = CELL_BG_ATTACH_POLL;
+        }
+        break;
+    }
+
+    case CELL_BG_ATTACH_POLL: {
+        if (now < c->t_next_step) break;
+        uint32_t rx_len = 0u;
+        uint32_t tok = 0x430u + (uint32_t)c->poll_idx;
+        uint32_t rc = modem_cell_tx_lean_wait(c->data_ch_slot, 0x0701u, tok, silo_modem_build_simple_req(0x0701u, tok), 4000u, &rx_len);
+        if (rc == 3u || rc == 6u) {
+            if (c->log_usb) modem_cell_log_abort_diag("Stage3_ps_reg", c->poll_idx, rc);
+            c->state = CELL_BG_HANDLE_FAIL;
+            break;
+        }
+        if (rc == 0u) {
+            uint64_t pr = silo_modem_parse_ps_reg(rx_len);
+            if ((pr >> 63) != 0ULL) {
+                c->raw_reg = (uint8_t)((pr >> 32) & 0xFFULL);
+                c->rej     = (uint8_t)((pr >> 24) & 0xFFULL);
+                c->sit_rat = (uint8_t)((pr >> 16) & 0xFFULL);
+                c->tac_lo  = (uint16_t)(pr & 0xFFFFULL);
+                if (c->raw_reg == 1u || c->raw_reg == 5u) {
+                    c->state = CELL_BG_NITZ_AND_PDP;
+                    break;
+                }
+            }
+        }
+        c->poll_idx++;
+        if (c->poll_idx >= 25u) {
+            c->state = CELL_BG_NITZ_AND_PDP;
+        } else {
+            cell_bg_set_status_u32("CELL ATTACH ", (uint32_t)c->poll_idx, "/25");
+            c->t_next_step = modem_cntpct_now() + ms_tk * 1000ULL;
+        }
+        break;
+    }
+
+    case CELL_BG_NITZ_AND_PDP: {
+        uint32_t rx_len = 0u;
+        g_cell_reg_state = c->raw_reg;
+        g_cell_rat       = c->sit_rat;
+        if (!g_nitz_valid) {
+            if (modem_cell_tx_lean_wait(c->data_ch_slot, 0x0955u, 0x440u,
+                                        silo_modem_build_simple_req(0x0955u, 0x440u), 3000u, &rx_len) == 0u) {
+                silo_nitz_capture_buf(rx_len);
+                if (g_nitz_valid && !c->have_time) {
+                    c->have_time = (uint8_t)(silo_time_read_live(&c->t_src, &c->t_yr, &c->t_mo,
+                                                                 &c->t_dy, &c->t_hr, &c->t_mi, &c->t_sc) ? 1u : 0u);
+                    if (c->have_time && c->t_yr >= 1900u && c->t_mo >= 1u) {
+                        (void)modem_cell_tx_lean_wait(c->data_ch_slot, 0x0949u, 0x441u,
+                            silo_modem_build_ap_time(0x441u, c->t_yr - 1900u, c->t_mo - 1u, c->t_dy, c->t_hr, c->t_mi, c->t_sc),
+                            3000u, &rx_len);
+                    }
+                }
+            }
+        }
+        cell_bg_set_status("CELL 4/5 PDP...");
+        uint32_t call_rat_id = (g_cell_rat == 14u || g_cell_rat == 20u || g_cell_rat == 21u) ? g_cell_rat : (uint32_t)c->rat_id;
+        uint32_t apn_len = silo_cfg3_stage_apn_rx();
+        uint32_t rc = modem_cell_tx_lean_wait(c->data_ch_slot, 0x0600u, 0x450u,
+                                              silo_modem_build_setup_data(0x450u, c->data_cid, call_rat_id, c->pdp_type, 1u, apn_len),
+                                              15000u, &rx_len);
+        uint32_t pdp_st = 0u, pdp_err = rc;
+        if (rc == 0u) {
+            if (c->pdp_type == 1u || c->pdp_type == 3u) {
+                uint64_t sr = silo_modem_parse_setup_data_v4(rx_len);
+                if ((sr >> 63) != 0ULL) {
+                    g_cell_cid     = (uint32_t)((sr >> 56) & 0x7FULL);
+                    g_cell_active  = (uint32_t)((sr >> 48) & 0xFFULL);
+                    g_cell_ip_be   = (uint32_t)(sr & 0xFFFFFFFFULL);
+                    g_cell_data_up = 1u;
+                } else {
+                    pdp_st  = (uint32_t)((sr >> 32) & 0xFFFFULL);
+                    pdp_err = (uint32_t)(sr & 0xFFULL);
+                }
+            }
+            if (c->pdp_type == 2u || c->pdp_type == 3u) {
+                uint64_t sr6 = silo_modem_parse_setup_data_v6(rx_len);
+                if ((sr6 >> 63) != 0ULL) {
+                    g_cell_cid    = (uint32_t)((sr6 >> 56) & 0x7FULL);
+                    g_cell_active = (uint32_t)((sr6 >> 48) & 0xFFULL);
+                    uint32_t v4_b = (uint32_t)(sr6 & 0xFFFFFFFFULL);
+                    if (v4_b != 0u) g_cell_ip_be = v4_b;
+                    for (uint32_t i = 0u; i < 16u; i++) {
+                        g_cell_ipv6[i]   = g_net_tx_buf[i];
+                        g_cell_dns_v6[i] = g_net_tx_buf[16u + i];
+                    }
+                    g_cell_has_v6  = 1u;
+                    g_cell_data_up = 1u;
+                } else if (!g_cell_data_up) {
+                    pdp_st  = (uint32_t)((sr6 >> 32) & 0xFFFFULL);
+                    pdp_err = (uint32_t)(sr6 & 0xFFULL);
+                }
+            }
+        }
+        if (c->log_usb) {
+            if (g_cell_data_up) {
+                usb_push_str("[CELL-UP] 4/5 PDP cid="); usb_push_dec((uint64_t)g_cell_cid);
+                usb_push_str(" ip="); usb_push_ipv4(g_cell_ip_be);
+                usb_push_str(" v6="); usb_push_dec((uint64_t)g_cell_has_v6);
+                usb_push_str("\n");
+            } else {
+                usb_push_str("[CELL-UP] 4/5 PDP FAIL rc="); usb_push_dec((uint64_t)rc);
+                usb_push_str(" status="); usb_push_dec((uint64_t)pdp_st);
+                usb_push_str(" err="); usb_push_dec((uint64_t)pdp_err);
+                usb_push_str("\n");
+            }
+            usb_flush_tx_ms(15u);
+        }
+        if (g_cell_data_up && g_cell_ip_be != 0u) {
+            c->ping_seq = 1u;
+            cell_bg_set_status("CELL 5/5 PING/DNS...");
+            c->state = CELL_BG_PING_TX;
+        } else if (g_cell_data_up) {
+            c->state = CELL_BG_FINISH_OK;
+        } else {
+            c->state = CELL_BG_HANDLE_FAIL;
+        }
+        break;
+    }
+
+    case CELL_BG_PING_TX: {
+        uint32_t data_ch = 180u + g_cell_cid;
+        uint64_t pw = silo_modem_rmnet_build_icmp_ping(g_cell_ip_be, 0x01010101u, (uint32_t)c->ping_seq);
+        if ((pw >> 63) == 0ULL) { c->state = CELL_BG_DNS_TX; break; }
+        for (uint32_t i = 0u; i < 38u; i++) g_pktproc_io_buf[i] = g_net_tx_buf[i];
+        uint32_t fore = 0u, rear = 0u, eo = 0u;
+        c->t_ping_tx  = modem_cntpct_now();
+        c->t_deadline = c->t_ping_tx + ms_tk * 3000ULL;
+        if (modem_pktproc_tx_raw(data_ch, 0u, 1u, g_pktproc_io_buf, 38u, &fore, &rear, &eo) != 0u) {
+            c->state = CELL_BG_DNS_TX;
+            break;
+        }
+        c->state = CELL_BG_PING_WAIT;
+        break;
+    }
+
+    case CELL_BG_PING_WAIT: {
+        uint32_t data_ch = 180u + g_cell_cid;
+        uint32_t rch = 0u, rpl = 0u, rcl = 0u;
+        uint32_t rst = modem_raw_rx_poll_ch(data_ch, 5u, g_pktproc_io_buf, 1584u, &rch, &rpl, &rcl);
+        if (rst == 1u) {
+            uint32_t rq = 0u, rds = 0u, rf = 0u, rr = 0u;
+            rst = modem_pktproc_rx_raw(0xFu, 5u, g_pktproc_io_buf, 1584u, &rq, &rch, &rpl, &rcl, &rds, &rf, &rr);
+        }
+        if (rst == 0u && rcl >= 28u && rcl <= 1584u) {
+            for (uint32_t i = 0u; i < rcl; i++) g_net_rx_buf[i] = g_pktproc_io_buf[i];
+            uint64_t ir = silo_modem_rmnet_parse_icmp_reply(rcl, (uint32_t)c->ping_seq);
+            if ((ir >> 63) != 0ULL) {
+                g_cell_ping_ok     = 1u;
+                g_cell_ping_rtt_ms = (uint32_t)(((modem_cntpct_now() - c->t_ping_tx) * 1000ULL) / frq);
+                g_cell_ping_ttl    = (uint32_t)((ir >> 32) & 0xFFULL);
+                c->state = CELL_BG_DNS_TX;
+                break;
+            }
+        }
+        if (rst == 3u || modem_cntpct_now() >= c->t_deadline) {
+            c->ping_seq++;
+            c->state = (c->ping_seq <= 3u) ? CELL_BG_PING_TX : CELL_BG_DNS_TX;
+        }
+        break;
+    }
+
+    case CELL_BG_DNS_TX: {
+        uint32_t data_ch = 180u + g_cell_cid;
+        uint64_t dw = silo_modem_rmnet_build_dns_query(g_cell_ip_be, 0x01010101u, 0x5110u, 0u);
+        if ((dw >> 63) == 0ULL) { c->state = CELL_BG_FINISH_OK; break; }
+        uint32_t dlen = (uint32_t)(dw & 0xFFFFULL);
+        for (uint32_t i = 0u; i < dlen; i++) g_pktproc_io_buf[i] = g_net_tx_buf[i];
+        uint32_t fore = 0u, rear = 0u, eo = 0u;
+        c->t_ping_tx  = modem_cntpct_now();
+        c->t_deadline = c->t_ping_tx + ms_tk * 3000ULL;
+        if (modem_pktproc_tx_raw(data_ch, 0u, 1u, g_pktproc_io_buf, dlen, &fore, &rear, &eo) != 0u) {
+            c->state = CELL_BG_FINISH_OK;
+            break;
+        }
+        c->state = CELL_BG_DNS_WAIT;
+        break;
+    }
+
+    case CELL_BG_DNS_WAIT: {
+        uint32_t data_ch = 180u + g_cell_cid;
+        uint32_t rch = 0u, rpl = 0u, rcl = 0u;
+        uint32_t rst = modem_raw_rx_poll_ch(data_ch, 5u, g_pktproc_io_buf, 1584u, &rch, &rpl, &rcl);
+        if (rst == 1u) {
+            uint32_t rq = 0u, rds = 0u, rf = 0u, rr = 0u;
+            rst = modem_pktproc_rx_raw(0xFu, 5u, g_pktproc_io_buf, 1584u, &rq, &rch, &rpl, &rcl, &rds, &rf, &rr);
+        }
+        if (rst == 0u && rcl >= 40u && rcl <= 1584u) {
+            for (uint32_t i = 0u; i < rcl; i++) g_net_rx_buf[i] = g_pktproc_io_buf[i];
+            uint64_t dr = silo_modem_rmnet_parse_dns_reply(rcl, 0x5110u);
+            if ((dr >> 63) != 0ULL) {
+                g_cell_dns_ok     = 1u;
+                g_cell_dns_ip_be  = (uint32_t)(dr & 0xFFFFFFFFULL);
+                g_cell_dns_rtt_ms = (uint32_t)(((modem_cntpct_now() - c->t_ping_tx) * 1000ULL) / frq);
+                c->state = CELL_BG_FINISH_OK;
+                break;
+            }
+        }
+        if (rst == 3u || modem_cntpct_now() >= c->t_deadline) {
+            c->state = CELL_BG_FINISH_OK;
+        }
+        break;
+    }
+
+    case CELL_BG_HANDLE_FAIL: {
+        if (c->retry_cnt == 0u && !g_cfg_airplane && g_cfg_cell_en) {
+            el2_dcache_civac_range(MODEM_IPC_BASE, 0x40ULL);
+            uint32_t s2h1_r = el2_hw_read32(0x12092000ULL);
+            uint32_t wake_gpa5 = (uint32_t)((silo_modem_probe_sim_det() >> 8) & 0x7ULL);
+            if (ipc[0] == 0x000000AAu && s2h1_r == 0u && (wake_gpa5 & 4u) == 0u) {
+                (void)silo_modem_write_bar0(0u, 0x00010000u);
+                (void)silo_modem_read_bar0(0u);
+                c->poll_idx    = 0u;
+                c->t_next_step = modem_cntpct_now() + ms_tk * 50ULL;
+                cell_bg_set_status("CELL WAKE RETRY...");
+                c->state       = CELL_BG_RETRY_WAKE_PROBE;
+                break;
+            }
+            c->retry_is_soft = (uint8_t)((ipc[0] == 0x000000AAu && s2h1_r == 0u && (wake_gpa5 & 4u) != 0u) ? 1u : 0u);
+            if (c->retry_is_soft) {
+                if (c->log_usb) { usb_push_str("[AUTO-NET] CELL soft retry 1/1\n"); usb_flush_tx_ms(15u); }
+                c->t_deadline = modem_cntpct_now() + ms_tk * 500ULL;
+                cell_bg_set_status("CELL SOFT RETRY...");
+            } else {
+                if (c->log_usb) { usb_push_str("[AUTO-NET] CELL cold retry 1/1\n"); usb_flush_tx_ms(15u); }
+                (void)silo_modem_power_off_s5400();
+                c->t_deadline = modem_cntpct_now() + ms_tk * 2000ULL;
+                cell_bg_set_status("CELL COLD RETRY...");
+            }
+            c->retry_cnt = 1u;
+            c->state     = CELL_BG_RETRY_WAIT;
+            break;
+        }
+        c->state = CELL_BG_FINISH_FAIL;
+        break;
+    }
+
+    case CELL_BG_RETRY_WAKE_PROBE: {
+        if (now < c->t_next_step) break;
+        uint32_t wake_gpa5 = (uint32_t)((silo_modem_probe_sim_det() >> 8) & 0x7ULL);
+        c->poll_idx++;
+        if ((wake_gpa5 & 4u) != 0u || c->poll_idx >= 20u) {
+            if (c->log_usb) {
+                usb_push_str("[AUTO-NET] CELL wake probe gpa5="); usb_push_dec((uint64_t)wake_gpa5);
+                usb_push_str("\n"); usb_flush_tx_ms(10u);
+            }
+            el2_dcache_civac_range(MODEM_IPC_BASE, 0x40ULL);
+            uint32_t s2h1_r = el2_hw_read32(0x12092000ULL);
+            c->retry_is_soft = (uint8_t)((ipc[0] == 0x000000AAu && s2h1_r == 0u && (wake_gpa5 & 4u) != 0u) ? 1u : 0u);
+            if (c->retry_is_soft) {
+                c->t_deadline = modem_cntpct_now() + ms_tk * 500ULL;
+                cell_bg_set_status("CELL SOFT RETRY...");
+            } else {
+                (void)silo_modem_power_off_s5400();
+                c->t_deadline = modem_cntpct_now() + ms_tk * 2000ULL;
+                cell_bg_set_status("CELL COLD RETRY...");
+            }
+            c->retry_cnt = 1u;
+            c->state     = CELL_BG_RETRY_WAIT;
+        } else {
+            c->t_next_step = modem_cntpct_now() + ms_tk * 50ULL;
+        }
+        break;
+    }
+
+    case CELL_BG_RETRY_WAIT: {
+        if (now < c->t_deadline) break;
+        (void)silo_wdt_tame();
+        c->state = CELL_BG_RFCFG;
+        break;
+    }
+
+    case CELL_BG_FINISH_OK: {
+        if (c->log_usb) {
+            uint32_t s2h1 = el2_hw_read32(0x12092000ULL);
+            usb_push_str("[CELL-UP] DONE reg="); usb_push_dec((uint64_t)g_cell_reg_state);
+            usb_push_str(" rat="); usb_push_dec((uint64_t)g_cell_rat);
+            usb_push_str(" cid="); usb_push_dec((uint64_t)g_cell_cid);
+            usb_push_str(" ip="); usb_push_ipv4(g_cell_ip_be);
+            usb_push_str(" ping="); usb_push_str(g_cell_ping_ok ? "OK(" : "FAIL(");
+            usb_push_dec((uint64_t)g_cell_ping_rtt_ms);
+            usb_push_str("ms) dns="); usb_push_str(g_cell_dns_ok ? "OK(" : "FAIL(");
+            usb_push_ipv4(g_cell_dns_ip_be);
+            usb_push_str(") s2mpuHsi1Flt="); usb_push_hex64((uint64_t)s2h1);
+            usb_push_str("\n"); usb_flush_tx_ms(30u);
+        }
+        cell_bg_finish_common(1, wifi_word_io, ui_need_redraw);
+        break;
+    }
+
+    case CELL_BG_FINISH_FAIL: {
+        if (c->log_usb) {
+            usb_push_str("[CELL-UP] FAIL (bg exhausted)\n");
+            usb_flush_tx_ms(20u);
+        }
+        cell_bg_finish_common(0, wifi_word_io, ui_need_redraw);
+        break;
+    }
+
+    default:
+        break;
+    }
+}
+
+static uint32_t cell_bg_selftest_fill(void * ctx, uint32_t off, uint8_t * dst, uint32_t len) {
+    (void)ctx;
+    uint32_t total = 24576u; /* 24 KiB */
+    if (off >= total) return 0u;
+    if (len > total - off) len = total - off;
+    for (uint32_t i = 0u; i < len; i++) {
+        uint32_t p = off + i;
+        dst[i] = (uint8_t)(((p * 37u) ^ (p >> 5) ^ 0xA5u) & 0xFFu);
+    }
+    return len;
+}
+
+static uint64_t cell_bg_fnv1a64_update(uint64_t h, const uint8_t * buf, uint32_t len) {
+    for (uint32_t i = 0u; i < len; i++) {
+        h ^= (uint64_t)buf[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void cell_bg_qemu_selftest(void) {
+    static uint8_t q_slab_buf[4096];
+    static uint8_t q_chunk_buf[3072];
+    uint64_t h_exp = 14695981039346656037ULL;
+    for (uint32_t p = 0u; p < 24576u; p++) {
+        uint8_t b = (uint8_t)(((p * 37u) ^ (p >> 5) ^ 0xA5u) & 0xFFu);
+        h_exp ^= (uint64_t)b;
+        h_exp *= 1099511628211ULL;
+    }
+    modem_udl_slab_t sl;
+    modem_udl_slab_reset(&sl, q_slab_buf, (uint32_t)sizeof(q_slab_buf));
+    uint64_t h_got = 14695981039346656037ULL;
+    int slab_ok = 1;
+    for (uint32_t off = 0u; off < 24576u; off += 3072u) {
+        uint32_t got = modem_udl_slab_read(&sl, (const void *)1, 7u,
+                                           cell_bg_selftest_fill, NULL,
+                                           off, q_chunk_buf, 3072u);
+        if (got != 3072u) { slab_ok = 0; break; }
+        h_got = cell_bg_fnv1a64_update(h_got, q_chunk_buf, got);
+    }
+    uint32_t s_hits = sl.hits, s_miss = sl.misses;
+    if (h_got != h_exp || s_miss != 6u || s_hits == 0u) slab_ok = 0;
+    modem_udl_slab_invalidate(&sl);
+    uint64_t h_re = 14695981039346656037ULL;
+    uint32_t got_re = modem_udl_slab_read(&sl, (const void *)1, 7u,
+                                          cell_bg_selftest_fill, NULL,
+                                          0u, q_chunk_buf, 3072u);
+    h_re = cell_bg_fnv1a64_update(h_re, q_chunk_buf, got_re);
+    uint64_t h_re_exp = 14695981039346656037ULL;
+    for (uint32_t p = 0u; p < 3072u; p++) {
+        uint8_t b = (uint8_t)(((p * 37u) ^ (p >> 5) ^ 0xA5u) & 0xFFu);
+        h_re_exp ^= (uint64_t)b;
+        h_re_exp *= 1099511628211ULL;
+    }
+    if (got_re != 3072u || h_re != h_re_exp || sl.misses != 7u) slab_ok = 0;
+
+    uint32_t saved_ran = g_auto_net_ran;
+    uint32_t saved_air = g_cfg_airplane;
+    uint32_t saved_cen = g_cfg_cell_en;
+    g_auto_net_ran = 0u;
+    uint32_t s2m = 0u; uint64_t mw = 0ULL, ww = 0ULL; int ui_r = 0;
+    int wifi_overlap = 0, aoc_post_cell = 1, sm_ok = 0;
+    uint32_t ticks = 0u;
+    cell_bg_start_qemu_mock();
+    while (cell_bg_is_active() && ticks < 64u) {
+        if (g_auto_net_ran != 0u || g_cell_bg.aoc_fired != 0u) aoc_post_cell = 0;
+        cell_bg_tick(&s2m, &mw, &ww, &ui_r);
+        ticks++;
+        if (g_cell_bg.state == CELL_BG_DRAIN_PRE_DSDS && g_cell_bg.wifi_kicked == 1u) wifi_overlap = 1;
+        if (cell_bg_is_active() && (g_auto_net_ran != 0u || g_cell_bg.aoc_fired != 0u)) aoc_post_cell = 0;
+    }
+    sm_ok = (g_cell_bg.state == CELL_BG_DONE && g_auto_net_ran == 1u &&
+             g_cell_bg.aoc_fired == 1u && g_cell_bringup_active == 0u &&
+             wifi_overlap == 1 && aoc_post_cell == 1) ? 1 : 0;
+
+    int abort_ok = 0;
+    cell_bg_start_qemu_mock();
+    for (uint32_t k = 0u; k < 3u; k++) cell_bg_tick(&s2m, &mw, &ww, &ui_r);
+    if (g_cell_bg.state == CELL_BG_UDL_CHUNK) {
+        cell_bg_abort("AIRPLANE");
+        abort_ok = (g_cell_bg.state == CELL_BG_IDLE && g_cell_bringup_active == 0u) ? 1 : 0;
+    }
+
+    memset(&g_cell_bg, 0, sizeof(g_cell_bg));
+    g_auto_net_ran = saved_ran;
+    g_cfg_airplane = saved_air;
+    g_cfg_cell_en  = saved_cen;
+
+    if (slab_ok && sm_ok && abort_ok) {
+        con_puts("QEMU CellBG/Slab   : PASS ticks="); con_putdec((uint64_t)ticks);
+        con_puts(" wifiOverlap="); con_putdec((uint64_t)wifi_overlap);
+        con_puts(" aocPostCell="); con_putdec((uint64_t)aoc_post_cell);
+        con_puts(" abortOk="); con_putdec((uint64_t)abort_ok);
+        con_puts(" slabHits="); con_putdec((uint64_t)s_hits);
+        con_puts(" slabMiss="); con_putdec((uint64_t)s_miss);
+        con_puts("\n");
+    } else {
+        con_puts("QEMU CellBG/Slab   : FAIL slab="); con_putdec((uint64_t)slab_ok);
+        con_puts(" sm="); con_putdec((uint64_t)sm_ok);
+        con_puts(" abort="); con_putdec((uint64_t)abort_ok);
+        con_puts(" hits="); con_putdec((uint64_t)s_hits);
+        con_puts(" miss="); con_putdec((uint64_t)s_miss);
+        con_puts("\n");
     }
 }
 
@@ -21456,6 +23131,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
             }
             g_boot_to_usb_ms = ((modem_cntpct_now() - boot_t0_cnt) * 1000ULL) / modem_cntfrq_hz();
             con_puts("Boot->USB-C ms     : "); con_putdec(g_boot_to_usb_ms); con_puts("\n");
+            if (g_hw.is_qemu_virt) cell_bg_qemu_selftest();
             g_capture_boot_log = 0;
             g_con_to_usb = 0; /* Keep USB EP1 IN clean for SNT1/SBP1 binary framing & 'P' bootlog replay */
             fb_flush();
@@ -22384,7 +24060,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                         g_lock_fp_status    = 3u;
                                         g_lock_pressed_key  = 0xFFu;
                                         active_app          = (g_cfg_home_tab < 5u) ? g_cfg_home_tab : 0u;
-                                        if (!g_auto_net_ran && g_vault_auto_net) g_post_pin_auto_net_pend = 1u;
+                                        if (!g_auto_net_ran && !cell_bg_is_active() && g_vault_auto_net) g_post_pin_auto_net_pend = 1u;
                                         ui_haptic_ring(1ULL);
                                     } else {
                                         g_lock_fp_status = 1u; /* WRONG PIN */
@@ -23670,128 +25346,35 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                     ui_need_redraw = 1;
                 }
 
-                /* 3d. Automatic post-PIN dual-radio bring-up: Cellular first so ~3 min UDL never starves/deauths Wi-Fi! */
+                /* 3d. Non-blocking post-PIN dual-radio bring-up: show live EL1 UI immediately,
+                 * run Cellular cooperatively in the background, and overlap Wi-Fi during the 13 s settle. */
                 if (g_lock_state == 0u && g_post_pin_auto_net_pend != 0u && g_secret_unlocked != 0u && now >= g_auto_net_not_before) {
                     g_post_pin_auto_net_pend = 0u;
                     g_auto_net_not_before = 0ULL;
-                    g_auto_net_ran = 1u;
-                    /* A. Cellular (if enabled in SILOCFG3 and not already up) */
+                    if (g_el1_fb_ready && g_call_state == 0u) g_el1_fb_view = 1u;
+                    ui_need_redraw = 1;
                     if (!g_cfg_airplane && g_cfg_cell_en && !g_cell_data_up && !g_hw.is_qemu_virt) {
                         (void)silo_wdt_tame();
-                        modem_standalone_cell_bringup(1, &s2mpu_mode, &modem_word);
-                        if (!g_cell_data_up && !g_cfg_airplane && g_cfg_cell_en) {
-                            volatile uint32_t * aipc = (volatile uint32_t *)(uintptr_t)MODEM_IPC_BASE;
-                            el2_dcache_civac_range(MODEM_IPC_BASE, 0x40ULL);
-                            uint32_t s2h1_r = el2_hw_read32(0x12092000ULL);
-                            uint32_t wake_gpa5 = (uint32_t)((silo_modem_probe_sim_det() >> 8) & 0x7ULL);
-                            if (aipc[0] == 0x000000AAu && s2h1_r == 0u && (wake_gpa5 & 4u) == 0u) {
-                                /* Probe AP->CP doorbell wakeup before resorting to cold UDL */
-                                (void)silo_modem_write_bar0(0u, 0x00010000u);
-                                (void)silo_modem_read_bar0(0u);
-                                for (uint32_t wk = 0u; wk < 20u; wk++) {
-                                    (void)el2_delay_ms(50ULL);
-                                    wake_gpa5 = (uint32_t)((silo_modem_probe_sim_det() >> 8) & 0x7ULL);
-                                    if (wake_gpa5 & 4u) break;
-                                }
-                                usb_push_str("[AUTO-NET] CELL wake probe gpa5=");
-                                usb_push_dec((uint64_t)wake_gpa5); usb_push_str("\n");
-                                usb_flush_tx_ms(10u);
-                            }
-                            if (aipc[0] == 0x000000AAu && s2h1_r == 0u && (wake_gpa5 & 4u) != 0u) {
-                                usb_push_str("[AUTO-NET] CELL soft retry 1/1 (magic=0xaa, cpAct=1, s2mpu=0)\n");
-                                usb_flush_tx_ms(20u);
-                                (void)el2_delay_ms(500ULL);
-                                (void)silo_wdt_tame();
-                                modem_standalone_cell_bringup(1, &s2mpu_mode, &modem_word);
-                            } else {
-                                usb_push_str("[AUTO-NET] CELL cold retry 1/1 after Stage fail\n");
-                                usb_flush_tx_ms(20u);
-                                (void)silo_modem_power_off_s5400();
-                                (void)el2_delay_ms(2000ULL);
-                                (void)silo_wdt_tame();
-                                modem_standalone_cell_bringup(1, &s2mpu_mode, &modem_word);
-                            }
+                        /* Keep g_auto_net_ran == 0 until cell_bg reaches terminal (AoC ordering invariant). */
+                        cell_bg_start(1);
+                    } else {
+                        auto_net_run_wifi_once(&wifi_word, &ui_need_redraw, 0);
+                        g_auto_net_ran = 1u;
+                        usb_push_str("[AUTO-NET] DONE wifi="); usb_push_ipv4(g_wifi_dhcp_ip);
+                        usb_push_str(" cell="); usb_push_dec((uint64_t)g_cell_data_up);
+                        usb_push_str("\n");
+                        usb_flush_tx_ms(20u);
+                        /* Auto-start AoC strictly post-AUTO-NET + enable DMIC rails (CS35L41 stays muted 0xA678/0x10!) */
+                        if (!g_hw.is_qemu_virt && !g_aoc_ready_for_audio && g_vendor_ext4.valid) {
+                            aoc_bringup_run(1);
+                            if (g_aoc_ready_for_audio) (void)silo_mic_enable_rails(1u);
                         }
                     }
-                    /* B. Wi-Fi (if enabled in SILOCFG3, Airplane OFF, and at least 1 saved profile exists) */
-                    if (!g_cfg_airplane && g_cfg_wifi_en && g_saved_wifi_mask != 0u && g_wifi_dhcp_ip == 0u) {
-                        (void)silo_wdt_tame();
-                        if (!g_screen_blanked) {
-                            fb_clear(FB_BG);
-                            fb_draw_str_scaled(80u, 1400u, "AUTO-NET: SCANNING SAVED WI-FI...", 4u, FB_CYAN, FB_BG);
-                            fb_flush();
-                        }
-                        if (!g_wifi_booted) (void)wifi_boot_from_ufs(&wifi_word);
-                        if (g_wifi_booted) {
-                            uint8_t st = 0u; uint16_t fl = 0u;
-                            (void)wifi_escan_collect(0, 0, &st, &fl);
-                            uint32_t chosen_prof = 0xFFu;
-                            if (g_wifi_ap_cnt > 0u) {
-                                /* Stage up to 4 saved SSIDs at g_net_rx_buf[slot*33] */
-                                silo_zero_volatile(g_net_rx_buf, 680u);
-                                for (uint32_t s = 0u; s < 4u; s++) {
-                                    if (g_saved_wifi_mask & (1u << s)) {
-                                        uint32_t sl = (g_saved_wifi_ssid_lens[s] <= 32u) ? g_saved_wifi_ssid_lens[s] : 32u;
-                                        g_net_rx_buf[s * 33u] = (uint8_t)sl;
-                                        for (uint32_t k = 0u; k < sl; k++) g_net_rx_buf[s * 33u + 1u + k] = (uint8_t)g_saved_wifi_ssids[s][k];
-                                    }
-                                }
-                                uint32_t ap_n = (g_wifi_ap_cnt <= 8u) ? g_wifi_ap_cnt : 8u;
-                                for (uint32_t a = 0u; a < ap_n; a++) {
-                                    uint32_t base = 132u + a * 34u;
-                                    uint32_t al = (g_wifi_aps[a].ssid_len <= 32u) ? g_wifi_aps[a].ssid_len : 32u;
-                                    g_net_rx_buf[base] = (uint8_t)al;
-                                    g_net_rx_buf[base + 1u] = (uint8_t)g_wifi_aps[a].rssi;
-                                    for (uint32_t k = 0u; k < al; k++) g_net_rx_buf[base + 2u + k] = (uint8_t)g_wifi_aps[a].ssid[k];
-                                }
-                                uint64_t sel = silo_wifinet_select_best_saved_ap(4u, ap_n);
-                                if (sel >> 63) chosen_prof = (uint32_t)(sel & 0xFFULL);
-                            }
-                            if (chosen_prof >= 4u) {
-                                /* Fallback for hidden SSID or empty scan: first saved slot */
-                                for (uint32_t s = 0u; s < 4u; s++) {
-                                    if (g_saved_wifi_mask & (1u << s)) { chosen_prof = s; break; }
-                                }
-                            }
-                            if (chosen_prof < 4u) {
-                                uint32_t pair = silo_secret_wifi_slot_pair(chosen_prof);
-                                uint32_t p_slot = (pair >> 8) & 0xFFu;
-                                uint8_t psk_tmp[64];
-                                uint32_t plen = (p_slot < 16u) ? secret_read_slot_plain(p_slot, psk_tmp, 48u) : 0u;
-                                uint32_t smask = 0u, jst = 0u, lst = 0u; int32_t ferr = 0;
-                                int ok = wifi_join_direct((const uint8_t *)g_saved_wifi_ssids[chosen_prof],
-                                                          g_saved_wifi_ssid_lens[chosen_prof],
-                                                          plen ? psk_tmp : 0, plen,
-                                                          &smask, &jst, &lst, &ferr);
-                                silo_zero_volatile(psk_tmp, sizeof(psk_tmp));
-                                if (ok) {
-                                    wifi_run_dhcp_and_ping();
-                                    if (g_wifi_dhcp_ip != 0u) {
-                                        char sync_msg[64];
-                                        (void)beeper_wifi_sync_any(&ui_need_redraw, sync_msg, sizeof(sync_msg));
-                                        vault_set_msg(sync_msg);
-                                        settings_set_msg(sync_msg);
-                                    } else {
-                                        vault_set_msg("AUTO-NET: DHCP PENDING");
-                                    }
-                                } else {
-                                    vault_set_msg("AUTO-NET: WIFI JOIN FAIL");
-                                }
-                            }
-                        }
-                    }
-                    usb_push_str("[AUTO-NET] DONE wifi="); usb_push_ipv4(g_wifi_dhcp_ip);
-                    usb_push_str(" cell="); usb_push_dec((uint64_t)g_cell_data_up);
-                    usb_push_str("\n");
-                    usb_flush_tx_ms(20u);
-                    /* Auto-start AoC strictly post-AUTO-NET + enable DMIC rails (CS35L41 stays muted 0xA678/0x10!) */
-                    if (!g_hw.is_qemu_virt && !g_aoc_ready_for_audio && g_vendor_ext4.valid) {
-                        aoc_bringup_run(1);
-                        if (g_aoc_ready_for_audio) (void)silo_mic_enable_rails(1u);
-                    }
-                    if (g_el1_fb_ready) g_el1_fb_view = 1u;
-                    ui_need_redraw = 1;
                 }
+                if (cell_bg_is_active()) {
+                    cell_bg_tick(&s2mpu_mode, &modem_word, &wifi_word, &ui_need_redraw);
+                }
+                cell_bg_draw_status_strip_if_dirty(bat_pct);
 
                 /* 4. Full active-app redraw when needed (tab switch, state change, incoming SBP1/SNT1) */
                 int did_full_flush = 0;

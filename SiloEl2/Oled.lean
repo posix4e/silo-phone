@@ -164,10 +164,10 @@ private partial def scanDppChannels (base : UInt64) (ch : UInt32) : BaseIO (Opti
   let dpp := base + (ch.toUInt64 <<< 12)
   let addr ← Hal.probeRd32 (dpp + 0x0040)
   let img  ← Hal.probeRd32 (dpp + 0x001C)
-  if addr != 0 && addr != 0xDEADFA17 && img != 0xDEADFA17 then
+  if addr >= 0x80000000 && addr != 0xDEADFA17 && img != 0xDEADFA17 then
     let w := img &&& 0xFFFF
     let h := img >>> 16
-    if w >= 480 && w <= 4096 && h >= 480 && h <= 4096 then
+    if w >= 320 && w <= 4096 && h >= 320 && h <= 4096 then
       let srcWReg ← Hal.probeRd32 (dpp + 0x0010)
       let srcW := if srcWReg != 0xDEADFA17 then srcWReg &&& 0xFFFFFF else w
       let strReg ← Hal.probeRd32 (dpp + 0x0050)
@@ -206,32 +206,77 @@ def probeSplash (isQemuVirt isStallion : Bool) : BaseIO (@* Hal.FbSurface) := do
 
 /-! ## 4. Framebuffer Primitives, Trusted Top Bar, PIN Overlay & Wipe -/
 
+private def deconBase : UInt64 := 0x19470000
+
+private partial def pollDeconShdClear (t0 limit : UInt64) (fuel : UInt32) : BaseIO Bool := do
+  if (← Hal.rd32 (deconBase + 0x0050)) == 0 then return true
+  if fuel == 0 then return false
+  let now ← Hal.cntpct
+  if now - t0 >= limit then return false
+  pollDeconShdClear t0 limit (fuel - 1)
+
+/-- Triggers `DECON0 (0x19470000)` MIPI-DSI command-mode shadow register update so OLED panel
+    GRAM refreshes from `0xFAC00000` (exact `cal_9865/decon_reg.c` TE + SW fallback sequence). -/
+def deconTriggerUpdate (fbBase : UInt64) : BaseIO Unit := do
+  if fbBase < 0x80000000 then return ()
+  if (← Hal.probeRd32 (deconBase + 0x0050)) == 0xDEADFA17 then return ()
+  Hal.wr32 (deconBase + 0x0050) 0x80003FFF
+  Hal.dmb
+  let tc0 ← Hal.rd32 (deconBase + 0x0030)
+  Hal.wr32 (deconBase + 0x0030) ((tc0 &&& (~~~(0x00000112 : UInt32))) ||| 0x00000001)
+  Hal.dmb
+  let frq ← Hal.cntfrq
+  let t0 ← Hal.cntpct
+  let limit : UInt64 := if frq > 0 then frq / 45 else 550000
+  let ok ← pollDeconShdClear t0 limit 400000
+  if !ok then
+    let tc1 ← Hal.rd32 (deconBase + 0x0030)
+    Hal.wr32 (deconBase + 0x0030) ((tc1 &&& (~~~(0x00000001 : UInt32))) ||| 0x00000102)
+    Hal.dmb
+
 def flushRows (fbBase : UInt64) (stride y0 rows : UInt32) : BaseIO Unit := do
   if fbBase == 0 || rows == 0 then return ()
   let off := y0.toUInt64 * stride.toUInt64
   let bytes := rows.toUInt64 * stride.toUInt64
   Hal.dcacheClean (fbBase + off) bytes
+  deconTriggerUpdate fbBase
 
 def readPixel (fb : @& Hal.FbSurface) (x y : UInt32) : BaseIO UInt32 := do
   if fb.fbBase == 0 || x >= fb.width || y >= fb.height then return 0
   Hal.rd32 (fb.fbBase + y.toUInt64 * fb.stride.toUInt64 + x.toUInt64 * 4)
 
-private partial def fillSpan32 (pa : UInt64) (rem : UInt32) (argb : UInt32) : BaseIO Unit := do
-  if rem == 0 then return ()
-  Hal.wr32 pa argb
-  fillSpan32 (pa + 4) (rem - 1) argb
+private partial def fillSpan64 (pa : UInt64) (remPx : UInt32) (argb64 : UInt64) (argb : UInt32) : BaseIO Unit := do
+  if remPx == 0 then return ()
+  if remPx >= 2 && (pa &&& 7) == 0 then
+    Hal.wr64 pa argb64
+    fillSpan64 (pa + 8) (remPx - 2) argb64 argb
+  else
+    Hal.wr32 pa argb
+    fillSpan64 (pa + 4) (remPx - 1) argb64 argb
 
 def fillRect (fb : @& Hal.FbSurface) (x y w h : UInt32) (argb : UInt32) : BaseIO Unit := do
   if fb.fbBase == 0 || x >= fb.width || y >= fb.height || w == 0 || h == 0 then return ()
   let cw := if x + w <= fb.width then w else fb.width - x
   let ch := if y + h <= fb.height then h else fb.height - y
-  for dy in [:ch.toNat] do
-    let rowPa := fb.fbBase + (y + dy.toUInt32).toUInt64 * fb.stride.toUInt64 + x.toUInt64 * 4
-    fillSpan32 rowPa cw argb
+  let stride64 := fb.stride.toUInt64
+  let xOff := x.toUInt64 * 4
+  let row0Pa := fb.fbBase + y.toUInt64 * stride64 + xOff
+  if cw == 1 && ch == 1 then
+    Hal.wr32 row0Pa argb
+    return ()
+  let argb64 : UInt64 := (argb.toUInt64 <<< 32) ||| argb.toUInt64
+  fillSpan64 row0Pa cw argb64 argb
+  let rowBytes := cw.toUInt64 * 4
+  for dy in [1:ch.toNat] do
+    let rowPa := fb.fbBase + (y + dy.toUInt32).toUInt64 * stride64 + xOff
+    Hal.memmove rowPa row0Pa rowBytes
 
 def drawCharScaled (fb : @& Hal.FbSurface) (x y scale : UInt32) (c : UInt8) (fg bg : UInt32) : BaseIO Unit := do
   if fb.fbBase == 0 || scale == 0 then return ()
   let gw := glyphWord c
+  let stride64 := fb.stride.toUInt64
+  let fg64 : UInt64 := (fg.toUInt64 <<< 32) ||| fg.toUInt64
+  let bg64 : UInt64 := (bg.toUInt64 <<< 32) ||| bg.toUInt64
   for r in [:8] do
     let rowBits := ((gw >>> (56 - r * 8).toUInt64) &&& 0xFF)
     for col in [:8] do
@@ -241,7 +286,15 @@ def drawCharScaled (fb : @& Hal.FbSurface) (x y scale : UInt32) (c : UInt8) (fg 
       let py := y + r.toUInt32 * scale
       if px + scale <= fb.width && py + scale <= fb.height then
         if scale == 1 then
-          Hal.wr32 (fb.fbBase + py.toUInt64 * fb.stride.toUInt64 + px.toUInt64 * 4) pxCol
+          Hal.wr32 (fb.fbBase + py.toUInt64 * stride64 + px.toUInt64 * 4) pxCol
+        else if scale == 2 then
+          let p0 := fb.fbBase + py.toUInt64 * stride64 + px.toUInt64 * 4
+          if (p0 &&& 7) == 0 && (stride64 &&& 7) == 0 then
+            let col64 := if bit == 1 then fg64 else bg64
+            Hal.wr64 p0 col64
+            Hal.wr64 (p0 + stride64) col64
+          else
+            fillRect fb px py 2 2 pxCol
         else
           fillRect fb px py scale scale pxCol
 
@@ -381,7 +434,7 @@ def drawBootDashboard (fb : @& Hal.FbSurface) (boardTag : String) (m2aOk m2bOk :
   fillRect fb cardX cardY cardW 4 colCyan
   drawString fb (cardX + 40) (cardY + 32) 3 "SILO EL2 - 3-LAYER LEAN 4" colWhite colCardBg
   drawString fb (cardX + 40) (cardY + 84) 2
-    ("BOARD: " ++ boardTag ++ " | C HAL: 283 LOC") colCyan colCardBg
+    ("BOARD: " ++ boardTag ++ " | C HAL: 290 LOC") colCyan colCardBg
 
   let colA := if m2aOk then colGreen else colRed
   let colB := if m2bOk then colGreen else colRed
@@ -391,10 +444,14 @@ def drawBootDashboard (fb : @& Hal.FbSurface) (boardTag : String) (m2aOk m2bOk :
     ("VAULT @[secret] : BINCHECK 3/3 + SAIL 4/4 " ++ tagA) colA colCardBg
   drawString fb (cardX + 40) (cardY + 196) 2
     ("OLED SPLIT-TRUST: y<176 BAR | PIN WIPE " ++ tagA) colA colCardBg
-  drawString fb (cardX + 40) (cardY + 244) 2
-    ("TOUCH FT3683U   : SPI20+ACPM+UI_RING " ++ tagA) colA colCardBg
-  drawString fb (cardX + 40) (cardY + 292) 2
-    ("USB DWC3 GADGET : 18D1:5111 P/?/V/F " ++ tagA) colA colCardBg
+  let touchLine := if boardTag == "KOMODO"
+    then "TOUCH SEC_TS    : KOMODO READY " ++ tagA
+    else "TOUCH FT3683U   : SPI20+ACPM+UI_RING " ++ tagA
+  let usbLine := if boardTag == "KOMODO"
+    then "USB DWC3 GADGET : 18D1:5110 P/?/V/F " ++ tagA
+    else "USB DWC3 GADGET : 18D1:5111 P/?/V/F " ++ tagA
+  drawString fb (cardX + 40) (cardY + 244) 2 touchLine colA colCardBg
+  drawString fb (cardX + 40) (cardY + 292) 2 usbLine colA colCardBg
   drawString fb (cardX + 40) (cardY + 360) 2
     ("UFS/EXT4 LOADER : STRICTLY RO FLASH SAFE " ++ tagB) colB colCardBg
   drawString fb (cardX + 40) (cardY + 408) 2

@@ -35,27 +35,53 @@ private def wdtTame : BaseIO Unit := do
   wdtTameOne 0x10060000
   wdtTameOne 0x10070000
 
+private def checkMagicAt (initrdS initrdE off guestBase : UInt64) : BaseIO UInt64 := do
+  let hdr := initrdS + off
+  let magic ← Hal.rd64LeMem hdr
+  if magic != WifiKexec.el1FbMagic then return 0
+  let plen ← Hal.rd64LeMem (hdr + 8)
+  let ehash ← Hal.rd64LeMem (hdr + 16)
+  let initrdLen := initrdE - initrdS
+  if plen == 0 || plen > WifiKexec.kexecEl1Max || off + 64 + plen > initrdLen then return 0
+  let got ← Hal.fnv1a64Mem (hdr + 64) plen.toNat
+  if got != ehash then return 0
+  Hal.memmove guestBase (hdr + 64) plen
+  Hal.dcacheCivac guestBase plen
+  return plen
+
+private partial def scanRangeForEl1 (initrdS initrdE guestBase cur limit step : UInt64) : BaseIO UInt64 := do
+  if cur > limit then return 0
+  let hdr := initrdS + cur
+  let hit ←
+    if step == 4 && (hdr &&& 3) == 0 then
+      pure ((← Hal.rd32 hdr) == 0x4F4C4953)
+    else
+      pure ((← Hal.rd8 hdr) == 0x53 && (← Hal.rd8 (hdr + 1)) == 0x49 &&
+            (← Hal.rd8 (hdr + 2)) == 0x4C && (← Hal.rd8 (hdr + 3)) == 0x4F)
+  if hit then
+    let plen ← checkMagicAt initrdS initrdE cur guestBase
+    if plen > 0 then return plen
+  scanRangeForEl1 initrdS initrdE guestBase (cur + step) limit step
+
 private def stageEl1Initrd (initrdS initrdE guestBase : UInt64) : BaseIO UInt64 := do
   if initrdS == 0 || initrdE <= initrdS + 64 then return 0
   let initrdLen := initrdE - initrdS
-  Hal.dcacheCivac initrdS initrdLen
-  let step : UInt64 := if (initrdS &&& 3) == 0 then 4 else 1
-  let scanLimit := initrdLen - 64
-  let mut off : UInt64 := 0
-  while off <= scanLimit do
-    let hdr := initrdS + off
-    let magic ← Hal.rd64LeMem hdr
-    if magic == WifiKexec.el1FbMagic then
-      let plen ← Hal.rd64LeMem (hdr + 8)
-      let ehash ← Hal.rd64LeMem (hdr + 16)
-      if plen > 0 && plen <= WifiKexec.kexecEl1Max && (off + 64 + plen) <= initrdLen then
-        let got ← Hal.fnv1a64Mem (hdr + 64) plen.toNat
-        if got == ehash then
-          Hal.memmove guestBase (hdr + 64) plen
-          Hal.dcacheCivac guestBase plen
-          return plen
-    off := off + step
-  return 0
+  let limit := initrdLen - 64
+  -- 1. Check offset 0 first (QEMU single ramdisk)
+  let headClean := if initrdLen <= 0x00100000 then initrdLen else 0x00100000
+  Hal.dcacheCivac initrdS headClean
+  let p0 ← checkMagicAt initrdS initrdE 0 guestBase
+  if p0 > 0 then return p0
+  -- 2. Scan concatenated ABL initrd tail window (up to last 1 MiB) cleanly
+  let tailWin : UInt64 := if initrdLen > 0x00100000 then 0x00100000 else initrdLen
+  let rawStart := initrdLen - tailWin
+  let startAligned := (rawStart + 3) &&& (~~~(3 : UInt64))
+  Hal.dcacheCivac (initrdS + rawStart) tailWin
+  let p4 ← scanRangeForEl1 initrdS initrdE guestBase startAligned limit (if (initrdS &&& 3) == 0 then 4 else 1)
+  if p4 > 0 then return p4
+  -- 3. Unaligned 1-byte fallback over final 128 KiB if vendor ramdisk size wasn't 4-byte aligned
+  let unalOff := if limit > 0x00020000 then limit - 0x00020000 else 0
+  scanRangeForEl1 initrdS initrdE guestBase unalOff limit 1
 
 @[export silo_el2_lean_trap]
 def el2LeanTrap (tfPa esr far : UInt64) : BaseIO Unit := do
@@ -96,13 +122,16 @@ private partial def runHwInteractiveLoop
 
 @[export silo_el2_lean_main]
 def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
-  let fdt ← Fdt.discover fdtPa
-  Stage2.initEl2MmuCaches fdt.isQemuVirt
-  if !fdt.isQemuVirt then wdtTame
+  let earlyQemu := fdtPa < 0x80000000
+  Stage2.initEl2MmuCaches earlyQemu
+  if !earlyQemu then wdtTame
   let _ ← Hal.enableDit
+  let t0 ← Hal.timeMs
+  let fdt ← Fdt.discover fdtPa
+  let tFdt ← Hal.timeMs
 
   let scratchBase : UInt64 ← if fdt.isQemuVirt then pure 0x46400000 else Hal.scratchPa
-  let arenaBase   : UInt64 := if fdt.isQemuVirt then 0x4A000000 else 0x90000000
+  let arenaBase   : UInt64 := if fdt.isQemuVirt then 0x4A000000 else 0x98000000
   let sharedBase := arenaBase + Stage2.arenaSharedOff
   let guestBase  := arenaBase + Stage2.arenaGuestOff
 
@@ -142,6 +171,24 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   let fb ← Oled.probeSplash fdt.isQemuVirt fdt.isStallion
   let isStallion := fdt.isStallion || (!fdt.isQemuVirt && fb.width == 1080 && fb.height == 2424)
   let boardTag := if fdt.isQemuVirt then "QEMU-VIRT" else if isStallion then "STALLION" else "KOMODO"
+  Console.puts scratchBase "OLED FB           : base="; Console.putHex64 scratchBase fb.fbBase
+  Console.puts scratchBase " "; Console.putDec scratchBase fb.width.toUInt64
+  Console.puts scratchBase "x"; Console.putDec scratchBase fb.height.toUInt64
+  Console.puts scratchBase " stride="; Console.putDec scratchBase fb.stride.toUInt64
+  Console.println scratchBase ""
+  if !fdt.isQemuVirt then
+    let deconPa : UInt64 := 0x19470000
+    let dCtl ← Hal.probeRd32 deconPa
+    let dTrig ← Hal.probeRd32 (deconPa + 0x0030)
+    let dShd ← Hal.probeRd32 (deconPa + 0x0050)
+    let dpp0A ← Hal.probeRd32 0x19900040
+    let dpp0I ← Hal.probeRd32 0x1990001C
+    Console.puts scratchBase "OLED DECON0       : decon="; Console.putHex64 scratchBase deconPa
+    Console.puts scratchBase " ctl="; Console.putHex64 scratchBase dCtl.toUInt64
+    Console.puts scratchBase " trig="; Console.putHex64 scratchBase dTrig.toUInt64
+    Console.puts scratchBase " shd="; Console.putHex64 scratchBase dShd.toUInt64; Console.println scratchBase ""
+    Console.puts scratchBase "OLED DPP0[0]      : addr="; Console.putHex64 scratchBase dpp0A.toUInt64
+    Console.puts scratchBase " img="; Console.putHex64 scratchBase dpp0I.toUInt64; Console.println scratchBase ""
 
   if fdt.isQemuVirt then
     let _ ← WifiKexec.selfTestVaultAndAuth scratchBase
@@ -172,19 +219,11 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     Hal.psciOff
     return ()
 
-  -- Hardware path: draw visible OLED dashboard FIRST before USB/Touch/UFS/PCIe1!
-  Oled.drawTrustedTopBar fb boardTag false false 0
-  Oled.drawBootDashboard fb boardTag pinGateOk true 0 0 0 0 "Booting EL2 + USB + MirageOS..."
-
+  -- Hardware path: probe & render OLED first, then initialize USB DWC3 right before polling EP0
   let handedOff ← WifiKexec.tryRestoreHandoff wRef stRef
   if !handedOff then
     let usbArena := Hal.mkUsbDmaArena (← Hal.usbDmaPa)
     let usbProbe ← Hal.probeRd32 0x1121C120
-    let usbInitWord ←
-      if usbProbe != 0xDEADFA17 then Usb.usbInit usbArena false isStallion
-      else pure 0xDEADFA17
-    Console.puts scratchBase "HW Usb DWC3       : "; Console.putHex64 scratchBase usbInitWord; Console.println scratchBase ""
-    Usb.pollConsoleOnce usbArena false isStallion scratchBase 0
 
     Console.puts scratchBase "FDT initrd        : start="; Console.putHex64 scratchBase fdt.initrdStart
     Console.puts scratchBase " end="; Console.putHex64 scratchBase fdt.initrdEnd; Console.println scratchBase ""
@@ -202,10 +241,14 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
           | none => "EL1 MirageOS rc=" ++ Nat.repr rc.toNat
         Console.puts scratchBase "EL1 MirageOS      : "; Console.println scratchBase line
         pure line
-      else
+      else do
+        if fdt.initrdStart != 0 && fdt.initrdEnd >= fdt.initrdStart + 585204 then
+          let h0 ← Hal.rd64LeMem fdt.initrdStart
+          let tailGuess ← Hal.rd64LeMem (fdt.initrdEnd - 585204)
+          Console.puts scratchBase "EL1 initrd miss   : hdr0="; Console.putHex64 scratchBase h0
+          Console.puts scratchBase " tail0="; Console.putHex64 scratchBase tailGuess; Console.println scratchBase ""
         pure "EL1 MirageOS: no initrd ramdisk"
-
-    Usb.pollConsoleOnce usbArena false isStallion scratchBase 0
+    let tInitrd ← Hal.timeMs
 
     let ufsProbe ← Hal.probeRd32 0x13200000
     let ufsCap ← if ufsProbe != 0xDEADFA17 then Ufs.probeCaps false else pure 0xDEADFA17
@@ -219,29 +262,38 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     Console.puts scratchBase "HW ColdBoot Probe : ufsCap="; Console.putHex64 scratchBase ufsCap
     Console.puts scratchBase " pcie="; Console.putHex64 scratchBase pcieWord; Console.println scratchBase ""
 
-    Usb.pollConsoleOnce usbArena false isStallion scratchBase 0
-
     let touchBus := Touch.mkStallionTouchBus ()
-    let acpmOk := (← Hal.probeRd32 0x1511002C) != 0xDEADFA17 && (← Hal.probeRd32 0x1100101C) != 0xDEADFA17
+    let acpmOk := isStallion && (← Hal.probeRd32 0x1511002C) != 0xDEADFA17 && (← Hal.probeRd32 0x1100101C) != 0xDEADFA17
     let touchPwr ← if acpmOk then Touch.acpmPowerOnTouch false touchBus else pure 0xDEADFA17
-    let spiOk := (← Hal.probeRd32 0x111D0000) != 0xDEADFA17 && (← Hal.probeRd32 0x15060000) != 0xDEADFA17
+    let spiOk := isStallion && (← Hal.probeRd32 0x111D0000) != 0xDEADFA17 && (← Hal.probeRd32 0x15060000) != 0xDEADFA17
     let touchInitWord ← if spiOk then Touch.focalInit false touchBus else pure 0xDEADFA17
     let touchCrcMode := (touchInitWord >>> 40) &&& 0xFF
     let touchOnline := (touchInitWord >>> 48) == 1
     Console.puts scratchBase "HW Touch          : pwr="; Console.putHex64 scratchBase touchPwr
     Console.puts scratchBase " focal="; Console.putHex64 scratchBase touchInitWord; Console.println scratchBase ""
 
-    Oled.drawTrustedTopBar fb boardTag false ((usbInitWord >>> 32) != 0) 0
-    Oled.drawBootDashboard fb boardTag pinGateOk true ufsCap pcieWord touchInitWord usbInitWord mirageLine
+    let tPreOled ← Hal.timeMs
+    Oled.drawTrustedTopBar fb boardTag false true 0
+    Oled.drawBootDashboard fb boardTag pinGateOk true ufsCap pcieWord touchInitWord usbProbe.toUInt64 mirageLine
+    let tOled ← Hal.timeMs
+    Console.puts scratchBase "Boot Timing (ms)  : fdt="; Console.putDec scratchBase (tFdt - t0)
+    Console.puts scratchBase " initrd="; Console.putDec scratchBase (tInitrd - tFdt)
+    Console.puts scratchBase " oled="; Console.putDec scratchBase (tOled - tPreOled)
+    Console.puts scratchBase " total="; Console.putDec scratchBase (tOled - t0); Console.println scratchBase ""
+
+    let usbInitWord ←
+      if usbProbe != 0xDEADFA17 then Usb.usbInit usbArena false isStallion
+      else pure 0xDEADFA17
+    Console.puts scratchBase "HW Usb DWC3       : "; Console.putHex64 scratchBase usbInitWord; Console.println scratchBase ""
     runHwInteractiveLoop fb touchBus usbArena stRef scratchBase sharedBase touchCrcMode touchOnline isStallion 0
     return ()
 
   let w ← wRef.get
   Console.puts scratchBase "WIFI DEV: handed off kexec="; Console.putDec scratchBase w.kexecCount.toUInt64; Console.println scratchBase ""
   let touchBus := Touch.mkStallionTouchBus ()
-  let acpmOk := (← Hal.probeRd32 0x1511002C) != 0xDEADFA17 && (← Hal.probeRd32 0x1100101C) != 0xDEADFA17
+  let acpmOk := isStallion && (← Hal.probeRd32 0x1511002C) != 0xDEADFA17 && (← Hal.probeRd32 0x1100101C) != 0xDEADFA17
   let _ ← if acpmOk then Touch.acpmPowerOnTouch false touchBus else pure 0xDEADFA17
-  let spiOk := (← Hal.probeRd32 0x111D0000) != 0xDEADFA17 && (← Hal.probeRd32 0x15060000) != 0xDEADFA17
+  let spiOk := isStallion && (← Hal.probeRd32 0x111D0000) != 0xDEADFA17 && (← Hal.probeRd32 0x15060000) != 0xDEADFA17
   let touchInitWord ← if spiOk then Touch.focalInit false touchBus else pure 0xDEADFA17
   let touchCrcMode := (touchInitWord >>> 40) &&& 0xFF
   let touchOnline := (touchInitWord >>> 48) == 1

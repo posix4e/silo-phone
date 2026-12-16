@@ -24,8 +24,8 @@ extern void     el2_psci_system_off(void) __attribute__((noreturn));
 extern void     el2_kexec_trampoline(void);
 extern void     el2_kexec_trampoline_end(void);
 
-/* Pure-Lean EL2 entrypoints (compiled from el2/SiloEl2Core.lean) */
-extern lean_object * initialize_SiloEl2Core(uint8_t builtin);
+/* Pure-Lean EL2 entrypoints (compiled from SiloEl2.Core via Lake) */
+extern lean_object * initialize_silo_SiloEl2_Core(uint8_t builtin);
 extern void          silo_el2_lean_main(uint64_t fdt_pa, uint64_t runtime_base);
 extern void          silo_el2_lean_trap(uint64_t tf_pa, uint64_t esr, uint64_t far);
 
@@ -133,6 +133,8 @@ LEAN_EXPORT uint64_t el2_hal_mmu_l2_gb3_pa(void) { return (uint64_t)(uintptr_t)g
 LEAN_EXPORT uint64_t el2_hal_s2_l1_pa(void)      { return (uint64_t)(uintptr_t)g_s2_l1; }
 LEAN_EXPORT uint64_t el2_hal_s2_l2_pa(void)      { return (uint64_t)(uintptr_t)g_s2_l2; }
 LEAN_EXPORT uint64_t el2_hal_ret_ctx_active(void) { return g_el1_ret_ctx.active; }
+LEAN_EXPORT uint64_t el2_hal_heap_live(void)      { return (uint64_t)ln_uk_heap_live_bytes(); }
+LEAN_EXPORT uint64_t el2_hal_heap_peak(void)      { return (uint64_t)ln_uk_heap_peak_bytes(); }
 
 /* ----------------------------------------------------------------------------
  * System Registers, Cache/Memory Barriers & EL1/Kexec Transitions
@@ -247,7 +249,7 @@ void pixel_main(uint64_t fdt_pa, uint64_t runtime_base) {
     uintptr_t heap_start = (runtime_base < 0x80000000ULL) ? 0x46000000u : 0x86000000u;
     uintptr_t heap_end   = heap_start + 0x00400000u;
     ln_uk_heap_init(heap_start, heap_end);
-    lean_object * r = initialize_SiloEl2Core(1u);
+    lean_object * r = initialize_silo_SiloEl2_Core(1u);
     if (r) lean_dec(r);
     silo_el2_lean_main(fdt_pa, runtime_base);
     for (;;) __asm__ __volatile__("wfe" ::: "memory");

@@ -714,6 +714,12 @@ def pciCfgBar0Win2      : UInt64 := 0x00AC -- PCI_BAR0_WIN2 (second 4 KiB of BAR
 def bcmSiEnumBase       : UInt64 := 0x18000000 -- SI_ENUM_BASE_DEFAULT (ChipCommon)
 def bcmChipId4390       : UInt64 := 0x4390     -- BCM4390_CHIP_ID
 def bcmDid4390D11be     : UInt64 := 0x4438     -- BCM4390_D11BE_ID (live silicon: 14E4:4438!)
+def bcmChipId4383       : UInt64 := 0x4383     -- BCM4383_CHIP_ID (live stallion: 14E4:4449!)
+def bcmDid4383D11ax     : UInt64 := 0x4449     -- BCM4383_D11AX_ID
+def bcm4383RamBase      : UInt64 := 0x006E0000 -- CR4_4383_RAM_BASE (`sbchipc.h:2826`)
+def bcmArmCr4CoreCap    : UInt64 := 0x0004     -- SI_CR4_CAP (`sbhndarm.h:283`)
+def bcmArmCr4BankIdx    : UInt64 := 0x0040     -- SI_CR4_BANKIDX (`sbhndarm.h:284`)
+def bcmArmCr4BankInfo   : UInt64 := 0x0044     -- SI_CR4_BANKINFO (`sbhndarm.h:285`)
 def bcmCcRegChipId      : UInt64 := 0x0000
 def bcmCcRegCaps        : UInt64 := 0x0004
 def bcmCcRegChipStatus  : UInt64 := 0x002C
@@ -843,6 +849,11 @@ def sysmemRamBanks (coreInfo coreRev : UInt64) : UInt64 :=
 def sysmemBankBytes (bankInfo : UInt64) : UInt64 :=
   ((bankInfo &&& 0x7F) + 1) <<< 13 -- `8192 * ((bankinfo & 0x7F) + 1)`
 
+/-- Broadcom `ARMCR4` (`0x83E`, `siutils_host.c:269-274`) TCM bank size decoder (`bit 9 = 1 KiB vs 8 KiB`). -/
+def armCr4BankBytes (bankInfo : UInt64) : UInt64 :=
+  let shift : UInt64 := if (bankInfo &&& 0x200) != 0 then 10 else 13
+  ((bankInfo &&& 0xFF) + 1) <<< shift
+
 /-- Broadcom `DHD_BUS_BAR1_BPWIN` (`dhd_pcie.c:6832`) for a 4 MiB BAR2 aperture (`PCI_BAR1_WIN = 0x84`). -/
 def bar2BpWindow (bpAddr : UInt64) : UInt64 := bpAddr &&& 0xFFC00000
 def bar2WinOffset (bpAddr : UInt64) : UInt64 := bpAddr &&& 0x003FFFFF
@@ -934,6 +945,19 @@ theorem chipcommon_chipid_decode_exact :
     decodeChipRev 0x00124390 = 2 ∧
     decodeChipPkg 0x00124390 = 1 ∧
     isBroadcomWifiId ((bcmDid4390D11be <<< 16) ||| pciVidBroadcom) = true := by
+  decide
+
+theorem bcm4383_live_silicon_and_tcm_verified :
+    decodeChipId 0x10224383 = bcmChipId4383 ∧
+    decodeChipRev 0x10224383 = 2 ∧
+    decodeChipType 0x10224383 = 1 ∧
+    isBroadcomWifiId ((bcmDid4383D11ax <<< 16) ||| pciVidBroadcom) = true ∧
+    armCr4BankBytes 0x0000000F = 131072 ∧
+    armCr4BankBytes 0x0000020F = 16384 ∧
+    bar2BpWindow 0x006E0000 = 0x00400000 ∧
+    bar2WinOffset 0x006E0000 = 0x002E0000 ∧
+    bar2BpWindow 0x0085FFFC = 0x00800000 ∧
+    bar2WinOffset 0x0085FFFC = 0x0005FFFC := by
   decide
 
 theorem erom_descriptor_decode_exact :
@@ -1450,22 +1474,22 @@ def wifiBcmTcmWrite32 (off val : UInt32) : BaseIO UInt32 := do
   hwWrite32 (b2 + off64) val
   return 1
 
-/-- Auto-window-switching 32-bit read from any `BCM4390` dongle backplane RAM address (`bpAddr < 8 MiB`,
-    e.g., `0x002A0000..0x005BFFFC`), automatically updating `PCI_BAR1_WIN (0x84)` across the 4 MiB boundary! -/
+/-- Auto-window-switching 32-bit read from any Broadcom dongle backplane RAM address (`bpAddr < 16 MiB`,
+    e.g., BCM4390 `0x002A0000..0x005BFFFC` or BCM4383 `0x006E0000+`), updating `PCI_BAR1_WIN (0x84)` across 4 MiB boundaries. -/
 @[export silo_wifi_bcm_ram_read32]
 def wifiBcmRamRead32 (bpAddr : UInt32) : BaseIO UInt32 := do
   let a64 := bpAddr.toUInt64
-  if (a64 &&& 3) != 0 || a64 >= 0x00800000 then return 0xFFFFFFFF
+  if (a64 &&& 3) != 0 || a64 >= 0x01000000 then return 0xFFFFFFFF
   let b2 ← getActiveBar2Base
   if b2 == 0 then return 0xFFFFFFFF
   return (← ramRead32 b2 a64).toUInt32
 
-/-- Auto-window-switching 32-bit write to any `BCM4390` dongle backplane RAM address (`bpAddr < 8 MiB`,
-    e.g., `0x002A0000..0x005BFFFC`), automatically updating `PCI_BAR1_WIN (0x84)` across the 4 MiB boundary! -/
+/-- Auto-window-switching 32-bit write to any Broadcom dongle backplane RAM address (`bpAddr < 16 MiB`,
+    e.g., BCM4390 `0x002A0000..0x005BFFFC` or BCM4383 `0x006E0000+`), updating `PCI_BAR1_WIN (0x84)` across 4 MiB boundaries. -/
 @[export silo_wifi_bcm_ram_write32]
 def wifiBcmRamWrite32 (bpAddr val : UInt32) : BaseIO UInt32 := do
   let a64 := bpAddr.toUInt64
-  if (a64 &&& 3) != 0 || a64 >= 0x00800000 then return 0
+  if (a64 &&& 3) != 0 || a64 >= 0x01000000 then return 0
   let b2 ← getActiveBar2Base
   if b2 == 0 then return 0
   ramWrite32 b2 a64 val.toUInt64
@@ -1522,43 +1546,6 @@ private def measureSysmemBytes (b0Base : UInt64) : BaseIO UInt64 := do
   let _ ← hwRead32 (pcie1Cfg0Base + pciCfgBar0Win)
   return total
 
-/-- Returns `(ramBase <<< 32) | ramSize` for the linked Broadcom Wi-Fi chip (`dhd_pcie.c:2876-2881`).
-    - On **`BCM4390` (`0x4390`)**: returns exact `(0x002A0000 <<< 32) | 0x00320000` (`3,276,800 B` @ `0x2A0000`,
-      matching `dhd_pcie.c:2879-2881` override for `SOCI_NCI`!).
-    - On other `SysMem` chips: returns `(0x00200000 <<< 32) | measuredSysmemBytes`.
-    - Returns `0` if link/BAR0 not ready. -/
-@[export silo_wifi_bcm_sysmem_size]
-def wifiBcmSysmemSize : BaseIO UInt64 := do
-  let b0Base ← getActiveBar0Base
-  if b0Base == 0 then return 0
-  let chipId ← readBackplane32 b0Base (bcmSiEnumBase + bcmCcRegChipId)
-  if decodeChipId chipId == bcmChipId4390 then
-    return (bcm4390RamBase <<< 32) ||| bcm4390RamSize
-  let measured ← measureSysmemBytes b0Base
-  if measured == 0 then return 0
-  return ((0x00200000 : UInt64) <<< 32) ||| (measured &&& 0xFFFFFFFF)
-
-/-- Diagnostic probe returning `(measuredSysmemBytes <<< 32) | (darSecStatus &&& 0xFFFFFFFF)`,
-    where `darSecStatus` is `PCIe2 + 0xA74` (`pciegen2_dar_security_status_ADDR`, bit 1 = `DAR_SEC_SBOOT_MASK`!). -/
-@[export silo_wifi_bcm_sysmem_probe_raw]
-def wifiBcmSysmemProbeRaw : BaseIO UInt64 := do
-  let b0Base ← getActiveBar0Base
-  if b0Base == 0 then return 0
-  let measured ← measureSysmemBytes b0Base
-  let pcie2Found ← wifiBcmFindCoreBase bcmCorePcie2.toUInt32
-  let pcie2Base := pcie2Found &&& 0xFFFFF000
-  let darSec ←
-    if pcie2Base >= 0x18000000 && pcie2Base < 0x18100000 then do
-      hwWrite32 (pcie1Cfg0Base + pciCfgBar0Win) pcie2Base.toUInt32
-      let _ ← hwRead32 (pcie1Cfg0Base + pciCfgBar0Win)
-      let v := (← hwRead32 (b0Base + bcmPcie2DarSecStat)).toUInt64
-      hwWrite32 (pcie1Cfg0Base + pciCfgBar0Win) bcmSiEnumBase.toUInt32
-      let _ ← hwRead32 (pcie1Cfg0Base + pciCfgBar0Win)
-      pure v
-    else
-      pure 0
-  return ((measured &&& 0xFFFFFFFF) <<< 32) ||| (darSec &&& 0xFFFFFFFF)
-
 /-- Pure export: computes Broadcom NVRAM tail length token `((~words) << 16) | words` (`dhd_pcie.c:12657`). -/
 @[export silo_wifi_bcm_nvram_token]
 def wifiBcmNvramToken (nvramBytes : UInt32) : UInt32 :=
@@ -1596,7 +1583,7 @@ def wifiBcmWriteRngRtlv (ramTop : UInt32) : BaseIO UInt32 := do
   let b2 ← getActiveBar2Base
   if b2 == 0 then return 0
   let top64 := ramTop.toUInt64
-  if (top64 &&& 3) != 0 || top64 < (bcm4390RamBase + 256) || top64 > bcm4390RamEnd then return 0
+  if (top64 &&& 3) != 0 || top64 < 0x00100000 || top64 > 0x01000000 then return 0
   let destAddr := top64 - 136 -- 128 B seed + 4 B len + 4 B type
   writeRngWordsLoop b2 destAddr 0
   ramWrite32 b2 (destAddr + 128) (bcmRtlvLenWord bcmRtlvRngSig 128) -- 0x00000080 (NO checksum!)
@@ -1757,6 +1744,82 @@ def wifiBcmArmHaltReset (armWrapBase halt : UInt32) : BaseIO UInt64 := do
   else
     return 0
 
+private partial def sumArmCr4BanksLoop
+    (b0Base bankIdx rem acc : UInt64) : BaseIO UInt64 := do
+  if rem == 0 then return acc
+  hwWrite32 (b0Base + bcmArmCr4BankIdx) bankIdx.toUInt32
+  let binfo := (← hwRead32 (b0Base + bcmArmCr4BankInfo)).toUInt64
+  let bsz := armCr4BankBytes binfo
+  sumArmCr4BanksLoop b0Base (bankIdx + 1) (rem - 1) (acc + bsz)
+
+/-- Measures Broadcom `ARMCR4` (`0x83E`) TCM RAM bytes per `si_tcm_size` (`siutils_host.c:220-280`).
+    If `ARMCR4` is currently in reset, brings it out of reset in `SICF_CPUHALT` first. -/
+private def measureArmCr4TcmBytes (b0Base : UInt64) : BaseIO UInt64 := do
+  let armFound ← wifiBcmFindCoreBase bcmCoreArmCr4.toUInt32
+  let armBase := armFound &&& 0xFFFFF000
+  let armWrap := armFound >>> 32
+  if armBase < 0x18000000 || armBase >= 0x18100000 then return 0
+  if armWrap >= 0x18100000 && armWrap < 0x18200000 then
+    hwWrite32 (pcie1Cfg0Base + pciCfgBar0Win) armWrap.toUInt32
+    let _ ← hwRead32 (pcie1Cfg0Base + pciCfgBar0Win)
+    let rst := (← hwRead32 (b0Base + bcmAidmpResetCtrl)).toUInt64
+    if (rst &&& 1) != 0 then
+      let _ ← wifiBcmArmHaltReset armWrap.toUInt32 1
+  hwWrite32 (pcie1Cfg0Base + pciCfgBar0Win) armBase.toUInt32
+  let _ ← hwRead32 (pcie1Cfg0Base + pciCfgBar0Win)
+  let corecap := (← hwRead32 (b0Base + bcmArmCr4CoreCap)).toUInt64
+  let nab := corecap &&& 0xF
+  let nbb := (corecap >>> 4) &&& 0xF
+  let totb := if nab + nbb <= 32 then nab + nbb else 32
+  let total ← sumArmCr4BanksLoop b0Base 0 totb 0
+  hwWrite32 (pcie1Cfg0Base + pciCfgBar0Win) bcmSiEnumBase.toUInt32
+  let _ ← hwRead32 (pcie1Cfg0Base + pciCfgBar0Win)
+  return total
+
+/-- Returns `(ramBase <<< 32) | ramSize` for the linked Broadcom Wi-Fi chip (`dhd_pcie.c:2884-3015`).
+    - On **`BCM4390` (`0x4390`)**: returns exact `(0x002A0000 <<< 32) | 0x00320000`.
+    - On **`BCM4383` (`0x4383`)**: returns `(0x006E0000 <<< 32) | measureArmCr4TcmBytes`.
+    - On other `SysMem` chips: returns `(0x00200000 <<< 32) | measuredSysmemBytes`.
+    - Returns `0` if link/BAR0 not ready or TCM/SysMem measurement failed. -/
+@[export silo_wifi_bcm_sysmem_size]
+def wifiBcmSysmemSize : BaseIO UInt64 := do
+  let b0Base ← getActiveBar0Base
+  if b0Base == 0 then return 0
+  let chipId ← readBackplane32 b0Base (bcmSiEnumBase + bcmCcRegChipId)
+  if decodeChipId chipId == bcmChipId4390 then
+    return (bcm4390RamBase <<< 32) ||| bcm4390RamSize
+  if decodeChipId chipId == bcmChipId4383 then
+    let tcm ← measureArmCr4TcmBytes b0Base
+    if tcm == 0 then return 0
+    return (bcm4383RamBase <<< 32) ||| (tcm &&& 0xFFFFFFFF)
+  let measured ← measureSysmemBytes b0Base
+  if measured == 0 then return 0
+  return ((0x00200000 : UInt64) <<< 32) ||| (measured &&& 0xFFFFFFFF)
+
+/-- Diagnostic probe returning `(measuredRamBytes <<< 32) | (darSecStatus &&& 0xFFFFFFFF)`,
+    where `darSecStatus` is `PCIe2 + 0xA74` (`pciegen2_dar_security_status_ADDR`, bit 1 = `DAR_SEC_SBOOT_MASK`!). -/
+@[export silo_wifi_bcm_sysmem_probe_raw]
+def wifiBcmSysmemProbeRaw : BaseIO UInt64 := do
+  let b0Base ← getActiveBar0Base
+  if b0Base == 0 then return 0
+  let chipId ← readBackplane32 b0Base (bcmSiEnumBase + bcmCcRegChipId)
+  let measured ←
+    if decodeChipId chipId == bcmChipId4383 then measureArmCr4TcmBytes b0Base
+    else measureSysmemBytes b0Base
+  let pcie2Found ← wifiBcmFindCoreBase bcmCorePcie2.toUInt32
+  let pcie2Base := pcie2Found &&& 0xFFFFF000
+  let darSec ←
+    if pcie2Base >= 0x18000000 && pcie2Base < 0x18100000 then do
+      hwWrite32 (pcie1Cfg0Base + pciCfgBar0Win) pcie2Base.toUInt32
+      let _ ← hwRead32 (pcie1Cfg0Base + pciCfgBar0Win)
+      let v := (← hwRead32 (b0Base + bcmPcie2DarSecStat)).toUInt64
+      hwWrite32 (pcie1Cfg0Base + pciCfgBar0Win) bcmSiEnumBase.toUInt32
+      let _ ← hwRead32 (pcie1Cfg0Base + pciCfgBar0Win)
+      pure v
+    else
+      pure 0
+  return ((measured &&& 0xFFFFFFFF) <<< 32) ||| (darSec &&& 0xFFFFFFFF)
+
 /-- Non-destructive BAR2 TCM probe.
     Returns `(1 <<< 63) | ((tcmTail &&& 0x7FFFFFFF) <<< 32) | (tcm0 &&& 0xFFFFFFFF)`
     (reading `TCM[0]` and `TCM[0x3FFFFC]` in window 0), or `0` if BAR2/link not ready. -/
@@ -1793,7 +1856,13 @@ def wifiBcmArmBootAndWait (armWrapBase tcmSize timeoutMs : UInt32) : BaseIO UInt
   if b2 == 0 then return 0
   let tsz := tcmSize.toUInt64
   if tsz < 0x1000 || tsz > 0x00400000 || (tsz &&& 3) != 0 then return 0
-  let ramBase : UInt64 := if tsz == bcm4390RamSize then bcm4390RamBase else 0
+  let b0Base ← getActiveBar0Base
+  let chipId ← if b0Base != 0 then readBackplane32 b0Base (bcmSiEnumBase + bcmCcRegChipId) else pure 0
+  let ramBase : UInt64 :=
+    if decodeChipId chipId == bcmChipId4390 then bcm4390RamBase
+    else if decodeChipId chipId == bcmChipId4383 then bcm4383RamBase
+    else if tsz == bcm4390RamSize then bcm4390RamBase
+    else 0
   let ramEnd : UInt64 := ramBase + tsz
   let tailAddr := ramEnd - 4
 

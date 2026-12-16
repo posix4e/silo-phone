@@ -4747,6 +4747,31 @@ static uint32_t   g_wifi_cal_ino    = 0u;
 static uint32_t   g_wifi_cal_size   = 0u;
 static uint32_t   g_wifi_clm_ino    = 0u;
 static uint32_t   g_wifi_clm_size   = 0u;
+static int        g_ext4_log_usb    = 0;
+static int        g_wifi_fw_score   = 0;
+static int        g_wifi_cal_score  = 0;
+static int        g_wifi_clm_score  = 0;
+static char       g_wifi_fw_name[64];
+static char       g_wifi_cal_name[64];
+static char       g_wifi_clm_name[64];
+
+static int ext4_name_contains(const char * name, uint32_t nlen, const char * pat, uint32_t plen) {
+    if (plen == 0u || nlen < plen) return 0;
+    for (uint32_t i = 0u; i + plen <= nlen; i++) {
+        int m = 1;
+        for (uint32_t j = 0u; j < plen; j++) {
+            if (name[i + j] != pat[j]) { m = 0; break; }
+        }
+        if (m) return 1;
+    }
+    return 0;
+}
+
+static void ext4_copy_name(char dst[64], const char * src, uint32_t nlen) {
+    uint32_t n = (nlen < 63u) ? nlen : 63u;
+    for (uint32_t i = 0u; i < n; i++) dst[i] = src[i];
+    dst[n] = '\0';
+}
 static uint32_t           g_vendor_cbd_ino      = 0u;
 static uint32_t           g_vendor_cbd_size     = 0u;
 static uint32_t           g_vendor_sit_ino      = 0u;
@@ -4844,6 +4869,69 @@ static void ext4_inspect_and_record_file(const ext4_ctx_t * fs, uint64_t ufs_dma
     con_puts(" sz="); con_putdec(fsz);
     con_puts(" d="); con_putdec(depth);
     con_puts(" lba="); con_puthex(lba0); con_puts("\n");
+    if (g_ext4_log_usb) {
+        usb_push_str("  ext4 "); usb_push_str(dir_label); usb_ring_push('/');
+        for (uint32_t c = 0u; c < nlen; c++) usb_ring_push(name[c]);
+        usb_push_str(" ino="); usb_push_dec((uint64_t)fino);
+        usb_push_str(" sz="); usb_push_dec((uint64_t)fsz);
+        usb_push_str(" d="); usb_push_dec((uint64_t)depth);
+        usb_push_str(" lba="); usb_push_hex64(lba0);
+        usb_push_str("\n");
+    }
+
+    int is_mfg   = ext4_name_contains(name, nlen, "_mfg", 4u);
+    int is_apsta = ext4_name_contains(name, nlen, "apsta", 5u);
+    if (is_stallion_board()) {
+        int has_4383   = ext4_name_contains(name, nlen, "4383", 4u);
+        int has_fw_bcm = ext4_name_contains(name, nlen, "fw_bcmdhd", 9u);
+        int ends_bin   = (nlen >= 4u && name[nlen - 4u] == '.' && name[nlen - 3u] == 'b' &&
+                          name[nlen - 2u] == 'i' && name[nlen - 1u] == 'n');
+        if (!isdir && !is_mfg && !is_apsta && fsz >= 131072u && fsz <= 0x00380000u && (ends_bin || has_fw_bcm)) {
+            int score = 1;
+            if (has_4383) score += 10;
+            if (has_fw_bcm) score += 5;
+            if (nlen == 13u && has_fw_bcm && ends_bin) score += 6;
+            if (ext4_name_contains(name, nlen, "_c0", 3u)) score += 2;
+            else if (ext4_name_contains(name, nlen, "_b0", 3u)) score += 1;
+            if (score > g_wifi_fw_score) {
+                g_wifi_fw_score = score;
+                g_wifi_fw_ino   = fino;
+                g_wifi_fw_size  = fsz;
+                ext4_copy_name(g_wifi_fw_name, name, nlen);
+            }
+        }
+        int has_cal_ext = ext4_name_contains(name, nlen, ".cal", 4u);
+        int has_bcmdhd  = ext4_name_contains(name, nlen, "bcmdhd", 6u);
+        int has_nvram   = ext4_name_contains(name, nlen, "nvram", 5u);
+        int ends_txt    = (nlen >= 4u && name[nlen - 4u] == '.' && name[nlen - 3u] == 't' &&
+                           name[nlen - 2u] == 'x' && name[nlen - 1u] == 't');
+        if (!isdir && fsz >= 64u && fsz <= 65536u && (has_cal_ext || (has_bcmdhd && ends_txt) || has_nvram)) {
+            int score = 1;
+            if (has_4383) score += 10;
+            if (nlen == 10u && has_bcmdhd && has_cal_ext) score += 8;
+            if (has_cal_ext) score += 4;
+            if (has_bcmdhd) score += 2;
+            if (score > g_wifi_cal_score) {
+                g_wifi_cal_score = score;
+                g_wifi_cal_ino   = fino;
+                g_wifi_cal_size  = fsz;
+                ext4_copy_name(g_wifi_cal_name, name, nlen);
+            }
+        }
+        int has_clm = ext4_name_contains(name, nlen, "clm", 3u);
+        if (!isdir && fsz >= 1024u && fsz <= 262144u && has_clm) {
+            int score = 2;
+            if (has_4383) score += 10;
+            if (ext4_name_contains(name, nlen, "bcmdhd_clm", 10u)) score += 6;
+            if (score > g_wifi_clm_score) {
+                g_wifi_clm_score = score;
+                g_wifi_clm_ino   = fino;
+                g_wifi_clm_size  = fsz;
+                ext4_copy_name(g_wifi_clm_name, name, nlen);
+            }
+        }
+        return;
+    }
 
     int is_b1_suffix = (nlen >= 8u &&
         name[nlen - 8u] == '_' && name[nlen - 7u] == '4' && name[nlen - 6u] == '3' &&
@@ -4856,8 +4944,10 @@ static void ext4_inspect_and_record_file(const ext4_ctx_t * fs, uint64_t ufs_dma
                          name[nlen - 2u] == 'i' && name[nlen - 1u] == 'n');
         if (is_fw_bin && is_b1_suffix) {
             g_wifi_fw_ino = fino; g_wifi_fw_size = fsz; /* exact BCM4390 rev 5 (B1) match! */
+            ext4_copy_name(g_wifi_fw_name, name, nlen);
         } else if (ends_bin && g_wifi_fw_ino == 0u) {
             g_wifi_fw_ino = fino; g_wifi_fw_size = fsz;
+            ext4_copy_name(g_wifi_fw_name, name, nlen);
         }
     }
     if (!isdir && fsz >= 64u && fsz <= 65536u) {
@@ -4868,8 +4958,10 @@ static void ext4_inspect_and_record_file(const ext4_ctx_t * fs, uint64_t ufs_dma
              (name[nlen - 4u] == '.' && name[nlen - 3u] == 't' && name[nlen - 2u] == 'x' && name[nlen - 1u] == 't')));
         if (is_cal && is_b1_suffix) {
             g_wifi_cal_ino = fino; g_wifi_cal_size = fsz; /* exact BCM4390 rev 5 (B1) NVRAM! */
+            ext4_copy_name(g_wifi_cal_name, name, nlen);
         } else if (ends_cal && g_wifi_cal_ino == 0u) {
             g_wifi_cal_ino = fino; g_wifi_cal_size = fsz;
+            ext4_copy_name(g_wifi_cal_name, name, nlen);
         }
     }
     if (!isdir && fsz >= 1024u && fsz <= 262144u) {
@@ -4877,21 +4969,24 @@ static void ext4_inspect_and_record_file(const ext4_ctx_t * fs, uint64_t ufs_dma
                       name[7] == 'c' && name[8] == 'l' && name[9] == 'm');
         if (is_clm && is_b1_suffix) {
             g_wifi_clm_ino = fino; g_wifi_clm_size = fsz;
+            ext4_copy_name(g_wifi_clm_name, name, nlen);
         } else if (is_clm && g_wifi_clm_ino == 0u) {
             g_wifi_clm_ino = fino; g_wifi_clm_size = fsz;
+            ext4_copy_name(g_wifi_clm_name, name, nlen);
         }
     }
 }
 
 static void ext4_scan_dir_prefixes(const ext4_ctx_t * fs, uint64_t ufs_dma_phys,
                                    uint32_t dir_ino, const char * dir_label) {
-    static const uint32_t pfxs[6] = {
+    static const uint32_t pfxs[7] = {
         0x625f7766u, /* "fw_b" */
         0x646d6362u, /* "bcmd" */
         0x5f6d6c63u, /* "clm_" */
         0x6172766eu, /* "nvra" */
         0x30393334u, /* "4390" */
         0x69666977u, /* "wifi" */
+        0x33383334u, /* "4383" */
     };
     uint32_t ino_off = 0u;
     if (!ext4_load_inode(fs, ufs_dma_phys, dir_ino, &ino_off)) return;
@@ -4909,7 +5004,7 @@ static void ext4_scan_dir_prefixes(const ext4_ctx_t * fs, uint64_t ufs_dma_phys,
         if (elen > 16u) elen = 16u;
         for (uint32_t b = 0u; b < elen && total_hits < 24u; b++) {
             int blk_dirty = 1;
-            for (uint32_t p = 0u; p < 6u && total_hits < 24u; p++) {
+            for (uint32_t p = 0u; p < 7u && total_hits < 24u; p++) {
                 for (uint32_t s = 0u; s < 16u && total_hits < 24u; s++) {
                     if (blk_dirty) {
                         if (!ext4_read_blk(fs, ufs_dma_phys, (uint64_t)estart + b)) return;
@@ -19088,19 +19183,28 @@ static int wifi_boot_from_ufs(uint64_t * wifi_word_io) {
     uint64_t sm       = silo_wifi_bcm_sysmem_size();
     uint32_t ram_base = (uint32_t)(sm >> 32);
     uint32_t ram_size = (uint32_t)(sm & 0xFFFFFFFFu);
-    if (ram_size == 0u) { ram_base = 0x002A0000u; ram_size = 0x00320000u; }
-    uint32_t ram_end  = ram_base + ram_size;
+    if (ram_size == 0u) {
+        if (is_stallion_board()) { ram_base = 0u; ram_size = 0u; }
+        else { ram_base = 0x002A0000u; ram_size = 0x00320000u; }
+    }
+    uint32_t ram_end  = (ram_size > 0u) ? (ram_base + ram_size) : 0u;
     uint64_t raw_diag = silo_wifi_bcm_sysmem_probe_raw();
     uint32_t sboot    = (uint32_t)(raw_diag & 0x2u);
 
     uint64_t halt_r = 0ULL, boot_r = 0ULL, sb_r = 0ULL;
     uint32_t fwpkg_ok = 0u, fw_off = 0u, fw_len = g_wifi_fw_size;
     uint32_t sig_off = 0u, sig_len = 0u, fw_w = 0u, cal_w = 0u;
-    uint32_t nv_tok = 0u, ram_top = ram_end - 4u, vstat_addr = 0u, fw_mag = 0u;
+    uint32_t nv_tok = 0u, ram_top = (ram_end >= 4u) ? (ram_end - 4u) : 0u, vstat_addr = 0u, fw_mag = 0u;
     ext4_stream_info_t fw_st;
     memset(&fw_st, 0, sizeof(fw_st));
 
-    if (g_vendor_ext4.valid && g_wifi_fw_ino != 0u && arm_wrap != 0u) {
+    if (!g_vendor_ext4.valid || g_wifi_fw_ino == 0u) {
+        usb_push_str("WIFI FW BOOT: ERR missing_vendor_fw valid=");
+        usb_push_dec((uint64_t)g_vendor_ext4.valid);
+        usb_push_str(" fwIno="); usb_push_dec((uint64_t)g_wifi_fw_ino);
+        usb_push_str("\n");
+    }
+    if (g_vendor_ext4.valid && g_wifi_fw_ino != 0u && arm_wrap != 0u && ram_size != 0u) {
         uint64_t ufs_pa = (uint64_t)(uintptr_t)g_ufs_dma_buf;
         wifi_stage_trace(3u);
         halt_r = silo_wifi_bcm_arm_halt_reset(arm_wrap, 1u);
@@ -19207,6 +19311,7 @@ static int wifi_boot_from_ufs(uint64_t * wifi_word_io) {
     usb_push_str(" sm="); usb_push_hex64(sm);
     usb_push_str(" rawDiag="); usb_push_hex64(raw_diag);
     usb_push_str(" fwpkg="); usb_push_hex64((uint64_t)fwpkg_ok);
+    usb_push_str(" fwOff="); usb_push_hex64((uint64_t)fw_off);
     usb_push_str(" fwLen="); usb_push_hex64((uint64_t)fw_len);
     usb_push_str(" sigLen="); usb_push_hex64((uint64_t)sig_len);
     usb_push_str(" hdr0="); usb_push_hex64((uint64_t)fw_st.hdr[0]);
@@ -19216,7 +19321,7 @@ static int wifi_boot_from_ufs(uint64_t * wifi_word_io) {
     usb_push_str(" armWrap="); usb_push_hex64((uint64_t)arm_wrap);
     usb_push_str(" halt="); usb_push_hex64(halt_r);
     usb_push_str(" boot="); usb_push_hex64(boot_r);
-    usb_push_str(" tcm="); usb_push_hex64((uint64_t)silo_wifi_bcm_ram_read32(ram_end - 4u));
+    usb_push_str(" tcm="); usb_push_hex64((ram_end >= 4u) ? (uint64_t)silo_wifi_bcm_ram_read32(ram_end - 4u) : 0ULL);
     if (vstat_addr != 0u) {
         usb_push_str(" vstat0="); usb_push_hex64((uint64_t)silo_wifi_bcm_ram_read32(vstat_addr));
         usb_push_str(" vstat1="); usb_push_hex64((uint64_t)silo_wifi_bcm_ram_read32(vstat_addr + 4u));
@@ -24654,7 +24759,25 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                             usb_push_str("\n");
                             if (active_app == 4u && sys_subtab == 1u) ui_need_redraw = 1;
                         } else if (b == 'f') {
-                            (void)wifi_boot_from_ufs(&wifi_word);
+                            if (!g_hw.is_qemu_virt && is_stallion_board()) {
+                                struct el2_guard_ctx fctx;
+                                volatile int f_trapped = 0;
+                                g_guard_subsys = 4u; g_guard_op = 2u;
+                                if (el2_guard_enter(&fctx) == 0) {
+                                    (void)wifi_boot_from_ufs(&wifi_word);
+                                    el2_guard_leave(&fctx);
+                                } else {
+                                    f_trapped = 1;
+                                    silo_fault_record((uint32_t)fctx.vec_kind, 4u, 2u,
+                                                      fctx.esr, fctx.elr, fctx.far, fctx.fault_lr, fctx.fault_sp, 0x13120000ULL);
+                                }
+                                if (f_trapped) {
+                                    usb_push_str("WIFI FW BOOT: TRAPPED (see faults)\n");
+                                    continue;
+                                }
+                            } else {
+                                (void)wifi_boot_from_ufs(&wifi_word);
+                            }
                         } else if (b == 'c') {
                             uint64_t pmic_r = silo_cam_hw_acpm_enable_rails();
                             uint64_t scan4  = silo_cam_hw_i2c_scan(0x108B0000ULL); /* hsi2c_4: expect 0x75, 0x77 */
@@ -25189,7 +25312,22 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                     g_ufs_gpt_ready = 1;
                                     ufs_gpt_ok = 1;
                                     g_vault_gpt_b3 = silo_vault_hash_ufs_dma(0x1000ULL);
+                                    g_ext4_log_usb = 1;
                                     probe_ufs_super_wifi_fw((uint64_t)(uintptr_t)g_ufs_dma_buf);
+                                    g_ext4_log_usb = 0;
+                                    usb_push_str("WIFI FW SEL: fw=");
+                                    usb_push_str(g_wifi_fw_name[0] ? g_wifi_fw_name : "none");
+                                    usb_push_str("("); usb_push_dec((uint64_t)g_wifi_fw_ino);
+                                    usb_push_str(","); usb_push_dec((uint64_t)g_wifi_fw_size);
+                                    usb_push_str(") cal=");
+                                    usb_push_str(g_wifi_cal_name[0] ? g_wifi_cal_name : "none");
+                                    usb_push_str("("); usb_push_dec((uint64_t)g_wifi_cal_ino);
+                                    usb_push_str(","); usb_push_dec((uint64_t)g_wifi_cal_size);
+                                    usb_push_str(") clm=");
+                                    usb_push_str(g_wifi_clm_name[0] ? g_wifi_clm_name : "none");
+                                    usb_push_str("("); usb_push_dec((uint64_t)g_wifi_clm_ino);
+                                    usb_push_str(","); usb_push_dec((uint64_t)g_wifi_clm_size);
+                                    usb_push_str(")\n");
                                     probe_ufs_modem_toc((uint64_t)(uintptr_t)g_ufs_dma_buf);
                                 } else {
                                     continue;

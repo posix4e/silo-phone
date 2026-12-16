@@ -81,9 +81,13 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/Stage2.c"
   ".lake/build/ir/SiloEl2/Vault.c"
   ".lake/build/ir/SiloEl2/WifiKexec.c"
+  ".lake/build/ir/SiloEl2/Tls13.c"
   ".lake/build/ir/SiloEl2/Beeper.c"
   ".lake/build/ir/SiloEl2/ModemPcie.c"
   ".lake/build/ir/SiloEl2/Modem.c"
+  ".lake/build/ir/SiloEl2/SipPhone.c"
+  ".lake/build/ir/SiloEl2/Audio.c"
+  ".lake/build/ir/SiloEl2/VoiceCall.c"
   ".lake/build/ir/SiloEl2/Core.c"
 )
 
@@ -264,6 +268,11 @@ for req in [
     "QEMU Ufs/Ext4   : PASS",
     "QEMU WifiPcie   : PASS",
     "QEMU Wpa/Dhcp   : PASS",
+    "QEMU Tls13      : PASS",
+    "QEMU Beeper     : PASS",
+    "QEMU Modem      : PASS",
+    "QEMU SipPhone   : PASS",
+    "QEMU Audio      : PASS",
     "QEMU M2B ColdBoot : PASS",
     "STATUS: ALL CHECKS PASSED!",
 ]:

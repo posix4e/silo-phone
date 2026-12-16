@@ -783,7 +783,8 @@ def pumpL2Once (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapState) (pump
           if eth.size >= 42 then
             l2PushRx st.sharedBase eth
 
-def pollWifiDevOnce (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapState) : BaseIO Unit := do
+def pollWifiDevOnce (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapState)
+    (onNonSdv1Eth : ByteArray → BaseIO Unit := fun _ => pure ()) : BaseIO Unit := do
   let w0 ← wRef.get
   if !w0.active || !w0.booted then return ()
   let _ ← drainTxCmpl wRef
@@ -795,7 +796,8 @@ def pollWifiDevOnce (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapState) 
       let et : UInt16 := if eth.size >= 14 then SiloPlatform.read16Be eth 12 else w1.lastEtype
       wRef.set { w1 with rxFrames := w1.rxFrames + 1, lastEtype := et }
       maybeReplyArp wRef eth
-      let _ ← tryHandleSdv1 wRef stRef eth
+      if !(← tryHandleSdv1 wRef stRef eth) then
+        onNonSdv1Eth eth
   let w ← wRef.get
   if w.pendActive then
     wRef.set { w with pendActive := false }

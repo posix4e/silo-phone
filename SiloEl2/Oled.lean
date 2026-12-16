@@ -318,6 +318,19 @@ def drawTrustedTopBar (fb : @& Hal.FbSurface) (boardTag : String) (wifiUp usbUp 
   drawString fb 32 88 2 (netTag ++ usbTag ++ "FAULTS:" ++ Nat.repr faults.toNat) colCyan colBarBg
   flushRows fb.fbBase fb.stride 0 trustedTopY
 
+/-- Draws the immutable EL2-trusted Beeper incoming message banner strictly inside `y in [0, trustedTopY)`. -/
+def drawBeeperNotifBar (fb : @& Hal.FbSurface) (_boardTag title preview : String) (unread : UInt8) : BaseIO Unit := do
+  let bg : UInt32 := 0xFF0A241A
+  fillRect fb 0 0 fb.width (trustedTopY - 2) bg
+  fillRect fb 0 (trustedTopY - 2) fb.width 2 colGreen
+  let hdr := "BEEPER (" ++ Nat.repr unread.toNat ++ ") | " ++ (if title == "" then "New Message" else title)
+  let hdrTrim := if hdr.length > 40 then (hdr.take 40).toString else hdr
+  drawString fb 32 24 3 hdrTrim colWhite bg
+  let sub := if preview == "" then "New message received" else preview
+  let subTrim := if sub.length > 52 then (sub.take 52).toString else sub
+  drawString fb 32 86 2 subTrim colGreen bg
+  flushRows fb.fbBase fb.stride 0 trustedTopY
+
 /-- Draws the EL2-trusted Vault PIN entry overlay strictly in `y >= 176`. -/
 def drawPinOverlay (fb : @& Hal.FbSurface) (enteredCount : UInt32) (lockedOut : Bool) (attemptsLeft : UInt32) : BaseIO Unit := do
   let cardX : UInt32 := 120

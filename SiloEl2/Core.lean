@@ -15,8 +15,12 @@ import SiloEl2.WifiPcie
 import SiloEl2.WifiWpa
 import SiloEl2.Dhcp
 import SiloEl2.WifiBoot
+import SiloEl2.Tls13
 import SiloEl2.Beeper
 import SiloEl2.Modem
+import SiloEl2.SipPhone
+import SiloEl2.Audio
+import SiloEl2.VoiceCall
 
 /-! Top-Level 3-Layer Pure Lean 4 Silo EL2 Core (`silo_el2_lean_main`, `silo_el2_lean_trap`). -/
 
@@ -161,11 +165,15 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
   let w ← ctx.wRef.get
   let (bUnread, bHttpSt) ← Beeper.getSummaryFlags
   let (cellEn, cellUp, modemS2) ← Modem.getUiStatus
+  let (sipOk, inCall, callState, callElapsed, rtpPkts, audioReady, activeBcd, activeLen) ← VoiceCall.getUiStatus
   let lockOn ← ctx.lockdownRef.get
   let airOn  ← ctx.airplaneRef.get
   let wifiOn ← ctx.wifiEnRef.get
   let dialBcd ← ctx.dialBcdRef.get
   let dialLen ← ctx.dialLenRef.get
+  let useActive := inCall || callState == 5
+  let dispBcd := if useActive then activeBcd else dialBcd
+  let dispLen := if useActive then activeLen else dialLen
   let wifiReady : UInt64 := if w.active && w.dhcpIp != 0 then 1 else 0
   let flags : UInt64 :=
     (if lockOn then (1 : UInt64) else 0) |||
@@ -174,19 +182,24 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
     (if cellEn then (8 : UInt64) else 0) |||
     (if cellUp then (16 : UInt64) else 0) |||
     (wifiReady <<< 5) |||
+    ((if audioReady then (1 : UInt64) else 0) <<< 6) |||
+    ((if sipOk then (1 : UInt64) else 0) <<< 7) |||
+    ((if inCall then (1 : UInt64) else 0) <<< 8) |||
+    ((callState.toUInt64 &&& (7 : UInt64)) <<< 9) |||
     (bUnread.toUInt64 <<< 16)
   let pack70 : UInt64 :=
-    (dialLen &&& (0xFF : UInt64)) |||
+    (dispLen &&& (0xFF : UInt64)) |||
+    ((callElapsed.toUInt64 &&& (0xFFFF : UInt64)) <<< 8) |||
     ((if modemS2 == 2 then (1 : UInt64) else 0) <<< 32) |||
     ((if w.booted then (1 : UInt64) else 0) <<< 36) |||
     ((1 : UInt64) <<< 44)
-  let pack71 : UInt64 := bHttpSt.toUInt64 <<< 16
+  let pack71 : UInt64 := (bHttpSt.toUInt64 <<< 16) ||| (rtpPkts.toUInt64 <<< 32)
   Hal.wr64 (ctx.sharedBase + 512) 1
   Hal.wr64 (ctx.sharedBase + 520) evType
   Hal.wr64 (ctx.sharedBase + 528) evX
   Hal.wr64 (ctx.sharedBase + 536) evY
   Hal.wr64 (ctx.sharedBase + 544) flags
-  Hal.wr64 (ctx.sharedBase + 552) dialBcd
+  Hal.wr64 (ctx.sharedBase + 552) dispBcd
   Hal.wr64 (ctx.sharedBase + 560) pack70
   Hal.wr64 (ctx.sharedBase + 568) pack71
   Hal.wr64 (ctx.sharedBase + 576) ((ctx.fb.width.toUInt64 <<< 16) ||| ctx.fb.height.toUInt64)
@@ -243,6 +256,15 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
       let bcd ← ctx.dialBcdRef.get
       ctx.dialBcdRef.set (bcd >>> 4)
       ctx.dialLenRef.set (len - 1)
+    return true
+  if actId == 10 then
+    let _ ← VoiceCall.startOutgoingCall ctx.wRef ctx.isStallion (← ctx.dialBcdRef.get) (← ctx.dialLenRef.get)
+    return true
+  if actId == 19 then
+    let _ ← VoiceCall.answerIncomingCall ctx.wRef ctx.isStallion
+    return true
+  if actId == 20 then
+    let _ ← VoiceCall.hangupOrDecline ctx.wRef ctx.isStallion
     return true
   if actId == 1 then
     ctx.lockdownRef.set !(← ctx.lockdownRef.get)
@@ -397,13 +419,29 @@ private partial def runHwInteractiveLoop
     (onEl1Tap : UInt32 → UInt32 → BaseIO String)
     (onEl1Scroll : UInt64 → BaseIO String)
     (onBeeperCfg : UInt32 → UInt16 → ByteArray → BaseIO String)
+    (onSipCfg : UInt32 → UInt16 → BaseIO String)
+    (onBeeperPubCfg : UInt32 → UInt16 → ByteArray → ByteArray → ByteArray → BaseIO String)
     (taps pollTick : UInt64) : BaseIO Unit := do
   let stNow ← ctx.stRef.get
   Usb.pollConsoleOnce usbArena false ctx.isStallion ctx.scratchBase stNow.faultTotal ctx.guestBase
-    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg
+    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg
   let wNow ← ctx.wRef.get
   if wNow.active && wNow.booted then
-    WifiKexec.pollWifiDevOnce ctx.wRef ctx.stRef
+    WifiKexec.pollWifiDevOnce ctx.wRef ctx.stRef (fun eth => do
+      VoiceCall.onRxEth ctx.wRef ctx.isStallion eth
+      Beeper.onRxEth eth)
+  let (vcDirty, vcAutoSw) ← VoiceCall.tick ctx.wRef ctx.isStallion
+  let canBeeperBg := wNow.active && wNow.dhcpIp != 0 &&
+    (← VoiceCall.getCallState) == 0 && !(← ctx.lastTouchDownRef.get)
+  let (bpDirty, bpNewNotif, bpClearNotif) ← Beeper.tick ctx.sharedBase ctx.wRef canBeeperBg
+  if bpNewNotif then
+    let (nTitle, nPrev, nUnread) ← Beeper.getNotifBanner
+    Oled.drawBeeperNotifBar ctx.fb ctx.boardTag nTitle nPrev nUnread
+    VoiceCall.pulseMsgNotif ctx.isStallion
+  else if bpClearNotif then
+    Oled.drawTrustedTopBar ctx.fb ctx.boardTag (wNow.active && wNow.dhcpIp != 0) true stNow.faultTotal
+  if (vcDirty || vcAutoSw || bpDirty || bpNewNotif) && (← ctx.el1FbViewRef.get) then
+    let _ ← runEl1FbInteractiveStep ctx (if vcAutoSw then 4 else 0) 0 0
   if ← Usb.isVolDownPressed false then
     let _ ← Usb.rebootToFastboot false
     return ()
@@ -465,7 +503,7 @@ private partial def runHwInteractiveLoop
       pure taps
   Hal.delayMs (if wNow.active then 1 else 2)
   runHwInteractiveLoop ctx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
-    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg nextTaps (pollTick + 1)
+    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg nextTaps (pollTick + 1)
 
 @[export silo_el2_lean_main]
 def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
@@ -552,9 +590,12 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let ufsOk ← Ext4.selfTestUfsExt4 scratchBase
     let pcieOk ← WifiPcie.selfTestWifiPcie scratchBase
     let dhcpOk ← Dhcp.selfTestWpaDhcp scratchBase
+    let tlsOk ← Tls13.selfTestTls13 scratchBase
     let beeperOk ← Beeper.selfTestBeeper scratchBase
     let modemOk ← Modem.selfTestModem scratchBase
-    let m2bOk := ufsOk && pcieOk && dhcpOk && beeperOk && modemOk
+    let sipOk ← SipPhone.selfTestSip scratchBase
+    let audOk ← Audio.selfTestAudio scratchBase
+    let m2bOk := ufsOk && pcieOk && dhcpOk && tlsOk && beeperOk && modemOk && sipOk && audOk
     Console.puts scratchBase "QEMU M2B ColdBoot : "
     if m2bOk then Console.println scratchBase "PASS"
     else
@@ -711,6 +752,8 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
         if ← dashCtx.el1FbViewRef.get then
           let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
         return msg
+      else if c == 0x62 then -- 'b'
+        Beeper.statusString
       else if c == 0x63 then -- 'c'
         let msg ← Modem.bringUpModem false dashCtx.scratchBase
         if ← dashCtx.el1FbViewRef.get then
@@ -721,6 +764,27 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
         if ← dashCtx.el1FbViewRef.get then
           let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
         return msg
+      else if c == 0x72 then -- 'r': read-only SIP status
+        VoiceCall.statusString
+      else if c == 0x52 then -- 'R': force SIP REGISTER
+        let _ ← VoiceCall.sendRegister wRef
+        if ← dashCtx.el1FbViewRef.get then
+          let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
+        VoiceCall.statusString
+      else if c == 0x6B then -- 'k'
+        let cs ← VoiceCall.getCallState
+        if cs == 5 then
+          let _ ← VoiceCall.answerIncomingCall wRef isStallion
+        else if cs == 1 || cs == 2 || cs == 3 then
+          let _ ← VoiceCall.hangupOrDecline wRef isStallion
+        if ← dashCtx.el1FbViewRef.get then
+          let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
+        VoiceCall.statusString
+      else if c == 0x61 then -- 'a'
+        let msg ← VoiceCall.probeAudio isStallion
+        if ← dashCtx.el1FbViewRef.get then
+          let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
+        return msg
       else
         return ""
     let onEl1Loaded : UInt64 → UInt64 → BaseIO String := handleHotLoadedEl1 dashCtx
@@ -728,6 +792,17 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let onEl1Scroll : UInt64 → BaseIO String := handleEl1Scroll dashCtx
     let onBeeperCfg : UInt32 → UInt16 → ByteArray → BaseIO String := fun hostIp port tok => do
       let msg ← Beeper.provision dashCtx.sharedBase wRef hostIp port tok
+      VoiceCall.autoProvisionFromHost wRef hostIp
+      if ← dashCtx.el1FbViewRef.get then
+        let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
+      return msg
+    let onSipCfg : UInt32 → UInt16 → BaseIO String := fun gwIp gwPort => do
+      let msg ← VoiceCall.provision wRef gwIp gwPort
+      if ← dashCtx.el1FbViewRef.get then
+        let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
+      return msg
+    let onBeeperPubCfg : UInt32 → UInt16 → ByteArray → ByteArray → ByteArray → BaseIO String := fun wanIp port pubHost pin tok => do
+      let msg ← Beeper.provisionPublic dashCtx.sharedBase wRef wanIp port pubHost pin tok
       if ← dashCtx.el1FbViewRef.get then
         let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
       return msg
@@ -745,7 +820,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
         Oled.drawBootDashboard dashCtx.fb dashCtx.boardTag dashCtx.pinGateOk true dashCtx.ufsCap dashCtx.pcieWord dashCtx.touchWord dashCtx.usbProbe ipStr
       return msg
     runHwInteractiveLoop dashCtx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
-      onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg 0 0
+      onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg 0 0
     return ()
 
   let w ← wRef.get

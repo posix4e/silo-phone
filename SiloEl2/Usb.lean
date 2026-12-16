@@ -813,7 +813,7 @@ def handleConsoleCmd (isQemuVirt isStallion : Bool) (faults : UInt64) (cmd : UIn
   else if cmd == 0x3F then -- '?'
     let liveB ← Hal.heapLive
     let peakB ← Hal.heapPeak
-    return "HELP cmds=[P,?,V,M,u,w,W,S,D,B,c,x,GF,GT,GS,GJ,GB,F] board=" ++ board ++ " faults=" ++ Nat.repr faults.toNat ++
+    return "HELP cmds=[P,?,V,M,u,w,W,S,D,B,b,c,x,r,k,a,GF,GT,GS,GJ,GB,GP,GV,F] board=" ++ board ++ " faults=" ++ Nat.repr faults.toNat ++
       " heap=" ++ Nat.repr liveB.toNat ++ "/" ++ Nat.repr peakB.toNat ++ "\n"
   else if cmd == 0x56 then -- 'V'
     return "VAULT 3-layer-ct=ON bincheck=STRICT board=" ++ board ++ "\n"
@@ -922,6 +922,42 @@ private def receiveBeeperCfgOverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : B
   Hal.dmb
   return some (hostIp, port, tok)
 
+private def receiveBeeperPubOverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
+    (scratchBase : UInt64) : BaseIO (Option (UInt32 × UInt16 × ByteArray × ByteArray × ByteArray)) := do
+  let hdrPa := scratchBase + 0x5900
+  if !(← usbRxExactToMem arena isQemuVirt hdrPa 8 1500) then return none
+  let wanIp ← Hal.rd32LeMem hdrPa
+  let port ← Hal.rd16LeMem (hdrPa + 4)
+  let hostLen := (← Hal.rd8 (hdrPa + 6)).toUInt64
+  let tokLen  := (← Hal.rd8 (hdrPa + 7)).toUInt64
+  if port == 0 || hostLen == 0 || hostLen > 48 || tokLen == 0 || tokLen > 96 then
+    Hal.memzero hdrPa 224
+    return none
+  let bodyPa := hdrPa + 0x10
+  let totalBody := 32 + hostLen + tokLen
+  if !(← usbRxExactToMem arena isQemuVirt bodyPa totalBody 2000) then
+    Hal.memzero hdrPa 224
+    return none
+  let pin ← Hal.readBytes bodyPa 32
+  let pubHost ← Hal.readBytes (bodyPa + 32) hostLen.toUInt32
+  let tok ← Hal.readBytes (bodyPa + 32 + hostLen) tokLen.toUInt32
+  Hal.memzero hdrPa 224
+  Hal.dmb
+  return some (wanIp, port, pubHost, pin, tok)
+
+private def receiveSipCfgOverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
+    (scratchBase : UInt64) : BaseIO (Option (UInt32 × UInt16)) := do
+  let hdrPa := scratchBase + 0x59A0
+  if !(← usbRxExactToMem arena isQemuVirt hdrPa 6 1500) then
+    Hal.memzero hdrPa 16
+    return none
+  let gwIp ← Hal.rd32LeMem hdrPa
+  let gwPort ← Hal.rd16LeMem (hdrPa + 4)
+  Hal.memzero hdrPa 16
+  Hal.dmb
+  if gwIp == 0 then return none
+  return some (gwIp, gwPort)
+
 def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
     (scratchBase faults : UInt64)
     (guestBase : UInt64 := 0)
@@ -930,7 +966,9 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
     (onWifiJoin : UInt64 → ByteArray → ByteArray → BaseIO String := fun _ _ _ => pure "")
     (onEl1Tap : UInt32 → UInt32 → BaseIO String := fun _ _ => pure "")
     (onEl1Scroll : UInt64 → BaseIO String := fun _ => pure "")
-    (onBeeperCfg : UInt32 → UInt16 → ByteArray → BaseIO String := fun _ _ _ => pure "") : BaseIO Unit := do
+    (onBeeperCfg : UInt32 → UInt16 → ByteArray → BaseIO String := fun _ _ _ => pure "")
+    (onSipCfg : UInt32 → UInt16 → BaseIO String := fun _ _ => pure "")
+    (onBeeperPubCfg : UInt32 → UInt16 → ByteArray → ByteArray → ByteArray → BaseIO String := fun _ _ _ _ _ => pure "") : BaseIO Unit := do
   if !isQemuVirt then
     let _ ← pollEventsLoop arena 16 0
   match ← usbRxByte arena isQemuVirt with
@@ -986,6 +1024,20 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
           if msg != "" then usbTxChunked arena isQemuVirt msg.toUTF8
         | none =>
           usbTxChunked arena isQemuVirt "BEEPER CFG: ERR stream/args\n".toUTF8
+      | some 0x50 =>
+        match ← receiveBeeperPubOverUsb arena isQemuVirt scratchBase with
+        | some (wanIp, port, pubHost, pin, tok) =>
+          let msg ← onBeeperPubCfg wanIp port pubHost pin tok
+          if msg != "" then usbTxChunked arena isQemuVirt msg.toUTF8
+        | none =>
+          usbTxChunked arena isQemuVirt "BEEPER PUB: ERR stream/args\n".toUTF8
+      | some 0x56 =>
+        match ← receiveSipCfgOverUsb arena isQemuVirt scratchBase with
+        | some (gwIp, gwPort) =>
+          let msg ← onSipCfg gwIp gwPort
+          if msg != "" then usbTxChunked arena isQemuVirt msg.toUTF8
+        | none =>
+          usbTxChunked arena isQemuVirt "SIP CFG: ERR stream/args\n".toUTF8
       | _ => pure ()
     else
       let reply ← handleConsoleCmd isQemuVirt isStallion faults c

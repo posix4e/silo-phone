@@ -938,13 +938,29 @@ static void build_phone_screen(struct jbuf * j, const struct el1_ui_state * st,
     if (in_call || call_state == 5u) {
         char mmss[16];
         format_mmss(elapsed, mmss);
-        jb_labeled(j, "Status", (call_state == 5u) ? "Incoming Call" : "Active Call");
+        const char * st_str = "Active Call";
+        if (call_state == 5u) st_str = "Incoming Call";
+        else if (call_state == 1u) st_str = "Dialing";
+        else if (call_state == 2u) st_str = "Ringing";
+        if (dial_len > 0u) {
+            jb_labeled(j, "Caller", dial_str);
+            jb_ch(j, ',');
+        }
+        jb_labeled(j, "Status", st_str);
         jb_ch(j, ',');
         jb_labeled(j, "Elapsed", mmss);
         jb_ch(j, ',');
         jb_raw(j, "{\"label\":\"RTP\",\"t\":\"labeled\",\"value\":\"");
         jb_u64(j, rtp_pkts);
-        jb_raw(j, " pkts\"}");
+        jb_raw(j, " pkts\"},{\"c\":[");
+        if (call_state == 5u) {
+            jb_button(j, "ANSWER", "primary", 1);
+            jb_ch(j, ',');
+            jb_button(j, "DECLINE", "destructive", 1);
+        } else {
+            jb_button(j, "END CALL", "destructive", 1);
+        }
+        jb_raw(j, "],\"t\":\"row\"}");
     } else {
         jb_labeled(j, "Dialed", dial_str);
         jb_ch(j, ',');
@@ -962,9 +978,9 @@ static void build_phone_screen(struct jbuf * j, const struct el1_ui_state * st,
     build_digit_row(j, "4", "5", "6"); jb_ch(j, ',');
     build_digit_row(j, "7", "8", "9"); jb_ch(j, ',');
     jb_raw(j, "{\"c\":[");
-    jb_button(j, "DEL", "plain", dial_len > 0u); jb_ch(j, ',');
+    jb_button(j, "DEL", "plain", dial_len > 0u && !in_call && call_state != 5u); jb_ch(j, ',');
     jb_button(j, "0", "secondary", 1); jb_ch(j, ',');
-    jb_button(j, "CALL", "primary", dial_len > 0u);
+    jb_button(j, "CALL", "primary", dial_len > 0u && !in_call && call_state != 5u);
     jb_raw(j, "],\"t\":\"row\"}],\"footer\":\"\",\"header\":\"Keypad\",\"t\":\"section\"}");
 
     jb_raw(j, "],\"t\":\"list\"}],\"depth\":0,\"largeTitle\":true,\"refreshable\":false,\"t\":\"screen\",\"title\":\"Phone\"}");
@@ -1355,6 +1371,10 @@ static void dispatch_tap(struct el1_ui_state * st, volatile uint64_t * shm,
             *out_action_id = 9ULL;
         } else if (str_eq_el1(lbl, "CALL")) {
             *out_action_id = 10ULL;
+        } else if (str_eq_el1(lbl, "ANSWER")) {
+            *out_action_id = 19ULL;
+        } else if (str_eq_el1(lbl, "DECLINE") || str_eq_el1(lbl, "END CALL")) {
+            *out_action_id = 20ULL;
         } else if (str_eq_el1(lbl, "Call Route")) {
             st->call_route ^= 1u;
         }
@@ -1496,6 +1516,16 @@ static void run_interactive_cmd(volatile uint64_t * shm, uint64_t guest_base, ui
         }
     } else if (ev_type == 3ULL) {
         st->selected_tab = (st->selected_tab + 1u) & 3u;
+        st->wifi_view = 0u;
+        st->wifi_pw_len = 0u;
+        zeroize_volatile_el1(st->wifi_pw, sizeof(st->wifi_pw));
+        st->beeper_view = 0u;
+        st->beeper_msg_len = 0u;
+        zeroize_volatile_el1(st->beeper_msg, sizeof(st->beeper_msg));
+        reset_el1_scroll(st);
+        tab_switched = 1;
+    } else if (ev_type == 4ULL) {
+        st->selected_tab = 0u;
         st->wifi_view = 0u;
         st->wifi_pw_len = 0u;
         zeroize_volatile_el1(st->wifi_pw, sizeof(st->wifi_pw));

@@ -444,6 +444,15 @@ private partial def runHwInteractiveLoop
     WifiKexec.pollWifiDevOnce ctx.wRef ctx.stRef (fun eth => do
       VoiceCall.onRxEth ctx.wRef ctx.isStallion eth
       Beeper.onRxEth eth)
+  if ← Modem.isRmnetReady then
+    match ← Modem.rmnetPollRxIpPacket false with
+    | some ipv4 =>
+      match Modem.rmnetWrapIpv4ToEth ipv4 0x0200 0x00000001 0x0200 0x00000002 with
+      | some eth =>
+        VoiceCall.onRxEth ctx.wRef ctx.isStallion eth
+        Beeper.onRxEth eth
+      | none => pure ()
+    | none => pure ()
   let (vcDirty, vcAutoSw) ← VoiceCall.tick ctx.wRef ctx.isStallion
   let canBeeperBg := wNow.active && wNow.dhcpIp != 0 &&
     (← VoiceCall.getCallState) == 0 && !(← ctx.lastTouchDownRef.get) && !(← Camera.isViewfinderOpen)
@@ -812,6 +821,9 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
         if ← dashCtx.el1FbViewRef.get then
           let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
         return msg
+      else if c == 0x6D then -- 'm': read-only stallion modem FDT/MMIO/UFS TOC probe
+        let wNow ← wRef.get
+        Modem.probeStallionLayout wNow.fdtPa dashCtx.scratchBase
       else if c == 0x72 then -- 'r': read-only SIP status
         VoiceCall.statusString
       else if c == 0x52 then -- 'R': force SIP REGISTER

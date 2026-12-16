@@ -1159,7 +1159,7 @@ def powerOffS5400 : BaseIO Unit := do
   let hsi1St ← hwRead32 pmuHsi1Status
   let phyCtl ← hwRead32 pmuPcie0PhyCtrl
   let dbiClk ← hwRead32 cmuHsi1DbiAclk
-  if (hsi1St &&& 0xF) == 0xF && (phyCtl &&& 1) != 0 && (dbiClk &&& 0x00200000) != 0 then
+  if (hsi1St &&& 0x1) != 0 && (phyCtl &&& 1) != 0 && (dbiClk &&& 0x00200000) != 0 then
     hwWrite32 (pcie0ElbiBase + elbiAppLtssmEnable) 0x00
   setGpioOut gph0ConAddr gph0DatAddr 0 false      -- PCIE0_PERST# = 0
 
@@ -1213,7 +1213,7 @@ def modemProbeSafe : BaseIO UInt64 := do
   let f2 : UInt64 := if (gpa5.toUInt64 &&& 4) != 0 then 4 else 0       -- CP2AP_CP_ACTIVE
   let f3 : UInt64 := if (gph0.toUInt64 &&& 1) != 0 then 8 else 0       -- PCIE0_PERST#
   let f4 : UInt64 := if (phyCtl.toUInt64 &&& 1) != 0 then 16 else 0    -- PHY_ISOL_RELEASED
-  let f5 : UInt64 := if (hsi1St.toUInt64 &&& 0xF) == 0xF then 32 else 0 -- HSI1_PD_ON
+  let f5 : UInt64 := if (hsi1St.toUInt64 &&& 0x1) != 0 then 32 else 0 -- HSI1_PD_ON
   let f6 : UInt64 := if (s2Ver &&& 0xFFFF0000) == 0x90000000 then 64 else 0
   let f7 : UInt64 := if (dbiClk.toUInt64 &&& 0x10200000) != 0 then 128 else 0
   let flags := f0 ||| f1 ||| f2 ||| f3 ||| f4 ||| f5 ||| f6 ||| f7
@@ -1912,6 +1912,7 @@ private partial def ringAp2CpDoorbellRetry (intVal : UInt32) (fuel : UInt32) : B
 
 private partial def pollBootStage1Loop (msiRegBase : UInt64) (fuel : UInt32) : BaseIO UInt64 := do
   delayMs 20
+  Hal.dcacheCivac msiRegBase 128
   let bs ← hwRead32 (msiRegBase + msiRegOffBootStage)
   let er ← hwRead32 (msiRegBase + msiRegOffErrReport)
   let done := (bs == 0x00003FFF) || (bs == 0x0000FFFF) || (er != 0)
@@ -1950,6 +1951,7 @@ def modemPcie0BootStage1 (stage1Phys : UInt64) (stage1Size : UInt32) : BaseIO UI
   hwWrite32 (msiBase + msiRegOffImgAddrLo) (stage1Phys &&& 0xFFFFFFFF).toUInt32
   hwWrite32 (msiBase + msiRegOffImgAddrHi) (stage1Phys >>> 32).toUInt32
   hwWrite32 (msiBase + msiRegOffImgSize)   stage1Size
+  Hal.dcacheCivac msiBase 128
 
   -- Ring Exynos 5400 AP2CP Doorbell (`BAR0 + 0x0000` <- `INT_AP2CP_MSG = 1`)
   let _ ← ringAp2CpDoorbellRetry ap2cpIntMsg 5
@@ -1989,6 +1991,7 @@ theorem modem_stage2_psp_bounds_verified :
 
 private partial def pollBootStage2PspLoop (msiRegBase : UInt64) (fuel : UInt32) : BaseIO UInt64 := do
   delayMs 20
+  Hal.dcacheCivac msiRegBase 128
   let bs ← hwRead32 (msiRegBase + msiRegOffBootStage)
   let er ← hwRead32 (msiRegBase + msiRegOffErrReport)
   let done := (bs == 0x0000FFFF) || (er != 0)
@@ -2092,6 +2095,7 @@ def modemPcie0BootStage2Psp (pspPhys : UInt64) (pspSizeFlags : UInt32) : BaseIO 
   hwWrite32 (msiBase + msiRegOffImgAddrLo) (pspPhys &&& 0xFFFFFFFF).toUInt32
   hwWrite32 (msiBase + msiRegOffImgAddrHi) (pspPhys >>> 32).toUInt32
   hwWrite32 (msiBase + msiRegOffImgSize)   pspSize
+  Hal.dcacheCivac msiBase 128
 
   let dbVal := if useDbMask then ap2cpDbMsgMask else ap2cpIntMsg
   let _ ← ringAp2CpDoorbellRetry dbVal 5
@@ -2100,11 +2104,13 @@ def modemPcie0BootStage2Psp (pspPhys : UInt64) (pspSizeFlags : UInt32) : BaseIO 
   let bs32 := (res &&& 0xFFFFFFFF).toUInt32
   let er32 := (res >>> 32).toUInt32
   if bs32 != 0x0000FFFF || er32 != 0 then
+    Hal.dcacheCivac msiBase 128
     let subSt ← hwRead32 (msiBase + msiRegOffSubStage)
     let stgCode := classifyStage2PspOutcome bs32 er32
     return (stgCode <<< 48) ||| ((subSt.toUInt64 &&& 0xFFFF) <<< 32) ||| bs32.toUInt64
 
   hwWrite32 (msiBase + msiRegOffBootStage) 0x00000000
+  Hal.dcacheCivac msiBase 128
   let _ ← hwRead32 (msiBase + msiRegOffBootStage)
 
   pcie0LinkOnlyPowerOff

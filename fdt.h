@@ -36,6 +36,8 @@ struct hw_info {
     char     cdt_raw[40];
     char     chosen_plat_props[96];
     char     chosen_cfg_props[96];
+    uint64_t initrd_start;
+    uint64_t initrd_end;
 };
 
 void fdt_discover(uint64_t fdt_pa, struct hw_info * out);

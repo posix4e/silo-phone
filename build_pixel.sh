@@ -32,9 +32,13 @@ CFLAGS=(
   -mstrict-align -mgeneral-regs-only -fdata-sections -ffunction-sections
 )
 
-echo "0. Checking generated LeanNative HVC capability header..."
-if [ "${SILO_REGEN_HVC:-0}" = "1" ] || [ ! -f build/LNHvcCaps.h ] || [ ! -f build/LNHvcDeniedOps.h ]; then
-  echo "   Generating build/LNHvcCaps.h (+ LNHvcDeniedOps.h) from LeanNativeShell.HvcTable..."
+LN_FB_DIR="${LN_FB_DIR:-$HOME/code/leannative-journey-v2/framework/native/fb}"
+SILO_APP_LEAN="${SILO_APP_LEAN:-$HOME/code/leannative-journey-v2/examples/silo-phone/SiloPhone/App.lean}"
+
+echo "0. Checking generated LeanNative HVC capability & SiloPhone Wire headers..."
+if [ "${SILO_REGEN_HVC:-0}" = "1" ] || [ ! -f build/LNHvcCaps.h ] || [ ! -f build/LNHvcDeniedOps.h ] \
+   || [ ! -f build/SiloPhoneWire.h ] || [ "$SILO_APP_LEAN" -nt build/SiloPhoneWire.h ]; then
+  echo "   Generating build/LNHvcCaps.h (+ LNHvcDeniedOps.h, SiloPhoneWire.h)..."
   (cd tests/qemu_journey && lake exe gen-hvc ../../build/LNHvcCaps.h)
 fi
 
@@ -101,9 +105,65 @@ compile_lean SiloModemBoot drivers/modem/SiloModemBoot.lean
 compile_lean SiloModemControl drivers/modem/SiloModemControl.lean
 compile_lean SiloModemPktProc drivers/modem/SiloModemPktProc.lean
 
-echo "2. Building position-independent EL1 Blob VM..."
+echo "2. Building position-independent EL1 Blob VM (embedded fallback)..."
 "$CC" -c "${CFLAGS[@]}" -I build -Wall -Wextra -Werror -o build/pixel_blob_vm.o pixel_blob_vm.c
 "$LD" -static -nostdlib --gc-sections --oformat binary -T pixel_blob_vm.ld -o build/blob_vm.bin build/pixel_blob_vm.o
+
+echo "2b. Building PIE EL1 FramebufferShell + OFL fonts ramdisk (build/pixel_el1_fb.img)..."
+EL1_FB_CFLAGS=(
+  --target=aarch64-unknown-none-elf
+  -ffreestanding -nostdinc
+  -isystem "$TOOLCHAIN/include/clang"
+  -O2 -ffp-contract=off -std=c99 -fpie -fno-stack-protector
+  -mstrict-align -fdata-sections -ffunction-sections
+)
+"$CC" -c "${EL1_FB_CFLAGS[@]}" -o build/pixel_el1_fb_entry.o pixel_el1_fb_entry.S
+"$CC" -c "${EL1_FB_CFLAGS[@]}" -I build -I "$LN_FB_DIR" -Wall -Wextra -Werror -o build/pixel_el1_fb.o pixel_el1_fb.c
+"$CC" -c "${EL1_FB_CFLAGS[@]}" -I "$LN_FB_DIR" -Wall -Wextra -Werror -o build/pixel_el1_ln_ttf.o "$LN_FB_DIR/ln_ttf.c"
+"$CC" -c "${EL1_FB_CFLAGS[@]}" -I "$LN_FB_DIR" -Wall -Wextra -Werror -o build/pixel_el1_ln_fb_core.o "$LN_FB_DIR/ln_fb_core.c"
+"$LD" -pie -nostdlib --no-dynamic-linker --gc-sections -T pixel_el1_fb.ld \
+  -o build/pixel_el1_fb.elf \
+  build/pixel_el1_fb_entry.o build/pixel_el1_fb.o build/pixel_el1_ln_ttf.o build/pixel_el1_ln_fb_core.o
+python3 - <<'PY'
+import struct, sys
+data = open("build/pixel_el1_fb.elf", "rb").read()
+assert data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1, "bad ELF64 LE"
+e_shoff, = struct.unpack_from("<Q", data, 40)
+e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
+undef = []
+rela_cnt = 0
+bad_rel = []
+for i in range(e_shnum):
+    off = e_shoff + i * e_shentsize
+    sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link, sh_info, sh_addralign, sh_entsize = struct.unpack_from("<IIQQQQIIQQ", data, off)
+    if sh_type == 4:  # SHT_RELA
+        es = sh_entsize or 24
+        for pos in range(sh_offset, sh_offset + sh_size, es):
+            r_off, r_info, r_addend = struct.unpack_from("<QQq", data, pos)
+            rtype = r_info & 0xFFFFFFFF
+            rela_cnt += 1
+            if rtype != 1027:
+                bad_rel.append((hex(r_off), rtype))
+    elif sh_type == 2:  # SHT_SYMTAB
+        str_off = struct.unpack_from("<Q", data, e_shoff + sh_link * e_shentsize + 24)[0]
+        es = sh_entsize or 24
+        for pos in range(sh_offset, sh_offset + sh_size, es):
+            st_name, st_info, st_other, st_shndx, st_value, st_size = struct.unpack_from("<IBBHQQ", data, pos)
+            if pos == sh_offset:
+                continue
+            if st_shndx == 0:
+                end = data.index(b"\x00", str_off + st_name)
+                name = data[str_off + st_name:end].decode("utf-8", "replace")
+                undef.append(name)
+print(f"  EL1 FB ELF check: UNDEF={len(undef)} rela_count={rela_cnt} non_1027={len(bad_rel)}")
+if undef or bad_rel:
+    sys.stderr.write(f"ERROR: EL1 FB ELF failed check: undef={undef} bad_rel={bad_rel}\n")
+    sys.exit(1)
+PY
+"$LD" -pie -nostdlib --no-dynamic-linker --gc-sections --oformat binary -T pixel_el1_fb.ld \
+  -o build/pixel_el1_fb.bin \
+  build/pixel_el1_fb_entry.o build/pixel_el1_fb.o build/pixel_el1_ln_ttf.o build/pixel_el1_ln_fb_core.o
+python3 mkbootv4.py --wrap-el1-fb build/pixel_el1_fb.bin build/pixel_el1_fb.img
 
 echo "3. Building position-independent ARM64 EL2 Silo Image..."
 "$CC" -c "${CFLAGS[@]}" -o build/pixel_boot.o pixel_boot.S
@@ -120,9 +180,26 @@ echo "3. Building position-independent ARM64 EL2 Silo Image..."
   build/SiloBeeper.o build/SiloBeeperHttp.o build/SiloXhci.o build/SiloCamera.o build/SiloCameraHw.o build/SiloCameraCsis.o build/SiloCameraSensor.o build/SiloCameraDebayer.o build/SiloCameraOps.o build/SiloVault.o build/SiloSecretStore.o build/SiloNet.o build/SiloTls13.o build/SiloSipPhone.o build/SiloBluetooth.o build/SiloNfcFp.o build/SiloSensors.o \
   build/SiloWifiPcie.o build/SiloWifiS2mpu.o build/SiloWifiMsgBuf.o build/SiloWifiFlow.o build/SiloWifiNet.o build/SiloModemPcie.o build/SiloModemToc.o build/SiloModemIpc.o build/SiloModemBoot.o build/SiloModemControl.o build/SiloModemPktProc.o build/blob_vm_embed.o
 
-echo "4. Packing Android Header v4 boot.img..."
+echo "4. Packing Android Header v4 boot.img (< 1 MiB, EL1 FB delivered over USB-C 'GF' on Pixel)..."
 python3 mkbootv4.py build/silo-pixel.Image build/silo-pixel-boot.img
-python3 -c 'import os, struct, sys; b=open("build/silo-pixel.Image","rb").read(64); _,isz=struct.unpack_from("<QQ",b,8); bsz=os.path.getsize("build/silo-pixel-boot.img"); end_pa=0x80080000+isz; print(f"  Image footprint: boot.img={bsz} B (max 1048576 B), end_pa={hex(end_pa)}"); sys.exit(1 if bsz >= 1048576 else 0)'
+python3 - <<'PY'
+import os, struct, sys
+b = open("build/silo-pixel.Image", "rb").read(64)
+_, isz = struct.unpack_from("<QQ", b, 8)
+ksz = os.path.getsize("build/silo-pixel.Image")
+rsz = os.path.getsize("build/pixel_el1_fb.img")
+bsz = os.path.getsize("build/silo-pixel-boot.img")
+end_pa = 0x80080000 + isz
+print(f"  Image footprint: kernel={ksz} B (max 1048576 B), boot.img={bsz} B (max 1048576 B), el1_fb.img={rsz} B (max 2097152 B), end_pa={hex(end_pa)} (max 0x80200000)")
+errs = []
+if ksz >= 1048576: errs.append(f"kernel {ksz} >= 1048576")
+if bsz >= 1048576: errs.append(f"boot.img {bsz} >= 1048576")
+if end_pa >= 0x80200000: errs.append(f"end_pa {hex(end_pa)} >= 0x80200000")
+if rsz >= 2097152: errs.append(f"el1_fb.img {rsz} >= 2097152")
+if errs:
+    sys.stderr.write("ERROR: footprint guardrail failed: " + ", ".join(errs) + "\n")
+    sys.exit(1)
+PY
 
 if [ "${SILO_SKIP_QEMU:-0}" = "1" ]; then
   echo "5. Skipping QEMU boot (SILO_SKIP_QEMU=1)."
@@ -130,7 +207,7 @@ if [ "${SILO_SKIP_QEMU:-0}" = "1" ]; then
 fi
 
 PIXEL_QEMU_TIMEOUT="${SILO_QEMU_TIMEOUT:-60}"
-echo "5. Pre-flight test: booting build/silo-pixel.Image in QEMU (with real FDT in x0, timeout=${PIXEL_QEMU_TIMEOUT}s)..."
+echo "5. Pre-flight test: booting build/silo-pixel.Image + initrd build/pixel_el1_fb.img in QEMU (timeout=${PIXEL_QEMU_TIMEOUT}s)..."
 python3 - "$PIXEL_QEMU_TIMEOUT" <<'PY'
 import subprocess, sys
 timeout_s = float(sys.argv[1])
@@ -143,11 +220,30 @@ cmd = [
     "-nographic",
     "-serial", "mon:stdio",
     "-kernel", "build/silo-pixel.Image",
+    "-initrd", "build/pixel_el1_fb.img",
 ]
 try:
-    rc = subprocess.run(cmd, timeout=timeout_s).returncode
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    out, _ = proc.communicate(timeout=timeout_s)
 except subprocess.TimeoutExpired:
+    proc.kill()
+    out, _ = proc.communicate()
+    sys.stdout.write(out)
     sys.stderr.write(f"ERROR: Pixel QEMU pre-flight timed out after {timeout_s}s\n")
     sys.exit(124)
-sys.exit(rc)
+sys.stdout.write(out)
+if proc.returncode != 0:
+    sys.exit(proc.returncode)
+need = [
+    "Stage-2 L1[1]: 1 shared, 16 guest, 495 UNMAPPED",
+    "EL1 FB PARITY: fb=0xc3acec6511402486 owner=0xac49e30eed757a05 nodes=32 glyphs=343 issues=0",
+    "Blob VM finished: 8/8 passed",
+    "STATUS: ALL CHECKS PASSED!",
+]
+missing = [s for s in need if s not in out]
+if missing:
+    sys.stderr.write("ERROR: QEMU pre-flight missing expected lines:\n")
+    for s in missing:
+        sys.stderr.write("  MISSING: " + s + "\n")
+    sys.exit(1)
 PY

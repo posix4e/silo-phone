@@ -16,6 +16,7 @@
 extern uint64_t silo_wdt_tame(void);
 extern uint64_t silo_fg_read16(uint64_t reg);
 extern uint64_t silo_stage2_policy(uint64_t blockIdx);
+extern uint64_t silo_pixel_stage2_policy(uint64_t blockIdx);
 extern uint64_t silo_filter_smc(uint64_t fid);
 extern uint64_t silo_verify_pin(uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3);
 extern uint64_t silo_handle_hvc(uint64_t op, uint64_t arg0, uint64_t arg1, uint64_t arg2);
@@ -860,7 +861,20 @@ extern void el2_enable_mmu_caches(uint64_t l1_phys, uint64_t tcr_el2);
 extern void el2_dcache_clean_range(uint64_t start, uint64_t size);
 extern void el2_dcache_civac_range(uint64_t start, uint64_t size);
 extern void el2_install_stage2(uint64_t l1_phys, uint64_t vtcr);
-extern void el2_enter_el1(uint64_t entry, uint64_t sp_el1, uint64_t arg0, uint64_t arg1);
+struct el2_el1_ret_ctx {
+    uint64_t x19_to_x28[10];
+    uint64_t fp;
+    uint64_t lr;
+    uint64_t sp;
+    uint64_t active;
+};
+_Static_assert(sizeof(struct el2_el1_ret_ctx) == 112u, "el2_el1_ret_ctx size mismatch");
+_Static_assert(offsetof(struct el2_el1_ret_ctx, sp) == 96u, "el2_el1_ret_ctx sp offset mismatch");
+_Static_assert(offsetof(struct el2_el1_ret_ctx, active) == 104u, "el2_el1_ret_ctx active offset mismatch");
+extern void el2_enter_el1(uint64_t entry, uint64_t sp_el1, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+extern uint64_t el2_call_el1(struct el2_el1_ret_ctx * ctx, uint64_t entry, uint64_t sp_el1,
+                             uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+extern void el2_return_from_el1(struct el2_el1_ret_ctx * ctx, uint64_t ret_val) __attribute__((noreturn));
 extern void el2_psci_system_off(void);
 extern uint64_t el2_smc4_raw(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3);
 extern void el2_smc8_raw(uint64_t *regs8);
@@ -910,6 +924,24 @@ static uint64_t g_arena_base = 0;
 static uint64_t g_secret_addr = 0;
 static uint64_t g_shared_base = 0;
 static uint64_t g_guest_base = 0;
+#define SILO_EL1_FB_MAGIC    0x46314C454F4C4953ULL
+#define SILO_EL1_FB_MAX_LEN  0x00200000ULL
+#define SILO_EL1_FB_WIDTH    1344ULL
+#define SILO_EL1_FB_HEIGHT   2992ULL
+#define SILO_EL1_FB_BYTES    (SILO_EL1_FB_WIDTH * SILO_EL1_FB_HEIGHT * 4ULL)
+#define SILO_EL1_GUEST_SIZE  0x02000000ULL
+static struct el2_el1_ret_ctx g_el1_ret_ctx;
+static uint64_t g_el1_live_trap_esr = 0ULL;
+static uint64_t g_el1_live_trap_elr = 0ULL;
+static uint64_t g_el1_live_trap_far = 0ULL;
+static uint32_t g_el1_fb_staged     = 0u;
+static uint32_t g_el1_fb_ready      = 0u;
+static uint32_t g_el1_fb_view       = 0u;
+static uint64_t g_el1_fb_pa         = 0ULL;
+static uint64_t g_el1_fb_hash       = 0ULL;
+static uint64_t g_el1_fb_owner_hash = 0ULL;
+static uint64_t g_el1_fb_nodes      = 0ULL;
+static uint64_t g_el1_fb_glyphs     = 0ULL;
 static volatile uint64_t g_silo_secret_canary __attribute__((aligned(4096))) = 0;
 static uint32_t g_s2mpu_smpt_64k[2048] __attribute__((aligned(8192)));
 static uint32_t g_modem_smpt_64k[2048] __attribute__((aligned(8192)));
@@ -970,10 +1002,10 @@ static void init_el2_mmu_caches(void) {
     /* 1 GiB identity blocks across 0..512 GiB:
      * L1[0] (0x0000_0000..0x3FFF_FFFF): Device-nGnRnE (Tensor G4 MMIO + QEMU PL011)
      * L1[1] (0x4000_0000..0x7FFF_FFFF): Normal RAM on QEMU virt; Device-nGnRnE (PCIe0/1 CFG0) on Pixel!
-     * L1[2..15] (0x8000_0000..0x3_FFFF_FFFF): Normal WB-WA Inner Shareable (Pixel RAM + OLED FB) */
+     * L1[2..19] (0x8000_0000..0x4_FFFF_FFFF): Normal WB-WA Inner Shareable (full 16 GiB Pixel RAM + OLED FB + initrd) */
     for (uint64_t i = 0; i < 512; i++) g_el2_mmu_l1[i] = 0;
     g_el2_mmu_l1[0] = 0x0040000000000401ULL; /* AttrIdx=0 (Device-nGnRnE), AF=1, XN=1, Block */
-    for (uint64_t i = 1; i < 16; i++) {
+    for (uint64_t i = 1; i < 20; i++) {
         g_el2_mmu_l1[i] = (i << 30) | 0x0000000000000705ULL; /* AttrIdx=1 (WB-WA), SH=IS, AF=1, Block */
     }
     if (!g_hw.is_qemu_virt) {
@@ -1133,6 +1165,7 @@ static void decon_trigger_update(void) {
 }
 
 static void fb_present_rows(uint32_t y0, uint32_t h) {
+    if (g_el1_ret_ctx.active != 0ULL) return;
     if (!g_hw.fb_base || y0 >= g_hw.fb_height || h == 0u) return;
     if (y0 + h > g_hw.fb_height) h = g_hw.fb_height - y0;
     if (g_fb_draw_base != 0ULL && g_fb_draw_base != g_hw.fb_base) {
@@ -3782,6 +3815,7 @@ static void wifi_run_dhcp_and_ping(void) {
 }
 
 static void con_putc(char c) {
+    if (g_el1_ret_ctx.active != 0ULL) return;
     if (c == '\n') uart_putc('\r');
     uart_putc(c);
     fb_putc(c);
@@ -3846,6 +3880,69 @@ void * memset(void * dst, int c, size_t n) {
     uint8_t * d = (uint8_t *)dst;
     for (size_t i = 0; i < n; i++) d[i] = (uint8_t)c;
     return dst;
+}
+
+void * memmove(void * dst, const void * src, size_t n) {
+    uint8_t * d = (uint8_t *)dst;
+    const uint8_t * s = (const uint8_t *)src;
+    if (d == s || n == 0u) return dst;
+    if (d < s) {
+        if ((((uintptr_t)d | (uintptr_t)s) & 7u) == 0u) {
+            uint64_t * d64 = (uint64_t *)d;
+            const uint64_t * s64 = (const uint64_t *)s;
+            size_t q = n >> 3;
+            for (size_t i = 0u; i < q; i++) d64[i] = s64[i];
+            d += q << 3;
+            s += q << 3;
+            n &= 7u;
+        }
+        for (size_t i = 0u; i < n; i++) d[i] = s[i];
+    } else {
+        d += n;
+        s += n;
+        if ((((uintptr_t)d | (uintptr_t)s) & 7u) == 0u) {
+            size_t q = n >> 3;
+            uint64_t * d64 = (uint64_t *)d;
+            const uint64_t * s64 = (const uint64_t *)s;
+            for (size_t i = 0u; i < q; i++) *--d64 = *--s64;
+            d = (uint8_t *)d64;
+            s = (const uint8_t *)s64;
+            n &= 7u;
+        }
+        for (size_t i = 0u; i < n; i++) *--d = *--s;
+    }
+    return dst;
+}
+
+static uint64_t el2_read_le64(const uint8_t * p) {
+    return ((uint64_t)p[0])       | ((uint64_t)p[1] << 8)  |
+           ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24) |
+           ((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40) |
+           ((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
+}
+
+static uint64_t el2_fnv1a64(const uint8_t * p, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    while (n > 0u && (((uintptr_t)p & 7u) != 0u)) {
+        h ^= (uint64_t)(*p++);
+        h *= 1099511628211ULL;
+        n--;
+    }
+    while (n >= 8u) {
+        uint64_t w = *(const uint64_t *)p;
+        for (int k = 0; k < 8; k++) {
+            h ^= (w >> (k * 8)) & 0xFFULL;
+            h *= 1099511628211ULL;
+        }
+        p += 8;
+        n -= 8u;
+    }
+    while (n > 0u) {
+        h ^= (uint64_t)(*p++);
+        h *= 1099511628211ULL;
+        n--;
+    }
+    return h;
 }
 
 lean_object * lean_alloc_ctor(unsigned tag, unsigned num_objs, unsigned scalar_sz) {
@@ -16796,6 +16893,7 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
                     g_sip_last_ring_hap  = cnt;
                     g_sip_last_ring_draw = cnt;
                     g_sip_auto_switch_phone = 1u;
+                    g_el1_fb_view        = 0u;
                     g_prev_call_btn      = 0xFFu;
                     sip_tx_incoming_reply_saved(180u, use_cell, src_mhi, src_mlo, src_ip, src_port, g_sip_inc_to_tag);
                     ui_haptic_click();
@@ -20150,7 +20248,7 @@ static void build_stage2_from_lean_policy(void) {
     uint64_t unmapped_cnt = 0, shared_cnt = 0, guest_cnt = 0;
     for (uint64_t i = 0; i < 512; i++) {
         uint64_t pa = l1_base + (i << 21);
-        uint64_t perm = (i >= base_l2) ? silo_stage2_policy(i - base_l2) : 0;
+        uint64_t perm = (i >= base_l2) ? silo_pixel_stage2_policy(i - base_l2) : 0;
         if (perm == 0) {
             s2_l2_ram[i] = 0;
             unmapped_cnt++;
@@ -20272,6 +20370,164 @@ void el2_panic(uint64_t esr, uint64_t elr, uint64_t far) {
     el2_panic_ext(esr, elr, far, 0ULL, 0ULL, 4ULL);
 }
 
+static void el1_fb_usb_receive_and_run(int * ui_need_redraw) {
+    uint64_t frq = modem_cntfrq_hz();
+    if (frq == 0ULL) frq = 24576000ULL;
+    uint64_t hdr_deadline = modem_cntpct_now() + frq * 5ULL;
+    uint8_t hdr[64];
+    uint32_t hgot = 0u;
+    while (hgot < 64u) {
+        uint64_t rx = silo_usb_rx_byte();
+        if (rx & 0x100ULL) {
+            hdr[hgot++] = (uint8_t)(rx & 0xFFULL);
+            continue;
+        }
+        (void)silo_usb_poll();
+        if (modem_cntpct_now() >= hdr_deadline) {
+            usb_push_str("EL1 FB LOAD: ERR hdr_timeout got=");
+            usb_push_dec((uint64_t)hgot); usb_push_str("\n");
+            usb_flush_tx_ms(120u);
+            return;
+        }
+    }
+    uint64_t magic = el2_read_le64(hdr + 0);
+    uint64_t plen  = el2_read_le64(hdr + 8);
+    uint64_t ehash = el2_read_le64(hdr + 16);
+    if (magic != SILO_EL1_FB_MAGIC || plen == 0ULL || plen > SILO_EL1_FB_MAX_LEN || ehash == 0ULL || g_guest_base == 0ULL) {
+        usb_push_str("EL1 FB LOAD: ERR bad_hdr magic="); usb_push_hex64(magic);
+        usb_push_str(" plen="); usb_push_dec(plen); usb_push_str("\n");
+        usb_flush_tx_ms(120u);
+        return;
+    }
+
+    g_el1_fb_ready = 0u;
+    g_el1_fb_view  = 0u;
+    g_el1_fb_pa    = 0ULL;
+
+    uint8_t * dst = (uint8_t *)(uintptr_t)g_guest_base;
+    uint64_t pay_deadline = modem_cntpct_now() + frq * 15ULL;
+    uint64_t got = 0ULL;
+    while (got < plen) {
+        uint64_t rx = silo_usb_rx_byte();
+        if (rx & 0x100ULL) {
+            dst[got++] = (uint8_t)(rx & 0xFFULL);
+            continue;
+        }
+        (void)silo_usb_poll();
+        if (modem_cntpct_now() >= pay_deadline) {
+            usb_push_str("EL1 FB LOAD: ERR payload_timeout got=");
+            usb_push_dec(got); usb_push_str("/"); usb_push_dec(plen); usb_push_str("\n");
+            usb_flush_tx_ms(120u);
+            return;
+        }
+    }
+
+    uint64_t got_hash = el2_fnv1a64(dst, (size_t)plen);
+    if (got_hash != ehash) {
+        usb_push_str("EL1 FB LOAD: ERR hash_mismatch got="); usb_push_hex64(got_hash);
+        usb_push_str(" exp="); usb_push_hex64(ehash); usb_push_str("\n");
+        usb_flush_tx_ms(120u);
+        return;
+    }
+
+    memset((void *)(uintptr_t)g_shared_base, 0, 4096);
+    el2_dcache_civac_range(g_shared_base, 4096);
+    el2_dcache_civac_range(g_guest_base, plen);
+    el2_dcache_clean_range((uint64_t)(uintptr_t)&g_silo_secret_canary, 64);
+    __asm__ __volatile__("dsb sy\n ic iallu\n dsb sy\n isb" ::: "memory");
+
+    uint64_t fb_ok0   = traps_fb_submits_accepted;
+    uint64_t fb_deny0 = traps_fb_band_denied;
+    uint64_t cap_ok0  = traps_hvc_cap_allowed;
+    uint64_t cap_dn0  = traps_hvc_cap_denied;
+    uint64_t v_ok0    = traps_voice_accepted;
+    uint64_t v_dn0    = traps_voice_denied;
+    g_el1_live_trap_esr = 0ULL;
+    g_el1_live_trap_elr = 0ULL;
+    g_el1_live_trap_far = 0ULL;
+
+    uint64_t t0 = modem_cntpct_now();
+    uint64_t passed = el2_call_el1(&g_el1_ret_ctx, g_guest_base, g_guest_base + 0x00300000ULL,
+                                   g_secret_addr, g_shared_base,
+                                   g_guest_base, g_guest_base + SILO_EL1_GUEST_SIZE);
+    uint64_t dt_ms = ((modem_cntpct_now() - t0) * 1000ULL) / frq;
+
+    if (passed == 0xFFFFFFFFFFFFFFFFULL) {
+        usb_push_str("EL1 FB LOAD: TRAP esr="); usb_push_hex64(g_el1_live_trap_esr);
+        usb_push_str(" elr="); usb_push_hex64(g_el1_live_trap_elr);
+        usb_push_str(" far="); usb_push_hex64(g_el1_live_trap_far);
+        usb_push_str(" ms="); usb_push_dec(dt_ms); usb_push_str("\n");
+    } else if (g_el1_fb_ready == 1u) {
+        g_el1_fb_view = (g_call_state == 0u) ? 1u : 0u;
+        if (ui_need_redraw) *ui_need_redraw = 1;
+        usb_push_str("EL1 FB LOAD: OK payload="); usb_push_dec(plen);
+        usb_push_str(" passed="); usb_push_dec(passed); usb_push_str("/8");
+        usb_push_str(" ms="); usb_push_dec(dt_ms);
+        usb_push_str(" fb_ok="); usb_push_dec(traps_fb_submits_accepted - fb_ok0);
+        usb_push_str(" fb_deny="); usb_push_dec(traps_fb_band_denied - fb_deny0);
+        usb_push_str(" caps="); usb_push_dec(traps_hvc_cap_allowed - cap_ok0);
+        usb_push_str("/"); usb_push_dec(traps_hvc_cap_denied - cap_dn0);
+        usb_push_str(" voice="); usb_push_dec(traps_voice_accepted - v_ok0);
+        usb_push_str("/"); usb_push_dec(traps_voice_denied - v_dn0);
+        usb_push_str("\n");
+        usb_push_str("[EL2/SILO] EL1 FB PARITY: fb="); usb_push_hex64(g_el1_fb_hash);
+        usb_push_str(" owner="); usb_push_hex64(g_el1_fb_owner_hash);
+        usb_push_str(" nodes="); usb_push_dec(g_el1_fb_nodes);
+        usb_push_str(" glyphs="); usb_push_dec(g_el1_fb_glyphs);
+        usb_push_str(" issues=0\n");
+        usb_push_str("EL1 FB VIEW: ");
+        usb_push_str(g_el1_fb_view ? "ON" : "OFF");
+        usb_push_str(" fb="); usb_push_hex64(g_el1_fb_hash);
+        usb_push_str(" owner="); usb_push_hex64(g_el1_fb_owner_hash);
+        usb_push_str(" nodes="); usb_push_dec(g_el1_fb_nodes);
+        usb_push_str(" glyphs="); usb_push_dec(g_el1_fb_glyphs);
+        usb_push_str("\n");
+    } else {
+        usb_push_str("EL1 FB LOAD: ERR fb_not_ready passed="); usb_push_dec(passed);
+        usb_push_str("/8 ms="); usb_push_dec(dt_ms); usb_push_str("\n");
+    }
+    usb_flush_tx_ms(120u);
+}
+
+static void el2_draw_trusted_top_band(uint32_t bat_pct) {
+    if (!g_hw.fb_base || g_hw.fb_height < (uint32_t)SILO_TRUSTED_TOP_BAND_PX) return;
+    fb_fill_rect(0u, 0u, g_hw.fb_width, (uint32_t)SILO_TRUSTED_TOP_BAND_PX, 0xFF0A101Du);
+    fb_fill_rect(0u, (uint32_t)SILO_TRUSTED_TOP_BAND_PX - 2u, g_hw.fb_width, 2u, FB_CYAN);
+    fb_draw_str_scaled(56u, 74u, "SILO EL2", 3u, FB_CYAN, 0xFF0A101Du);
+    char bstr[16];
+    uint32_t p = 0u;
+    bstr[p++] = 'B'; bstr[p++] = 'A'; bstr[p++] = 'T'; bstr[p++] = ' ';
+    if (bat_pct <= 100u) {
+        if (bat_pct >= 100u) bstr[p++] = '1';
+        if (bat_pct >= 10u)  bstr[p++] = (char)('0' + ((bat_pct / 10u) % 10u));
+        bstr[p++] = (char)('0' + (bat_pct % 10u));
+        bstr[p++] = '%';
+    } else {
+        bstr[p++] = '-'; bstr[p++] = '-';
+    }
+    bstr[p] = '\0';
+    fb_draw_str_scaled(1080u, 74u, bstr, 3u, FB_GREEN, 0xFF0A101Du);
+}
+
+/* Split-trust compositor: copies ONLY y in [170, y_end) from verified EL1 FB cage.
+ * Strictly NEVER writes into EL2's trusted top band y in [0, 170). */
+static void el2_composite_el1_fb_region(uint32_t y_end) {
+    if (!g_el1_fb_ready || g_el1_fb_pa == 0ULL || g_hw.fb_base == 0ULL) return;
+    uint64_t dst_base = fb_target_base();
+    if (dst_base == 0ULL) return;
+    if (y_end > g_hw.fb_height) y_end = g_hw.fb_height;
+    if (y_end > (uint32_t)SILO_EL1_FB_HEIGHT) y_end = (uint32_t)SILO_EL1_FB_HEIGHT;
+    if (y_end <= (uint32_t)SILO_TRUSTED_TOP_BAND_PX) return;
+    uint32_t src_stride = (uint32_t)(SILO_EL1_FB_WIDTH * 4ULL);
+    uint32_t copy_bytes = (g_hw.fb_stride < src_stride) ? g_hw.fb_stride : src_stride;
+    uint32_t qwords = copy_bytes >> 3;
+    for (uint32_t y = (uint32_t)SILO_TRUSTED_TOP_BAND_PX; y < y_end; y++) {
+        const uint64_t * s = (const uint64_t *)(uintptr_t)(g_el1_fb_pa + (uint64_t)y * src_stride);
+        uint64_t       * d = (uint64_t *)(uintptr_t)(dst_base + (uint64_t)y * g_hw.fb_stride);
+        for (uint32_t w = 0u; w < qwords; w++) d[w] = s[w];
+    }
+}
+
 void el2_handle_lower_sync(struct trap_frame * tf) {
     uint64_t esr = 0, far = 0, hpfar = 0;
     __asm__ __volatile__("mrs %0, esr_el2" : "=r"(esr));
@@ -20331,10 +20587,35 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                 return;
             }
             uint64_t owner_hash = el2_device_copy_word(320);
-            uint64_t issues = el2_device_copy_word(328);
+            uint64_t issues     = el2_device_copy_word(328);
+            uint64_t nodes      = el2_device_copy_word(336);
+            uint64_t glyphs     = el2_device_copy_word(344);
+            uint64_t fb_pa      = el2_device_copy_word(352);
+            uint64_t fb_bytes   = el2_device_copy_word(360);
             if (fb_hash == 0ULL || owner_hash == 0ULL || issues != 0ULL) {
                 tf->x[0] = 0xFFFFFFFFFFFFFFFFULL;
                 return;
+            }
+            if (fb_pa != 0ULL) {
+                if (fb_bytes != SILO_EL1_FB_BYTES || (fb_pa & 15ULL) != 0ULL ||
+                    g_guest_base == 0ULL || fb_pa < g_guest_base ||
+                    fb_pa > (g_guest_base + SILO_EL1_GUEST_SIZE - fb_bytes)) {
+                    tf->x[0] = 0xFFFFFFFFFFFFFFFFULL;
+                    return;
+                }
+                el2_dcache_civac_range(fb_pa, fb_bytes);
+                g_el1_fb_pa         = fb_pa;
+                g_el1_fb_hash       = fb_hash;
+                g_el1_fb_owner_hash = owner_hash;
+                g_el1_fb_nodes      = nodes;
+                g_el1_fb_glyphs     = glyphs;
+                g_el1_fb_ready      = 1u;
+                con_puts_col(FB_GREEN, "[EL2/SILO] EL1 FB PARITY: fb="); con_puthex(fb_hash);
+                con_puts(" owner="); con_puthex(owner_hash);
+                con_puts(" nodes="); con_putdec(nodes);
+                con_puts(" glyphs="); con_putdec(glyphs);
+                con_puts(" issues="); con_putdec(issues);
+                con_puts("\n");
             }
             traps_fb_submits_accepted++;
             con_puts_col(FB_CYAN, "[EL2/SILO] SPLIT-TRUST FB ACCEPTED: min_y=");
@@ -20364,6 +20645,9 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
         traps_hvc_handled++;
         uint64_t res = silo_handle_hvc(tf->x[0], tf->x[1], tf->x[2], tf->x[3]);
         if (res == 0x51100000ULL) {
+            if (g_el1_ret_ctx.active != 0ULL) {
+                el2_return_from_el1(&g_el1_ret_ctx, tf->x[1]);
+            }
             uint64_t boot_t0_cnt = modem_cntpct_now();
             con_puts_col(FB_GREEN, "\n=== SILO EL2 SUMMARY ===\n");
             con_puts("Stage-2 attacks blocked : "); con_putdec(traps_stage2_blocked); con_puts("\n");
@@ -21787,8 +22071,22 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                             if (g_batt_soc_pct <= 100u) bat_pct = g_batt_soc_pct;
                             if (active_app == 4u && sys_subtab == 2u) ui_need_redraw = 1;
                         } else if (b == 'G') {
-                            hw_probe_mic_live(1, 1);
-                            if (active_app == 4u && sys_subtab == 2u) ui_need_redraw = 1;
+                            uint64_t next_rx = silo_usb_rx_byte();
+                            if ((next_rx & 0x100ULL) && ((next_rx & 0xFFULL) == 0x46ULL)) {
+                                el1_fb_usb_receive_and_run(&ui_need_redraw);
+                            } else if (g_el1_fb_ready) {
+                                g_el1_fb_view = g_el1_fb_view ? 0u : 1u;
+                                ui_need_redraw = 1;
+                                usb_push_str("EL1 FB VIEW: ");
+                                usb_push_str(g_el1_fb_view ? "ON" : "OFF");
+                                usb_push_str(" fb="); usb_push_hex64(g_el1_fb_hash);
+                                usb_push_str(" owner="); usb_push_hex64(g_el1_fb_owner_hash);
+                                usb_push_str(" nodes="); usb_push_dec(g_el1_fb_nodes);
+                                usb_push_str(" glyphs="); usb_push_dec(g_el1_fb_glyphs);
+                                usb_push_str("\n");
+                            } else {
+                                usb_push_str("EL1 FB VIEW: UNAVAILABLE (fallback)\n");
+                            }
                         } else if (b == 'x') {
                             /* Direct TLS 1.3 test (Vault slots 6+7, GET /v1/chats?limit=6) */
                             int use_cell = (!net_is_wifi_ready() && net_is_cell_v4_ready()) ? 1 : 0;
@@ -22116,9 +22414,11 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                     uint32_t dock_hit = silo_shell_dock_hit_test(tx, ty);
                     if (dock_hit != 0xFFu) {
                         if (is_fresh_down || dock_hit != prev_dock) {
+                            uint32_t was_el1_view = g_el1_fb_view;
+                            g_el1_fb_view = 0u;
                             prev_dock = dock_hit;
                             ui_haptic_click();
-                            if (dock_hit != active_app) {
+                            if (was_el1_view || dock_hit != active_app) {
                                 active_app = dock_hit;
                                 kbd_open = 0u;
                                 g_settings_edit_mode = 0u;
@@ -23489,6 +23789,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                         aoc_bringup_run(1);
                         if (g_aoc_ready_for_audio) (void)silo_mic_enable_rails(1u);
                     }
+                    if (g_el1_fb_ready) g_el1_fb_view = 1u;
                     ui_need_redraw = 1;
                 }
 
@@ -23504,6 +23805,13 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                                    g_lock_fp_status, g_lock_ud_status,
                                                    lclk, ldate, g_lock_pressed_key);
                         fb_flush();
+                        ui_need_redraw = 0;
+                    } else if (g_el1_fb_view == 1u && g_el1_fb_ready == 1u && g_call_state == 0u) {
+                        el2_draw_trusted_top_band(bat_pct);
+                        el2_composite_el1_fb_region(2740u);
+                        (void)silo_shell_draw_dock(active_app, prev_dock, g_beeper_total_unread);
+                        fb_flush();
+                        did_full_flush = 1;
                         ui_need_redraw = 0;
                     } else {
                     if (active_app == 0u) {
@@ -23683,7 +23991,9 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                     }
                 }
 
-                    if (!g_screen_blanked && g_lock_state == 0u && active_app == 2u && g_cam_live_on && !g_cam_review_mode && !cam_shutter_down &&
+                    if (!g_screen_blanked && g_lock_state == 0u &&
+                        !(g_el1_fb_view == 1u && g_el1_fb_ready == 1u && g_call_state == 0u) &&
+                        active_app == 2u && g_cam_live_on && !g_cam_review_mode && !cam_shutter_down &&
                         (now - last_cam_tick) >= (freq / 20ULL)) {
                         last_cam_tick = now;
                         cam_live_render_frame(1);
@@ -23714,6 +24024,10 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                             uint32_t lclk = 0u, ldate = 0u;
                             silo_time_get_packed(&lclk, &ldate);
                             if (lclk != last_lock_clk) ui_need_redraw = 1;
+                        } else if (!did_full_flush && g_el1_fb_view == 1u && g_el1_fb_ready == 1u && g_call_state == 0u) {
+                            /* Refresh ONLY EL2 trusted top band y in [0, 170) */
+                            el2_draw_trusted_top_band(bat_pct);
+                            fb_flush_rows(0u, (uint32_t)SILO_TRUSTED_TOP_BAND_PX);
                         } else if (!did_full_flush) {
                             /* Tear-free 1 Hz Top Status Bar refresh (ONLY y = 170..268!) */
                             (void)silo_shell_draw_status_bar(bat_pct, shell_flags, g_beeper_total_unread, (uint32_t)sec);
@@ -23721,7 +24035,9 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                         }
                     }
 
-                    if (!g_screen_blanked && g_lock_state == 0u && active_app == 4u && sys_subtab == 0u) {
+                    if (!g_screen_blanked && g_lock_state == 0u &&
+                        !(g_el1_fb_view == 1u && g_el1_fb_ready == 1u && g_call_state == 0u) &&
+                        active_app == 4u && sys_subtab == 0u) {
                         uint64_t r_soc = silo_fg_read16(0x07);
                         uint64_t r_volt = silo_fg_read16(0x1A);
                         uint64_t r_temp = silo_fg_read16(0x1B);
@@ -23809,6 +24125,12 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
         return;
     }
 
+    if (g_el1_ret_ctx.active != 0ULL) {
+        g_el1_live_trap_esr = esr;
+        g_el1_live_trap_elr = tf->elr;
+        g_el1_live_trap_far = far;
+        el2_return_from_el1(&g_el1_ret_ctx, 0xFFFFFFFFFFFFFFFFULL);
+    }
     el2_panic(esr, tf->elr, far);
 }
 
@@ -23841,9 +24163,58 @@ void pixel_main(uint64_t fdt_pa, uint64_t runtime_base) {
         init_el2_mmu_caches();
     }
 
-    /* Configure 16 MiB offscreen WB-WA shadow backbuffer (eliminates mid-redraw OLED flicker) */
+    /* Compute dynamic 16 MiB-aligned arena & stage initrd EARLY (before g_fb_draw_base / fb_clear!) */
+    g_arena_base  = runtime_base & ~0x00FFFFFFULL;
+    g_silo_secret_canary = SILO_SECRET_CANARY;
+    g_secret_addr = (uint64_t)(uintptr_t)&g_silo_secret_canary;
+    g_shared_base = g_arena_base + 0x02000000ULL; /* block 16: shared DeviceRegion */
+    g_guest_base  = g_arena_base + 0x0C000000ULL; /* blocks 96..111: 32 MiB disjoint EL1 cage */
+    uint64_t initrd_len = (g_hw.initrd_end > g_hw.initrd_start) ? (g_hw.initrd_end - g_hw.initrd_start) : 0ULL;
+    uint64_t initrd_off = 0ULL;
+    uint64_t initrd_payload_len = 0ULL;
+    uint64_t initrd_hdr0 = 0ULL;
+    uint64_t initrd_tail0 = 0ULL;
+    g_el1_fb_staged = 0u;
+    if (cur_el == 2 && g_hw.initrd_start != 0ULL && initrd_len > 64ULL &&
+        initrd_len <= 0x08000000ULL && g_hw.initrd_end <= 0x500000000ULL) {
+        el2_dcache_civac_range(g_hw.initrd_start, initrd_len);
+        const uint8_t * base = (const uint8_t *)(uintptr_t)g_hw.initrd_start;
+        initrd_hdr0 = el2_read_le64(base);
+        if (initrd_len >= 585204ULL) {
+            initrd_tail0 = el2_read_le64(base + (size_t)(initrd_len - 585204ULL));
+        }
+        /* Scan offset 0 first (QEMU/single ramdisk), then 4-byte-aligned concatenated ABL initrd
+         * (Pixel ABL prepends vendor_boot/init_boot ramdisks before boot.img ramdisk). */
+        uint64_t scan_limit = initrd_len - 64ULL;
+        uint64_t step = ((g_hw.initrd_start & 3ULL) == 0ULL) ? 4ULL : 1ULL;
+        for (uint64_t off = 0ULL; off <= scan_limit; off += step) {
+            const uint8_t * hdr = base + (size_t)off;
+            if (step == 4ULL) {
+                if (*(const uint32_t *)hdr != 0x4F4C4953u) continue;
+            } else {
+                if (hdr[0] != 'S' || hdr[1] != 'I' || hdr[2] != 'L' || hdr[3] != 'O') continue;
+            }
+            uint64_t magic = el2_read_le64(hdr + 0);
+            if (magic != SILO_EL1_FB_MAGIC) continue;
+            uint64_t plen  = el2_read_le64(hdr + 8);
+            uint64_t ehash = el2_read_le64(hdr + 16);
+            if (plen > 0ULL && plen <= SILO_EL1_FB_MAX_LEN && (off + 64ULL + plen) <= initrd_len) {
+                const uint8_t * payload = hdr + 64;
+                if (el2_fnv1a64(payload, (size_t)plen) == ehash) {
+                    memmove((void *)(uintptr_t)g_guest_base, payload, (size_t)plen);
+                    el2_dcache_civac_range(g_guest_base, plen);
+                    g_el1_fb_staged = 1u;
+                    initrd_off = off;
+                    initrd_payload_len = plen;
+                    break;
+                }
+            }
+        }
+    }
+
+    /* Configure 16 MiB offscreen WB-WA shadow backbuffer (avoids [fdt_pa, fdt_pa+0x100000)) */
     if (!g_hw.is_qemu_virt && g_hw.fb_base != 0ULL && g_hw.fb_size <= 0x1000000ULL) {
-        g_fb_draw_base = (fdt_pa >= 0x85000000ULL && fdt_pa < 0x86000000ULL)
+        g_fb_draw_base = (fdt_pa + 0x100000ULL > 0x85000000ULL && fdt_pa < 0x86000000ULL)
                              ? 0x88000000ULL : 0x85000000ULL;
     } else {
         g_fb_draw_base = g_hw.fb_base;
@@ -23892,15 +24263,7 @@ void pixel_main(uint64_t fdt_pa, uint64_t runtime_base) {
         for (;;) __asm__ __volatile__("wfe");
     }
 
-    /* Compute dynamic 16 MiB-aligned arena containing our runtime image */
-    g_arena_base  = runtime_base & ~0x00FFFFFFULL;
-    g_silo_secret_canary = SILO_SECRET_CANARY;
-    g_secret_addr = (uint64_t)(uintptr_t)&g_silo_secret_canary;
-    g_shared_base = g_arena_base + 0x02000000ULL; /* block 16: shared DeviceRegion */
-    /* EL1 safe ceiling on Pixel: blocks 24..38 (+0x0300_0000..+0x04DF_FFFF = 30 MiB)
-     * strictly below g_trusty_shm (+0x04E0_0000). Load EL1 FramebufferShell + OFL fonts here,
-     * outside EL2's 1 MiB boot.img. */
-    g_guest_base  = g_arena_base + 0x03000000ULL; /* block 24: EL1 Blob VM */
+    /* Clear Trusty SHM (+0x04E0_0000) and shared DeviceRegion (+0x0200_0000) */
     memset((void *)(uintptr_t)(g_arena_base + 0x04E00000ULL), 0, 0x40000u);
     el2_dcache_clean_range(g_arena_base + 0x04E00000ULL, 0x40000ULL);
 
@@ -23908,14 +24271,26 @@ void pixel_main(uint64_t fdt_pa, uint64_t runtime_base) {
     el2_dcache_civac_range(g_shared_base, 4096);
     el2_dcache_clean_range((uint64_t)(uintptr_t)&g_silo_secret_canary, 64);
 
-    size_t vm_len = (size_t)(_blob_vm_end - _blob_vm_start);
-    memcpy((void *)(uintptr_t)g_guest_base, _blob_vm_start, vm_len);
-    el2_dcache_clean_range(g_guest_base, vm_len);
+    con_puts("EL1 FB INITRD: start="); con_puthex(g_hw.initrd_start);
+    con_puts(" len="); con_putdec(initrd_len);
+    if (g_el1_fb_staged) {
+        con_puts(" off="); con_puthex(initrd_off);
+        con_puts(" -> STAGED (payload="); con_putdec(initrd_payload_len); con_puts(" B)\n");
+        el2_dcache_civac_range(g_guest_base, initrd_payload_len);
+    } else {
+        con_puts(" hdr0="); con_puthex(initrd_hdr0);
+        con_puts(" tail0="); con_puthex(initrd_tail0);
+        con_puts(" -> FALLBACK (embedded)\n");
+        size_t vm_len = (size_t)(_blob_vm_end - _blob_vm_start);
+        memcpy((void *)(uintptr_t)g_guest_base, _blob_vm_start, vm_len);
+        el2_dcache_civac_range(g_guest_base, vm_len);
+    }
     __asm__ __volatile__("dsb sy\n ic iallu\n dsb sy\n isb" ::: "memory");
 
     build_stage2_from_lean_policy();
     con_puts("[EL2/SILO] Dropping into caged EL1 Blob VM...\n\n");
     fb_flush();
 
-    el2_enter_el1(g_guest_base, g_guest_base + 0x100000ULL, g_secret_addr, g_shared_base);
+    el2_enter_el1(g_guest_base, g_guest_base + 0x00300000ULL, g_secret_addr, g_shared_base,
+                  g_guest_base, g_guest_base + SILO_EL1_GUEST_SIZE);
 }

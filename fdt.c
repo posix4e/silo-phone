@@ -277,6 +277,8 @@ void fdt_discover(uint64_t fdt_pa, struct hw_info * out) {
     for (size_t i = 0; i < sizeof(out->cdt_raw); i++) out->cdt_raw[i] = '\0';
     for (size_t i = 0; i < sizeof(out->chosen_plat_props); i++) out->chosen_plat_props[i] = '\0';
     for (size_t i = 0; i < sizeof(out->chosen_cfg_props); i++) out->chosen_cfg_props[i] = '\0';
+    out->initrd_start = 0ULL;
+    out->initrd_end = 0ULL;
 
     if (fdt_pa == 0 || (fdt_pa & 3ULL) != 0) return;
 
@@ -401,6 +403,12 @@ void fdt_discover(uint64_t fdt_pa, struct hw_info * out) {
                 cur_h = be32(data);
             } else if (str_eq(pname, "stride") && plen == 4) {
                 cur_stride = be32(data);
+            } else if (depth == 2 && str_eq(names[1], "chosen") && str_eq(pname, "linux,initrd-start")) {
+                if (plen == 8u) out->initrd_start = be64(data);
+                else if (plen == 4u) out->initrd_start = (uint64_t)be32(data);
+            } else if (depth == 2 && str_eq(names[1], "chosen") && str_eq(pname, "linux,initrd-end")) {
+                if (plen == 8u) out->initrd_end = be64(data);
+                else if (plen == 4u) out->initrd_end = (uint64_t)be32(data);
             } else if (depth == 3 && str_eq(names[1], "chosen") && str_eq(names[2], "config") && plen > 0) {
                 append_prop_name(out->chosen_cfg_props, sizeof(out->chosen_cfg_props), pname);
                 if (str_eq(pname, "imei1")) {

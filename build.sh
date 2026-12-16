@@ -35,8 +35,8 @@ CFLAGS=(
   -mstrict-align -fdata-sections -ffunction-sections
 )
 
-LN_FB_DIR="${LN_FB_DIR:-/Users/posix4e/code/leannative-journey-v2/framework/native/fb}"
-SILO_APP_LEAN="${SILO_APP_LEAN:-/Users/posix4e/code/leannative-journey-v2/examples/silo-phone/SiloPhone/App.lean}"
+LN_FB_DIR="${LN_FB_DIR:-$HOME/code/leannative-journey-v2/framework/native/fb}"
+SILO_APP_LEAN="${SILO_APP_LEAN:-$HOME/code/leannative-journey-v2/examples/silo-phone/SiloPhone/App.lean}"
 
 echo "0. Checking generated LeanNative HVC capability & SiloPhone Wire headers..."
 if [ "${SILO_REGEN_HVC:-0}" = "1" ] || [ ! -f build/LNHvcCaps.h ] || [ ! -f build/LNHvcDeniedOps.h ] \

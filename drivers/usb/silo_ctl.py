@@ -8,9 +8,19 @@ Commands:
   reboot-fb          Send 'F' over USB-C and wait until fastboot detects the device.
   dialer             Send 'U' over USB-C to toggle Console <-> Pure-Lean Phone Dialer UI.
   cell-up [--timeout S]  Send 'D' over USB-C and stream standalone LTE bring-up + ping/DNS.
+  load-el1-fb [path] Stream wrapped SILOEL1F app over USB-C ("GF") into disjoint 32 MiB EL1 cage and run.
+  --self-test        Offline unit test for SILOEL1F header parsing, FNV-1a64, and 512 B chunking.
   deploy             If running Silo EL2, send 'F' -> wait for fastboot -> RAM-boot image -> wait for 18d1:5110 -> print full boot log!
 """
-import ctypes, json, os, subprocess, sys, time
+import ctypes, json, os, struct, subprocess, sys, time
+
+EL1_FB_MAGIC = 0x46314C454F4C4953
+EL1_FB_HDR_SIZE = 64
+EL1_FB_MAX_LEN = 0x00200000
+DEFAULT_EL1_FB_IMG = os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "build", "pixel_el1_fb.img")
+)
+EXPECTED_PARITY_STR = "fb=0xc3acec6511402486 owner=0xac49e30eed757a05 nodes=32 glyphs=343 issues=0"
 
 VID = 0x18D1
 PID = 0x5110
@@ -133,8 +143,107 @@ def wait_fastboot(timeout_s=28.0):
     return None
 
 
+def _fnv1a64(data: bytes) -> int:
+    h = 14695981039346656037
+    mask = 0xFFFFFFFFFFFFFFFF
+    for b in data:
+        h ^= b
+        h = (h * 1099511628211) & mask
+    return h
+
+
+def parse_and_verify_el1_fb(img_bytes: bytes):
+    if len(img_bytes) <= EL1_FB_HDR_SIZE:
+        raise ValueError(f"SILOEL1F image too short ({len(img_bytes)} B)")
+    magic, plen, ehash, _ = struct.unpack_from("<QQQ40s", img_bytes, 0)
+    if magic != EL1_FB_MAGIC:
+        raise ValueError(f"Bad SILOEL1F magic: 0x{magic:016x}")
+    if plen == 0 or plen > EL1_FB_MAX_LEN or (EL1_FB_HDR_SIZE + plen) != len(img_bytes):
+        raise ValueError(f"Invalid SILOEL1F payload len={plen} (file={len(img_bytes)})")
+    payload = img_bytes[EL1_FB_HDR_SIZE:]
+    got = _fnv1a64(payload)
+    if got != ehash:
+        raise ValueError(f"SILOEL1F fnv1a64 mismatch: got=0x{got:016x} exp=0x{ehash:016x}")
+    return plen, ehash
+
+
+def chunk_el1_fb_stream(img_bytes: bytes, chunk_size: int = 512):
+    stream = b"GF" + img_bytes
+    return [stream[i:i + chunk_size] for i in range(0, len(stream), chunk_size)]
+
+
+def run_self_test() -> int:
+    sample = bytes((i * 37 + 13) & 0xFF for i in range(1200))
+    digest = _fnv1a64(sample)
+    wrapped = struct.pack("<QQQ40s", EL1_FB_MAGIC, len(sample), digest, b"\x00" * 40) + sample
+    plen, ehash = parse_and_verify_el1_fb(wrapped)
+    assert plen == len(sample) and ehash == digest
+    chunks = chunk_el1_fb_stream(wrapped, 512)
+    assert chunks[0].startswith(b"GF") and len(chunks[0]) == 512
+    assert all(len(c) <= 512 for c in chunks)
+    assert b"".join(chunks) == b"GF" + wrapped
+    bad = bytearray(wrapped)
+    bad[-1] ^= 0xFF
+    failed = False
+    try:
+        parse_and_verify_el1_fb(bytes(bad))
+    except ValueError:
+        failed = True
+    assert failed, "Corrupted SILOEL1F image must fail verification"
+    print("ALL silo_ctl.py --self-test checks PASSED! (SILOEL1F parse, FNV-1a64, 512B chunking)")
+    return 0
+
+
+def load_el1_fb(h, img_path: str) -> int:
+    with open(img_path, "rb") as fh:
+        img_bytes = fh.read()
+    plen, ehash = parse_and_verify_el1_fb(img_bytes)
+    chunks = chunk_el1_fb_stream(img_bytes, 512)
+    buf = (ctypes.c_ubyte * 512)()
+    for _ in range(32):
+        got = ctypes.c_int(0)
+        if lib.libusb_bulk_transfer(h, 0x81, buf, 512, ctypes.byref(got), 25) != 0 or got.value == 0:
+            break
+    for idx, ch in enumerate(chunks):
+        tx = (ctypes.c_ubyte * len(ch)).from_buffer_copy(ch)
+        sent = ctypes.c_int(0)
+        rc = lib.libusb_bulk_transfer(h, 0x01, tx, len(ch), ctypes.byref(sent), 5000)
+        if rc != 0 or sent.value != len(ch):
+            print(f"ERROR: USB chunk {idx}/{len(chunks)} failed rc={rc} sent={sent.value}/{len(ch)}", file=sys.stderr)
+            return 1
+    out = bytearray()
+    t0 = time.monotonic()
+    t_done = None
+    while time.monotonic() - t0 < 25.0:
+        got = ctypes.c_int(0)
+        r = lib.libusb_bulk_transfer(h, 0x81, buf, 512, ctypes.byref(got), 250)
+        if r == 0 and got.value > 0:
+            out.extend(bytes(buf[:got.value]))
+            txt = out.decode("utf-8", "replace")
+            if ("EL1 FB LOAD: ERR" in txt or "EL1 FB LOAD: TRAP" in txt or
+                    ("EL1 FB LOAD: OK" in txt and "EL1 FB VIEW:" in txt)):
+                if t_done is None:
+                    t_done = time.monotonic() + 0.35
+        elif t_done is not None and time.monotonic() >= t_done:
+            break
+    txt = out.decode("utf-8", "replace")
+    sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
+    ok = (
+        "EL1 FB LOAD: OK" in txt
+        and "passed=8/8" in txt
+        and EXPECTED_PARITY_STR in txt
+        and "EL1 FB VIEW:" in txt
+    )
+    if not ok:
+        print(f"ERROR: load-el1-fb verification failed (plen={plen}, hash=0x{ehash:016x})", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "log"
+    if cmd == "--self-test":
+        return run_self_test()
     ctx = ctypes.c_void_p()
     assert lib.libusb_init(ctypes.byref(ctx)) == 0
     try:
@@ -275,6 +384,17 @@ def main():
                 return 1
             print(f"Fastboot ready in {dt:.1f}s!")
             return 0
+        elif cmd == "load-el1-fb":
+            img_path = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_EL1_FB_IMG
+            h, _ = open_silo(ctx, 5.0)
+            if not h:
+                print("ERROR: 18d1:5110 not found", file=sys.stderr)
+                return 1
+            try:
+                return load_el1_fb(h, img_path)
+            finally:
+                lib.libusb_release_interface(h, 0)
+                lib.libusb_close(h)
         elif cmd == "deploy":
             img = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_IMG
             out = subprocess.check_output(["fastboot", "devices"], text=True).strip()

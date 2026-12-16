@@ -148,6 +148,37 @@ theorem silo_ram_never_mapped (b : UInt64) (h : b < 8) : stage2Policy b = permUn
 theorem shared_region_is_rwnx : stage2Policy 16 = permSharedRwNx := by
   decide
 
+/-- Pixel-specific Stage-2 policy placing EL1's 32 MiB cage at `+0x0C00_0000..+0x0DFF_FFFF`
+    (blocks `96..111`), completely disjoint from EL2, Wi-Fi/Modem/Camera/Trusty DMA,
+    OLED backbuffers, ABL initrd/FDT, and AoC/xHCI reservations. -/
+@[export silo_pixel_stage2_policy]
+def pixelStage2Policy (blockIdx : UInt64) : UInt64 :=
+  if blockIdx == 16 then permSharedRwNx
+  else if blockIdx >= 96 && blockIdx < 112 then permGuestRwx
+  else permUnmapped
+
+theorem pixel_el2_and_dma_never_mapped :
+    pixelStage2Policy 0 = permUnmapped ∧
+    pixelStage2Policy 15 = permUnmapped ∧
+    pixelStage2Policy 32 = permUnmapped ∧
+    pixelStage2Policy 33 = permUnmapped ∧
+    pixelStage2Policy 35 = permUnmapped ∧
+    pixelStage2Policy 39 = permUnmapped ∧
+    pixelStage2Policy 40 = permUnmapped ∧
+    pixelStage2Policy 48 = permUnmapped ∧
+    pixelStage2Policy 64 = permUnmapped ∧
+    pixelStage2Policy 80 = permUnmapped ∧
+    pixelStage2Policy 95 = permUnmapped ∧
+    pixelStage2Policy 112 = permUnmapped ∧
+    pixelStage2Policy 160 = permUnmapped := by
+  decide
+
+theorem pixel_shared_and_guest_verified :
+    pixelStage2Policy 16 = permSharedRwNx ∧
+    pixelStage2Policy 96 = permGuestRwx ∧
+    pixelStage2Policy 111 = permGuestRwx := by
+  decide
+
 /-! ## 5. SMC / PSCI Filter Policy -/
 
 def psciVersion : UInt64 := 0x84000000

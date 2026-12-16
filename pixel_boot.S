@@ -2,6 +2,8 @@
 .global _image_start
 .global _start_el2
 .global el2_enter_el1
+.global el2_call_el1
+.global el2_return_from_el1
 .global el2_psci_system_off
 .global el2_enable_dit
 .global el2_enable_mmu_caches
@@ -173,35 +175,95 @@ el2_install_stage2:
     isb
     ret
 
-/* void el2_enter_el1(uint64_t entry, uint64_t sp_el1, uint64_t arg0_secret, uint64_t arg1_shared) */
+/* void el2_enter_el1(uint64_t entry, uint64_t sp_el1, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) */
 el2_enter_el1:
-    mov x4, #3
-    msr cnthctl_el2, x4
+    mov x6, #3
+    msr cnthctl_el2, x6
     msr cntvoff_el2, xzr
     msr cptr_el2, xzr
 
     /* Enable EL1 FP/SIMD (CPACR_EL1.FPEN bits [21:20] = 0b11) */
-    mov x4, #(3 << 20)
-    msr cpacr_el1, x4
+    mov x6, #(3 << 20)
+    msr cpacr_el1, x6
 
-    ldr x4, =0x30d00800
-    msr sctlr_el1, x4
+    /* I=1, C=1, Stage-1 M=0 (cacheable WB-WA via HCR_EL2.DC=1) */
+    ldr x6, =0x30d01804
+    msr sctlr_el1, x6
 
-    /* HCR_EL2: RW (31) | TSC (19, trap SMC) | SWIO (1) | VM (0, Stage-2 on) */
-    ldr x4, =0x80080003
-    msr hcr_el2, x4
+    /* HCR_EL2: RW (31) | TSC (19, trap SMC) | DC (12, default cacheable) | SWIO (1) | VM (0, Stage-2 on) */
+    ldr x6, =0x80081003
+    msr hcr_el2, x6
 
     msr sp_el1, x1
     msr elr_el2, x0
 
-    mov x4, #0x3c5          /* EL1h, DAIF masked */
-    msr spsr_el2, x4
+    mov x6, #0x3c5          /* EL1h, DAIF masked */
+    msr spsr_el2, x6
 
-    /* Pass runtime addresses to position-independent EL1 guest in x0, x1 */
+    /* Pass runtime arguments to position-independent EL1 guest in x0..x3 */
     mov x0, x2
     mov x1, x3
+    mov x2, x4
+    mov x3, x5
     isb
     eret
+
+/* uint64_t el2_call_el1(struct el2_el1_ret_ctx *ctx, uint64_t entry, uint64_t sp_el1,
+ *                       uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) */
+el2_call_el1:
+    stp x19, x20, [x0, #0]
+    stp x21, x22, [x0, #16]
+    stp x23, x24, [x0, #32]
+    stp x25, x26, [x0, #48]
+    stp x27, x28, [x0, #64]
+    stp x29, x30, [x0, #80]
+    mov x7, sp
+    str x7, [x0, #96]
+    mov x7, #1
+    str x7, [x0, #104]
+    dsb sy
+
+    mov x7, #3
+    msr cnthctl_el2, x7
+    msr cntvoff_el2, xzr
+    msr cptr_el2, xzr
+
+    mov x7, #(3 << 20)
+    msr cpacr_el1, x7
+
+    ldr x7, =0x30d01804
+    msr sctlr_el1, x7
+
+    ldr x7, =0x80081003
+    msr hcr_el2, x7
+
+    msr sp_el1, x2
+    msr elr_el2, x1
+
+    mov x7, #0x3c5          /* EL1h, DAIF masked */
+    msr spsr_el2, x7
+
+    mov x0, x3
+    mov x1, x4
+    mov x2, x5
+    mov x3, x6
+    isb
+    eret
+
+/* void el2_return_from_el1(struct el2_el1_ret_ctx *ctx, uint64_t ret_val) */
+el2_return_from_el1:
+    str xzr, [x0, #104]
+    dsb sy
+    ldp x19, x20, [x0, #0]
+    ldp x21, x22, [x0, #16]
+    ldp x23, x24, [x0, #32]
+    ldp x25, x26, [x0, #48]
+    ldp x27, x28, [x0, #64]
+    ldp x29, x30, [x0, #80]
+    ldr x7, [x0, #96]
+    mov sp, x7
+    mov x0, x1
+    ret
 
 el2_psci_system_off:
     ldr x0, =0x84000008

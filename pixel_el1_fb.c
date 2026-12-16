@@ -68,7 +68,7 @@ struct el1_ui_state {
     uint32_t    last_tab;
     uint32_t    last_route;
     uint8_t     wifi_view;      /* 0=Settings home, 1=AP Picker, 2=Password Keyboard */
-    uint8_t     wifi_kbd_mode;  /* 0=abc, 1=ABC, 2=123, 3=#+= */
+    uint8_t     wifi_kbd_mode;  /* 0=abc, 1=ABC, 2=SYM */
     uint8_t     wifi_show_pw;   /* 0=masked, 1=plaintext */
     uint8_t     wifi_sel_rsn;
     uint8_t     wifi_sel_ssid_len;
@@ -444,7 +444,8 @@ static void jb_toggle(struct jbuf * j, const char * label, int on) {
 }
 
 static void jb_button(struct jbuf * j, const char * label, const char * role, int enabled) {
-    jb_raw(j, "{\"enabled\":"); jb_bool(j, enabled);
+    jb_raw(j, "{\"disabled\":"); jb_bool(j, !enabled);
+    jb_raw(j, ",\"enabled\":"); jb_bool(j, enabled);
     jb_raw(j, ",\"label\":"); jb_qstr(j, label);
     jb_raw(j, ",\"role\":"); jb_qstr(j, role);
     jb_raw(j, ",\"t\":\"button\"}");
@@ -562,6 +563,8 @@ static void jb_button_esc(struct jbuf * j, const char * label, uint32_t max_len,
                           const char * role, int enabled) {
     jb_raw(j, "{\"disabled\":");
     jb_raw(j, enabled ? "false" : "true");
+    jb_raw(j, ",\"enabled\":");
+    jb_raw(j, enabled ? "true" : "false");
     jb_raw(j, ",\"label\":\"");
     jb_escaped(j, label, max_len);
     jb_raw(j, "\",\"role\":\"");
@@ -694,45 +697,42 @@ static void build_wifi_kbd_screen(struct jbuf * j, const struct el1_ui_state * s
     jb_raw(j, "],\"t\":\"row\"}],\"footer\":\"Password is zeroized immediately after join\",\"header\":\"Credentials\",\"t\":\"section\"},");
 
     /* Section 2: On-Screen Keyboard */
+    static const char * const r0[] = { "1","2","3","4","5","6","7","8","9","0" };
     jb_raw(j, "{\"c\":[");
     if (st->wifi_kbd_mode == 1u) {
         static const char * const r1[] = { "Q","W","E","R","T","Y","U","I","O","P" };
         static const char * const r2[] = { "A","S","D","F","G","H","J","K","L" };
-        static const char * const r3[] = { "low","Z","X","C","V","B","N","M","<=" };
-        static const char * const r4[] = { "123","SPC","CLR","JOIN" };
+        static const char * const r3[] = { "aa","Z","X","C","V","B","N","M","<=" };
+        static const char * const r4[] = { "SYM","SPC","CLR","JOIN" };
+        build_kbd_row(j, r0, 10u, 0); jb_ch(j, ',');
         build_kbd_row(j, r1, 10u, 0); jb_ch(j, ',');
         build_kbd_row(j, r2, 9u, 0);  jb_ch(j, ',');
         build_kbd_row(j, r3, 9u, 0);  jb_ch(j, ',');
         build_kbd_row(j, r4, 4u, 1);
     } else if (st->wifi_kbd_mode == 2u) {
-        static const char * const r1[] = { "1","2","3","4","5","6","7","8","9","0" };
-        static const char * const r2[] = { "-","_",".",",","!","@","#","$","%","&" };
-        static const char * const r3[] = { "=","+","/",":",";","?","*","~","<=" };
-        static const char * const r4[] = { "#+=","SPC","CLR","JOIN" };
+        static const char * const r1[] = { "!","@","#","$","%","^","&","*","(",")" };
+        static const char * const r2[] = { "-","_","=","+","[","]","{","}","\\","|" };
+        static const char * const r3[] = { ";",":","'","\"",",",".","<",">","/","?" };
+        static const char * const r4[] = { "abc","~","`","SPC","CLR","<=" };
+        static const char * const r5[] = { "JOIN" };
+        build_kbd_row(j, r0, 10u, 0); jb_ch(j, ',');
         build_kbd_row(j, r1, 10u, 0); jb_ch(j, ',');
         build_kbd_row(j, r2, 10u, 0); jb_ch(j, ',');
-        build_kbd_row(j, r3, 9u, 0);  jb_ch(j, ',');
-        build_kbd_row(j, r4, 4u, 1);
-    } else if (st->wifi_kbd_mode == 3u) {
-        static const char * const r1[] = { "(",")","[","]","{","}","<",">","|" };
-        static const char * const r2[] = { "'","\"","\\","^","`",";",":","/","?" };
-        static const char * const r3[] = { "abc","123","SPC","CLR","<=" };
-        static const char * const r4[] = { "JOIN" };
-        build_kbd_row(j, r1, 9u, 0); jb_ch(j, ',');
-        build_kbd_row(j, r2, 9u, 0); jb_ch(j, ',');
-        build_kbd_row(j, r3, 5u, 0); jb_ch(j, ',');
-        build_kbd_row(j, r4, 1u, 1);
+        build_kbd_row(j, r3, 10u, 0); jb_ch(j, ',');
+        build_kbd_row(j, r4, 6u, 0);  jb_ch(j, ',');
+        build_kbd_row(j, r5, 1u, 1);
     } else {
         static const char * const r1[] = { "q","w","e","r","t","y","u","i","o","p" };
         static const char * const r2[] = { "a","s","d","f","g","h","j","k","l" };
-        static const char * const r3[] = { "SHF","z","x","c","v","b","n","m","<=" };
-        static const char * const r4[] = { "123","SPC","CLR","JOIN" };
+        static const char * const r3[] = { "Aa","z","x","c","v","b","n","m","<=" };
+        static const char * const r4[] = { "SYM","SPC","CLR","JOIN" };
+        build_kbd_row(j, r0, 10u, 0); jb_ch(j, ',');
         build_kbd_row(j, r1, 10u, 0); jb_ch(j, ',');
         build_kbd_row(j, r2, 9u, 0);  jb_ch(j, ',');
         build_kbd_row(j, r3, 9u, 0);  jb_ch(j, ',');
         build_kbd_row(j, r4, 4u, 1);
     }
-    jb_raw(j, "],\"footer\":\"SHF/low: case | 123/#+=: symbols | <=: del\",\"header\":\"Keyboard\",\"t\":\"section\"}");
+    jb_raw(j, "],\"footer\":\"Aa/aa: case | SYM/abc: symbols | <=: del\",\"header\":\"Keyboard\",\"t\":\"section\"}");
 
     jb_raw(j, "],\"t\":\"list\"}],\"depth\":2,\"largeTitle\":false,\"refreshable\":false,\"t\":\"screen\",\"title\":\"Join Wi-Fi\"}");
 }
@@ -1078,14 +1078,12 @@ static void dispatch_tap(struct el1_ui_state * st, volatile uint64_t * shm,
                 reset_el1_scroll(st);
             } else if (str_eq_el1(lbl, "Show") || str_eq_el1(lbl, "Hide")) {
                 st->wifi_show_pw ^= 1u;
-            } else if (str_eq_el1(lbl, "SHF")) {
+            } else if (str_eq_el1(lbl, "Aa")) {
                 st->wifi_kbd_mode = 1u;
-            } else if (str_eq_el1(lbl, "low") || str_eq_el1(lbl, "abc")) {
+            } else if (str_eq_el1(lbl, "aa") || str_eq_el1(lbl, "abc")) {
                 st->wifi_kbd_mode = 0u;
-            } else if (str_eq_el1(lbl, "123")) {
+            } else if (str_eq_el1(lbl, "SYM")) {
                 st->wifi_kbd_mode = 2u;
-            } else if (str_eq_el1(lbl, "#+=")) {
-                st->wifi_kbd_mode = 3u;
             } else if (str_eq_el1(lbl, "SPC")) {
                 if (st->wifi_pw_len < 64u) {
                     st->wifi_pw[st->wifi_pw_len++] = ' ';

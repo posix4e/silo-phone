@@ -25908,7 +25908,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                    g_el1_touch_down_y >= (int32_t)top_px &&
                                    g_el1_touch_down_y < (int32_t)(g_hw.fb_height - 170u)) {
                             int32_t dy = g_el1_touch_last_y - (int32_t)ty;
-                            if (dy >= 28 || dy <= -28) {
+                            if (dy >= 56 || dy <= -56) {
                                 g_el1_touch_last_y  = (int32_t)ty;
                                 g_el1_touch_dragged = 1u;
                                 uint64_t t_tab = 0ULL, t_act = 0ULL, t_arg = 0ULL, t_scr = 0ULL, t_ms = 0ULL;

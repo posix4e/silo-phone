@@ -988,6 +988,8 @@ static uint32_t g_el1_fb_width      = 1344u;
 static uint32_t g_el1_fb_height     = 2992u;
 static uint32_t g_el1_fb_top_y      = 170u;
 static uint32_t g_el1_fb_last_el2_verify = 0u;
+static char     g_el1_con_cap[512];
+static uint32_t g_el1_con_cap_len = 0u;
 static int32_t  g_el1_touch_down_x  = 0;
 static int32_t  g_el1_touch_down_y  = -1;
 static int32_t  g_el1_touch_last_y  = 0;
@@ -17613,7 +17615,7 @@ static void el2_l2_pump_once(int pump_rx) {
             if (rlen >= 50u && (is_stallion_board() || g_cfg_dev_trap != 0u)) {
                 if (wifi_dev_try_rx_udp(frame, rlen)) continue;
             }
-            if (rlen >= 42u && rlen <= LN_UK_L2_MAX_FRAME && g_el1_fb_ready) {
+            if (rlen >= 42u && rlen <= LN_UK_L2_MAX_FRAME && (g_el1_fb_ready || g_el1_ret_ctx[0].active != 0ULL)) {
                 (void)ln_uk_l2_push(rx, frame, (uint16_t)rlen);
             }
         }
@@ -22864,6 +22866,10 @@ static int wifi_dev_commit_el1_from_staging(uint32_t bat_pct, uint32_t * s2mpu_m
 
     memmove((void *)(uintptr_t)g_guest_base, img + 64u, (size_t)plen);
     el2_reset_el1_shared_and_sentinel();
+    el2_l2_sync_ctrl_net();
+    if (g_shared_base != 0ULL) {
+        el2_dcache_civac_range(g_shared_base + LN_UK_CTRL_OFF, 512ULL);
+    }
     el2_dcache_civac_range(g_guest_base, plen);
     el2_dcache_clean_range((uint64_t)(uintptr_t)&g_silo_secret_canary, 64);
     __asm__ __volatile__("dsb sy\n ic iallu\n dsb sy\n isb" ::: "memory");
@@ -22874,11 +22880,28 @@ static int wifi_dev_commit_el1_from_staging(uint32_t bat_pct, uint32_t * s2mpu_m
     g_el1_live_trap_elr = 0ULL;
     g_el1_live_trap_far = 0ULL;
     g_el1_fb_last_el2_verify = 0u;
+    g_el1_con_cap_len = 0u;
+    g_el1_con_cap[0] = '\0';
     uint64_t t0 = modem_cntpct_now();
     uint64_t passed = el2_call_el1(&g_el1_ret_ctx[0], g_guest_base, g_guest_base + 0x00300000ULL,
                                    g_secret_addr, g_shared_base,
                                    g_guest_base, g_guest_base + SILO_EL1_GUEST_SIZE);
     uint64_t dt_ms = ((modem_cntpct_now() - t0) * 1000ULL) / frq;
+
+    if (passed != 0xFFFFFFFFFFFFFFFFULL && g_el1_fb_ready == 0u && g_el1_con_cap_len > 0u) {
+        rp = wdev_str_app(out, rp, cap, "EL1 MIRAGE: OK payload=");
+        rp = wdev_dec_app(out, rp, cap, plen);
+        rp = wdev_str_app(out, rp, cap, " rc=");
+        rp = wdev_dec_app(out, rp, cap, passed);
+        rp = wdev_str_app(out, rp, cap, " ms=");
+        rp = wdev_dec_app(out, rp, cap, dt_ms);
+        rp = wdev_str_app(out, rp, cap, "\n");
+        rp = wdev_str_app(out, rp, cap, g_el1_con_cap);
+        if (rp > 0u && out[rp - 1u] != '\n') {
+            rp = wdev_str_app(out, rp, cap, "\n");
+        }
+        return 1;
+    }
 
     if (passed == 0xFFFFFFFFFFFFFFFFULL || g_el1_fb_ready != 1u || passed != 8ULL || !g_el1_fb_last_el2_verify) {
         rp = wdev_str_app(out, rp, cap, "EL1 FB LOAD: ERR passed=");
@@ -22927,7 +22950,7 @@ static void wifi_dev_service_pending(uint32_t bat_pct, uint32_t * s2mpu_mode,
     uint16_t pmhi  = g_wdev_pend.peer_mac_hi;
     uint32_t pmlo  = g_wdev_pend.peer_mac_lo;
 
-    char rbuf[256];
+    char rbuf[512];
     uint32_t rp = 0u;
     rbuf[0] = '\0';
 
@@ -24748,7 +24771,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
             return;
         }
         if (op == LN_UK_HVC_YIELD || op == LN_UK_HVC_NET_KICK) {
-            if (cpu == 0u) el2_l2_pump_once(op == LN_UK_HVC_NET_KICK);
+            if (cpu == 0u) el2_l2_pump_once(1);
             tf->x[0] = 1ULL;
             return;
         }
@@ -24756,6 +24779,49 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
             uint64_t frq = modem_cntfrq_hz();
             if (frq == 0ULL) frq = 24576000ULL;
             tf->x[0] = (modem_cntpct_now() * 1000ULL) / frq;
+            return;
+        }
+        if (op == LN_UK_HVC_CONSOLE_WRITE) {
+            uint64_t addr = tf->x[1];
+            uint64_t len  = tf->x[2];
+            if (len == 0ULL) {
+                tf->x[0] = 0ULL;
+                return;
+            }
+            if (len > 512ULL) len = 512ULL;
+            int in_guest = (g_guest_base != 0ULL &&
+                            addr >= g_guest_base &&
+                            addr <= (g_guest_base + SILO_EL1_GUEST_SIZE) &&
+                            len <= (g_guest_base + SILO_EL1_GUEST_SIZE - addr));
+            int in_shm   = (g_shared_base != 0ULL &&
+                            addr >= g_shared_base &&
+                            addr <= (g_shared_base + 0x200000ULL) &&
+                            len <= (g_shared_base + 0x200000ULL - addr));
+            if (!in_guest && !in_shm) {
+                tf->x[0] = 0xFFFFFFFFFFFFFFFFULL;
+                return;
+            }
+            el2_dcache_civac_range(addr, len);
+            if (cpu == 0u) {
+                const uint8_t * p = (const uint8_t *)(uintptr_t)addr;
+                for (uint64_t i = 0ULL; i < len; i++) {
+                    char c = (char)p[i];
+                    if ((c >= 0x20 && c <= 0x7E) || c == '\n' || c == '\r' || c == '\t') {
+                        if (g_el1_con_cap_len + 1u < sizeof(g_el1_con_cap)) {
+                            g_el1_con_cap[g_el1_con_cap_len++] = c;
+                            g_el1_con_cap[g_el1_con_cap_len] = '\0';
+                        }
+                        if (g_el1_ret_ctx[0].active == 0ULL) {
+                            con_putc(c);
+                        } else {
+                            if (c == '\n') uart_putc('\r');
+                            uart_putc(c);
+                            if (g_con_to_usb) usb_ring_push(c);
+                        }
+                    }
+                }
+            }
+            tf->x[0] = len;
             return;
         }
         if (op >= 0x0100ULL && op <= 0x01FFULL) {

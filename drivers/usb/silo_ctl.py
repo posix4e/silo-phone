@@ -384,13 +384,16 @@ def run_wifi_cli(client: SiloWifiClient, cmd: str, args: list[str]) -> int:
         parse_and_verify_el1_fb(img_bytes)
         t0 = time.monotonic()
         nbytes, _ = client.stage_blob(0, img_bytes, "EL1_FB")
-        fl, _, _, rpay = client.rpc(WDEV_CMD_COMMIT_EL1, 0, 0, timeout_s=3.5, retries=3)
+        fl, _, _, rpay = client.rpc(WDEV_CMD_COMMIT_EL1, 0, 0, timeout_s=5.0, retries=3)
         dt = time.monotonic() - t0
         txt = rpay.decode("utf-8", "replace")
         sys.stdout.write(txt if txt.endswith("\n") else txt + "\n")
-        ok = (fl == 1 and "EL1 FB LOAD: OK" in txt and "passed=8/8" in txt and "el2_verify=MATCH" in txt)
+        ok_fb = (fl == 1 and "EL1 FB LOAD: OK" in txt and "passed=8/8" in txt and "el2_verify=MATCH" in txt)
+        ok_mirage = (fl == 1 and "EL1 MIRAGE: OK" in txt)
+        ok = ok_fb or ok_mirage
         if ok:
-            print(f"Wi-Fi EL1 FB loaded ({nbytes} B) in {dt:.2f}s")
+            kind = "MirageOS EL1" if ok_mirage else "EL1 FB"
+            print(f"Wi-Fi {kind} ran ({nbytes} B) in {dt:.2f}s")
         return 0 if ok else 1
     elif cmd == "kexec":
         kpath = args[0] if len(args) >= 1 else DEFAULT_KERNEL_IMG

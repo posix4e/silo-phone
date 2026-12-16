@@ -1116,7 +1116,8 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
     (onSipCfg : UInt32 → UInt16 → BaseIO String := fun _ _ => pure "")
     (onBeeperPubCfg : UInt32 → UInt16 → ByteArray → ByteArray → ByteArray → BaseIO String := fun _ _ _ _ _ => pure "")
     (onCamCap : UInt8 → BaseIO (String × Option (UInt64 × UInt64)) := fun _ => pure ("", none))
-    (onSipWanCfg : SipWanCfg → BaseIO String := fun _ => pure "") : BaseIO Unit := do
+    (onSipWanCfg : SipWanCfg → BaseIO String := fun _ => pure "")
+    (onAudioCmd : UInt8 → BaseIO (String × ByteArray) := fun _ => pure ("", ByteArray.emptyWithCapacity 0)) : BaseIO Unit := do
   if !isQemuVirt then
     let _ ← pollEventsLoop arena 16 0
     checkVbusHotReplug arena false
@@ -1209,6 +1210,14 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
           if msg != "" then usbTxChunked arena isQemuVirt msg.toUTF8
         | none =>
           usbTxChunked arena isQemuVirt "SIP WAN: ERR stream/args\n".toUTF8
+      | some 0x41 =>
+        match ← usbRxByteTimeout arena isQemuVirt t0 500 with
+        | some sub =>
+          let (hdr, blob) ← onAudioCmd sub
+          if hdr != "" then usbTxChunked arena isQemuVirt hdr.toUTF8
+          if blob.size > 0 then usbTxChunked arena isQemuVirt blob
+        | none =>
+          usbTxChunked arena isQemuVirt "AUDIO DUMP: ERR sub timeout\n".toUTF8
       | _ => pure ()
     else
       let reply ← handleConsoleCmd isQemuVirt isStallion faults c

@@ -20,6 +20,8 @@ import SiloEl2.Tls13
 import SiloEl2.Beeper
 import SiloEl2.Modem
 import SiloEl2.SipPhone
+import SiloEl2.TrustyTipc
+import SiloEl2.Aoc
 import SiloEl2.Audio
 import SiloEl2.VoiceCall
 import SiloEl2.CameraHw
@@ -496,6 +498,159 @@ private def runLiveUfsProbe (scratchBase : UInt64) (isStallion : Bool) : BaseIO 
     " cal=" ++ fwInfo.calName ++ "(" ++ Nat.repr fwInfo.calSize.toNat ++ ")" ++
     " clm=" ++ fwInfo.clmName ++ "(" ++ Nat.repr fwInfo.clmSize.toNat ++ ")\n"
 
+private def readPrintableAt (pa maxLen : UInt64) : BaseIO String := do
+  let mut chars : List Char := []
+  for i in [:maxLen.toNat] do
+    let b ← Hal.rd8 (pa + i.toUInt64)
+    if b == 0 then break
+    if b >= 0x20 && b <= 0x7E then
+      chars := Char.ofNat b.toNat :: chars
+    else
+      chars := ' ' :: chars
+  return String.ofList chars.reverse
+
+private def fmtAocBinHeader (ufsArena : @& Hal.UfsDmaArena) (va0 : UInt64) (path : String) : BaseIO String := do
+  let dstPa : UInt64 := 0x844C0000
+  match ← Ext4.readPathHead false ufsArena 0 va0 0x84420000 dstPa 8192 path with
+  | none => return ""
+  | some (fileSz, nRead) =>
+    if nRead < 0x1080 then
+      return "AOC_BIN path=" ++ path ++ " sz=" ++ Nat.repr fileSz.toNat ++ " short=" ++ Nat.repr nRead.toNat ++ "\n"
+    let aMag ← Hal.rd32LeMem (dstPa + 0x400)
+    let aVer ← Hal.rd32LeMem (dstPa + 0x404)
+    let aSsz ← Hal.rd32LeMem (dstPa + 0x40C)
+    let sMag ← Hal.rd32LeMem (dstPa + 0x1000)
+    let sVer ← Hal.rd32LeMem (dstPa + 0x1004)
+    let sDram ← Hal.rd32LeMem (dstPa + 0x100C)
+    let sVa   ← Hal.rd32LeMem (dstPa + 0x1014)
+    let sBlO  ← Hal.rd32LeMem (dstPa + 0x1018)
+    let sBlS  ← Hal.rd32LeMem (dstPa + 0x101C)
+    let sStrO ← Hal.rd32LeMem (dstPa + 0x1020)
+    let sInfo ← Hal.rd32LeMem (dstPa + 0x1070)
+    let verStr ←
+      if sStrO.toUInt64 + 64 <= nRead then readPrintableAt (dstPa + 0x1000 + sStrO.toUInt64) 48
+      else pure "-"
+    return "AOC_BIN path=" ++ path ++ " sz=" ++ Nat.repr fileSz.toNat ++
+      " auth=" ++ Console.hex64Str aMag.toUInt64 ++ "/" ++ Nat.repr aVer.toNat ++ "/" ++ Console.hex64Str aSsz.toUInt64 ++
+      " sup=" ++ Console.hex64Str sMag.toUInt64 ++ "/" ++ Nat.repr sVer.toNat ++
+      " dram=" ++ Console.hex64Str sDram.toUInt64 ++ " va=" ++ Console.hex64Str sVa.toUInt64 ++
+      " bl=" ++ Console.hex64Str sBlO.toUInt64 ++ "+" ++ Console.hex64Str sBlS.toUInt64 ++
+      " info=" ++ Console.hex64Str sInfo.toUInt64 ++ " str=" ++ verStr ++ "\n"
+
+private def runLiveAudioAocProbe (scratchBase : UInt64) (_isStallion : Bool) : BaseIO String := do
+  let pdCfg  ← Hal.probeRd32 0x15462280
+  let pdSt   ← Hal.probeRd32 0x15462284
+  let aReq0  ← Hal.probeRd32 0x154B0000
+  let aReq40 ← Hal.probeRd32 0x154B0040
+  let gsa0   ← Hal.probeRd32 0x16490000
+  let gsa2c  ← Hal.probeRd32 0x1649002C
+  let mb0    ← Hal.probeRd32 0x15200000
+  let mb1    ← Hal.probeRd32 0x15220000
+  let mb2    ← Hal.probeRd32 0x15240000
+  let spi19  ← Hal.probeRd32 0x111C0000
+  let i2c19  ← Hal.probeRd32 0x111F0000
+  let sysU4  ← Hal.probeRd32 0x11021024
+  let cmuU4  ← Hal.probeRd32 0x11001024
+  let i2c9   ← Hal.probeRd32 0x10C90000
+  let sysU9  ← Hal.probeRd32 0x10C21004
+  let gpp6C  ← Hal.probeRd32 0x108400C0
+  let gpp6D  ← Hal.probeRd32 0x108400C4
+  let gph2C  ← Hal.probeRd32 0x12040040
+  let gph2D  ← Hal.probeRd32 0x12040044
+  let cid00  ← Hal.probeRd32 0x10000000
+  let cid10  ← Hal.probeRd32 0x10000010
+  let rsv0   ← Hal.probeRd32 0x94000000
+  let ipc0   ← Hal.probeRd32 0x95C00000
+  let trVer ← Hal.smc4Allowlisted false 0xBC00000B 5 0 0
+  let haptR ← Audio.hapticsInit
+  let mmioLine :=
+    "AOC_RO pd=" ++ Console.hex64Str pdCfg.toUInt64 ++ "/" ++ Console.hex64Str pdSt.toUInt64 ++
+    " trusty=" ++ Console.hex64Str trVer ++ " hapt=" ++ Console.hex64Str haptR ++
+    " req=" ++ Console.hex64Str aReq0.toUInt64 ++ "/" ++ Console.hex64Str aReq40.toUInt64 ++
+    " gsa=" ++ Console.hex64Str gsa0.toUInt64 ++ "/" ++ Console.hex64Str gsa2c.toUInt64 ++
+    " mb=" ++ Console.hex64Str mb0.toUInt64 ++ "/" ++ Console.hex64Str mb1.toUInt64 ++ "/" ++ Console.hex64Str mb2.toUInt64 ++
+    " spi19=" ++ Console.hex64Str spi19.toUInt64 ++ " i2c19=" ++ Console.hex64Str i2c19.toUInt64 ++
+    " u4=" ++ Console.hex64Str sysU4.toUInt64 ++ "/" ++ Console.hex64Str cmuU4.toUInt64 ++
+    " i2c9=" ++ Console.hex64Str i2c9.toUInt64 ++ " u9=" ++ Console.hex64Str sysU9.toUInt64 ++
+    " gpp6=" ++ Console.hex64Str gpp6C.toUInt64 ++ "/" ++ Console.hex64Str gpp6D.toUInt64 ++
+    " gph2=" ++ Console.hex64Str gph2C.toUInt64 ++ "/" ++ Console.hex64Str gph2D.toUInt64 ++
+    " cid=" ++ Console.hex64Str cid00.toUInt64 ++ "/" ++ Console.hex64Str cid10.toUInt64 ++
+    " rsv=" ++ Console.hex64Str rsv0.toUInt64 ++ "/" ++ Console.hex64Str ipc0.toUInt64 ++ "\n"
+  let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
+    (Hal.mkS2mpuWindow 0x84400000 0x00010000) (scratchBase + 0x4400) 0
+  let ufsArena := Hal.mkUfsDmaArena 0x84400000
+  let _ ← Ufs.ufsWakeAndLinkup false
+  let _ ← Ufs.nopPing false ufsArena
+  let _ ← Ufs.deviceInit false ufsArena
+  let _ ← Ufs.readGpt false ufsArena
+  let sup ← Ufs.findGptPartition false ufsArena "super"
+  let lpVa ← match sup with
+    | some (sup0, _) => Ufs.lpFindPartition false ufsArena sup0 "vendor_a"
+    | none => pure none
+  let lpDlkm ← match sup with
+    | some (sup0, _) => Ufs.lpFindPartition false ufsArena sup0 "vendor_dlkm_a"
+    | none => pure none
+  let mut ufsLines := "AOC_LP va=" ++ fmtOptSpan lpVa ++ " dlkm=" ++ fmtOptSpan lpDlkm ++ "\n"
+  match lpVa with
+  | some (va0, _) =>
+    let fwTas  ← Ext4.listDirSummary false ufsArena 0 va0 0x84420000 "firmware" 40 "tas"
+    let fwAud  ← Ext4.listDirSummary false ufsArena 0 va0 0x84420000 "firmware" 40 "audio"
+    let etcMix ← Ext4.listDirSummary false ufsArena 0 va0 0x84420000 "etc" 40 "mixer"
+    let etcAud ← Ext4.listDirSummary false ufsArena 0 va0 0x84420000 "etc" 40 "audio"
+    let b0 ← fmtAocBinHeader ufsArena va0 "firmware/aoc.bin"
+    ufsLines := ufsLines ++
+      "VA_TAS=" ++ fwTas ++ " VA_AUD=" ++ fwAud ++ "\n" ++
+      "ETC_MIX=" ++ etcMix ++ " ETC_AUD=" ++ etcAud ++ "\n" ++
+      b0
+  | none => pure ()
+  match lpDlkm with
+  | some (dl0, _) =>
+    let modTas ← Ext4.listDirSummary false ufsArena 0 dl0 0x84420000 "lib/modules" 40 "tas"
+    let modAoc ← Ext4.listDirSummary false ufsArena 0 dl0 0x84420000 "lib/modules" 40 "aoc"
+    let modGsa ← Ext4.listDirSummary false ufsArena 0 dl0 0x84420000 "lib/modules" 40 "gsa"
+    ufsLines := ufsLines ++ "DLKM_TAS=" ++ modTas ++ " DLKM_AOC=" ++ modAoc ++ " DLKM_GSA=" ++ modGsa ++ "\n"
+  | none => pure ()
+  return mmioLine ++ ufsLines
+
+private def listAocServicesSummary : BaseIO String := do
+  let st ← Aoc.aocStateRef.get
+  if !st.ready then return "AOC_SVCS none\n"
+  let n := if st.svcCount > 100 then (100 : Nat) else st.svcCount.toNat
+  let mut out := "AOC_SVCS(" ++ Nat.repr st.svcCount.toNat ++ "):"
+  for i in [:n] do
+    let nm ← Aoc.readServiceName st.ctrlPhys i.toUInt32 st.svcOff st.svcSize
+    out := out ++ " [" ++ Nat.repr i ++ "]" ++ nm
+  return out ++ "\n"
+
+private def runLiveAudioDump (scratchBase : UInt64) (isStallion : Bool) (sub : UInt8) : BaseIO (String × ByteArray) := do
+  if sub == 4 then
+    let msg ← VoiceCall.probeAudio isStallion scratchBase
+    let svcs ← listAocServicesSummary
+    return (msg ++ svcs, ByteArray.emptyWithCapacity 0)
+  else if sub == 6 then
+    let txPa ← SipPhone.txBufBaseRef.get
+    -- Stage 160 quiet PCM16 samples (0x0080 peak) for VoIP RX ring check
+    for i in [:160] do
+      let s : UInt16 := if (i &&& 0xF) < 8 then 0x0080 else 0xFF80
+      Hal.wr16LeMem (txPa + (i.toUInt64 <<< 1)) s
+    let enR ← Audio.setVoicePlaybackEnable isStallion true
+    let pwrOn0 ← if isStallion then Audio.tas25xxReadByte 0 Audio.tas25xxRegPwrCtl else pure 0
+    let pwrOn1 ← if isStallion then Audio.tas25xxReadByte 1 Audio.tas25xxRegPwrCtl else pure 0
+    let wrR ← Aoc.writeVoipDownlinkFrame 160
+    Hal.delayMs 35
+    let rdR ← Aoc.readVoipUplinkFrame 160
+    let disR ← Audio.setVoicePlaybackEnable isStallion false
+    let pwrOff0 ← if isStallion then Audio.tas25xxReadByte 0 Audio.tas25xxRegPwrCtl else pure 0
+    let pwrOff1 ← if isStallion then Audio.tas25xxReadByte 1 Audio.tas25xxRegPwrCtl else pure 0
+    let out :=
+      "VOIP_LOOP en=" ++ Console.hex64Str enR ++ " dis=" ++ Console.hex64Str disR ++
+      " pwr_on=" ++ Console.hex64Str pwrOn0 ++ "/" ++ Console.hex64Str pwrOn1 ++
+      " pwr_off=" ++ Console.hex64Str pwrOff0 ++ "/" ++ Console.hex64Str pwrOff1 ++
+      " wr=" ++ Console.hex64Str wrR ++ " rd=" ++ Console.hex64Str rdR ++ "\n"
+    return (out, ByteArray.emptyWithCapacity 0)
+  else
+    return ("AUDIO_CMD ERR unknown_sub\n", ByteArray.emptyWithCapacity 0)
+
 private def runLivePcieProbe (scratchBase : UInt64) : BaseIO String := do
   let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
     (Hal.mkS2mpuWindow 0x84400000 0x00010000) (scratchBase + 0x4400) 0
@@ -520,10 +675,11 @@ private partial def runHwInteractiveLoop
     (onBeeperPubCfg : UInt32 → UInt16 → ByteArray → ByteArray → ByteArray → BaseIO String)
     (onCamCap : UInt8 → BaseIO (String × Option (UInt64 × UInt64)))
     (onSipWanCfg : Usb.SipWanCfg → BaseIO String)
+    (onAudioCmd : UInt8 → BaseIO (String × ByteArray))
     (taps pollTick : UInt64) : BaseIO Unit := do
   let stNow ← ctx.stRef.get
   Usb.pollConsoleOnce usbArena false ctx.isStallion ctx.scratchBase stNow.faultTotal ctx.guestBase
-    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg
+    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd
   let wNow ← ctx.wRef.get
   if wNow.active && wNow.booted then
     WifiKexec.pollWifiDevOnce ctx.wRef ctx.stRef (fun eth => do
@@ -666,7 +822,7 @@ private partial def runHwInteractiveLoop
       pure taps
   Hal.delayMs (if wNow.active then 1 else 2)
   runHwInteractiveLoop ctx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
-    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg nextTaps (pollTick + 1)
+    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd nextTaps (pollTick + 1)
 
 @[export silo_el2_lean_main]
 def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
@@ -758,13 +914,15 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let beeperOk ← Beeper.selfTestBeeper scratchBase
     let modemOk ← Modem.selfTestModem scratchBase
     let sipOk ← SipPhone.selfTestSip scratchBase
+    let tipcOk ← TrustyTipc.selfTestTrustyTipc scratchBase
+    let aocOk ← Aoc.selfTestAoc scratchBase
     let audOk ← Audio.selfTestAudio scratchBase
     let camHwOk ← CameraHw.selfTestCameraHw scratchBase
     let camSensOk ← CameraSensor.selfTestCameraSensor scratchBase
     let camCsisOk ← CameraCsis.selfTestCameraCsis scratchBase
     let camDebOk ← CameraDebayer.selfTestCameraDebayer scratchBase
     let nvOk ← NvConfig.selfTestNvConfig scratchBase
-    let m2bOk := ufsOk && pcieOk && dhcpOk && tlsOk && beeperOk && modemOk && sipOk && audOk &&
+    let m2bOk := ufsOk && pcieOk && dhcpOk && tlsOk && beeperOk && modemOk && sipOk && tipcOk && aocOk && audOk &&
       camHwOk && camSensOk && camCsisOk && camDebOk && nvOk
     Console.puts scratchBase "QEMU M2B ColdBoot : "
     if m2bOk then Console.println scratchBase "PASS"
@@ -869,6 +1027,10 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       if usbProbe != 0xDEADFA17 then Usb.usbInit usbArena false isStallion
       else pure 0xDEADFA17
     Console.puts scratchBase "HW Usb DWC3       : "; Console.putHex64 scratchBase usbInitWord; Console.println scratchBase ""
+    let haptCold ←
+      if (← Hal.probeRd32 0x10C90000) != 0xDEADFA17 then VoiceCall.initSafeHaptics
+      else pure 0
+    Console.puts scratchBase "HW Safe Haptics   : "; Console.putHex64 scratchBase haptCold; Console.println scratchBase ""
     let el1FbReadyRef ← IO.mkRef bootEl1FbOk
     let el1FbViewRef ← IO.mkRef bootEl1FbOk
     let winnowActiveRef ← IO.mkRef false
@@ -983,10 +1145,13 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
           let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
         VoiceCall.statusString
       else if c == 0x61 then -- 'a'
-        let msg ← VoiceCall.probeAudio isStallion
+        let msg ← VoiceCall.probeAudio isStallion dashCtx.scratchBase
+        let svcs ← listAocServicesSummary
         if ← dashCtx.el1FbViewRef.get then
           let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
-        return msg
+        return msg ++ svcs
+      else if c == 0x41 then -- 'A': read-only AoC/Audio/UFS firmware probe
+        runLiveAudioAocProbe dashCtx.scratchBase isStallion
       else if c == 0x43 then -- 'C': camera probe + live frame stats
         Camera.usbDiagAndCaptureStats isStallion dashCtx.scratchBase (← stRef.get).faultTotal
       else if c == 0x67 then -- 'g': read-only GPT dump
@@ -1078,8 +1243,9 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
           Nat.repr (wUp.dhcpIp &&& 0xFF).toNat
         Oled.drawBootDashboard dashCtx.fb dashCtx.boardTag dashCtx.pinGateOk true dashCtx.ufsCap dashCtx.pcieWord dashCtx.touchWord dashCtx.usbProbe ipStr
       return msg
+    let onAudioCmd : UInt8 → BaseIO (String × ByteArray) := runLiveAudioDump dashCtx.scratchBase isStallion
     runHwInteractiveLoop dashCtx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
-      onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg 0 0
+      onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd 0 0
     return ()
 
   let w ← wRef.get

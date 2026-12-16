@@ -103,21 +103,57 @@ def gpioGpn1Pud         : UInt64 := 0x15060028
 def gpioGpn1Drv         : UInt64 := 0x1506002C
 def zumaPinDrvX2        : UInt64 := 0x00000001
 
-/-- `hsi2c_9@10C90000` (`CS40L26A@0x43`) for immediate zero-AoC acoustic DTMF & ringtone cues. -/
-def hsi2c9Base          : UInt64 := 0x10C90000
-def regI2cCtl           : UInt64 := 0x00
-def regI2cFifoCtl       : UInt64 := 0x04
-def regI2cIntEn         : UInt64 := 0x20
-def regI2cIntStat       : UInt64 := 0x24
-def regI2cFifoStat      : UInt64 := 0x30
-def regI2cTxData        : UInt64 := 0x34
-def regI2cConf          : UInt64 := 0x40
-def regI2cAutoConf      : UInt64 := 0x44
-def regI2cAddr          : UInt64 := 0x70
-def cs40l26I2cAddr      : UInt64 := 0x43
-def cs40l26Mbox1        : UInt64 := 0x00013020
-def cs40l26RomBase      : UInt64 := 0x01800000
-def cs40l26BuzzgenOtp   : UInt64 := 0x01800080
+/-- `hsi2c_9@10C90000` (`CS40L26A@0x43`) for safe LRA haptics & zero-AoC tactile/ringtone cues. -/
+def cmuPeric1MuxUsi9     : UInt64 := 0x10C00690 -- PLL_CON0_MUX_CLKCMU_PERIC1_USI9_USI_USER (bit4=0 -> OSCCLK 24.576M)
+def cmuPeric1DivUsi9     : UInt64 := 0x10C01824 -- CLK_CON_DIV_DIV_CLK_PERIC1_USI9_USI
+def cmuPeric1GatIpclk    : UInt64 := 0x10C02070 -- USI9_USI IPCLK
+def cmuPeric1GatPclk     : UInt64 := 0x10C02074 -- USI9_USI PCLK
+def cmuPeric1GatRst      : UInt64 := 0x10C020A0 -- RSTNSYNC_CLK_PERIC1_USI9_USI
+def cmuPeric1QchUsi9     : UInt64 := 0x10C03054 -- QCH_CON_USI9_USI_QCH
+def sysregPeric1Usi9     : UInt64 := 0x10C21004 -- USI9_USI SW_CONF (0x4 = I2C)
+def gpioGpp19Con         : UInt64 := 0x10C40000 -- hsi2c9_bus: gpp19-4 (SCL), gpp19-5 (SDA)
+def gpioGpp19Pud         : UInt64 := 0x10C40008
+
+def hsi2c9Base           : UInt64 := 0x10C90000
+def regI2cCtl            : UInt64 := 0x00
+def regI2cFifoCtl        : UInt64 := 0x04
+def regI2cTrailingCtl    : UInt64 := 0x08
+def regI2cIntEn          : UInt64 := 0x20
+def regI2cIntStat        : UInt64 := 0x24
+def regI2cFifoStat       : UInt64 := 0x30
+def regI2cTxData         : UInt64 := 0x34
+def regI2cRxData         : UInt64 := 0x38
+def regI2cConf           : UInt64 := 0x40
+def regI2cAutoConf       : UInt64 := 0x44
+def regI2cTimeout        : UInt64 := 0x48
+def regI2cTransStat      : UInt64 := 0x50
+def regI2cTimingFs1      : UInt64 := 0x60
+def regI2cTimingFs2      : UInt64 := 0x64
+def regI2cTimingFs3      : UInt64 := 0x68
+def regI2cAddr           : UInt64 := 0x70
+
+def cs40l26I2cAddr       : UInt64 := 0x43
+def cs40l26RegDevid      : UInt64 := 0x00000000
+def cs40l26RegRevid      : UInt64 := 0x00000004
+def cs40l26RegRefclkIn   : UInt64 := 0x00002C04 -- BIT(11) = PLL_REFCLK_LOOP (open-loop)
+def cs40l26RegVbstCtl1   : UInt64 := 0x00003800
+def cs40l26RegVbstCtl2   : UInt64 := 0x00003804
+def cs40l26RegBstIpkCtl  : UInt64 := 0x00003808
+def cs40l26RegBstDcmCtl  : UInt64 := 0x0000381C
+def cs40l26RegTstDacMsm  : UInt64 := 0x00007404 -- BIT(28) = SPK_DEFAULT_HIZ
+def cs40l26Mbox1         : UInt64 := 0x00013020
+def cs40l26RomHaloA1B1   : UInt64 := 0x02800FA8
+def cs40l26RomHaloB2     : UInt64 := 0x02806AF8
+def cs40l26MboxPreventHib : UInt64 := 0x02000003
+def cs40l26MboxStop      : UInt64 := 0x05000000
+def cs40l26RomBase       : UInt64 := 0x01800000
+def cs40l26BuzzgenOtp    : UInt64 := 0x01800080
+def cs40l26VbstVpBypass  : UInt64 := 0x00
+def cs40l26VbstSoft5v    : UInt64 := 0x32
+def cs40l26Ipk1200mA     : UInt64 := 0x08
+def cs40l26Ipk1600mA     : UInt64 := 0x10
+
+initialize hapticsReadyRef : IO.Ref Bool ← IO.mkRef false
 
 /-! ## 3. Verified Cirrus Logic CS35L41 Register Map (`cs35l41.h` / `cs35l41.c`) -/
 
@@ -373,11 +409,37 @@ def isSafeChimeVolCode (volRegCode : UInt64) : Bool :=
 def stereoDiagPack (leftWord rightWord : UInt64) : UInt64 :=
   ((leftWord &&& 0xFFFFFFFF) <<< 32) ||| (rightWord &&& 0xFFFFFFFF)
 
-/-- Pure RMW helpers for `gph2-1` (`cs35l41_2_rst`) proving `gph2-3` (`CS40L26A` haptics reset) is never touched. -/
+/-- Pure RMW helpers for `gph2-1` (`cs35l41_2_rst` / `tas2572_2_rst`) proving `gph2-3` (`CS40L26A` haptics reset) is never touched. -/
 def rmwGph2Pin1Con (con : UInt64) : UInt64 := (con &&& 0xFFFFFF0F) ||| 0x00000010
 def rmwGph2Pin1Pud (pud : UInt64) : UInt64 := pud &&& 0xFFFFFF0F
 def rmwGph2Pin1Dat (dat high : UInt64) : UInt64 :=
   if high != 0 then dat ||| 0x00000002 else dat &&& 0xFFFFFFFD
+
+/-- Pure RMW helpers for `gph2-3` (`hapt_amp1_rst`) proving `gph2-1` (`cs35l41_2_rst` / `tas2572_2_rst`) is never touched. -/
+def rmwGph2Pin3Con (con : UInt64) : UInt64 := (con &&& 0xFFFF0FFF) ||| 0x00001000
+def rmwGph2Pin3Dat (dat high : UInt64) : UInt64 :=
+  if high != 0 then dat ||| 0x00000008 else dat &&& 0xFFFFFFF7
+
+def isValidCs40l26DevId (devid : UInt64) : Bool :=
+  let d := devid &&& 0x00FFFFFF
+  d == 0x0040A260 || d == 0x0040A26B || d == 0x0040A270 || d == 0x0040A27B
+
+def cs40l26HaloRegForRev (revid : UInt64) : UInt64 :=
+  if (revid &&& 0xFF) == 0xB2 then cs40l26RomHaloB2 else cs40l26RomHaloA1B1
+
+theorem cs40l26_rmw_and_id_verified :
+    isValidCs40l26DevId 0x0040A260 = true ∧
+    isValidCs40l26DevId 0x0040A26B = true ∧
+    isValidCs40l26DevId 0x00000000 = false ∧
+    cs40l26HaloRegForRev 0xB0 = 0x02800FA8 ∧
+    cs40l26HaloRegForRev 0xB2 = 0x02806AF8 ∧
+    ((rmwGph2Pin3Con 0x00000010 >>> 4) &&& 0xF) = 1 ∧
+    ((rmwGph2Pin3Con 0x00000010 >>> 12) &&& 0xF) = 1 ∧
+    ((rmwGph2Pin3Dat 0x00000002 0 >>> 1) &&& 1) = 1 ∧
+    ((rmwGph2Pin3Dat 0x00000002 0 >>> 3) &&& 1) = 0 ∧
+    ((rmwGph2Pin3Dat 0x00000002 1 >>> 1) &&& 1) = 1 ∧
+    ((rmwGph2Pin3Dat 0x00000002 1 >>> 3) &&& 1) = 1 := by
+  decide
 
 theorem dtmf_standard_reference_pairs :
     dtmfFreqs 1 = ((1209 : UInt64) <<< 16) ||| 697 ∧
@@ -449,6 +511,74 @@ theorem cs35_tdm_pll_vol_safety_verified :
     isValidCs35Reg cs35RegAspFrameCtrl5 = true ∧
     isValidCs35Reg cs35RegAspDataCtrl5 = true ∧
     isValidCs35Reg cs35RegAspDataCtrl1 = true := by
+  decide
+
+/-! ## 4b. Pixel 10a (`stallion`) Dual TI `TAS2572` Constants & Safety Specs -/
+
+def hsi2c19Base          : UInt64 := 0x111F0000 -- USI4_HSI0
+def cmuHsi0MuxUsi4       : UInt64 := 0x11001024
+def cmuHsi0DivUsi4       : UInt64 := 0x11001824
+def cmuHsi0GatIpUsi4     : UInt64 := 0x1100210C
+def cmuHsi0GatPcUsi4     : UInt64 := 0x11002110
+def cmuHsi0GatUsi4       : UInt64 := 0x11002128
+def cmuHsi0QchUsi4       : UInt64 := 0x110030D4
+def sysregHsi0Usi4       : UInt64 := 0x11021024
+
+def tas25xxCh0Addr       : UInt64 := 0x48
+def tas25xxCh1Addr       : UInt64 := 0x49
+def tas25xxRegPageSel    : UInt64 := 0x00
+def tas25xxRegSwRst      : UInt64 := 0x01
+def tas25xxRegPwrCtl     : UInt64 := 0x02 -- [1:0]=0 active, 2=shutdown/mute
+def tas25xxRegAmpGain    : UInt64 := 0x07 -- [5:0]=amp gain (voice=0x1E, music=0x08)
+def tas25xxRegTdmCfg0    : UInt64 := 0x08
+def tas25xxRegTdmCfg1    : UInt64 := 0x09
+def tas25xxRegRxSlot0    : UInt64 := 0x0A
+def tas25xxRegTdmCfg4    : UInt64 := 0x0C
+def tas25xxRegRevId      : UInt64 := 0x7D
+def tas25xxRegBookSel    : UInt64 := 0x7F
+def tas25xxRegDigMute    : UInt64 := 0x010C -- B00:P02:R0C bit6=1 mute
+def tas25xxRegDspVol     : UInt64 := 0x0218 -- B00:P04:R18 (4B DSP volume)
+def tas25xxDigVolMute    : UInt64 := 0x00000000
+def tas25xxDigVolCall    : UInt64 := 0x02000000 -- -12 dB safe call volume
+def tas25xxDigVolMax     : UInt64 := 0x087C5300 -- music_17dB_stereo cap
+
+initialize tas25xxOnlineMaskRef : IO.Ref UInt64 ← IO.mkRef 0
+
+def tas25xxAddrForCh (ch : UInt64) : UInt64 :=
+  if ch == 0 then tas25xxCh0Addr else if ch == 1 then tas25xxCh1Addr else 0
+
+def tas25xxBookOf (reg32 : UInt64) : UInt64 := (reg32 >>> 15) &&& 0xFF
+def tas25xxPageOf (reg32 : UInt64) : UInt64 := (reg32 >>> 7) &&& 0xFF
+def tas25xxOffOf  (reg32 : UInt64) : UInt64 := reg32 &&& 0x7F
+
+def isSafeTas25xxGain (ampGain digVol : UInt64) : Bool :=
+  ampGain <= 0x28 && digVol <= tas25xxDigVolMax
+
+/-- RMW-safe `gpp6-3` reset pin helper: preserves `gpp6-0/1` (`hsi2c3` camera I2C!). -/
+def rmwGpp6Pin3Con (cur : UInt64) : UInt64 :=
+  (cur &&& 0xFFFF0FFF) ||| 0x00001000
+
+def rmwGpp6Pin3Dat (cur bit : UInt64) : UInt64 :=
+  (cur &&& (0xFFFFFFF7 : UInt64)) ||| ((bit &&& (1 : UInt64)) <<< (3 : UInt64))
+
+theorem tas25xx_safety_verified :
+    tas25xxAddrForCh 0 = 0x48 ∧
+    tas25xxAddrForCh 1 = 0x49 ∧
+    tas25xxAddrForCh 2 = 0 ∧
+    tas25xxBookOf 0x0218 = 0 ∧
+    tas25xxPageOf 0x0218 = 4 ∧
+    tas25xxOffOf  0x0218 = 0x18 ∧
+    tas25xxPageOf 0x010C = 2 ∧
+    tas25xxOffOf  0x010C = 0x0C ∧
+    isSafeTas25xxGain 0x12 tas25xxDigVolMute = true ∧
+    isSafeTas25xxGain 0x12 tas25xxDigVolCall = true ∧
+    isSafeTas25xxGain 0x08 tas25xxDigVolMax = true ∧
+    isSafeTas25xxGain 0x08 (tas25xxDigVolMax + 1) = false ∧
+    isSafeTas25xxGain 0x29 tas25xxDigVolCall = false ∧
+    (rmwGpp6Pin3Con 0x00000033 &&& 0x000000FF) = 0x33 ∧
+    ((rmwGpp6Pin3Con 0x00000033 >>> 12) &&& 0xF) = 1 ∧
+    ((rmwGpp6Pin3Dat 0x00000005 1) &&& 0xF) = 0xD ∧
+    ((rmwGpp6Pin3Dat 0x0000000D 0) &&& 0xF) = 0x5 := by
   decide
 
 /-! ## 5. `CMU_HSI0 USI1`, `SYSREG_HSI0`, GPIOs & Polled `spi_19@111C0000` Master -/
@@ -912,124 +1042,542 @@ def audioPlayChimeWindow (ampIdx durationMs volRegCode : UInt64) : BaseIO UInt64
     return 0
   return ((1 : UInt64) <<< 32) ||| (durationMs <<< 16) ||| (v &&& 0xFFFF)
 
-/-! ## 7. Zero-AoC Acoustic DTMF & Ringtone Engine (CS40L26A ROM DSP over `hsi2c_9@10C90000`) -/
+/-! ## 7. Zero-AoC Safe Haptics & Acoustic DTMF / Ringtone Engine (CS40L26A over `hsi2c_9@10C90000`) -/
 
-private partial def pollI2cTransDone (fuel : UInt32) : BaseIO UInt32 := do
+private def enablePeric1Usi9Clks : BaseIO Unit := do
+  let mux0 ← hwRead32 cmuPeric1MuxUsi9
+  hwWrite32 cmuPeric1MuxUsi9 (mux0 &&& 0xFFFFFFEF)
+  waitCmuNotBusy cmuPeric1MuxUsi9 10000
+  let div0 ← hwRead32 cmuPeric1DivUsi9
+  hwWrite32 cmuPeric1DivUsi9 (div0 &&& 0xEFFFFFF0)
+  waitCmuNotBusy cmuPeric1DivUsi9 10000
+  cmuUngate cmuPeric1GatIpclk
+  cmuUngate cmuPeric1GatPclk
+  cmuUngate cmuPeric1GatRst
+  let qch0 ← hwRead32 cmuPeric1QchUsi9
+  hwWrite32 cmuPeric1QchUsi9 ((qch0 &&& 0xFFFFFFFC) ||| 0x00000002)
+
+private def setupHsi2c9Bus : BaseIO Unit := do
+  enablePeric1Usi9Clks
+  let con0 ← hwRead32 gpioGpp19Con
+  hwWrite32 gpioGpp19Con ((con0 &&& 0xFF00FFFF) ||| 0x00220000)
+  let pud0 ← hwRead32 gpioGpp19Pud
+  hwWrite32 gpioGpp19Pud (pud0 &&& 0xFFFFF0FF)
+  let sys0 ← hwRead32 sysregPeric1Usi9
+  hwWrite32 sysregPeric1Usi9 ((sys0 &&& 0xFFFFFFF8) ||| 0x00000004)
+  hwWrite32 (hsi2c9Base + regUsiCon) 0
+  let ctl0 ← hwRead32 (hsi2c9Base + regI2cCtl)
+  hwWrite32 (hsi2c9Base + regI2cCtl) (ctl0 ||| 0x80000000)
+  hwWrite32 (hsi2c9Base + regI2cCtl) (ctl0 &&& 0x7FFFFFFF)
+  let fs3 ← hwRead32 (hsi2c9Base + regI2cTimingFs3)
+  hwWrite32 (hsi2c9Base + regI2cTimingFs3) ((fs3 &&& 0xFF00FFFF) ||| 0x00030000)
+  let fs2 ← hwRead32 (hsi2c9Base + regI2cTimingFs2)
+  hwWrite32 (hsi2c9Base + regI2cTimingFs2) ((fs2 &&& 0xFFFFFF00) ||| 0x000000E0)
+  let fs1 ← hwRead32 (hsi2c9Base + regI2cTimingFs1)
+  hwWrite32 (hsi2c9Base + regI2cTimingFs1) ((fs1 &&& 0xFF00FFFF) ||| 0x00F00000)
+  hwWrite32 (hsi2c9Base + regI2cTrailingCtl) 0x00FFFFFF
+  let tmo ← hwRead32 (hsi2c9Base + regI2cTimeout)
+  hwWrite32 (hsi2c9Base + regI2cTimeout) (tmo &&& 0x7FFFFFFF)
+  hwWrite32 (hsi2c9Base + regI2cCtl) 0x00000009
+  let conf0 ← hwRead32 (hsi2c9Base + regI2cConf)
+  hwWrite32 (hsi2c9Base + regI2cConf) (conf0 ||| 0x80000000)
+
+private def haptResetPulse : BaseIO Unit := do
+  let con ← hwRead32 gpioGph2Con
+  hwWrite32 gpioGph2Con (rmwGph2Pin3Con con.toUInt64).toUInt32
+  let dat0 ← hwRead32 gpioGph2Dat
+  hwWrite32 gpioGph2Dat (rmwGph2Pin3Dat dat0.toUInt64 0).toUInt32
+  delayMs 2
+  let dat1 ← hwRead32 gpioGph2Dat
+  hwWrite32 gpioGph2Dat (rmwGph2Pin3Dat dat1.toUInt64 1).toUInt32
+  delayMs 8
+
+private partial def pollI2cTransDoneOn (base : UInt64) (fuel : UInt32) : BaseIO UInt32 := do
   if fuel == 0 then return 0
-  let st ← hwRead32 (hsi2c9Base + regI2cIntStat)
+  let st ← hwRead32 (base + regI2cIntStat)
   if (st &&& 0x0F80) != 0 then
-    hwWrite32 (hsi2c9Base + regI2cIntStat) st
+    hwWrite32 (base + regI2cIntStat) st
     return st
   else
-    pollI2cTransDone (fuel - 1)
+    pollI2cTransDoneOn base (fuel - 1)
 
-private partial def waitI2cTxSpace (fuel : UInt32) : BaseIO UInt64 := do
+private partial def pollI2cRxByteOn (base : UInt64) (fuel : UInt32) : BaseIO UInt64 := do
   if fuel == 0 then return 0
-  let fs ← hwRead32 (hsi2c9Base + regI2cFifoStat)
-  if ((fs.toUInt64 >>> 7) &&& 1) == 0 then return 1
-  else waitI2cTxSpace (fuel - 1)
+  let fs ← hwRead32 (base + regI2cFifoStat)
+  if (fs &&& ((1 : UInt32) <<< 24)) == 0 then
+    let b ← hwRead32 (base + regI2cRxData)
+    return ((1 : UInt64) <<< 8) ||| (b &&& 0xFF).toUInt64
+  else
+    pollI2cRxByteOn base (fuel - 1)
 
-/-- Sends a single 32-bit mailbox command to Pixel 9 Pro XL's `CS40L26A@0x43` (`hsi2c_9@10C90000`).
-    Assumes `SiloHaptics.silo_haptics_init` has already brought up `hsi2c_9` + `PREVENT_HIBER`.
-    Note: does NOT poll `MBOX_1` back to 0 (prefer `SiloHaptics.silo_haptics_play_rom` for ACK polling).
-    Returns `1` on I2C ACK, `0` on timeout/NACK (non-fatal). -/
-private def cs40l26MboxTrigger (cmd : UInt64) : BaseIO UInt64 := do
+private partial def drainI2cRxFifoOn (base : UInt64) (fuel : UInt32) : BaseIO Unit := do
+  if fuel == 0 then return ()
+  let fs ← hwRead32 (base + regI2cFifoStat)
+  if (fs &&& ((1 : UInt32) <<< 24)) == 0 then
+    let _ ← hwRead32 (base + regI2cRxData)
+    drainI2cRxFifoOn base (fuel - 1)
+
+private def pollI2cTransDone (fuel : UInt32) : BaseIO UInt32 := pollI2cTransDoneOn hsi2c9Base fuel
+private def pollI2cRxByte (fuel : UInt32) : BaseIO UInt64 := pollI2cRxByteOn hsi2c9Base fuel
+private def drainI2cRxFifo (fuel : UInt32) : BaseIO Unit := drainI2cRxFifoOn hsi2c9Base fuel
+
+private def hsi2cResetCtrlOn (base : UInt64) : BaseIO Unit := do
+  hwWrite32 (base + regUsiCon) 0
+  let ctl0 ← hwRead32 (base + regI2cCtl)
+  hwWrite32 (base + regI2cCtl) (ctl0 ||| 0x80000000)
+  hwWrite32 (base + regI2cCtl) (ctl0 &&& 0x7FFFFFFF)
+  let fs3 ← hwRead32 (base + regI2cTimingFs3)
+  hwWrite32 (base + regI2cTimingFs3) ((fs3 &&& 0xFF00FFFF) ||| 0x00030000)
+  let fs2 ← hwRead32 (base + regI2cTimingFs2)
+  hwWrite32 (base + regI2cTimingFs2) ((fs2 &&& 0xFFFFFF00) ||| 0x000000E0)
+  let fs1 ← hwRead32 (base + regI2cTimingFs1)
+  hwWrite32 (base + regI2cTimingFs1) ((fs1 &&& 0xFF00FFFF) ||| 0x00F00000)
+  hwWrite32 (base + regI2cTrailingCtl) 0x00FFFFFF
+  let tmo ← hwRead32 (base + regI2cTimeout)
+  hwWrite32 (base + regI2cTimeout) (tmo &&& 0x7FFFFFFF)
+  hwWrite32 (base + regI2cCtl) 0x00000009
+  let conf0 ← hwRead32 (base + regI2cConf)
+  hwWrite32 (base + regI2cConf) (conf0 ||| 0x80000000)
+
+private def hsi2cWriteBytesOn (base addr : UInt64) (bs : @& ByteArray) : BaseIO UInt64 := do
+  if bs.size == 0 || bs.size > 16 then return 0
+  let st0 ← hwRead32 (base + regI2cIntStat)
+  hwWrite32 (base + regI2cIntStat) st0
+  drainI2cRxFifoOn base 64
+  hwWrite32 (base + regI2cAddr) ((addr &&& 0x7F) <<< 10).toUInt32
+  hwWrite32 (base + regI2cFifoCtl) 0x00010013
+  let ctl0 ← hwRead32 (base + regI2cCtl)
+  hwWrite32 (base + regI2cCtl) ((ctl0 &&& 0xFFFFFF3F) ||| 0x00000089)
+  let conf0 ← hwRead32 (base + regI2cConf)
+  hwWrite32 (base + regI2cConf) (conf0 ||| 0x80000000)
+  hwWrite32 (base + regI2cIntEn) 0x0FC3
+  hwWrite32 (base + regI2cAutoConf) (0x80020000 ||| bs.size.toUInt32)
+  for h : i in [:bs.size] do
+    hwWrite32 (base + regI2cTxData) bs[i].toUInt32
+  let stTx ← pollI2cTransDoneOn base 250000
+  hwWrite32 (base + regI2cIntEn) 0
+  if (stTx &&& 0x0080) != 0 then
+    return ((1 : UInt64) <<< 32) ||| 1
+  let ts ← hwRead32 (base + regI2cTransStat)
+  return (0x30000000 : UInt64) ||| ((ts.toUInt64 &&& 0x0FFF) <<< 16) ||| (stTx.toUInt64 &&& 0xFFFF)
+
+private def hsi2cWriteReadByteOn (base addr reg8 : UInt64) : BaseIO UInt64 := do
+  let st0 ← hwRead32 (base + regI2cIntStat)
+  hwWrite32 (base + regI2cIntStat) st0
+  drainI2cRxFifoOn base 64
+  hwWrite32 (base + regI2cAddr) ((addr &&& 0x7F) <<< 10).toUInt32
+  hwWrite32 (base + regI2cFifoCtl) 0x00010013
+  let ctl0 ← hwRead32 (base + regI2cCtl)
+  hwWrite32 (base + regI2cCtl) ((ctl0 &&& 0xFFFFFF3F) ||| 0x00000089)
+  let conf0 ← hwRead32 (base + regI2cConf)
+  hwWrite32 (base + regI2cConf) (conf0 ||| 0x80000000)
+  hwWrite32 (base + regI2cIntEn) 0x0FC3
+  hwWrite32 (base + regI2cAutoConf) (0x80000000 ||| 1)
+  hwWrite32 (base + regI2cTxData) (reg8 &&& 0xFF).toUInt32
+  let stTx ← pollI2cTransDoneOn base 250000
+  if (stTx &&& 0x0080) == 0 then
+    let ts ← hwRead32 (base + regI2cTransStat)
+    hwWrite32 (base + regI2cIntEn) 0
+    return (0x10000000 : UInt64) ||| ((ts.toUInt64 &&& 0x0FFF) <<< 16) ||| (stTx.toUInt64 &&& 0xFFFF)
+  hwWrite32 (base + regI2cCtl) ((ctl0 &&& 0xFFFFFF3F) ||| 0x00000049)
+  hwWrite32 (base + regI2cAutoConf) (0x80030000 ||| 1)
+  let r0 ← pollI2cRxByteOn base 250000
+  let _ ← pollI2cTransDoneOn base 250000
+  hwWrite32 (base + regI2cIntEn) 0
+  if (r0 >>> 8) == 1 then
+    return ((1 : UInt64) <<< 32) ||| (r0 &&& 0xFF)
+  let ts ← hwRead32 (base + regI2cTransStat)
+  return (0x20000000 : UInt64) ||| (ts.toUInt64 &&& 0xFFFF)
+
+def cs40l26Read32 (reg : UInt64) : BaseIO UInt64 := do
   let st0 ← hwRead32 (hsi2c9Base + regI2cIntStat)
   hwWrite32 (hsi2c9Base + regI2cIntStat) st0
-  hwWrite32 (hsi2c9Base + regI2cAddr) 0x00010C00
+  drainI2cRxFifo 64
+  hwWrite32 (hsi2c9Base + regI2cAddr) ((cs40l26I2cAddr &&& 0x7F) <<< 10).toUInt32
   hwWrite32 (hsi2c9Base + regI2cFifoCtl) 0x00010013
   let ctl0 ← hwRead32 (hsi2c9Base + regI2cCtl)
   hwWrite32 (hsi2c9Base + regI2cCtl) ((ctl0 &&& 0xFFFFFF3F) ||| 0x00000089)
   let conf0 ← hwRead32 (hsi2c9Base + regI2cConf)
   hwWrite32 (hsi2c9Base + regI2cConf) (conf0 ||| 0x80000000)
   hwWrite32 (hsi2c9Base + regI2cIntEn) 0x0FC3
-  hwWrite32 (hsi2c9Base + regI2cAutoConf) (0x80020000 ||| 8) -- MASTER_RUN | STOP | len=8
-  let _ ← waitI2cTxSpace 4000
-  -- 4-byte BE register address: `cs40l26Mbox1 = 0x00013020`
-  hwWrite32 (hsi2c9Base + regI2cTxData) 0x00
-  hwWrite32 (hsi2c9Base + regI2cTxData) 0x01
-  hwWrite32 (hsi2c9Base + regI2cTxData) 0x30
-  hwWrite32 (hsi2c9Base + regI2cTxData) 0x20
-  hwWrite32 (hsi2c9Base + regI2cTxData) (beByte32 cmd 0).toUInt32
-  hwWrite32 (hsi2c9Base + regI2cTxData) (beByte32 cmd 1).toUInt32
-  hwWrite32 (hsi2c9Base + regI2cTxData) (beByte32 cmd 2).toUInt32
-  hwWrite32 (hsi2c9Base + regI2cTxData) (beByte32 cmd 3).toUInt32
-  let st ← pollI2cTransDone 100000
+  hwWrite32 (hsi2c9Base + regI2cAutoConf) (0x80000000 ||| 4)
+  hwWrite32 (hsi2c9Base + regI2cTxData) (beByte32 reg 0).toUInt32
+  hwWrite32 (hsi2c9Base + regI2cTxData) (beByte32 reg 1).toUInt32
+  hwWrite32 (hsi2c9Base + regI2cTxData) (beByte32 reg 2).toUInt32
+  hwWrite32 (hsi2c9Base + regI2cTxData) (beByte32 reg 3).toUInt32
+  let stTx ← pollI2cTransDone 250000
+  if (stTx &&& 0x0080) == 0 then
+    let ts ← hwRead32 (hsi2c9Base + regI2cTransStat)
+    hwWrite32 (hsi2c9Base + regI2cIntEn) 0
+    return (0x10000000 : UInt64) ||| ((ts.toUInt64 &&& 0x0FFF) <<< 16) ||| (stTx.toUInt64 &&& 0xFFFF)
+  hwWrite32 (hsi2c9Base + regI2cCtl) ((ctl0 &&& 0xFFFFFF3F) ||| 0x00000049)
+  hwWrite32 (hsi2c9Base + regI2cAutoConf) (0x80030000 ||| 4)
+  let r0 ← pollI2cRxByte 250000
+  let r1 ← pollI2cRxByte 250000
+  let r2 ← pollI2cRxByte 250000
+  let r3 ← pollI2cRxByte 250000
+  let _ ← pollI2cTransDone 250000
   hwWrite32 (hsi2c9Base + regI2cIntEn) 0
-  if (st &&& 0x0080) != 0 then return 1 else return 0
+  if (r0 >>> 8) == 1 && (r1 >>> 8) == 1 && (r2 >>> 8) == 1 && (r3 >>> 8) == 1 then
+    let val32 := packBe32 (r0 &&& 0xFF) (r1 &&& 0xFF) (r2 &&& 0xFF) (r3 &&& 0xFF)
+    return ((1 : UInt64) <<< 32) ||| val32
+  else
+    let ts ← hwRead32 (hsi2c9Base + regI2cTransStat)
+    return (0x20000000 : UInt64) ||| (ts.toUInt64 &&& 0xFFFF)
+
+def cs40l26Write32 (reg val : UInt64) : BaseIO UInt64 := do
+  let st0 ← hwRead32 (hsi2c9Base + regI2cIntStat)
+  hwWrite32 (hsi2c9Base + regI2cIntStat) st0
+  drainI2cRxFifo 64
+  hwWrite32 (hsi2c9Base + regI2cAddr) ((cs40l26I2cAddr &&& 0x7F) <<< 10).toUInt32
+  hwWrite32 (hsi2c9Base + regI2cFifoCtl) 0x00010013
+  let ctl0 ← hwRead32 (hsi2c9Base + regI2cCtl)
+  hwWrite32 (hsi2c9Base + regI2cCtl) ((ctl0 &&& 0xFFFFFF3F) ||| 0x00000089)
+  let conf0 ← hwRead32 (hsi2c9Base + regI2cConf)
+  hwWrite32 (hsi2c9Base + regI2cConf) (conf0 ||| 0x80000000)
+  hwWrite32 (hsi2c9Base + regI2cIntEn) 0x0FC3
+  hwWrite32 (hsi2c9Base + regI2cAutoConf) (0x80020000 ||| 8)
+  hwWrite32 (hsi2c9Base + regI2cTxData) (beByte32 reg 0).toUInt32
+  hwWrite32 (hsi2c9Base + regI2cTxData) (beByte32 reg 1).toUInt32
+  hwWrite32 (hsi2c9Base + regI2cTxData) (beByte32 reg 2).toUInt32
+  hwWrite32 (hsi2c9Base + regI2cTxData) (beByte32 reg 3).toUInt32
+  hwWrite32 (hsi2c9Base + regI2cTxData) (beByte32 val 0).toUInt32
+  hwWrite32 (hsi2c9Base + regI2cTxData) (beByte32 val 1).toUInt32
+  hwWrite32 (hsi2c9Base + regI2cTxData) (beByte32 val 2).toUInt32
+  hwWrite32 (hsi2c9Base + regI2cTxData) (beByte32 val 3).toUInt32
+  let stTx ← pollI2cTransDone 250000
+  hwWrite32 (hsi2c9Base + regI2cIntEn) 0
+  if (stTx &&& 0x0080) != 0 then
+    return ((1 : UInt64) <<< 32) ||| 1
+  else
+    let ts ← hwRead32 (hsi2c9Base + regI2cTransStat)
+    return (0x30000000 : UInt64) ||| ((ts.toUInt64 &&& 0x0FFF) <<< 16) ||| (stTx.toUInt64 &&& 0xFFFF)
+
+private partial def cs40l26DspRead (reg : UInt64) (attempts : UInt32) : BaseIO UInt64 := do
+  let r ← cs40l26Read32 reg
+  if (r >>> 32) == 1 || attempts <= 1 then return r
+  delayMs 1
+  cs40l26DspRead reg (attempts - 1)
+
+private partial def cs40l26DspWrite (reg val : UInt64) (attempts : UInt32) : BaseIO UInt64 := do
+  let r ← cs40l26Write32 reg val
+  if (r >>> 32) == 1 || attempts <= 1 then return r
+  delayMs 1
+  cs40l26DspWrite reg val (attempts - 1)
+
+private partial def pollCs40l26MboxAck (attempts : UInt32) : BaseIO UInt64 := do
+  let r ← cs40l26DspRead cs40l26Mbox1 3
+  if (r >>> 32) == 0 then return r
+  if (r &&& 0xFFFFFFFF) == 0 then return ((1 : UInt64) <<< 32) ||| 1
+  if attempts <= 1 then return (0x40000000 : UInt64) ||| (r &&& 0x0FFFFFFF)
+  delayMs 1
+  pollCs40l26MboxAck (attempts - 1)
+
+private def cs40l26MailboxWrite (cmd : UInt64) : BaseIO UInt64 := do
+  let w ← cs40l26DspWrite cs40l26Mbox1 cmd 5
+  if (w >>> 32) == 0 then return w
+  pollCs40l26MboxAck 40
+
+/-- Safely initializes `CS40L26A@0x43` (`hsi2c_9@10C90000`) in ROM-DSP mode on both `stallion` & `komodo`:
+    resets `gph2-3` (preserving `gph2-1`), configures open-loop PLL, checks `DEVID`/`REVID`,
+    sets `SPK_DEFAULT_HIZ=1` (no idle LRA twitch!), wakes ROM DSP via `PREVENT_HIBER`, verifies
+    `HALO_STATE==2`, applies soft `VP` boost + `1.2 A` peak, and sends `STOP_PLAYBACK`. -/
+def hapticsInit : BaseIO UInt64 := do
+  hapticsReadyRef.set false
+  setupHsi2c9Bus
+  haptResetPulse
+  let rRef ← cs40l26DspRead cs40l26RegRefclkIn 5
+  if (rRef >>> 32) == 0 then return rRef
+  let wRef ← cs40l26DspWrite cs40l26RegRefclkIn ((rRef &&& 0xFFFFFFFF) ||| 0x00000800) 5
+  if (wRef >>> 32) == 0 then return wRef
+  let rDev ← cs40l26DspRead cs40l26RegDevid 5
+  if (rDev >>> 32) == 0 then return rDev
+  let devid := rDev &&& 0x00FFFFFF
+  if !isValidCs40l26DevId devid then
+    return (0x50000000 : UInt64) ||| devid
+  let rRev ← cs40l26DspRead cs40l26RegRevid 5
+  if (rRev >>> 32) == 0 then return rRev
+  let revid := rRev &&& 0xFF
+  let rHiz ← cs40l26DspRead cs40l26RegTstDacMsm 5
+  if (rHiz >>> 32) == 1 then
+    let _ ← cs40l26DspWrite cs40l26RegTstDacMsm ((rHiz &&& 0xFFFFFFFF) ||| 0x10000000) 3
+  let rWake ← cs40l26MailboxWrite cs40l26MboxPreventHib
+  if (rWake >>> 32) == 0 then return rWake
+  let rHalo ← cs40l26DspRead (cs40l26HaloRegForRev revid) 5
+  if (rHalo >>> 32) == 0 then return rHalo
+  if (rHalo &&& 0xFFFFFFFF) != 2 then
+    return (0x60000000 : UInt64) ||| (rHalo &&& 0x0FFFFFFF)
+  let rDcm ← cs40l26DspRead cs40l26RegBstDcmCtl 3
+  if (rDcm >>> 32) == 1 then
+    let _ ← cs40l26DspWrite cs40l26RegBstDcmCtl ((rDcm &&& 0xFFFFFFFF) &&& 0xFFFFFFFE) 3
+  let _ ← cs40l26DspWrite cs40l26RegBstIpkCtl cs40l26Ipk1200mA 3
+  let _ ← cs40l26DspWrite cs40l26RegVbstCtl1 cs40l26VbstVpBypass 3
+  let rVbst2 ← cs40l26DspRead cs40l26RegVbstCtl2 3
+  if (rVbst2 >>> 32) == 1 then
+    let _ ← cs40l26DspWrite cs40l26RegVbstCtl2 ((rVbst2 &&& 0xFFFFFFFF) ||| 0x00000004) 3
+  let _ ← cs40l26MailboxWrite cs40l26MboxStop
+  hapticsReadyRef.set true
+  return ((1 : UInt64) <<< 32) ||| (devid <<< 8) ||| revid
+
+/-- Sends a mailbox command to `CS40L26A@0x43` only if `hapticsInit` has succeeded. -/
+private def cs40l26MboxTrigger (cmd : UInt64) : BaseIO UInt64 := do
+  if !(← hapticsReadyRef.get) then return 0
+  let r ← cs40l26MailboxWrite cmd
+  if (r >>> 32) == 1 then return 1 else return 0
 
 /-- Plays tactile/LRA-buzz DTMF keypad feedback for dialer key `0..11` (`0..9`, `*`, `#`)
-    via `CS40L26A` haptics (`hsi2c_9@10C90000`) — NOT the `CS35L41` stereo speakers, and does NOT
-    synthesize dual-tone ITU-T Q.23 audio (the Q.23 frequencies are returned in `[31:0]` only).
-    Returns `(1 <<< 32) | ((highHz <<< 16) | lowHz)` on I2C ACK, or `0` on invalid key/NACK. -/
+    via `CS40L26A` haptics (`hsi2c_9@10C90000`) — NOT the speaker amps.
+    Returns `(1 <<< 32) | ((highHz <<< 16) | lowHz)` on I2C ACK, or `0` if uninitialized/NACK. -/
 def audioDtmfTone (key : UInt64) : BaseIO UInt64 := do
+  if !(← hapticsReadyRef.get) then return 0
   let freqs := dtmfFreqs key
   if freqs == 0 then return 0
   let romIdx := romCueForDtmfKey key
   let ok ← cs40l26MboxTrigger (cs40l26RomBase ||| romIdx)
   if ok == 1 then
     delayMs 12
-    let _ ← cs40l26MboxTrigger 0x05000000 -- CS40L26_STOP_PLAYBACK active brake
+    let _ ← cs40l26MboxTrigger cs40l26MboxStop
     return ((1 : UInt64) <<< 32) ||| freqs
   else
     return 0
 
-/-- Plays a gentle tactile/LRA-buzz ringtone cadence via `CS40L26A` haptics (NOT `CS35L41` speakers!):
+/-- Plays a gentle tactile/LRA-buzz ringtone cadence via `CS40L26A` haptics:
     - `pattern == 0` : Incoming Call Ring (brief ROM pulse pairs with active brake)
     - `pattern == 1` : Beeper / SMS Chime (crisp gentle double-tick)
-    - `pattern == 2` : Urgent Alarm (3 short ROM pulses)
-    Returns `(1 <<< 32) | pattern` on success, or `0` if CS40L26A did not ACK. -/
+    - `pattern == 2` : Urgent Alarm (3 short ROM pulses) -/
 def audioRingtone (pattern : UInt64) : BaseIO UInt64 := do
+  if !(← hapticsReadyRef.get) then return 0
   if pattern == 1 then
-    -- Gentle Beeper / SMS Chime
     let ok0 ← cs40l26MboxTrigger (cs40l26RomBase ||| 1)
     delayMs 20
-    let _ ← cs40l26MboxTrigger 0x05000000
+    let _ ← cs40l26MboxTrigger cs40l26MboxStop
     delayMs 60
     let ok1 ← cs40l26MboxTrigger (cs40l26RomBase ||| 2)
     delayMs 20
-    let _ ← cs40l26MboxTrigger 0x05000000
+    let _ ← cs40l26MboxTrigger cs40l26MboxStop
     if ok0 == 1 || ok1 == 1 then return ((1 : UInt64) <<< 32) ||| 1 else return 0
   else if pattern == 2 then
-    -- Urgent 3-pulse Alert (gentle ROM bursts, no sustained BUZZGEN)
     let ok0 ← cs40l26MboxTrigger (cs40l26RomBase ||| 2)
     delayMs 20
-    let _ ← cs40l26MboxTrigger 0x05000000
+    let _ ← cs40l26MboxTrigger cs40l26MboxStop
     delayMs 110
     let _ ← cs40l26MboxTrigger (cs40l26RomBase ||| 2)
     delayMs 20
-    let _ ← cs40l26MboxTrigger 0x05000000
+    let _ ← cs40l26MboxTrigger cs40l26MboxStop
     delayMs 110
     let ok1 ← cs40l26MboxTrigger (cs40l26RomBase ||| 2)
     delayMs 20
-    let _ ← cs40l26MboxTrigger 0x05000000
+    let _ ← cs40l26MboxTrigger cs40l26MboxStop
     if ok0 == 1 || ok1 == 1 then return ((1 : UInt64) <<< 32) ||| 2 else return 0
   else
-    -- Gentle Incoming Phone Call Ring (pattern 0)
     let ok0 ← cs40l26MboxTrigger (cs40l26RomBase ||| 1)
     delayMs 20
-    let _ ← cs40l26MboxTrigger 0x05000000
+    let _ ← cs40l26MboxTrigger cs40l26MboxStop
     delayMs 110
     let _ ← cs40l26MboxTrigger (cs40l26RomBase ||| 2)
     delayMs 20
-    let _ ← cs40l26MboxTrigger 0x05000000
+    let _ ← cs40l26MboxTrigger cs40l26MboxStop
     delayMs 160
     let ok1 ← cs40l26MboxTrigger (cs40l26RomBase ||| 1)
     delayMs 20
-    let _ ← cs40l26MboxTrigger 0x05000000
+    let _ ← cs40l26MboxTrigger cs40l26MboxStop
     if ok0 == 1 || ok1 == 1 then return ((1 : UInt64) <<< 32) else return 0
 
+
+/-! ## 8. Pixel 10a (`stallion`) Dual TI `TAS2572` Smart PA Driver (`hsi2c_19@111F0000`, `0x48` & `0x49`) -/
+
+private def enableHsi2c19Bus : BaseIO Unit := do
+  let mux0 ← hwRead32 cmuHsi0MuxUsi4
+  hwWrite32 cmuHsi0MuxUsi4 ((mux0 &&& 0xEFFFFFFE) ||| 0x00000001)
+  waitCmuNotBusy cmuHsi0MuxUsi4 10000
+  cmuUngate cmuHsi0GatUsi4
+  let div0 ← hwRead32 cmuHsi0DivUsi4
+  hwWrite32 cmuHsi0DivUsi4 (div0 &&& 0xEFFFFFF0)
+  waitCmuNotBusy cmuHsi0DivUsi4 10000
+  cmuUngate cmuHsi0GatIpUsi4
+  cmuUngate cmuHsi0GatPcUsi4
+  let qch0 ← hwRead32 cmuHsi0QchUsi4
+  hwWrite32 cmuHsi0QchUsi4 ((qch0 &&& 0xFFFFFFFC) ||| 0x00000002)
+  let sys0 ← hwRead32 sysregHsi0Usi4
+  hwWrite32 sysregHsi0Usi4 ((sys0 &&& 0xFFFFFFF8) ||| 0x00000004)
+  hsi2cResetCtrlOn hsi2c19Base
+
+private def tas25xxHwReset : BaseIO Unit := do
+  let p6c ← hwRead32 gpioGpp6Con
+  hwWrite32 gpioGpp6Con (rmwGpp6Pin3Con p6c.toUInt64).toUInt32
+  let h2c ← hwRead32 gpioGph2Con
+  hwWrite32 gpioGph2Con (rmwGph2Pin1Con h2c.toUInt64).toUInt32
+  let p6d0 ← hwRead32 gpioGpp6Dat
+  hwWrite32 gpioGpp6Dat (rmwGpp6Pin3Dat p6d0.toUInt64 0).toUInt32
+  let h2d0 ← hwRead32 gpioGph2Dat
+  hwWrite32 gpioGph2Dat (rmwGph2Pin1Dat h2d0.toUInt64 0).toUInt32
+  delayMs 20
+  let p6d1 ← hwRead32 gpioGpp6Dat
+  hwWrite32 gpioGpp6Dat (rmwGpp6Pin3Dat p6d1.toUInt64 1).toUInt32
+  let h2d1 ← hwRead32 gpioGph2Dat
+  hwWrite32 gpioGph2Dat (rmwGph2Pin1Dat h2d1.toUInt64 1).toUInt32
+  delayMs 20
+
+private def tas25xxWriteRawPair (addr reg val : UInt64) : BaseIO UInt64 :=
+  let bs := ((ByteArray.emptyWithCapacity 2).push (reg &&& 0xFF).toUInt8).push (val &&& 0xFF).toUInt8
+  hsi2cWriteBytesOn hsi2c19Base addr bs
+
+private def tas25xxSelectBookPage (addr book page : UInt64) : BaseIO UInt64 := do
+  if book != 0 then
+    let r0 ← tas25xxWriteRawPair addr tas25xxRegPageSel 0
+    if (r0 >>> 32) != 1 then return r0
+    let r1 ← tas25xxWriteRawPair addr tas25xxRegBookSel book
+    if (r1 >>> 32) != 1 then return r1
+  tas25xxWriteRawPair addr tas25xxRegPageSel page
+
+private def tas25xxRestoreBook0 (addr book : UInt64) : BaseIO Unit := do
+  if book != 0 then
+    let _ ← tas25xxWriteRawPair addr tas25xxRegPageSel 0
+    let _ ← tas25xxWriteRawPair addr tas25xxRegBookSel 0
+
+def tas25xxReadByte (ch reg32 : UInt64) : BaseIO UInt64 := do
+  let addr := tas25xxAddrForCh ch
+  if addr == 0 then return 0
+  let book := tas25xxBookOf reg32
+  let page := tas25xxPageOf reg32
+  let off  := tas25xxOffOf reg32
+  let s ← tas25xxSelectBookPage addr book page
+  if (s >>> 32) != 1 then return s
+  let r ← hsi2cWriteReadByteOn hsi2c19Base addr off
+  tas25xxRestoreBook0 addr book
+  return r
+
+def tas25xxWriteByte (ch reg32 val8 : UInt64) : BaseIO UInt64 := do
+  let addr := tas25xxAddrForCh ch
+  if addr == 0 then return 0
+  let book := tas25xxBookOf reg32
+  let page := tas25xxPageOf reg32
+  let off  := tas25xxOffOf reg32
+  let s ← tas25xxSelectBookPage addr book page
+  if (s >>> 32) != 1 then return s
+  let r ← tas25xxWriteRawPair addr off val8
+  tas25xxRestoreBook0 addr book
+  return r
+
+def tas25xxRmwByte (ch reg32 mask8 val8 : UInt64) : BaseIO UInt64 := do
+  let curR ← tas25xxReadByte ch reg32
+  if (curR >>> 32) != 1 then return curR
+  let cur := curR &&& 0xFF
+  let nxt := (cur &&& (0xFF ^^^ (mask8 &&& 0xFF))) ||| (val8 &&& mask8 &&& 0xFF)
+  tas25xxWriteByte ch reg32 nxt
+
+def tas25xxWriteBlk4 (ch reg32 w32 : UInt64) : BaseIO UInt64 := do
+  let addr := tas25xxAddrForCh ch
+  if addr == 0 then return 0
+  let book := tas25xxBookOf reg32
+  let page := tas25xxPageOf reg32
+  let off  := tas25xxOffOf reg32
+  let s ← tas25xxSelectBookPage addr book page
+  if (s >>> 32) != 1 then return s
+  let bs :=
+    (((((ByteArray.emptyWithCapacity 5).push off.toUInt8).push ((w32 >>> 24) &&& 0xFF).toUInt8).push
+      ((w32 >>> 16) &&& 0xFF).toUInt8).push ((w32 >>> 8) &&& 0xFF).toUInt8).push (w32 &&& 0xFF).toUInt8
+  let r ← hsi2cWriteBytesOn hsi2c19Base addr bs
+  tas25xxRestoreBook0 addr book
+  return r
+
+private def tas25xxInitOne (ch : UInt64) : BaseIO UInt64 := do
+  let revR ← tas25xxReadByte ch tas25xxRegRevId
+  if (revR >>> 32) != 1 then return revR
+  let _ ← tas25xxWriteByte ch tas25xxRegSwRst 0x01
+  delayMs 20
+  let _ ← tas25xxWriteByte ch 0x0B 0x02
+  let _ ← tas25xxWriteByte ch 0x97 0x32
+  let _ ← tas25xxWriteByte ch 0x3B 0xC5
+  let _ ← tas25xxWriteByte ch 0x3A 0x02
+  let _ ← tas25xxWriteByte ch 0xA8 0x0F
+  let _ ← tas25xxWriteByte ch 0xA9 0x04
+  let _ ← tas25xxWriteBlk4 ch 0x0208 0x436D9D00
+  let _ ← tas25xxWriteBlk4 ch 0x020C 0x0015D800
+  let _ ← tas25xxWriteBlk4 ch 0x021C 0x00168000
+  let _ ← tas25xxWriteBlk4 ch 0x0278 0x00006600
+  let _ ← tas25xxWriteBlk4 ch 0x01F4 0x00000000
+  let _ ← tas25xxWriteBlk4 ch 0x0188 0x2B800000
+  let _ ← tas25xxWriteByte ch 0x99 0x03
+  let _ ← tas25xxWriteByte ch 0x8A 0x94
+  let _ ← tas25xxWriteByte ch 0x04 0x84
+  let _ ← tas25xxRmwByte ch 0x03 0xC0 0xC0
+  -- 32-bit DSP_A 4-slot 48 kHz TDM (`stallion_tismartpa_driver_tuning.bin` + `mixer_paths.xml`)
+  let _ ← tas25xxRmwByte ch tas25xxRegTdmCfg0 0xBF 0x80
+  let chOff : UInt64 := if ch == 0 then 0x10 else 0x20
+  let _ ← tas25xxRmwByte ch tas25xxRegTdmCfg1 0x3F (chOff ||| 0x0A)
+  let _ ← tas25xxRmwByte ch tas25xxRegRxSlot0 0x0F (if ch == 0 then 0x00 else 0x01)
+  let _ ← tas25xxRmwByte ch tas25xxRegTdmCfg4 0xF0 (if ch == 0 then 0x90 else 0x70)
+  -- Boot default strictly MUTED (`PWR_CTL = 0x02`, DSP vol = 0)
+  let _ ← tas25xxWriteBlk4 ch tas25xxRegDspVol tas25xxDigVolMute
+  let _ ← tas25xxWriteByte ch tas25xxRegPwrCtl 0x02
+  return ((1 : UInt64) <<< 32) ||| (revR &&& 0xFF)
+
+/-- Probes & safely initializes dual `TAS2572` (`0x48` & `0x49` on `hsi2c_19@111F0000`) on `stallion`,
+    leaving both speaker amps safely muted until a call activates.
+    Returns `(onlineMask <<< 32) | ((rev0 & 0xFF) << 8) | (rev1 & 0xFF)` or diagnostic error. -/
+def tas25xxInitStallion : BaseIO UInt64 := do
+  enableHsi2c19Bus
+  tas25xxHwReset
+  let r0 ← tas25xxInitOne 0
+  let r1 ← tas25xxInitOne 1
+  let m0 : UInt64 := if (r0 >>> 32) == 1 then 1 else 0
+  let m1 : UInt64 := if (r1 >>> 32) == 1 then 2 else 0
+  let mask := m0 ||| m1
+  tas25xxOnlineMaskRef.set mask
+  if mask == 0 then
+    return r0 &&& 0xFFFFFFFF
+  return (mask <<< 32) ||| ((r0 &&& 0xFFFF) <<< 16) ||| (r1 &&& 0xFFFF)
+
+/-- Enables or mutes initialized `stallion` `TAS2572` speaker amps with strict `<= music_17dB_stereo` cap. -/
+def tas25xxSetPlaybackEnable (enable digVol32 : UInt64) : BaseIO UInt64 := do
+  let mask ← tas25xxOnlineMaskRef.get
+  if mask == 0 then return 0
+  if enable == 0 then
+    for ch in [(0 : UInt64), 1] do
+      if (mask &&& ((1 : UInt64) <<< ch)) != 0 then
+        let _ ← tas25xxWriteBlk4 ch tas25xxRegDspVol tas25xxDigVolMute
+        let _ ← tas25xxWriteByte ch tas25xxRegPwrCtl 0x02
+    return ((1 : UInt64) <<< 32) ||| mask
+  let vol := if digVol32 == 0 then tas25xxDigVolCall else digVol32
+  if !isSafeTas25xxGain 0x12 vol then return 0
+  for ch in [(0 : UInt64), 1] do
+    if (mask &&& ((1 : UInt64) <<< ch)) != 0 then
+      let _ ← tas25xxRmwByte ch tas25xxRegAmpGain 0x3F 0x12
+      let _ ← tas25xxWriteBlk4 ch tas25xxRegDspVol vol
+      let _ ← tas25xxRmwByte ch tas25xxRegDigMute 0x40 0x00
+      let _ ← tas25xxRmwByte ch tas25xxRegPwrCtl 0x03 0x00
+  delayMs 5
+  return ((1 : UInt64) <<< 32) ||| mask
+
+/-- Uniform speaker playback enable/mute helper preserving `komodo` (`CS35L41`) & `stallion` (`TAS2572`). -/
+def setVoicePlaybackEnable (isStallion enable : Bool) : BaseIO UInt64 := do
+  if isStallion then
+    tas25xxSetPlaybackEnable (if enable then 1 else 0) tas25xxDigVolCall
+  else if enable then
+    let r0 ← audioSetPlaybackEnable 0 1 cs35AmpDigVolNeg12dB
+    let r1 ← audioSetPlaybackEnable 1 1 cs35AmpDigVolNeg12dB
+    return if (r0 >>> 32) == 1 || (r1 >>> 32) == 1 then ((1 : UInt64) <<< 32) ||| 1 else 0
+  else
+    let _ ← audioSetPlaybackEnable 0 0 0
+    let _ ← audioSetPlaybackEnable 1 0 0
+    return ((1 : UInt64) <<< 32)
 
 def selfTestAudio (scratchBase : UInt64) : BaseIO Bool := do
   let safeOk := isSafeCs35VolCode 0xA678 && isSafeCs35VolCode 0xBA00 &&
                 isSafeCs35VolCode 0xBD00 && isSafeCs35VolCode 0x8000 &&
                 !isSafeCs35VolCode 0x8001 && !isSafeCs35VolCode 0x0000
+  let tasOk := tas25xxAddrForCh 0 == 0x48 && tas25xxAddrForCh 1 == 0x49 &&
+               isSafeTas25xxGain 0x12 tas25xxDigVolCall &&
+               !isSafeTas25xxGain 0x12 (tas25xxDigVolMax + 1)
   let dtmfOk := dtmfFreqs 1 == (((1209 : UInt64) <<< 16) ||| 697) &&
                 dtmfFreqs 5 == (((1336 : UInt64) <<< 16) ||| 770) &&
                 dtmfFreqs 0 == (((1336 : UInt64) <<< 16) ||| 941)
-  let ok := safeOk && dtmfOk
+  let haptOk := isValidCs40l26DevId 0x0040A260 && !isValidCs40l26DevId 0 &&
+                cs40l26HaloRegForRev 0xB2 == cs40l26RomHaloB2
+  let ok := safeOk && tasOk && dtmfOk && haptOk
   SiloEl2.Console.puts scratchBase "QEMU Audio      : "
-  if ok then SiloEl2.Console.println scratchBase "PASS (CS35L41 vol guard + DTMF)"
+  if ok then SiloEl2.Console.println scratchBase "PASS (CS35L41/TAS2572 vol guard + CS40L26A)"
   else SiloEl2.Console.println scratchBase "FAIL"
   return ok
 

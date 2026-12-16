@@ -46,7 +46,9 @@ namespace Hal
 @[extern "el2_hal_psci_off"]       opaque psciOff       : BaseIO Unit
 @[extern "el2_hal_kexec_jump"]     opaque kexecJump     (src dst len fdt cleanLen : UInt64) : BaseIO Unit
 @[extern "el2_hal_smc4"]           opaque rawSmc4       (fid a1 a2 a3 : UInt64) : BaseIO UInt64
+@[extern "el2_hal_smc8"]           opaque rawSmc8Buf    (regsPa : UInt64) : BaseIO UInt64
 @[extern "el2_hal_probe_rd32"]     opaque probeRd32     (pa : UInt64) : BaseIO UInt32
+@[extern "el2_hal_probe_wr32"]     opaque probeWr32     (pa : UInt64) (v : UInt32) : BaseIO UInt32
 @[extern "el2_hal_psci_call"]      opaque psciCall      (fid a1 a2 a3 useHvc : UInt64) : BaseIO UInt64
 @[extern "el2_hal_scratch_pa"]     opaque scratchPa     : BaseIO UInt64
 @[extern "el2_hal_usb_dma_pa"]     opaque usbDmaPa      : BaseIO UInt64
@@ -145,7 +147,7 @@ structure S2mpuWindow where
 @[inline] def mkS2mpuWindow (basePa sizeBytes : UInt64) : @* S2mpuWindow :=
   ⟨basePa, sizeBytes⟩
 
-/-- Pure-Lean EL2 SMCCC allowlist for hardware bring-up and PMU/PSCI resets. -/
+/-- Pure-Lean EL2 SMCCC allowlist for hardware bring-up, Trusty/FF-A, and PMU/PSCI resets. -/
 def isSmcAllowlisted (fid a1 a2 : UInt64) : Bool :=
   if fid == 0x82000504 then
     -- SMC_CMD_PRIV_REG: permit only Exynos PMU_ALIVE registers (SYSIP_DAT0, USB/PCIe1/ISPFE PHY isol)
@@ -154,7 +156,12 @@ def isSmcAllowlisted (fid a1 a2 : UInt64) : Bool :=
     -- SMC_CMD_PREPARE_PD_ONOFF: permit only pd_ispfe TZPC save/restore (0x1C010204)
     (a1 == 0 || a1 == 1) && a2 == 0x1C010204
   else
-    fid == 0xC2001850 || fid == 0x84000008 || fid == 0x84000009 || fid == 0xC4000012
+    fid == 0xC2001850 || fid == 0x84000008 || fid == 0x84000009 || fid == 0xC4000012 ||
+    fid == 0xBC00000A || fid == 0xBC00000B ||
+    (fid >= 0x3C000000 && fid <= 0x3C000003) ||
+    (fid >= 0x32000014 && fid <= 0x32000019) ||
+    (fid >= 0x84000060 && fid <= 0x84000077) ||
+    (fid >= 0xC4000060 && fid <= 0xC4000077)
 
 def smc4Allowlisted (isQemuVirt : Bool) (fid a1 a2 a3 : UInt64) : BaseIO UInt64 := do
   if !isSmcAllowlisted fid a1 a2 then return 0xFFFFFFFFFFFFFFFF
@@ -162,6 +169,14 @@ def smc4Allowlisted (isQemuVirt : Bool) (fid a1 a2 a3 : UInt64) : BaseIO UInt64 
     if fid == 0x84000008 then psciOff
     return 0
   rawSmc4 fid a1 a2 a3
+
+def smc8Allowlisted (isQemuVirt : Bool) (regsPa : UInt64) : BaseIO UInt64 := do
+  if isQemuVirt then return 0
+  let fid ← rd64 regsPa
+  let a1 ← rd64 (regsPa + 8)
+  let a2 ← rd64 (regsPa + 16)
+  if !isSmcAllowlisted fid a1 a2 then return 0xFFFFFFFFFFFFFFFF
+  rawSmc8Buf regsPa
 
 @[inline] def consumeTxDmaSlot (s : @* TxDmaSlot) : UInt16 :=
   (s.widx + 1) &&& 63

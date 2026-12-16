@@ -6,6 +6,7 @@ import SiloEl2.WifiKexec
 import SiloEl2.Tls13
 import SiloEl2.Beeper
 import SiloEl2.SipPhone
+import SiloEl2.Aoc
 import SiloEl2.Audio
 
 /-! Pure Lean 4 Wi-Fi 7 SIP/RTP Voice Call Manager & CS35L41/CS40L26A Audio Bridge. -/
@@ -285,24 +286,54 @@ private def sendIncomingBye (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool :=
     w.dhcpIp pIp (if pPort != 0 then pPort else 5060) tag cseq
   sendBuiltSip wRef flen
 
-def probeAudio (isStallion : Bool) : BaseIO String := do
+def initSafeHaptics : BaseIO UInt64 := do
+  let haptR ← Audio.hapticsInit
+  if (haptR >>> 32) == 1 then
+    hapticsEnabledRef.set true
+  else
+    hapticsEnabledRef.set false
+  return haptR
+
+def probeAudio (isStallion : Bool) (scratchBase : UInt64 := 0) : BaseIO String := do
+  let haptR ← initSafeHaptics
   if isStallion then
-    return "AUDIO: stallion deferred (safe no-op)\n"
+    let tasR ← Audio.tas25xxInitStallion
+    let aocMsg ←
+      if scratchBase != 0 then Aoc.bootAocFromUfs scratchBase true
+      else pure "AOC BOOT: ERR no_scratch\n"
+    let voipOk ← Aoc.prepareVoipAudio
+    audioInitDoneRef.set true
+    audioMaskRef.set tasR
+    uiDirtyRef.set true
+    return "AUDIO(stallion): tas=" ++ Console.hex64Str tasR ++
+      " hapt=" ++ Console.hex64Str haptR ++
+      " voip=" ++ (if voipOk then "1" else "0") ++ "\n" ++ aocMsg
   let initWord ← Audio.audioInit
   audioInitDoneRef.set true
   audioMaskRef.set initWord
   uiDirtyRef.set true
-  return "AUDIO: init=" ++ Console.hex64Str initWord ++ "\n"
+  return "AUDIO: init=" ++ Console.hex64Str initWord ++ " hapt=" ++ Console.hex64Str haptR ++ "\n"
 
-private def pulseRing (isStallion : Bool) : BaseIO Unit := do
-  if isStallion || !(← hapticsEnabledRef.get) || !(← audioInitDoneRef.get) then return ()
+private def pulseRing (_isStallion : Bool) : BaseIO Unit := do
+  if !(← hapticsEnabledRef.get) then return ()
   let _ ← Audio.audioRingtone 0
 
-private def pulseClick (isStallion : Bool) : BaseIO Unit := do
-  if isStallion || !(← hapticsEnabledRef.get) || !(← audioInitDoneRef.get) then return ()
+private def pulseClick (_isStallion : Bool) : BaseIO Unit := do
+  if !(← hapticsEnabledRef.get) then return ()
   let _ ← Audio.audioDtmfTone 1
 
-def pulseMsgNotif (_isStallion : Bool) : BaseIO Unit := pure ()
+def pulseMsgNotif (_isStallion : Bool) : BaseIO Unit := do
+  if !(← hapticsEnabledRef.get) then return ()
+  let _ ← Audio.audioRingtone 1
+
+private def enterCallAudio (isStallion : Bool) : BaseIO Unit := do
+  if (← Aoc.aocStateRef.get).ready then
+    let _ ← Aoc.prepareVoipAudio
+  let _ ← Audio.setVoicePlaybackEnable isStallion true
+
+private def leaveCallAudio (isStallion : Bool) : BaseIO Unit := do
+  let _ ← Audio.setVoicePlaybackEnable isStallion false
+  Aoc.teardownVoipAudio
 
 def sendRegister (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
   let gwIp ← gwIpRef.get
@@ -477,10 +508,12 @@ def answerIncomingCall (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) :
   lastRtpTxMsRef.set 0
   lastElapsedTickMsRef.set now
   uiDirtyRef.set true
+  enterCallAudio isStallion
   pulseClick isStallion
   return true
 
-private def resetCallToIdle : BaseIO Unit := do
+private def resetCallToIdle (isStallion : Bool) : BaseIO Unit := do
+  leaveCallAudio isStallion
   callStateRef.set 0
   incActiveRef.set false
   callElapsedRef.set 0
@@ -510,7 +543,7 @@ def hangupOrDecline (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : Ba
       let flen ← SipPhone.buildSipAckOrByePort 1 w.myMacHi w.myMacLo dMacHi dMacLo
         w.dhcpIp pIp (if pPort != 0 then pPort else 5060) cid cseq nLen
       sent ← sendBuiltSip wRef flen
-  resetCallToIdle
+  resetCallToIdle isStallion
   pulseClick isStallion
   return sent
 
@@ -585,10 +618,10 @@ private def handleSipPacketInRxBuf (wRef : IO.Ref WifiKexec.WdevState) (isStalli
       if (st == 401 || st == 407) && (cs == 1 || cs == 2) &&
          (← sipPassRef.get).size > 0 && (← sipCallAuthTryRef.get) < 2 then
         if !(← retryInviteWithChallenge wRef ethLen32) then
-          resetCallToIdle
+          resetCallToIdle isStallion
           pulseClick isStallion
       else if isBye || st >= 400 then
-        resetCallToIdle
+        resetCallToIdle isStallion
         pulseClick isStallion
       else if st == 180 || st == 183 then
         if cs != 2 then
@@ -605,6 +638,7 @@ private def handleSipPacketInRxBuf (wRef : IO.Ref WifiKexec.WdevState) (isStalli
           rtpTxPktsRef.set 0
           lastRtpTxMsRef.set 0
           lastElapsedTickMsRef.set now
+          enterCallAudio isStallion
           pulseClick isStallion
         let w ← wRef.get
         if w.active && w.dhcpIp != 0 then
@@ -677,7 +711,7 @@ private def handleSipPacketInRxBuf (wRef : IO.Ref WifiKexec.WdevState) (isStalli
       let f487 ← SipPhone.buildSipIncomingReply 487 w.myMacHi w.myMacLo srcMacHi srcMacLo
         w.dhcpIp srcIp (if srcPort != 0 then srcPort else 5060) tag
       let _ ← sendBuiltSip wRef f487
-    resetCallToIdle
+    resetCallToIdle isStallion
     pulseClick isStallion
   else if mk == 3 then -- BYE
     let w ← wRef.get
@@ -685,7 +719,7 @@ private def handleSipPacketInRxBuf (wRef : IO.Ref WifiKexec.WdevState) (isStalli
       let f200 ← SipPhone.buildSipIncomingReply 200 w.myMacHi w.myMacLo srcMacHi srcMacLo
         w.dhcpIp srcIp (if srcPort != 0 then srcPort else 5060) (← incToTagRef.get)
       let _ ← sendBuiltSip wRef f200
-    resetCallToIdle
+    resetCallToIdle isStallion
     pulseClick isStallion
 
 private partial def drainSipTlsMsgs (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (fuel : Nat) : BaseIO Unit := do
@@ -887,8 +921,18 @@ def onRxEth (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (eth : @& By
 
   if dstPort == 5062 then
     if (← callStateRef.get) == 3 then
-      let rr ← SipPhone.parseRtpPcmu eth.size.toUInt32 5062
-      if (rr >>> 63) != 0 then
+      let voipUp ← Aoc.isVoipReady
+      let rxOk ←
+        if voipUp then
+          let nDec ← SipPhone.decodeRtpPcmBuf eth.size.toUInt32
+          if nDec > 0 then
+            let _ ← Aoc.writeVoipDownlinkFrame nDec
+            pure true
+          else pure false
+        else
+          let rr ← SipPhone.parseRtpPcmu eth.size.toUInt32 5062
+          pure ((rr >>> 63) != 0)
+      if rxOk then
         let prevRx ← rtpRxPktsRef.get
         let rxN := prevRx + 1
         rtpRxPktsRef.set rxN
@@ -965,8 +1009,17 @@ def tick (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO (Bool 
         let rPort ← callRtpPortRef.get
         let dMacHi ← peerMacHiRef.get
         let dMacLo ← peerMacLoRef.get
-        let flen ← SipPhone.buildRtpPcmu w.myMacHi w.myMacLo dMacHi dMacLo w.dhcpIp pIp
-          (if rPort != 0 then rPort else 5062) seq ts 0x5110C411 1
+        let dPort := if rPort != 0 then rPort else 5062
+        let flen ←
+          if ← Aoc.isVoipReady then
+            let ur ← Aoc.readVoipUplinkFrame 160
+            let cnt := (ur &&& 0xFFFF).toUInt32
+            if (ur >>> 63) != 0 && cnt > 0 then
+              SipPhone.buildRtpPcmBuf w.myMacHi w.myMacLo dMacHi dMacLo w.dhcpIp pIp dPort seq ts 0x5110C411 cnt
+            else
+              SipPhone.buildRtpPcmu w.myMacHi w.myMacLo dMacHi dMacLo w.dhcpIp pIp dPort seq ts 0x5110C411 0
+          else
+            SipPhone.buildRtpPcmu w.myMacHi w.myMacLo dMacHi dMacLo w.dhcpIp pIp dPort seq ts 0x5110C411 0
         if ← txBuiltFrame wRef flen then
           rtpSeqRef.set ((seq + 1) &&& 0xFFFF)
           rtpTsRef.set (ts + 160)

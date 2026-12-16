@@ -23,6 +23,8 @@ extern void     el2_return_from_el1(void * ctx, uint64_t ret_val) __attribute__(
 extern uint64_t el2_psci_call(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t use_hvc);
 extern uint64_t el2_smc4_raw(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3);
 extern uint32_t el2_probe_read32(uint64_t addr);
+extern uint32_t el2_probe_write32(uint64_t addr, uint32_t val);
+extern void     el2_smc8_raw(uint64_t * regs);
 extern void     el2_psci_system_off(void) __attribute__((noreturn));
 extern void     el2_kexec_trampoline(void);
 extern void     el2_kexec_trampoline_end(void);
@@ -147,6 +149,8 @@ LEAN_EXPORT uint64_t el2_hal_smc4(uint64_t fid, uint64_t a1, uint64_t a2, uint64
     return el2_smc4_raw(fid, a1, a2, a3);
 }
 LEAN_EXPORT uint32_t el2_hal_probe_rd32(uint64_t pa) { return el2_probe_read32(pa); }
+LEAN_EXPORT uint32_t el2_hal_probe_wr32(uint64_t pa, uint32_t v) { return el2_probe_write32(pa, v); }
+LEAN_EXPORT uint64_t el2_hal_smc8(uint64_t pa) { el2_smc8_raw((uint64_t *)(uintptr_t)pa); return *(volatile uint64_t *)(uintptr_t)pa; }
 LEAN_EXPORT uint64_t el2_hal_psci_call(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t use_hvc) {
     return el2_psci_call(fid, a1, a2, a3, use_hvc);
 }

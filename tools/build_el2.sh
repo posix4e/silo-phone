@@ -92,6 +92,8 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/ModemPcie.c"
   ".lake/build/ir/SiloEl2/Modem.c"
   ".lake/build/ir/SiloEl2/SipPhone.c"
+  ".lake/build/ir/SiloEl2/TrustyTipc.c"
+  ".lake/build/ir/SiloEl2/Aoc.c"
   ".lake/build/ir/SiloEl2/Audio.c"
   ".lake/build/ir/SiloEl2/VoiceCall.c"
   ".lake/build/ir/SiloEl2/CameraHw.c"
@@ -287,6 +289,8 @@ for req in [
     "QEMU Beeper     : PASS",
     "QEMU Modem      : PASS",
     "QEMU SipPhone   : PASS",
+    "QEMU TrustyTipc : PASS",
+    "QEMU Aoc        : PASS",
     "QEMU Audio      : PASS",
     "QEMU CamHw      : PASS",
     "QEMU CamSensor  : PASS",

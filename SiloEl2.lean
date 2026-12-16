@@ -20,6 +20,8 @@ import SiloEl2.Beeper
 import SiloEl2.ModemPcie
 import SiloEl2.Modem
 import SiloEl2.SipPhone
+import SiloEl2.TrustyTipc
+import SiloEl2.Aoc
 import SiloEl2.Audio
 import SiloEl2.VoiceCall
 import SiloEl2.CameraHw

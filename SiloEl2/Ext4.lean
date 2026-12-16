@@ -452,6 +452,46 @@ def lookupExtentBlock (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     (ramImgBase partStartLba inoBlockPa extWorkPa logicalBlk : UInt64) : BaseIO (Option (UInt64 × Bool)) :=
   walkExtentTreeLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa logicalBlk 6 extMaxInlineEntries
 
+private partial def findLeafExtentRunLoop (extHdrPa idx count logicalBlk : UInt64) :
+    BaseIO (Option (UInt64 × UInt64 × Bool)) := do
+  if idx >= count then return none
+  let eOff := extHdrPa + extHeaderSize + (idx <<< 3) + (idx <<< 2)
+  let w0 ← Hal.rd32LeMem (eOff + 0)
+  let w1 ← Hal.rd32LeMem (eOff + 4)
+  let w2 ← Hal.rd32LeMem (eOff + 8)
+  let ext := packExtentEntry 0 w0.toUInt64 w1.toUInt64 w2.toUInt64
+  let lblk := (extentUnpackLblock ext).toUInt64
+  let len  := (extentUnpackLen ext).toUInt64
+  if logicalBlk >= lblk && logicalBlk < lblk + len then
+    let delta := logicalBlk - lblk
+    let pblk := (extentUnpackPblock ext).toUInt64 + delta
+    let runLen := len - delta
+    return some (pblk, runLen, extentIsUnwritten ext != 0)
+  findLeafExtentRunLoop extHdrPa (idx + 1) count logicalBlk
+
+private partial def walkExtentTreeRunLoop (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (ramImgBase partStartLba curHdrPa extWorkPa logicalBlk fuel maxEntries : UInt64) :
+    BaseIO (Option (UInt64 × UInt64 × Bool)) := do
+  if fuel == 0 then return none
+  let ehMagic   ← Hal.rd16LeMem (curHdrPa + 0)
+  let ehEntries ← Hal.rd16LeMem (curHdrPa + 2)
+  let ehDepth   ← Hal.rd16LeMem (curHdrPa + 6)
+  if ehMagic.toUInt64 != extHeaderMagic then return none
+  let cnt := if ehEntries.toUInt64 < maxEntries then ehEntries.toUInt64 else maxEntries
+  if ehDepth.toUInt64 == 0 then
+    findLeafExtentRunLoop curHdrPa 0 cnt logicalBlk
+  else
+    let childBlk ← findIndexChildLoop curHdrPa ehDepth.toUInt64 0 cnt logicalBlk 0
+    if childBlk == 0 then return none
+    if !(← readPartitionBlock isQemuVirt arena ramImgBase partStartLba childBlk extWorkPa) then
+      return none
+    walkExtentTreeRunLoop isQemuVirt arena ramImgBase partStartLba extWorkPa extWorkPa logicalBlk (fuel - 1) extMaxBlockEntries
+
+def lookupExtentRun (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (ramImgBase partStartLba inoBlockPa extWorkPa logicalBlk : UInt64) :
+    BaseIO (Option (UInt64 × UInt64 × Bool)) :=
+  walkExtentTreeRunLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa logicalBlk 6 extMaxInlineEntries
+
 private partial def findInDirBlocksLoop (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     (ramImgBase partStartLba inoBlockPa extWorkPa dirBlkPa : UInt64)
     (curLblk numBlks : UInt64) (utf : @& ByteArray) : BaseIO (Option (UInt64 × UInt64)) := do
@@ -783,6 +823,148 @@ def readFileRange (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
   let maxAvail := fileSize - fileOff
   let want := if len < maxAvail then len else maxAvail
   readRangeBlocksLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa dstPa fileOff want 0
+
+private partial def collectDirBlockEntries
+    (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (ramImgBase partStartLba : UInt64) (sb : @& SuperInfo)
+    (dirBlkPa workBlkPa fInoBlkPa : UInt64)
+    (idx : UInt32) (maxEntries : Nat) (needle : String) (acc : List String) : BaseIO (List String) := do
+  if idx >= 256 || acc.length >= maxEntries then return acc
+  let ent ← dirEntryAt dirBlkPa idx
+  if (ent >>> 63) == 0 then return acc
+  let ino := dirEntryInode ent
+  let nOff := dirEntryNameOff ent
+  let nLen := dirEntryNameLen ent
+  let ftype := dirEntryFileType ent
+  let mut nextAcc := acc
+  if nLen > 0 then
+    match ← dirReadEntryName dirBlkPa nOff nLen with
+    | none => pure ()
+    | some name =>
+      if name != "." && name != ".." && (needle == "" || strContainsCi name needle) then
+        let fInfo ← loadInode isQemuVirt arena ramImgBase partStartLba sb ino workBlkPa fInoBlkPa
+        let isDir := (fInfo >>> 63) != 0 || ftype == 2
+        let fSz := fInfo &&& 0xFFFFFFFF
+        let tag := if isDir then name ++ "/" else name ++ "(" ++ Nat.repr fSz.toNat ++ ")"
+        nextAcc := tag :: nextAcc
+  collectDirBlockEntries isQemuVirt arena ramImgBase partStartLba sb dirBlkPa workBlkPa fInoBlkPa (idx + 1) maxEntries needle nextAcc
+
+private partial def collectDirAllBlocks
+    (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (ramImgBase partStartLba : UInt64) (sb : @& SuperInfo)
+    (dirInoBlkPa extWorkPa dirBlkPa workBlkPa fInoBlkPa : UInt64)
+    (curLblk numBlks : UInt64) (maxEntries : Nat) (needle : String) (acc : List String) : BaseIO (List String) := do
+  if curLblk >= numBlks || acc.length >= maxEntries then return acc
+  let mut nextAcc := acc
+  match ← lookupExtentBlock isQemuVirt arena ramImgBase partStartLba dirInoBlkPa extWorkPa curLblk with
+  | some (pblk, false) =>
+    if ← readPartitionBlock isQemuVirt arena ramImgBase partStartLba pblk dirBlkPa then
+      nextAcc ← collectDirBlockEntries isQemuVirt arena ramImgBase partStartLba sb dirBlkPa workBlkPa fInoBlkPa 0 maxEntries needle nextAcc
+  | _ => pure ()
+  collectDirAllBlocks isQemuVirt arena ramImgBase partStartLba sb dirInoBlkPa extWorkPa dirBlkPa workBlkPa fInoBlkPa (curLblk + 1) numBlks maxEntries needle nextAcc
+
+/-- Lists directory entries under `path` on a read-only Ext4 partition (`workAreaPa` >= `0x7000`). -/
+def listDirSummary (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (ramImgBase partStartLba workAreaPa : UInt64) (path : String)
+    (maxEntries : Nat := 40) (needle : String := "") : BaseIO String := do
+  let workBlkPa := workAreaPa + 0x0000
+  if !(← readPartitionBlock isQemuVirt arena ramImgBase partStartLba 0 workBlkPa) then
+    return "<rd-err>"
+  let sb ← parseSuperInfo workBlkPa
+  if !sb.isValid then return "<bad-sb>"
+  match ← resolveComponentsLoop isQemuVirt arena ramImgBase partStartLba sb workAreaPa 2 2 (splitSlashBytes path) with
+  | none => return "<none>"
+  | some (_, dirIno) =>
+    let extWorkPa   := workAreaPa + 0x1000
+    let dirBlkPa    := workAreaPa + 0x2000
+    let dirInoBlkPa := workAreaPa + 0x5000
+    let fInoBlkPa   := workAreaPa + 0x6000
+    let dInfo ← loadInode isQemuVirt arena ramImgBase partStartLba sb dirIno workBlkPa dirInoBlkPa
+    if (dInfo >>> 63) == 0 then return "<not-dir>"
+    let sizeLo := dInfo &&& 0xFFFFFFFF
+    let numBlks := (sizeLo + ext4BlockSize - 1) >>> 12
+    let capped := if numBlks <= 16 then numBlks else 16
+    let items ← collectDirAllBlocks isQemuVirt arena ramImgBase partStartLba sb dirInoBlkPa extWorkPa dirBlkPa workBlkPa fInoBlkPa 0 capped maxEntries needle []
+    return String.intercalate "," items.reverse
+
+/-- Reads up to `maxBytes` from `path` into `dstPa` (`workAreaPa` >= `0x7000`).
+    Returns `some (fileSize, bytesRead)` if found. -/
+def readPathHead (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (ramImgBase partStartLba workAreaPa dstPa maxBytes : UInt64) (path : String) : BaseIO (Option (UInt64 × UInt64)) := do
+  let workBlkPa := workAreaPa + 0x0000
+  if !(← readPartitionBlock isQemuVirt arena ramImgBase partStartLba 0 workBlkPa) then
+    return none
+  let sb ← parseSuperInfo workBlkPa
+  if !sb.isValid then return none
+  match ← resolveComponentsLoop isQemuVirt arena ramImgBase partStartLba sb workAreaPa 2 2 (splitSlashBytes path) with
+  | none => return none
+  | some (_, ino) =>
+    let inoBlkPa := workAreaPa + 0x3000
+    let info ← loadInode isQemuVirt arena ramImgBase partStartLba sb ino workBlkPa inoBlkPa
+    if info == 0 || (info >>> 63) != 0 then return none
+    let fileSize := info &&& 0xFFFFFFFF
+    let n ← readFileRange isQemuVirt arena ramImgBase partStartLba sb ino 0 maxBytes dstPa workAreaPa
+    return some (fileSize, n)
+
+private partial def readRangeFastLoop
+    (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa stage256kPa dstPa fileOff totalLen done : UInt64) :
+    BaseIO UInt64 := do
+  if done >= totalLen then return done
+  let curOff := fileOff + done
+  let lblk := curOff >>> 12
+  let blkOff := curOff &&& 0xFFF
+  let avail := ext4BlockSize - blkOff
+  let rem := totalLen - done
+  match ← lookupExtentRun isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa lblk with
+  | some (pblk, runLen, false) =>
+    let maxBlocks := rem >>> 12
+    if !isQemuVirt && ramImgBase == 0 && stage256kPa != 0 && blkOff == 0 && maxBlocks >= 2 && runLen >= 2 then
+      let c1 := if runLen < maxBlocks then runLen else maxBlocks
+      let wantBlocks := if c1 > 64 then (64 : UInt64) else c1
+      let res ← Ufs.readBlocks false arena stage256kPa 0 (partStartLba + pblk) wantBlocks
+      if (res >>> 32) == 1 && ((res >>> 8) &&& 0xFF) == 0 && ((res >>> 16) &&& 0xFF) == 0 then
+        let bytes := wantBlocks <<< 12
+        Hal.memmove (dstPa + done) stage256kPa bytes
+        readRangeFastLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa stage256kPa dstPa fileOff totalLen (done + bytes)
+      else
+        return done
+    else
+      let take := if avail < rem then avail else rem
+      if !(← readPartitionBlock isQemuVirt arena ramImgBase partStartLba pblk tmpBlkPa) then
+        return done
+      Hal.memmove (dstPa + done) (tmpBlkPa + blkOff) take
+      readRangeFastLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa stage256kPa dstPa fileOff totalLen (done + take)
+  | _ =>
+    let take := if avail < rem then avail else rem
+    Hal.memzero (dstPa + done) take
+    readRangeFastLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa stage256kPa dstPa fileOff totalLen (done + take)
+
+/-- Reads up to `maxBytes` starting at `fileOff` from `path` into `dstPa`.
+    When `stage256kPa != 0` (must be 4 KiB-aligned inside the S2MPU UFS window, >= 256 KiB),
+    uses multi-block `Ufs.readBlocks` up to 64 blocks (256 KiB) per UPIU. -/
+def readPathSliceFast (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (ramImgBase partStartLba workAreaPa stage256kPa dstPa fileOff maxBytes : UInt64)
+    (path : String) : BaseIO (Option (UInt64 × UInt64)) := do
+  let workBlkPa := workAreaPa + 0x0000
+  if !(← readPartitionBlock isQemuVirt arena ramImgBase partStartLba 0 workBlkPa) then
+    return none
+  let sb ← parseSuperInfo workBlkPa
+  if !sb.isValid then return none
+  match ← resolveComponentsLoop isQemuVirt arena ramImgBase partStartLba sb workAreaPa 2 2 (splitSlashBytes path) with
+  | none => return none
+  | some (_, ino) =>
+    let extWorkPa  := workAreaPa + 0x1000
+    let inoBlockPa := workAreaPa + 0x3000
+    let tmpBlkPa   := workAreaPa + 0x4000
+    let info ← loadInode isQemuVirt arena ramImgBase partStartLba sb ino workBlkPa inoBlockPa
+    if info == 0 || (info >>> 63) != 0 then return none
+    let fileSize := info &&& 0xFFFFFFFF
+    if fileOff >= fileSize || maxBytes == 0 then return some (fileSize, 0)
+    let avail := fileSize - fileOff
+    let want := if maxBytes < avail then maxBytes else avail
+    let n ← readRangeFastLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa stage256kPa dstPa fileOff want 0
+    return some (fileSize, n)
 
 /-! ## 5. QEMU & Hardware Self-Test (`Ext4.selfTestUfsExt4`) -/
 

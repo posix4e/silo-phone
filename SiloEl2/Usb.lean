@@ -813,7 +813,7 @@ def handleConsoleCmd (isQemuVirt isStallion : Bool) (faults : UInt64) (cmd : UIn
   else if cmd == 0x3F then -- '?'
     let liveB ← Hal.heapLive
     let peakB ← Hal.heapPeak
-    return "HELP cmds=[P,?,V,M,u,w,W,GF,GJ,F] board=" ++ board ++ " faults=" ++ Nat.repr faults.toNat ++
+    return "HELP cmds=[P,?,V,M,u,w,W,S,D,GF,GT,GS,GJ,F] board=" ++ board ++ " faults=" ++ Nat.repr faults.toNat ++
       " heap=" ++ Nat.repr liveB.toNat ++ "/" ++ Nat.repr peakB.toNat ++ "\n"
   else if cmd == 0x56 then -- 'V'
     return "VAULT 3-layer-ct=ON bincheck=STRICT board=" ++ board ++ "\n"
@@ -877,7 +877,7 @@ private def receiveEl1OverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
   let plen ← Hal.rd64LeMem (hdrPa + 8)
   let ehash ← Hal.rd64LeMem (hdrPa + 16)
   if plen == 0 || plen > 0x00200000 then return none
-  if !(← usbRxExactToMem arena isQemuVirt guestBase plen 5000) then return none
+  if !(← usbRxExactToMem arena isQemuVirt guestBase plen 15000) then return none
   let got ← Hal.fnv1a64Mem guestBase plen.toNat
   if got != ehash then return none
   Hal.dcacheCivac guestBase plen
@@ -908,7 +908,9 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
     (guestBase : UInt64 := 0)
     (onExtraCmd : UInt8 → BaseIO String := fun _ => pure "")
     (onEl1Loaded : UInt64 → UInt64 → BaseIO String := fun _ _ => pure "")
-    (onWifiJoin : UInt64 → ByteArray → ByteArray → BaseIO String := fun _ _ _ => pure "") : BaseIO Unit := do
+    (onWifiJoin : UInt64 → ByteArray → ByteArray → BaseIO String := fun _ _ _ => pure "")
+    (onEl1Tap : UInt32 → UInt32 → BaseIO String := fun _ _ => pure "")
+    (onEl1Scroll : UInt64 → BaseIO String := fun _ => pure "") : BaseIO Unit := do
   if !isQemuVirt then
     let _ ← pollEventsLoop arena 16 0
   match ← usbRxByte arena isQemuVirt with
@@ -922,7 +924,7 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
       usbTxChunked arena isQemuVirt hdr
       usbTxChunked arena isQemuVirt logBytes
       usbTxChunked arena isQemuVirt eofTag
-    else if c == 0x47 then -- 'G' ('F' = SILOEL1F, 'J' = Wi-Fi join)
+    else if c == 0x47 then -- 'G' ('F' = SILOEL1F, 'T' = tap, 'S' = scroll, 'J' = Wi-Fi join)
       let t0 ← Hal.timeMs
       match ← usbRxByteTimeout arena isQemuVirt t0 500 with
       | some 0x46 =>
@@ -932,6 +934,24 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
           if msg != "" then usbTxChunked arena isQemuVirt msg.toUTF8
         | none =>
           usbTxChunked arena isQemuVirt "EL1 FB LOAD: ERR stream/magic/hash\n".toUTF8
+      | some 0x54 =>
+        let tapBuf := scratchBase + 0x5840
+        if ← usbRxExactToMem arena isQemuVirt tapBuf 4 2000 then
+          let x := (← Hal.rd16LeMem tapBuf).toUInt32
+          let y := (← Hal.rd16LeMem (tapBuf + 2)).toUInt32
+          let msg ← onEl1Tap x y
+          if msg != "" then usbTxChunked arena isQemuVirt msg.toUTF8
+        else
+          usbTxChunked arena isQemuVirt "EL1 FB TAP: ERR timeout\n".toUTF8
+      | some 0x53 =>
+        let scrBuf := scratchBase + 0x5848
+        if ← usbRxExactToMem arena isQemuVirt scrBuf 2 2000 then
+          let raw := (← Hal.rd16LeMem scrBuf).toUInt64
+          let dyU64 : UInt64 := if raw >= 0x8000 then (0 : UInt64) - (65536 - raw) else raw
+          let msg ← onEl1Scroll dyU64
+          if msg != "" then usbTxChunked arena isQemuVirt msg.toUTF8
+        else
+          usbTxChunked arena isQemuVirt "EL1 FB SCROLL: ERR timeout\n".toUTF8
       | some 0x4A =>
         match ← receiveWifiJoinOverUsb arena isQemuVirt scratchBase with
         | some (devKey, ssid, psk) =>

@@ -125,8 +125,11 @@ def upiuTxnQueryRsp : UInt64 := 0x36
 def upiuFlagsRead   : UInt64 := 0x40
 def scsiOpRead10    : UInt64 := 0x28
 
-def queryFuncStdRead : UInt32 := 0x00000100
-def queryOpReadAttr  : UInt64 := 0x03
+def queryFuncStdRead  : UInt32 := 0x00000100
+def queryFuncStdWrite : UInt32 := 0x00008100
+def queryReadFlagInit : UInt32 := 0x00000105
+def querySetFlagInit  : UInt32 := 0x00000106
+def queryOpReadAttr   : UInt64 := 0x03
 
 def ufsBlockSize     : UInt64 := 4096
 def gptMagic         : UInt64 := 0x5452415020494645
@@ -491,6 +494,16 @@ def stageReadAttrUpiu (arena : @& Hal.UfsDmaArena) (attrIdn : UInt64) : BaseIO U
   Hal.wr32LeMem (cmdPa + 0x04) queryFuncStdRead
   Hal.wr32LeMem (cmdPa + 0x0C) (packBytes4 queryOpReadAttr attrIdn 0 0)
 
+private def stageQueryFlagUpiu (arena : @& Hal.UfsDmaArena) (qFunc qDw3 : UInt32) : BaseIO Unit := do
+  writeUtrdSlot0 arena utrdDw0NopOut utrdDw6Rsp utrdDw7Prdt0
+  let cmdPa := arenaCmdPa arena
+  let rspPa := arenaRspPa arena
+  Hal.memzero cmdPa 64
+  Hal.memzero rspPa 64
+  Hal.wr32LeMem (cmdPa + 0x00) queryReqUpiuDw0
+  Hal.wr32LeMem (cmdPa + 0x04) qFunc
+  Hal.wr32LeMem (cmdPa + 0x0C) qDw3
+
 private partial def fillPrdt4kLoop (prdtBase idx blocks dataPhysBase : UInt64) : BaseIO Unit := do
   if idx >= blocks then return ()
   let entryPa := prdtBase + idx * 16
@@ -677,6 +690,32 @@ def queryReadAttr (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (attrIdn : UI
   let rspDw5 ← Hal.rd32LeMem (arenaRspPa arena + 0x14)
   let attrVal : UInt64 := (bswap32 rspDw5.toUInt64).toUInt64
   return ((1 : UInt64) <<< 32) ||| attrVal
+
+private def queryFlagOp (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (qFunc qDw3 : UInt32) : BaseIO UInt64 := do
+  stageQueryFlagUpiu arena qFunc qDw3
+  if isQemuVirt then return 0
+  let res ← submitSlot0Limit false arena false 1000000
+  if (res >>> 32) != 1 then return res
+  let rspTxn := (res >>> 24) &&& 0xFF
+  let rspCode := (res >>> 16) &&& 0xFF
+  if rspTxn != upiuTxnQueryRsp || rspCode != 0 then
+    return ((0xE9 : UInt64) <<< 56) ||| (res &&& 0xFFFFFFFF)
+  let rspDw5 ← Hal.rd32LeMem (arenaRspPa arena + 0x14)
+  return ((1 : UInt64) <<< 32) ||| ((rspDw5.toUInt64 >>> 24) &&& 0xFF)
+
+private partial def pollDeviceInitDone (arena : @& Hal.UfsDmaArena) (attempts : UInt64) : BaseIO UInt64 := do
+  if attempts == 0 then return ((0xEA : UInt64) <<< 56) ||| 1
+  let r ← queryFlagOp false arena queryFuncStdRead queryReadFlagInit
+  if (r >>> 32) == 1 && (r &&& 0xFF) == 0 then
+    return ((1 : UInt64) <<< 32) ||| attempts
+  Hal.delayMs 5
+  pollDeviceInitDone arena (attempts - 1)
+
+def deviceInit (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) : BaseIO UInt64 := do
+  if isQemuVirt then return 0
+  let rSet ← queryFlagOp false arena queryFuncStdWrite querySetFlagInit
+  if (rSet >>> 32) != 1 then return rSet
+  pollDeviceInitDone arena 100
 
 private def readBlockOnce (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (lun lba : UInt64) : BaseIO UInt64 := do
   let dataPa := arenaDataPa arena

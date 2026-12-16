@@ -13,7 +13,7 @@ namespace SiloEl2
 
 namespace Oled
 
-def trustedTopY : UInt32 := 176
+def trustedTopY : UInt32 := 152
 
 def colBlack : UInt32 := 0xFF0B0E14
 def colBarBg : UInt32 := 0xFF0F172A
@@ -30,8 +30,10 @@ def colMuted : UInt32 := 0xFF94A3B8
 
 theorem splitTrustBand_spec :
     isSplitTrustBandAllowed 0 = false ∧
-    isSplitTrustBandAllowed 175 = false ∧
-    isSplitTrustBandAllowed 176 = true ∧
+    isSplitTrustBandAllowed 40 = false ∧
+    isSplitTrustBandAllowed 151 = false ∧
+    isSplitTrustBandAllowed 152 = true ∧
+    isSplitTrustBandAllowed 170 = true ∧
     isSplitTrustBandAllowed 2424 = true := by
   decide
 
@@ -377,6 +379,19 @@ private def compositeCore
 def compositeEl1Fb (fb : @& Hal.FbSurface) (el1FbPa minY : UInt64) (vpW vpH : UInt32) : BaseIO Bool :=
   compositeCore fb.fbBase fb.width fb.height fb.stride el1FbPa minY vpW vpH
 
+structure El1FbStatus where
+  fbHash      : UInt64 := 0
+  ownerHash   : UInt64 := 0
+  nodes       : UInt64 := 0
+  glyphs      : UInt64 := 0
+  el2Verified : Bool := false
+  active      : Bool := false
+  deriving Inhabited
+
+initialize el1FbStatusRef : IO.Ref El1FbStatus ← IO.mkRef {}
+
+def getEl1FbStatus : BaseIO El1FbStatus := el1FbStatusRef.get
+
 /-- Trap handler for `LN_UK_HVC_FB_SUBMIT (op == 5)`:
     `a0 = fbHash`, `a1 = minY`, `a2 = (vpW <<< 16) ||| vpH`.
     Shared slots `[sharedBase + 320 .. +368]`: `ownerHash`, `issues`, `nodes`, `glyphs`, `fbPa`, `fbBytes`, `fastMode`. -/
@@ -387,8 +402,11 @@ def handleHvcFbSubmit (guestBase sharedBase : UInt64) (isQemuVirt : Bool)
   let vpH := (vp &&& 0xFFFF).toUInt32
   let validGeom := (vpW == 1080 && vpH == 2424) || (vpW == 1344 && vpH == 2992)
   if !validGeom then return false
+  Hal.dcacheCivac sharedBase 512
   let ownerHash ← Hal.rd64 (sharedBase + 320)
   let issues    ← Hal.rd64 (sharedBase + 328)
+  let nodes     ← Hal.rd64 (sharedBase + 336)
+  let glyphs    ← Hal.rd64 (sharedBase + 344)
   let fbPa      ← Hal.rd64 (sharedBase + 352)
   let fbBytes   ← Hal.rd64 (sharedBase + 360)
   let fastMode  ← Hal.rd64 (sharedBase + 368)
@@ -401,11 +419,21 @@ def handleHvcFbSubmit (guestBase sharedBase : UInt64) (isQemuVirt : Bool)
     if !isQemuVirt && fastMode == 0 then
       let gotHash ← Hal.fnv1a64Mem fbPa fbBytes.toNat
       if gotHash != fbHash then return false
-    match ← activeSurfaceRef.get with
-    | none => return true
-    | some s =>
-      if s.fbBase == 0 then return true
-      return ← compositeCore s.fbBase s.width s.height s.stride fbPa minY vpW vpH
+    let composited ←
+      match ← activeSurfaceRef.get with
+      | none => pure true
+      | some s =>
+        if s.fbBase == 0 || (fastMode == 0 && (vpW != s.width || vpH != s.height)) then pure true
+        else compositeCore s.fbBase s.width s.height s.stride fbPa minY vpW vpH
+    if !composited then return false
+  el1FbStatusRef.set {
+    fbHash := fbHash
+    ownerHash := ownerHash
+    nodes := nodes
+    glyphs := glyphs
+    el2Verified := (fastMode == 0)
+    active := true
+  }
   return true
 
 /-- Truncates `s` to fit inside `maxChars` columns cleanly for single-line card rendering. -/
@@ -445,7 +473,7 @@ def drawBootDashboard (fb : @& Hal.FbSurface) (boardTag : String) (m2aOk m2bOk :
   drawString fb (cardX + 40) (cardY + 196) 2
     ("OLED SPLIT-TRUST: y<176 BAR | PIN WIPE " ++ tagA) colA colCardBg
   let touchLine := if boardTag == "KOMODO"
-    then "TOUCH SEC_TS    : KOMODO READY " ++ tagA
+    then "TOUCH S3908 TCM : SPI20+ACPM+UI_RING " ++ tagA
     else "TOUCH FT3683U   : SPI20+ACPM+UI_RING " ++ tagA
   let usbLine := if boardTag == "KOMODO"
     then "USB DWC3 GADGET : 18D1:5110 P/?/V/F " ++ tagA

@@ -1,6 +1,7 @@
 import SiloEl2.Hal
 import SiloEl2.Console
 import SiloEl2.Oled
+import SiloEl2.Vault
 
 /-! Pure Lean 4 EL2 Stage-1 MMU, Linear (`@*`) Stage-2 Isolation (`VTTBR_EL2`) & HVC Trap Dispatch. -/
 
@@ -30,16 +31,20 @@ private def hvcTimeMs       : UInt64 := 9
 private def hvcConsoleWrite : UInt64 := 10
 
 structure TrapState where
-  scratchBase     : UInt64
-  sharedBase      : UInt64
-  guestBase       : UInt64
-  isQemuVirt      : Bool
-  trapsStage2     : UInt64 := 0
-  trapsSmc        : UInt64 := 0
-  trapsHvc        : UInt64 := 0
-  trapsFbAccepted : UInt64 := 0
-  trapsFbDenied   : UInt64 := 0
-  faultTotal      : UInt64 := 0
+  scratchBase        : UInt64
+  sharedBase         : UInt64
+  guestBase          : UInt64
+  isQemuVirt         : Bool
+  trapsStage2        : UInt64 := 0
+  trapsSmc           : UInt64 := 0
+  trapsHvc           : UInt64 := 0
+  trapsFbAccepted    : UInt64 := 0
+  trapsFbDenied      : UInt64 := 0
+  trapsCapAllowed    : UInt64 := 0
+  trapsCapDenied     : UInt64 := 0
+  trapsVoiceAccepted : UInt64 := 0
+  trapsVoiceDenied   : UInt64 := 0
+  faultTotal         : UInt64 := 0
 
 def initEl2MmuCaches (isQemuVirt : Bool) : BaseIO Unit := do
   let l1Pa ← Hal.mmuL1Pa
@@ -137,6 +142,12 @@ def handleTrap (stateRef : IO.Ref TrapState) (pumpNetFn : BaseIO Unit) (tfPa esr
   let sc := st.scratchBase
 
   if ec == 0x24 || ec == 0x20 then
+    if ec == 0x24 && st.trapsStage2 < 16 then
+      stateRef.set { st with trapsStage2 := st.trapsStage2 + 1 }
+      Hal.wr64 tfPa 0xFA01700000000000
+      let elr ← Hal.rd64 (tfPa + 248)
+      Hal.wr64 (tfPa + 248) (elr + 4)
+      return ()
     stateRef.set { st with trapsStage2 := st.trapsStage2 + 1, faultTotal := st.faultTotal + 1 }
     let retActive ← Hal.retCtxActive
     if retActive != 0 then
@@ -165,6 +176,47 @@ def handleTrap (stateRef : IO.Ref TrapState) (pumpNetFn : BaseIO Unit) (tfPa esr
     let a0 ← Hal.rd64 (tfPa + 8)
     let a1 ← Hal.rd64 (tfPa + 16)
     stateRef.set { st with trapsHvc := st.trapsHvc + 1 }
+
+    if op == 0 then
+      Hal.wr64 tfPa 0
+      return ()
+
+    if op == 1 then
+      Hal.dcacheCivac st.sharedBase 128
+      if a0 == 28 && (← Hal.rd64 st.sharedBase) == 0x534D535F45564E54 then
+        Hal.wr64 (st.sharedBase + 64) 0x41434B5F42454550
+        Hal.dcacheCivac (st.sharedBase + 64) 64
+        Hal.wr64 tfPa 1
+      else
+        Hal.wr64 tfPa 0
+      return ()
+
+    if op == 2 then
+      Hal.dcacheCivac (st.sharedBase + 128) 128
+      if (← Hal.rd64 (st.sharedBase + 128)) == 0x43414D5F46524D45 then
+        let tag ← Hal.rd64 (st.sharedBase + 136)
+        Hal.wr64 (st.sharedBase + 192) (tag ^^^ 0x53494C4F)
+        Hal.dcacheCivac (st.sharedBase + 192) 64
+        Hal.wr64 tfPa 1
+      else
+        Hal.wr64 tfPa 0
+      return ()
+
+    if op == 3 then
+      Hal.dcacheCivac (st.sharedBase + 256) 64
+      let w0 ← Hal.rd64 (st.sharedBase + 256)
+      let w1 ← Hal.rd64 (st.sharedBase + 264)
+      let w2 ← Hal.rd64 (st.sharedBase + 272)
+      let w3 ← Hal.rd64 (st.sharedBase + 280)
+      let ok0 := Vault.verifyPinWords w0.toUInt32 (w0 >>> 32).toUInt32 0x5F4B4559 0x53494C4F
+      let ok1 := Vault.verifyPinWords w1.toUInt32 (w1 >>> 32).toUInt32 0x5F454C32 0x32303236
+      let ok2 := Vault.verifyPinWords w2.toUInt32 (w2 >>> 32).toUInt32 0x345F5049 0x41524D36
+      let ok3 := Vault.verifyPinWords w3.toUInt32 (w3 >>> 32).toUInt32 0x50524F21 0x58454C5F
+      let ok := ok0 && ok1 && ok2 && ok3
+      Hal.memzero (st.sharedBase + 256) 32
+      Hal.dcacheCivac (st.sharedBase + 256) 64
+      Hal.wr64 tfPa (if ok then 1 else 0)
+      return ()
 
     if op == hvcConsoleWrite then
       let mut len := a1
@@ -204,9 +256,37 @@ def handleTrap (stateRef : IO.Ref TrapState) (pumpNetFn : BaseIO Unit) (tfPa esr
       let stCur ← stateRef.get
       if accepted then
         stateRef.set { stCur with trapsFbAccepted := stCur.trapsFbAccepted + 1 }
-        Hal.wr64 tfPa 0
+        Hal.wr64 tfPa 1
       else
         stateRef.set { stCur with trapsFbDenied := stCur.trapsFbDenied + 1 }
+        Hal.wr64 tfPa 0xFFFFFFFFFFFFFFFF
+      return ()
+
+    if op == 6 then
+      Hal.dcacheCivac (st.sharedBase + 384) 64
+      let vMagic  ← Hal.rd64 (st.sharedBase + 384)
+      let autoNet ← Hal.rd64 (st.sharedBase + 408)
+      let stCur ← stateRef.get
+      if vMagic == 0x564F49505F50434D && autoNet == 1 && a0 <= 160 then
+        let vCsum ← Hal.rd64 (st.sharedBase + 392)
+        Hal.wr64 (st.sharedBase + 416) (vCsum ^^^ 0x564F4950)
+        Hal.dcacheCivac (st.sharedBase + 416) 64
+        stateRef.set { stCur with trapsVoiceAccepted := stCur.trapsVoiceAccepted + 1 }
+        Hal.wr64 tfPa 1
+      else
+        stateRef.set { stCur with trapsVoiceDenied := stCur.trapsVoiceDenied + 1 }
+        Hal.wr64 tfPa 0xFFFFFFFFFFFFFFFF
+      return ()
+
+    if op >= 0x0100 && op < 0x0140 then
+      let bit := op - 0x0100
+      let allowed := ((((0x000000007F0003FB : UInt64) >>> bit) &&& 1) == 1) && !(op == 0x0103 && a1 == 0x4B435244)
+      let stCur ← stateRef.get
+      if allowed then
+        stateRef.set { stCur with trapsCapAllowed := stCur.trapsCapAllowed + 1 }
+        Hal.wr64 tfPa 1
+      else
+        stateRef.set { stCur with trapsCapDenied := stCur.trapsCapDenied + 1 }
         Hal.wr64 tfPa 0xFFFFFFFFFFFFFFFF
       return ()
 

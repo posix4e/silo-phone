@@ -121,25 +121,182 @@ private def runStagedEl1 (scratchBase sharedBase guestBase stagedLen : UInt64) :
   return if raw == "" then "EL1 MirageOS rc=" ++ Nat.repr rc.toNat else raw
 
 private structure HwDashCtx where
-  fb          : Hal.FbSurface
-  boardTag    : String
-  pinGateOk   : Bool
-  ufsCap      : UInt64
-  pcieWord    : UInt64
-  touchWord   : UInt64
-  usbProbe    : UInt64
-  scratchBase : UInt64
-  sharedBase  : UInt64
-  guestBase   : UInt64
-  stagedLenRef : IO.Ref UInt64
+  fb               : Hal.FbSurface
+  boardTag         : String
+  isStallion       : Bool
+  pinGateOk        : Bool
+  ufsCap           : UInt64
+  pcieWord         : UInt64
+  touchWord        : UInt64
+  usbProbe         : UInt64
+  scratchBase      : UInt64
+  sharedBase       : UInt64
+  guestBase        : UInt64
+  stRef            : IO.Ref Stage2.TrapState
+  wRef             : IO.Ref WifiKexec.WdevState
+  stagedLenRef     : IO.Ref UInt64
+  el1FbReadyRef    : IO.Ref Bool
+  el1FbViewRef     : IO.Ref Bool
+  lastTouchDownRef : IO.Ref Bool
+  touchDownXRef    : IO.Ref UInt32
+  touchDownYRef    : IO.Ref UInt32
+  touchLastYRef    : IO.Ref UInt32
+  touchDraggedRef  : IO.Ref Bool
+  lockdownRef      : IO.Ref Bool
+  airplaneRef      : IO.Ref Bool
+  wifiEnRef        : IO.Ref Bool
+
+private def fmtInt64Str (v : UInt64) : String :=
+  if v >= 0x8000000000000000 then "-" ++ Nat.repr ((0 - v).toNat)
+  else Nat.repr v.toNat
+
+private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) :
+    BaseIO (UInt64 × UInt64 × UInt64 × UInt64 × UInt64 × UInt64) := do
+  WifiBoot.syncEl1WifiShm ctx.sharedBase ctx.wRef
+  let w ← ctx.wRef.get
+  let lockOn ← ctx.lockdownRef.get
+  let airOn  ← ctx.airplaneRef.get
+  let wifiOn ← ctx.wifiEnRef.get
+  let wifiReady : UInt64 := if w.active && w.dhcpIp != 0 then 1 else 0
+  let flags : UInt64 :=
+    (if lockOn then (1 : UInt64) else 0) |||
+    (if airOn then (2 : UInt64) else 0) |||
+    (if wifiOn then (4 : UInt64) else 0) |||
+    (wifiReady <<< 5)
+  let pack70 : UInt64 := (if w.booted then (2 : UInt64) else 0) <<< 36
+  Hal.wr64 (ctx.sharedBase + 512) 1
+  Hal.wr64 (ctx.sharedBase + 520) evType
+  Hal.wr64 (ctx.sharedBase + 528) evX
+  Hal.wr64 (ctx.sharedBase + 536) evY
+  Hal.wr64 (ctx.sharedBase + 544) flags
+  Hal.wr64 (ctx.sharedBase + 552) 0
+  Hal.wr64 (ctx.sharedBase + 560) pack70
+  Hal.wr64 (ctx.sharedBase + 568) 0
+  Hal.wr64 (ctx.sharedBase + 576) ((ctx.fb.width.toUInt64 <<< 16) ||| ctx.fb.height.toUInt64)
+  Hal.dcacheCivac ctx.sharedBase 1024
+  let t0 ← Hal.timeMs
+  let rc ← Hal.callEl1 ctx.guestBase (ctx.guestBase + 0x00300000) (ctx.scratchBase + 0x7F00)
+    ctx.sharedBase ctx.guestBase (ctx.guestBase + Stage2.guestSize)
+  let t1 ← Hal.timeMs
+  Hal.dcacheCivac (ctx.sharedBase + 640) 64
+  let actId    ← Hal.rd64 (ctx.sharedBase + 640)
+  let actArg   ← Hal.rd64 (ctx.sharedBase + 648)
+  let tab      ← Hal.rd64 (ctx.sharedBase + 656)
+  let scrollPx ← Hal.rd64 (ctx.sharedBase + 664)
+  return (rc, tab, actId, actArg, scrollPx, t1 - t0)
+
+private def handleEl1Action (ctx : HwDashCtx) (actId _actArg : UInt64) : BaseIO Bool := do
+  if actId == 13 then
+    let _ ← WifiBoot.scanWifiForUi ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef
+    return true
+  if actId == 14 then
+    let _ ← WifiBoot.joinWifiFromEl1Shm ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef ctx.stRef
+    return true
+  if actId == 15 then
+    WifiBoot.syncEl1WifiShm ctx.sharedBase ctx.wRef
+    return true
+  if actId == 1 then
+    ctx.lockdownRef.set !(← ctx.lockdownRef.get)
+    return true
+  if actId == 2 then
+    ctx.airplaneRef.set !(← ctx.airplaneRef.get)
+    return true
+  if actId == 3 then
+    ctx.wifiEnRef.set !(← ctx.wifiEnRef.get)
+    return true
+  return false
 
 private def handleHotLoadedEl1 (ctx : HwDashCtx) (plen ehash : UInt64) : BaseIO String := do
   ctx.stagedLenRef.set plen
-  let line ← runStagedEl1 ctx.scratchBase ctx.sharedBase ctx.guestBase plen
+  Hal.wr64 (ctx.sharedBase + 512) 0
+  Hal.dcacheCivac ctx.sharedBase 1024
+  let stBefore ← ctx.stRef.get
+  Console.clearEl1Capture ctx.scratchBase
+  Hal.dcacheCivac ctx.guestBase plen
+  Hal.icIallu
+  let t0 ← Hal.timeMs
+  let rc ← Hal.callEl1 ctx.guestBase (ctx.guestBase + 0x00300000) (ctx.scratchBase + 0x7F00)
+    ctx.sharedBase ctx.guestBase (ctx.guestBase + Stage2.guestSize)
+  let t1 ← Hal.timeMs
+  let stAfter ← ctx.stRef.get
+  let fbOk := stAfter.trapsFbAccepted - stBefore.trapsFbAccepted
+  if fbOk > 0 then
+    let fbSt ← Oled.getEl1FbStatus
+    ctx.el1FbReadyRef.set true
+    ctx.el1FbViewRef.set true
+    let fbDeny := stAfter.trapsFbDenied - stBefore.trapsFbDenied
+    let capOk := stAfter.trapsCapAllowed - stBefore.trapsCapAllowed
+    let capDn := stAfter.trapsCapDenied - stBefore.trapsCapDenied
+    let vOk := stAfter.trapsVoiceAccepted - stBefore.trapsVoiceAccepted
+    let vDn := stAfter.trapsVoiceDenied - stBefore.trapsVoiceDenied
+    let line1 :=
+      "EL1 FB LOAD: OK payload=" ++ Nat.repr plen.toNat ++
+      " passed=" ++ Nat.repr rc.toNat ++ "/8 ms=" ++ Nat.repr (t1 - t0).toNat ++
+      " fb_ok=" ++ Nat.repr fbOk.toNat ++ " fb_deny=" ++ Nat.repr fbDeny.toNat ++
+      " caps=" ++ Nat.repr capOk.toNat ++ "/" ++ Nat.repr capDn.toNat ++
+      " voice=" ++ Nat.repr vOk.toNat ++ "/" ++ Nat.repr vDn.toNat ++ "\n"
+    let line2 :=
+      "[EL2/SILO] EL1 FB PARITY: fb=" ++ Console.hex64Str fbSt.fbHash ++
+      " owner=" ++ Console.hex64Str fbSt.ownerHash ++
+      " nodes=" ++ Nat.repr fbSt.nodes.toNat ++
+      " glyphs=" ++ Nat.repr fbSt.glyphs.toNat ++
+      " issues=0" ++ (if fbSt.el2Verified then " el2_verify=MATCH" else "") ++ "\n"
+    let mut line3 := ""
+    let mut viewSt := fbSt
+    if rc == 8 && fbSt.el2Verified then
+      let (lRc, lTab, _, _, _, lMs) ← runEl1FbInteractiveStep ctx 0 0 0
+      viewSt ← Oled.getEl1FbStatus
+      line3 :=
+        "EL1 FB LIVE: rc=" ++ (if lRc == 1 then "0" else "1") ++
+        " vp=" ++ Nat.repr ctx.fb.width.toNat ++ "x" ++ Nat.repr ctx.fb.height.toNat ++
+        " tab=" ++ Nat.repr lTab.toNat ++ " ms=" ++ Nat.repr lMs.toNat ++
+        " fb=" ++ Console.hex64Str viewSt.fbHash ++
+        " nodes=" ++ Nat.repr viewSt.nodes.toNat ++
+        " glyphs=" ++ Nat.repr viewSt.glyphs.toNat ++ "\n"
+    let line4 :=
+      "EL1 FB VIEW: ON fb=" ++ Console.hex64Str viewSt.fbHash ++
+      " owner=" ++ Console.hex64Str viewSt.ownerHash ++
+      " nodes=" ++ Nat.repr viewSt.nodes.toNat ++
+      " glyphs=" ++ Nat.repr viewSt.glyphs.toNat ++ "\n"
+    Console.puts ctx.scratchBase "EL1 FB LOAD       : "; Console.puts ctx.scratchBase line2
+    return line1 ++ line2 ++ line3 ++ line4
+  ctx.el1FbReadyRef.set false
+  ctx.el1FbViewRef.set false
+  let cap ← Console.readEl1Capture ctx.scratchBase
+  let raw := match String.fromUTF8? cap with
+    | some s => trimCtrlTail s
+    | none => ""
+  let line := if raw == "" then "EL1 MirageOS rc=" ++ Nat.repr rc.toNat else raw
   Console.puts ctx.scratchBase "EL1 HOTLOAD       : "; Console.println ctx.scratchBase line
   Oled.drawBootDashboard ctx.fb ctx.boardTag ctx.pinGateOk true ctx.ufsCap ctx.pcieWord ctx.touchWord ctx.usbProbe line
   return "EL1 FB LOAD: OK plen=" ++ Nat.repr plen.toNat ++
     " hash=" ++ Console.hex64Str ehash ++ " out=" ++ line ++ "\n"
+
+private def handleEl1Tap (ctx : HwDashCtx) (x y : UInt32) : BaseIO String := do
+  if !(← ctx.el1FbReadyRef.get) then return "EL1 FB TAP: ERR not_ready\n"
+  ctx.el1FbViewRef.set true
+  let (_, tab0, actId, actArg, _, dt0) ← runEl1FbInteractiveStep ctx 1 x.toUInt64 y.toUInt64
+  let actDid ← handleEl1Action ctx actId actArg
+  let (tab, dtMs) ←
+    if actDid then
+      let (_, tab1, _, _, _, dt1) ← runEl1FbInteractiveStep ctx 0 0 0
+      pure (tab1, dt0 + dt1)
+    else
+      pure (tab0, dt0)
+  let fbSt ← Oled.getEl1FbStatus
+  return "EL1 FB TAP: x=" ++ Nat.repr x.toNat ++ " y=" ++ Nat.repr y.toNat ++
+    " tab=" ++ Nat.repr tab.toNat ++ " act=" ++ Nat.repr actId.toNat ++ "/" ++ Nat.repr actArg.toNat ++
+    " ms=" ++ Nat.repr dtMs.toNat ++ " fb=" ++ Console.hex64Str fbSt.fbHash ++
+    " nodes=" ++ Nat.repr fbSt.nodes.toNat ++ " glyphs=" ++ Nat.repr fbSt.glyphs.toNat ++ "\n"
+
+private def handleEl1Scroll (ctx : HwDashCtx) (dyU64 : UInt64) : BaseIO String := do
+  if !(← ctx.el1FbReadyRef.get) then return "EL1 FB SCROLL: ERR not_ready\n"
+  ctx.el1FbViewRef.set true
+  let (_, tab, _, _, scrPx, dtMs) ← runEl1FbInteractiveStep ctx 2 dyU64 0
+  let fbSt ← Oled.getEl1FbStatus
+  return "EL1 FB SCROLL: dy=" ++ fmtInt64Str dyU64 ++
+    " scroll=" ++ fmtInt64Str scrPx ++ " tab=" ++ Nat.repr tab.toNat ++
+    " ms=" ++ Nat.repr dtMs.toNat ++ " fb=" ++ Console.hex64Str fbSt.fbHash ++ "\n"
 
 private def fmtOptSpan (opt : Option (UInt64 × UInt64)) : String :=
   match opt with
@@ -153,6 +310,8 @@ private def runLiveUfsProbe (scratchBase : UInt64) (isStallion : Bool) : BaseIO 
   let cap ← Ufs.probeCaps false
   let st ← Ufs.probeStatus false
   let wake ← Ufs.ufsWakeAndLinkup false
+  let _ ← Ufs.nopPing false ufsArena
+  let _ ← Ufs.deviceInit false ufsArena
   let gpt ← Ufs.readGpt false ufsArena
   let sup ← Ufs.findGptPartition false ufsArena "super"
   let lpVa ← match sup with
@@ -181,40 +340,82 @@ private def runLivePcieProbe (scratchBase : UInt64) : BaseIO String := do
     " bp=" ++ Console.hex64Str bp ++ " erom=" ++ Console.hex64Str erom ++ "\n"
 
 private partial def runHwInteractiveLoop
-    (fb : @& Hal.FbSurface) (touchBus : @& Hal.SpiTouchBus) (usbArena : @& Hal.UsbDmaArena)
-    (stRef : IO.Ref Stage2.TrapState) (wRef : IO.Ref WifiKexec.WdevState)
-    (scratchBase sharedBase guestBase touchCrcMode : UInt64)
-    (touchOnline isStallion : Bool)
+    (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus) (usbArena : @& Hal.UsbDmaArena)
+    (touchCrcMode touchMaxX touchMaxY : UInt64) (touchOnline : Bool)
     (onExtraCmd : UInt8 → BaseIO String)
     (onEl1Loaded : UInt64 → UInt64 → BaseIO String)
     (onWifiJoin : UInt64 → ByteArray → ByteArray → BaseIO String)
-    (taps : UInt64) : BaseIO Unit := do
-  let stNow ← stRef.get
-  Usb.pollConsoleOnce usbArena false isStallion scratchBase stNow.faultTotal guestBase onExtraCmd onEl1Loaded onWifiJoin
-  let wNow ← wRef.get
+    (onEl1Tap : UInt32 → UInt32 → BaseIO String)
+    (onEl1Scroll : UInt64 → BaseIO String)
+    (taps pollTick : UInt64) : BaseIO Unit := do
+  let stNow ← ctx.stRef.get
+  Usb.pollConsoleOnce usbArena false ctx.isStallion ctx.scratchBase stNow.faultTotal ctx.guestBase
+    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll
+  let wNow ← ctx.wRef.get
   if wNow.active && wNow.booted then
-    WifiKexec.pollWifiDevOnce wRef stRef
+    WifiKexec.pollWifiDevOnce ctx.wRef ctx.stRef
   if ← Usb.isVolDownPressed false then
     let _ ← Usb.rebootToFastboot false
     return ()
   let nextTaps ←
     if touchOnline then do
-      let ev ← Touch.focalPoll false touchBus touchCrcMode
+      let ev ←
+        if ctx.isStallion then Touch.focalPoll false touchBus touchCrcMode
+        else Touch.s3908Poll false touchBus touchMaxX touchMaxY ctx.fb.width.toUInt64 ctx.fb.height.toUInt64 ((pollTick &&& 7) == 0)
       let stCode := ev >>> 32
-      if stCode == 1 || stCode == 2 then do
+      if stCode == 1 then do
         let px := (ev &&& 0xFFFF).toUInt32
         let py := ((ev >>> 16) &&& 0xFFFF).toUInt32
-        let _ ← Touch.pushUiRingEvent sharedBase Touch.uiEvTap px py
+        let _ ← Touch.pushUiRingEvent ctx.sharedBase Touch.uiEvTap px py
         let tNext := taps + 1
-        if stCode == 1 then
-          Oled.drawTouchFeedback fb px py tNext
-        pure tNext
+        if (← ctx.el1FbViewRef.get) then
+          if !(← ctx.lastTouchDownRef.get) then
+            ctx.lastTouchDownRef.set true
+            ctx.touchDownXRef.set px
+            ctx.touchDownYRef.set py
+            ctx.touchLastYRef.set py
+            ctx.touchDraggedRef.set false
+          else
+            let downY ← ctx.touchDownYRef.get
+            let lastY ← ctx.touchLastYRef.get
+            if py >= Oled.trustedTopY && downY >= Oled.trustedTopY && downY + 170 < ctx.fb.height then
+              if lastY >= py + 48 then
+                let dy : UInt64 := (lastY - py).toUInt64
+                ctx.touchLastYRef.set py
+                ctx.touchDraggedRef.set true
+                let _ ← runEl1FbInteractiveStep ctx 2 dy 0
+              else if py >= lastY + 48 then
+                let dy : UInt64 := (0 : UInt64) - (py - lastY).toUInt64
+                ctx.touchLastYRef.set py
+                ctx.touchDraggedRef.set true
+                let _ ← runEl1FbInteractiveStep ctx 2 dy 0
+          pure tNext
+        else
+          Oled.drawTouchFeedback ctx.fb px py tNext
+          pure tNext
+      else if stCode == 2 || (ctx.isStallion && stCode == 3 && (← ctx.lastTouchDownRef.get)) then do
+        let wasDown ← ctx.lastTouchDownRef.get
+        ctx.lastTouchDownRef.set false
+        if wasDown && (← ctx.el1FbViewRef.get) then
+          let dragged ← ctx.touchDraggedRef.get
+          let downX ← ctx.touchDownXRef.get
+          let downY ← ctx.touchDownYRef.get
+          ctx.touchDraggedRef.set false
+          if !dragged && downY >= Oled.trustedTopY then
+            let (_, _, actId, actArg, _, _) ← runEl1FbInteractiveStep ctx 1 downX.toUInt64 downY.toUInt64
+            if ← handleEl1Action ctx actId actArg then
+              let _ ← runEl1FbInteractiveStep ctx 0 0 0
+        else
+          ctx.touchDraggedRef.set false
+        let _ ← Touch.pushUiRingEvent ctx.sharedBase Touch.uiEvTap 0 0
+        pure (taps + 1)
       else
         pure taps
     else
       pure taps
   Hal.delayMs (if wNow.active then 1 else 2)
-  runHwInteractiveLoop fb touchBus usbArena stRef wRef scratchBase sharedBase guestBase touchCrcMode touchOnline isStallion onExtraCmd onEl1Loaded onWifiJoin nextTaps
+  runHwInteractiveLoop ctx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
+    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll nextTaps (pollTick + 1)
 
 @[export silo_el2_lean_main]
 def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
@@ -266,6 +467,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
 
   let fb ← Oled.probeSplash fdt.isQemuVirt fdt.isStallion
   let isStallion := fdt.isStallion || (!fdt.isQemuVirt && fb.width == 1080 && fb.height == 2424)
+  wRef.set { (← wRef.get) with isStallion := isStallion }
   let boardTag := if fdt.isQemuVirt then "QEMU-VIRT" else if isStallion then "STALLION" else "KOMODO"
   Console.puts scratchBase "OLED FB           : base="; Console.putHex64 scratchBase fb.fbBase
   Console.puts scratchBase " "; Console.putDec scratchBase fb.width.toUInt64
@@ -361,14 +563,20 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     Console.puts scratchBase " pcie="; Console.putHex64 scratchBase pcieWord; Console.println scratchBase ""
 
     let touchBus := Touch.mkStallionTouchBus ()
-    let acpmOk := isStallion && (← Hal.probeRd32 0x1511002C) != 0xDEADFA17 && (← Hal.probeRd32 0x1100101C) != 0xDEADFA17
+    let acpmOk := (← Hal.probeRd32 0x1511002C) != 0xDEADFA17 && (← Hal.probeRd32 0x1100101C) != 0xDEADFA17
     let touchPwr ← if acpmOk then Touch.acpmPowerOnTouch false touchBus else pure 0xDEADFA17
-    let spiOk := isStallion && (← Hal.probeRd32 0x111D0000) != 0xDEADFA17 && (← Hal.probeRd32 0x15060000) != 0xDEADFA17
-    let touchInitWord ← if spiOk then Touch.focalInit false touchBus else pure 0xDEADFA17
+    let spiOk := (← Hal.probeRd32 0x111D0000) != 0xDEADFA17 && (← Hal.probeRd32 0x15060000) != 0xDEADFA17
+    let touchInitWord ←
+      if spiOk then
+        if isStallion then Touch.focalInit false touchBus else Touch.s3908Init false touchBus
+      else pure 0xDEADFA17
     let touchCrcMode := (touchInitWord >>> 40) &&& 0xFF
+    let touchMaxX := if !isStallion && (touchInitWord &&& 0xFFFF) > 0 then touchInitWord &&& 0xFFFF else 13439
+    let touchMaxY := if !isStallion && ((touchInitWord >>> 16) &&& 0xFFFF) > 0 then (touchInitWord >>> 16) &&& 0xFFFF else 29919
     let touchOnline := (touchInitWord >>> 48) == 1
     Console.puts scratchBase "HW Touch          : pwr="; Console.putHex64 scratchBase touchPwr
-    Console.puts scratchBase " focal="; Console.putHex64 scratchBase touchInitWord; Console.println scratchBase ""
+    if isStallion then Console.puts scratchBase " focal=" else Console.puts scratchBase " s3908="
+    Console.putHex64 scratchBase touchInitWord; Console.println scratchBase ""
 
     let tPreOled ← Hal.timeMs
     Oled.drawTrustedTopBar fb boardTag false true 0
@@ -383,9 +591,20 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       if usbProbe != 0xDEADFA17 then Usb.usbInit usbArena false isStallion
       else pure 0xDEADFA17
     Console.puts scratchBase "HW Usb DWC3       : "; Console.putHex64 scratchBase usbInitWord; Console.println scratchBase ""
+    let el1FbReadyRef ← IO.mkRef false
+    let el1FbViewRef ← IO.mkRef false
+    let lastTouchDownRef ← IO.mkRef false
+    let touchDownXRef ← IO.mkRef (0 : UInt32)
+    let touchDownYRef ← IO.mkRef (0 : UInt32)
+    let touchLastYRef ← IO.mkRef (0 : UInt32)
+    let touchDraggedRef ← IO.mkRef false
+    let lockdownRef ← IO.mkRef true
+    let airplaneRef ← IO.mkRef false
+    let wifiEnRef ← IO.mkRef true
     let dashCtx : HwDashCtx := {
       fb := fb
       boardTag := boardTag
+      isStallion := isStallion
       pinGateOk := pinGateOk
       ufsCap := ufsCap
       pcieWord := pcieWord
@@ -394,7 +613,19 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       scratchBase := scratchBase
       sharedBase := sharedBase
       guestBase := guestBase
+      stRef := stRef
+      wRef := wRef
       stagedLenRef := stagedLenRef
+      el1FbReadyRef := el1FbReadyRef
+      el1FbViewRef := el1FbViewRef
+      lastTouchDownRef := lastTouchDownRef
+      touchDownXRef := touchDownXRef
+      touchDownYRef := touchDownYRef
+      touchLastYRef := touchLastYRef
+      touchDraggedRef := touchDraggedRef
+      lockdownRef := lockdownRef
+      airplaneRef := airplaneRef
+      wifiEnRef := wifiEnRef
     }
     let onExtraCmd : UInt8 → BaseIO String := fun c => do
       if c == 0x4D then -- 'M'
@@ -406,18 +637,27 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       else if c == 0x77 then -- 'w'
         runLivePcieProbe dashCtx.scratchBase
       else if c == 0x57 then -- 'W'
-        WifiBoot.bootWifiFromUfs dashCtx.scratchBase isStallion wRef
+        let msg ← WifiBoot.bootWifiFromUfs dashCtx.scratchBase isStallion wRef
+        WifiBoot.syncEl1WifiShm dashCtx.sharedBase wRef
+        return msg
       else if c == 0x53 then -- 'S'
-        WifiBoot.scanWifiDiag wRef
+        let msg ← WifiBoot.scanWifiDiag dashCtx.scratchBase dashCtx.sharedBase isStallion wRef
+        if ← dashCtx.el1FbViewRef.get then
+          let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
+        return msg
       else if c == 0x44 then -- 'D'
         WifiBoot.checkLinkDiag wRef
       else
         return ""
     let onEl1Loaded : UInt64 → UInt64 → BaseIO String := handleHotLoadedEl1 dashCtx
+    let onEl1Tap : UInt32 → UInt32 → BaseIO String := handleEl1Tap dashCtx
+    let onEl1Scroll : UInt64 → BaseIO String := handleEl1Scroll dashCtx
     let onWifiJoin : UInt64 → ByteArray → ByteArray → BaseIO String := fun devKey ssid psk => do
-      let msg ← WifiBoot.joinWifiAndDhcp dashCtx.scratchBase isStallion wRef stRef devKey ssid psk
+      let msg ← WifiBoot.joinWifiAndDhcp dashCtx.scratchBase isStallion wRef stRef devKey ssid psk dashCtx.sharedBase
       let wUp ← wRef.get
-      if wUp.active && wUp.dhcpIp != 0 then
+      if ← dashCtx.el1FbViewRef.get then
+        let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
+      else if wUp.active && wUp.dhcpIp != 0 then
         let ipStr := "WIFI SDV1 :5111 IP=" ++
           Nat.repr ((wUp.dhcpIp >>> 24) &&& 0xFF).toNat ++ "." ++
           Nat.repr ((wUp.dhcpIp >>> 16) &&& 0xFF).toNat ++ "." ++
@@ -425,7 +665,8 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
           Nat.repr (wUp.dhcpIp &&& 0xFF).toNat
         Oled.drawBootDashboard dashCtx.fb dashCtx.boardTag dashCtx.pinGateOk true dashCtx.ufsCap dashCtx.pcieWord dashCtx.touchWord dashCtx.usbProbe ipStr
       return msg
-    runHwInteractiveLoop dashCtx.fb touchBus usbArena stRef wRef dashCtx.scratchBase dashCtx.sharedBase dashCtx.guestBase touchCrcMode touchOnline isStallion onExtraCmd onEl1Loaded onWifiJoin 0
+    runHwInteractiveLoop dashCtx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
+      onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll 0 0
     return ()
 
   let w ← wRef.get
@@ -434,19 +675,32 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   Oled.drawBootDashboard fb boardTag pinGateOk true (if w.booted then 1 else 0) (if w.active then 1 else 0) 0 0
     ("WIFI KEXEC #" ++ Nat.repr w.kexecCount.toNat)
   let touchBus := Touch.mkStallionTouchBus ()
-  let acpmOk := isStallion && (← Hal.probeRd32 0x1511002C) != 0xDEADFA17 && (← Hal.probeRd32 0x1100101C) != 0xDEADFA17
+  let acpmOk := (← Hal.probeRd32 0x1511002C) != 0xDEADFA17 && (← Hal.probeRd32 0x1100101C) != 0xDEADFA17
   let _ ← if acpmOk then Touch.acpmPowerOnTouch false touchBus else pure 0xDEADFA17
-  let spiOk := isStallion && (← Hal.probeRd32 0x111D0000) != 0xDEADFA17 && (← Hal.probeRd32 0x15060000) != 0xDEADFA17
-  let touchInitWord ← if spiOk then Touch.focalInit false touchBus else pure 0xDEADFA17
+  let spiOk := (← Hal.probeRd32 0x111D0000) != 0xDEADFA17 && (← Hal.probeRd32 0x15060000) != 0xDEADFA17
+  let touchInitWord ←
+    if spiOk then
+      if isStallion then Touch.focalInit false touchBus else Touch.s3908Init false touchBus
+    else pure 0xDEADFA17
   let touchCrcMode := (touchInitWord >>> 40) &&& 0xFF
+  let touchMaxX := if !isStallion && (touchInitWord &&& 0xFFFF) > 0 then touchInitWord &&& 0xFFFF else 13439
+  let touchMaxY := if !isStallion && ((touchInitWord >>> 16) &&& 0xFFFF) > 0 then (touchInitWord >>> 16) &&& 0xFFFF else 29919
   let touchOnline := (touchInitWord >>> 48) == 1
   let usbArena := Hal.mkUsbDmaArena (← Hal.usbDmaPa)
   let _ ← Usb.usbInit usbArena false isStallion
+  let postExtra : UInt8 → BaseIO String := fun c => do
+    if c == 0x75 then runLiveUfsProbe scratchBase isStallion
+    else if c == 0x77 then runLivePcieProbe scratchBase
+    else if c == 0x53 then WifiBoot.scanWifiDiag scratchBase sharedBase isStallion wRef
+    else if c == 0x44 then WifiBoot.checkLinkDiag wRef
+    else return ""
   let hwTick : BaseIO Unit := do
     let stNow ← stRef.get
-    Usb.pollConsoleOnce usbArena false isStallion scratchBase stNow.faultTotal guestBase (fun _ => pure "") (fun _ _ => pure "")
+    Usb.pollConsoleOnce usbArena false isStallion scratchBase stNow.faultTotal guestBase postExtra
     if touchOnline then
-      let ev ← Touch.focalPoll false touchBus touchCrcMode
+      let ev ←
+        if isStallion then Touch.focalPoll false touchBus touchCrcMode
+        else Touch.s3908Poll false touchBus touchMaxX touchMaxY fb.width.toUInt64 fb.height.toUInt64 true
       let stCode := ev >>> 32
       if stCode == 1 || stCode == 2 then
         let px := (ev &&& 0xFFFF).toUInt32

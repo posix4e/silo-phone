@@ -523,6 +523,286 @@ def focalInit (isQemuVirt : Bool) (bus : @& Hal.SpiTouchBus) : BaseIO UInt64 := 
   Hal.delayMs 150
   pollProbeLoop bus.spiBase 15
 
+/-! ## 4B. Synaptics `S3908` (`S3908TG`) TCM v1 SPI20 Driver (`komodo`) -/
+
+def tcmV1Marker         : UInt64 := 0xA5
+def tcmStatusIdle       : UInt64 := 0x00
+def tcmStatusOk         : UInt64 := 0x01
+def tcmStatusContRead   : UInt64 := 0x03
+def tcmReportIdentify   : UInt64 := 0x10
+def tcmReportTouch      : UInt64 := 0x11
+def tcmCmdContinueWrite : UInt64 := 0x01
+def tcmCmdIdentify      : UInt64 := 0x02
+def tcmCmdEnableReport  : UInt64 := 0x05
+def tcmCmdGetAppInfo    : UInt64 := 0x20
+def tcmCmdSetTouchCfg   : UInt64 := 0x26
+def tcmCmdExitDeepSleep : UInt64 := 0x2D
+
+@[inline] private def tcmCsAssert (spiBase : UInt64) : BaseIO Unit := do
+  Hal.wr32 (spiBase + regSlaveSel) 0
+  spinDelay spiBase 64
+
+@[inline] private def tcmCsDeassert (spiBase : UInt64) : BaseIO Unit := do
+  Hal.wr32 (spiBase + regSlaveSel) 1
+  spinDelay spiBase 32
+
+private partial def tcmReadPackedLoop (spiBase : UInt64) (rem shift acc : UInt64) : BaseIO UInt64 := do
+  if rem == 0 then return acc
+  let r ← spiXferByte spiBase 0xFF
+  let b := r &&& 0xFF
+  tcmReadPackedLoop spiBase (rem - 1) (shift + 8) (acc ||| (b <<< shift))
+
+private partial def tcmDrainBytes (spiBase : UInt64) (rem : UInt32) : BaseIO Unit := do
+  if rem == 0 then return ()
+  let _ ← spiXferByte spiBase 0xFF
+  tcmDrainBytes spiBase (rem - 1)
+
+private def tcmReadHdr4 (spiBase : UInt64) : BaseIO UInt64 := do
+  tcmCsAssert spiBase
+  let hdr ← tcmReadPackedLoop spiBase 4 0 0
+  tcmCsDeassert spiBase
+  return hdr
+
+private partial def tcmSendZeros (spiBase : UInt64) (rem : UInt32) : BaseIO Unit := do
+  if rem == 0 then return ()
+  let _ ← spiXferByte spiBase 0x00
+  tcmSendZeros spiBase (rem - 1)
+
+private partial def tcmV1ContinueWriteZeros (spiBase : UInt64) (rem : UInt64) : BaseIO Unit := do
+  if rem == 0 then return ()
+  let chunk : UInt64 := if rem >= 15 then 15 else rem
+  spinDelay spiBase 500
+  tcmCsAssert spiBase
+  let _ ← spiXferByte spiBase tcmCmdContinueWrite
+  tcmSendZeros spiBase chunk.toUInt32
+  tcmCsDeassert spiBase
+  tcmV1ContinueWriteZeros spiBase (rem - chunk)
+
+private partial def tcmV1WaitResp (spiBase : UInt64) (tries : UInt32) : BaseIO UInt64 := do
+  if tries == 0 then return 0
+  Hal.delayMs 2
+  let hdr ← tcmReadHdr4 spiBase
+  let m    := hdr &&& 0xFF
+  let code := (hdr >>> 8) &&& 0xFF
+  let b2   := (hdr >>> 16) &&& 0xFF
+  let b3   := (hdr >>> 24) &&& 0xFF
+  let len  := b2 ||| (b3 <<< 8)
+  if m != tcmV1Marker || code == tcmStatusIdle then
+    tcmV1WaitResp spiBase (tries - 1)
+  else if code >= tcmReportIdentify then
+    if len > 0 && len <= 256 then
+      spinDelay spiBase 500
+      tcmCsAssert spiBase
+      tcmDrainBytes spiBase (len + 3).toUInt32
+      tcmCsDeassert spiBase
+    tcmV1WaitResp spiBase (tries - 1)
+  else
+    if len > 0 && len <= 256 then
+      spinDelay spiBase 500
+      tcmCsAssert spiBase
+      tcmDrainBytes spiBase (len + 3).toUInt32
+      tcmCsDeassert spiBase
+    return hdr
+
+private partial def tcmV1WaitAppInfoHdr (spiBase : UInt64) (tries : UInt32) : BaseIO UInt64 := do
+  if tries == 0 then return 0
+  Hal.delayMs 2
+  let hdr ← tcmReadHdr4 spiBase
+  let m    := hdr &&& 0xFF
+  let code := (hdr >>> 8) &&& 0xFF
+  let b2   := (hdr >>> 16) &&& 0xFF
+  let b3   := (hdr >>> 24) &&& 0xFF
+  let len  := b2 ||| (b3 <<< 8)
+  if m != tcmV1Marker || code == tcmStatusIdle then
+    tcmV1WaitAppInfoHdr spiBase (tries - 1)
+  else if code == tcmStatusOk then
+    return hdr
+  else
+    if len > 0 && len <= 256 then
+      spinDelay spiBase 500
+      tcmCsAssert spiBase
+      tcmDrainBytes spiBase (len + 3).toUInt32
+      tcmCsDeassert spiBase
+    tcmV1WaitAppInfoHdr spiBase (tries - 1)
+
+private def tcmV1GetAppInfo (spiBase : UInt64) : BaseIO UInt64 := do
+  tcmCsAssert spiBase
+  let _ ← spiXferByte spiBase tcmCmdGetAppInfo
+  let _ ← spiXferByte spiBase 0x00
+  let _ ← spiXferByte spiBase 0x00
+  tcmCsDeassert spiBase
+  let hdr ← tcmV1WaitAppInfoHdr spiBase 25
+  let m    := hdr &&& 0xFF
+  let code := (hdr >>> 8) &&& 0xFF
+  let b2   := (hdr >>> 16) &&& 0xFF
+  let b3   := (hdr >>> 24) &&& 0xFF
+  let len  := b2 ||| (b3 <<< 8)
+  if m == tcmV1Marker && code == tcmStatusOk && len >= 36 && len <= 256 then
+    spinDelay spiBase 500
+    tcmCsAssert spiBase
+    let _  ← spiXferByte spiBase 0xFF
+    let _  ← spiXferByte spiBase 0xFF
+    let _  ← tcmReadPackedLoop spiBase 8 0 0
+    let w1 ← tcmReadPackedLoop spiBase 8 0 0
+    let _  ← tcmReadPackedLoop spiBase 8 0 0
+    let _  ← tcmReadPackedLoop spiBase 8 0 0
+    let w4 ← tcmReadPackedLoop spiBase 4 0 0
+    let extra : UInt64 := len - 36 + 1
+    tcmDrainBytes spiBase extra.toUInt32
+    tcmCsDeassert spiBase
+    let sz   : UInt64 := (w1 >>> 32) &&& 0xFFFF
+    let cfgS : UInt64 := if sz >= 14 && sz <= 512 then sz else 128
+    let maxX : UInt64 := w4 &&& 0xFFFF
+    let maxY : UInt64 := (w4 >>> 16) &&& 0xFFFF
+    return (cfgS <<< 32) ||| (maxY <<< 16) ||| maxX
+  else
+    if m == tcmV1Marker && len > 0 && len <= 256 then
+      spinDelay spiBase 500
+      tcmCsAssert spiBase
+      tcmDrainBytes spiBase (len + 3).toUInt32
+      tcmCsDeassert spiBase
+    return ((128 : UInt64) <<< 32) ||| ((29919 : UInt64) <<< 16) ||| 13439
+
+private def tcmV1SendTouchReportConfig (spiBase totalLen : UInt64) : BaseIO UInt64 := do
+  Hal.delayMs 5
+  tcmCsAssert spiBase
+  let _ ← spiXferByte spiBase tcmCmdSetTouchCfg
+  let _ ← spiXferByte spiBase (totalLen &&& 0xFF)
+  let _ ← spiXferByte spiBase ((totalLen >>> 8) &&& 0xFF)
+  let _ ← spiXferByte spiBase 0x18
+  let _ ← spiXferByte spiBase 0x08
+  let _ ← spiXferByte spiBase 0x01
+  let _ ← spiXferByte spiBase 0x06
+  let _ ← spiXferByte spiBase 0x08
+  let _ ← spiXferByte spiBase 0x07
+  let _ ← spiXferByte spiBase 0x08
+  let _ ← spiXferByte spiBase 0x08
+  let _ ← spiXferByte spiBase 0x10
+  let _ ← spiXferByte spiBase 0x09
+  let _ ← spiXferByte spiBase 0x10
+  let _ ← spiXferByte spiBase 0x03
+  let _ ← spiXferByte spiBase 0x00
+  tcmCsDeassert spiBase
+  let padLen : UInt64 := if totalLen > 13 then totalLen - 13 else 0
+  tcmV1ContinueWriteZeros spiBase padLen
+  tcmV1WaitResp spiBase 25
+
+private def tcmV1EnableTouchReport (spiBase : UInt64) : BaseIO UInt64 := do
+  Hal.delayMs 5
+  tcmCsAssert spiBase
+  let _ ← spiXferByte spiBase tcmCmdExitDeepSleep
+  let _ ← spiXferByte spiBase 0x00
+  let _ ← spiXferByte spiBase 0x00
+  tcmCsDeassert spiBase
+  let _ ← tcmV1WaitResp spiBase 15
+  Hal.delayMs 5
+  tcmCsAssert spiBase
+  let _ ← spiXferByte spiBase tcmCmdEnableReport
+  let _ ← spiXferByte spiBase 0x01
+  let _ ← spiXferByte spiBase 0x00
+  let _ ← spiXferByte spiBase tcmReportTouch
+  tcmCsDeassert spiBase
+  tcmV1WaitResp spiBase 25
+
+def decodeS3908TouchPayload (payloadLo maxX maxY fbW fbH : UInt64) : UInt64 :=
+  let numActive := payloadLo &&& 0xFF
+  let cls       := (payloadLo >>> 16) &&& 0xFF
+  let xRaw      := (payloadLo >>> 24) &&& 0xFFFF
+  let yRaw      := (payloadLo >>> 40) &&& 0xFFFF
+  if numActive == 0 || cls == 0 then
+    (2 : UInt64) <<< 32
+  else
+    let sx := if maxX > 0 && fbW > 1 then (xRaw * (fbW - 1)) / maxX else xRaw
+    let sy := if maxY > 0 && fbH > 1 then (yRaw * (fbH - 1)) / maxY else yRaw
+    let px := if fbW > 0 && sx >= fbW then fbW - 1 else sx
+    let py := if fbH > 0 && sy >= fbH then fbH - 1 else sy
+    ((1 : UInt64) <<< 32) ||| ((py &&& 0xFFFF) <<< 16) ||| (px &&& 0xFFFF)
+
+theorem s3908Decode_spec :
+    decodeS3908TouchPayload
+      ((1 : UInt64) ||| ((0 : UInt64) <<< 8) ||| ((1 : UInt64) <<< 16) |||
+       ((13439 : UInt64) <<< 24) ||| ((29919 : UInt64) <<< 40)) 13439 29919 1344 2992 =
+      (((1 : UInt64) <<< 32) ||| ((2991 : UInt64) <<< 16) ||| 1343) ∧
+    decodeS3908TouchPayload
+      ((1 : UInt64) ||| ((0 : UInt64) <<< 8) ||| ((0 : UInt64) <<< 16) |||
+       ((6720 : UInt64) <<< 24) ||| ((14960 : UInt64) <<< 40)) 13439 29919 1344 2992 =
+      ((2 : UInt64) <<< 32) := by
+  decide
+
+private def tryS3908Identify (spiBase : UInt64) : BaseIO UInt64 := do
+  tcmCsAssert spiBase
+  let _ ← spiXferByte spiBase tcmCmdIdentify
+  tcmCsDeassert spiBase
+  spinDelay spiBase 4000
+  let hdr ← tcmReadHdr4 spiBase
+  let b0 := hdr &&& 0xFF
+  let b2 := (hdr >>> 16) &&& 0xFF
+  let b3 := (hdr >>> 24) &&& 0xFF
+  if b0 == tcmV1Marker then
+    let len := b2 ||| (b3 <<< 8)
+    if len > 0 && len <= 256 then
+      spinDelay spiBase 500
+      tcmCsAssert spiBase
+      tcmDrainBytes spiBase (len + 3).toUInt32
+      tcmCsDeassert spiBase
+    let appInfo ← tcmV1GetAppInfo spiBase
+    let cfgSz : UInt64 := (appInfo >>> 32) &&& 0xFFFF
+    let maxXY : UInt64 := appInfo &&& 0xFFFFFFFF
+    let _ ← tcmV1SendTouchReportConfig spiBase cfgSz
+    let _ ← tcmV1EnableTouchReport spiBase
+    return ((1 : UInt64) <<< 48) ||| maxXY
+  return hdr &&& 0xFFFFFFFF
+
+def s3908Init (isQemuVirt : Bool) (bus : @& Hal.SpiTouchBus) : BaseIO UInt64 := do
+  if isQemuVirt then return ((1 : UInt64) <<< 48) ||| ((29919 : UInt64) <<< 16) ||| 13439
+  let gpnCon ← Hal.rd32 bus.intConPa
+  Hal.wr32 bus.intConPa (gpnCon &&& 0xFFFFFFF0)
+  spiInit bus
+  let r1 ← tryS3908Identify bus.spiBase
+  if (r1 >>> 48) == 1 then return r1
+  let con ← Hal.rd32 bus.resetConPa
+  Hal.wr32 bus.resetConPa ((con &&& 0xFFFFFF0F) ||| 0x00000010)
+  let dat0 ← Hal.rd32 bus.resetDatPa
+  Hal.wr32 bus.resetDatPa (dat0 &&& 0xFFFFFFFD)
+  Hal.delayMs 2
+  Hal.wr32 bus.resetDatPa (dat0 ||| 0x00000002)
+  Hal.delayMs 60
+  tryS3908Identify bus.spiBase
+
+def s3908Poll (isQemuVirt : Bool) (bus : @& Hal.SpiTouchBus)
+    (maxX maxY fbW fbH : UInt64) (forcePoll : Bool := false) : BaseIO UInt64 := do
+  if isQemuVirt then return 0
+  if !forcePoll then
+    let intDat ← Hal.rd32 bus.intDatPa
+    if (intDat &&& 1) != 0 then return 0
+  let hdr ← tcmReadHdr4 bus.spiBase
+  let marker := hdr &&& 0xFF
+  let code   := (hdr >>> 8) &&& 0xFF
+  let b2     := (hdr >>> 16) &&& 0xFF
+  let b3     := (hdr >>> 24) &&& 0xFF
+  let len    := b2 ||| (b3 <<< 8)
+  if marker != tcmV1Marker || len == 0 || len == 0xFFFF then
+    return 0
+  spinDelay bus.spiBase 500
+  tcmCsAssert bus.spiBase
+  let m2 := (← spiXferByte bus.spiBase 0xFF) &&& 0xFF
+  let c2 := (← spiXferByte bus.spiBase 0xFF) &&& 0xFF
+  if m2 != tcmV1Marker || c2 != tcmStatusContRead then
+    tcmCsDeassert bus.spiBase
+    return 0
+  if code == tcmReportTouch && len >= 7 then
+    let payloadLo ← tcmReadPackedLoop bus.spiBase 7 0 0
+    let extra : UInt64 := len - 7 + 1
+    let drainCap : UInt64 := if extra <= 256 then extra else 256
+    tcmDrainBytes bus.spiBase drainCap.toUInt32
+    tcmCsDeassert bus.spiBase
+    return decodeS3908TouchPayload payloadLo maxX maxY fbW fbH
+  else
+    let drainCap : UInt64 := if len + 1 <= 256 then len + 1 else 256
+    tcmDrainBytes bus.spiBase drainCap.toUInt32
+    tcmCsDeassert bus.spiBase
+    if code == tcmReportTouch then return ((2 : UInt64) <<< 32) else return 0
+
 def focalPoll (isQemuVirt : Bool) (bus : @& Hal.SpiTouchBus) (crcMode : UInt64) : BaseIO UInt64 := do
   if isQemuVirt then return 0
   let spiBase := bus.spiBase
@@ -588,10 +868,18 @@ def selfTestTouch (sharedBase scratchBase : UInt64) : BaseIO Bool := do
   let d1 := decodeFocalFrame 0x21 0x00 0x02 0x1C 0x04 0xB0 0x57
   let d2 := decodeFocalFrame 0x21 0x00 0x42 0x1C 0x04 0xB0 0x00
   let d3 := decodeFocalFrame 0x20 0x00 0x00 0x00 0x00 0x00 0x00
+  let s1 := decodeS3908TouchPayload
+    ((1 : UInt64) ||| ((0 : UInt64) <<< 8) ||| ((1 : UInt64) <<< 16) |||
+     ((13439 : UInt64) <<< 24) ||| ((29919 : UInt64) <<< 40)) 13439 29919 1344 2992
+  let s2 := decodeS3908TouchPayload
+    ((1 : UInt64) ||| ((0 : UInt64) <<< 8) ||| ((0 : UInt64) <<< 16) |||
+     ((6720 : UInt64) <<< 24) ||| ((14960 : UInt64) <<< 40)) 13439 29919 1344 2992
   let decOk :=
     d1 == (((1 : UInt64) <<< 32) ||| ((1200 : UInt64) <<< 16) ||| 540) &&
     d2 == (((2 : UInt64) <<< 32) ||| ((1200 : UInt64) <<< 16) ||| 540) &&
-    d3 == ((3 : UInt64) <<< 32)
+    d3 == ((3 : UInt64) <<< 32) &&
+    s1 == (((1 : UInt64) <<< 32) ||| ((2991 : UInt64) <<< 16) ||| 1343) &&
+    s2 == ((2 : UInt64) <<< 32)
 
   -- Round-trip push into ln_uk_ui_ring (sharedBase + 0x1000) then reset indices cleanly
   let ring := sharedBase + uiRingOff

@@ -81,6 +81,7 @@ private structure Sdv1Hdr where
 structure WdevState where
   fdtPa        : UInt64
   runtimeBase  : UInt64
+  isStallion   : Bool := true
   active       : Bool := false
   kexecCount   : UInt32 := 0
   devKey       : UInt64 := 0
@@ -697,7 +698,8 @@ private def tryHandleSdv1 (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapS
 
   if hdr.cmd == 0x01 then
     let blen ← Console.bootLogLen st.scratchBase
-    let msg := "OK board=stallion kexec=" ++ Nat.repr w.kexecCount.toNat ++
+    let board := if w.isStallion then "stallion" else "komodo"
+    let msg := "OK board=" ++ board ++ " kexec=" ++ Nat.repr w.kexecCount.toNat ++
       " faults=" ++ Nat.repr st.faultTotal.toNat ++
       " el1=0 nodes=0 fb=0x0000000000000000 loglen=" ++ Nat.repr blen.toNat ++ " key=1\n"
     sendSdv1Reply wRef peerIp sport pmhi pmlo hdr.cmd 1 hdr.seq w.kexecCount blen msg.toUTF8

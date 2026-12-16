@@ -5,6 +5,9 @@ import SiloEl2.Console
 import SiloEl2.Stage2
 import SiloEl2.Vault
 import SiloEl2.WifiKexec
+import SiloEl2.Oled
+import SiloEl2.Touch
+import SiloEl2.Usb
 
 /-! Top-Level 3-Layer Pure Lean 4 Silo EL2 Core (`silo_el2_lean_main`, `silo_el2_lean_trap`). -/
 
@@ -76,6 +79,17 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
 
   let _ ← WifiKexec.selfTestVaultAndAuth scratchBase
 
+  -- Run VaultRevealGate wrong-PIN / right-PIN / lockout check
+  let gate0 : Vault.VaultRevealGate := {}
+  let (gate1, revWrong) := Vault.attemptRevealDevKey gate0 0x11111111 0x22222222 0x12345678 0x9ABCDEF0 0xCAFEBABE12345678
+  let (gate2, revOk)    := Vault.attemptRevealDevKey gate1 0x12345678 0x9ABCDEF0 0x12345678 0x9ABCDEF0 0xCAFEBABE12345678
+  let (gate3, revLock)  := Vault.attemptRevealDevKey { attemptsRemaining := 1 } 0 0 0x12345678 0x9ABCDEF0 0xCAFEBABE12345678
+  let (_, revAfterLock) := Vault.attemptRevealDevKey gate3 0x12345678 0x9ABCDEF0 0x12345678 0x9ABCDEF0 0xCAFEBABE12345678
+  let pinGateOk :=
+    revWrong == 0 && gate1.attemptsRemaining == 4 && !gate1.unlocked &&
+    revOk == 0xCAFEBABE12345678 && gate2.unlocked &&
+    revLock == 0 && gate3.lockedOut && revAfterLock == 0
+
   let stRef ← IO.mkRef {
     scratchBase := scratchBase
     sharedBase := sharedBase
@@ -92,6 +106,17 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   let cage := Hal.mkStage2Cage arenaBase sharedBase guestBase s2L1 s2L2
   let _ ← Stage2.installStage2 scratchBase cage
 
+  let fb ← Oled.probeSplash fdt.isQemuVirt fdt.isStallion
+  let boardTag := if fdt.isQemuVirt then "QEMU-VIRT" else if fdt.isStallion then "STALLION" else "KOMODO"
+  let oledOk ← Oled.selfTestOled fb guestBase scratchBase
+  let touchOk ← Touch.selfTestTouch sharedBase scratchBase
+  let usbOk ← Usb.selfTestUsb fdt.isQemuVirt fdt.isStallion scratchBase
+  Oled.drawTrustedTopBar fb boardTag false (!fdt.isQemuVirt) 0
+  let m2aOk := pinGateOk && oledOk && touchOk && usbOk
+  Console.puts scratchBase "QEMU Oled/Touch/Usb : "
+  if m2aOk then Console.println scratchBase "PASS"
+  else Console.println scratchBase "FAIL"
+
   let handedOff ←
     if !fdt.isQemuVirt then WifiKexec.tryRestoreHandoff wRef stRef
     else pure false
@@ -107,7 +132,22 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   if handedOff then
     let w ← wRef.get
     Console.puts scratchBase "WIFI DEV: handed off kexec="; Console.putDec scratchBase w.kexecCount.toUInt64; Console.println scratchBase ""
-    WifiKexec.runWifiDevLoop wRef stRef
+    let touchBus := Touch.mkStallionTouchBus
+    let _ ← Touch.acpmPowerOnTouch fdt.isQemuVirt touchBus
+    let touchInitWord ← Touch.focalInit fdt.isQemuVirt touchBus
+    let touchCrcMode := (touchInitWord >>> 40) &&& 0xFF
+    let usbArena := Hal.mkUsbDmaArena (if fdt.isQemuVirt then Usb.qemuDmaArenaBase else Usb.hwDmaArenaBase)
+    let _ ← Usb.usbInit usbArena fdt.isQemuVirt fdt.isStallion
+    let hwTick : BaseIO Unit := do
+      let stNow ← stRef.get
+      Usb.pollConsoleOnce usbArena fdt.isQemuVirt fdt.isStallion stNow.faultTotal
+      let ev ← Touch.focalPoll fdt.isQemuVirt touchBus touchCrcMode
+      let stCode := ev >>> 32
+      if stCode == 1 || stCode == 2 then
+        let px := (ev &&& 0xFFFF).toUInt32
+        let py := ((ev >>> 16) &&& 0xFFFF).toUInt32
+        let _ ← Touch.pushUiRingEvent sharedBase Touch.uiEvTap px py
+    WifiKexec.runWifiDevLoop wRef stRef hwTick
 
   if fdt.isQemuVirt then
     Hal.psciOff

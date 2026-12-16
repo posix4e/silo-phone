@@ -224,6 +224,32 @@ def verifyPinSecretBuf (storedPinLo storedPinHi guessPinLo guessPinHi : UInt32) 
   let _ := SecretBuffer.wipe b
   eq == 1 && nZero == 0
 
+/-- PIN-gated `DevKey` reveal state with bounded attempts and terminal lockout. -/
+structure VaultRevealGate where
+  attemptsRemaining : UInt32 := 5
+  lockedOut         : Bool   := false
+  unlocked          : Bool   := false
+
+/-- Checks a PIN attempt via `@* SecretBuffer` `ctEq` (`verifyPinSecretBuf`) + constant-time
+    `verifyPinWordsCt` (`silo_vault_verify_pin64`), wipes all secret buffers on exit,
+    and reveals `devKey` strictly when unlocked (else returns `0`). -/
+def attemptRevealDevKey (gate : VaultRevealGate)
+    (guessPin0 guessPin1 expectedPin0 expectedPin1 devKey : UInt64) : VaultRevealGate × UInt64 :=
+  if gate.lockedOut || gate.attemptsRemaining == 0 then
+    ({ attemptsRemaining := 0, lockedOut := true, unlocked := false }, 0)
+  else
+    let expLo := expectedPin0.toUInt32
+    let expHi := expectedPin1.toUInt32
+    let gLo := guessPin0.toUInt32
+    let gHi := guessPin1.toUInt32
+    let bufOk := verifyPinSecretBuf expLo expHi gLo gHi
+    let ctOk := verifyPinWordsCt expLo expHi gLo gHi == 1
+    if bufOk && ctOk then
+      ({ attemptsRemaining := gate.attemptsRemaining, lockedOut := false, unlocked := true }, devKey)
+    else
+      let rem := gate.attemptsRemaining - 1
+      ({ attemptsRemaining := rem, lockedOut := rem == 0, unlocked := false }, 0)
+
 end Vault
 
 end SiloEl2

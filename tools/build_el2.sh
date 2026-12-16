@@ -64,6 +64,9 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/Hal.c"
   ".lake/build/ir/SiloEl2/Fdt.c"
   ".lake/build/ir/SiloEl2/Console.c"
+  ".lake/build/ir/SiloEl2/Oled.c"
+  ".lake/build/ir/SiloEl2/Touch.c"
+  ".lake/build/ir/SiloEl2/Usb.c"
   ".lake/build/ir/SiloEl2/Stage2.c"
   ".lake/build/ir/SiloEl2/Vault.c"
   ".lake/build/ir/SiloEl2/WifiKexec.c"
@@ -233,7 +236,15 @@ finally:
     p.wait()
 txt = buf.decode("utf-8", "replace")
 print(txt)
-for req in ["QEMU Vault/@[secret] : PASS", "QEMU WiFiDev/Kexec : PASS", "STATUS: ALL CHECKS PASSED!"]:
+for req in [
+    "QEMU Vault/@[secret] : PASS",
+    "QEMU WiFiDev/Kexec : PASS",
+    "QEMU Oled       : PASS",
+    "QEMU Touch      : PASS",
+    "QEMU Usb        : PASS",
+    "QEMU Oled/Touch/Usb : PASS",
+    "STATUS: ALL CHECKS PASSED!",
+]:
     if req not in txt:
         sys.exit(f"QEMU boot missing expected line: {req}")
 PY

@@ -1,5 +1,6 @@
 import SiloEl2.Hal
 import SiloEl2.Console
+import SiloEl2.Oled
 
 /-! Pure Lean 4 EL2 Stage-1 MMU, Linear (`@*`) Stage-2 Isolation (`VTTBR_EL2`) & HVC Trap Dispatch. -/
 
@@ -22,20 +23,23 @@ private def s2Af          : UInt64 := (0x1 : UInt64) <<< 10
 private def s2Xn          : UInt64 := (0x1 : UInt64) <<< 54
 
 private def hvcExit         : UInt64 := 4
+private def hvcFbSubmit     : UInt64 := 5
 private def hvcYield        : UInt64 := 7
 private def hvcNetKick      : UInt64 := 8
 private def hvcTimeMs       : UInt64 := 9
 private def hvcConsoleWrite : UInt64 := 10
 
 structure TrapState where
-  scratchBase : UInt64
-  sharedBase  : UInt64
-  guestBase   : UInt64
-  isQemuVirt  : Bool
-  trapsStage2 : UInt64 := 0
-  trapsSmc    : UInt64 := 0
-  trapsHvc    : UInt64 := 0
-  faultTotal  : UInt64 := 0
+  scratchBase     : UInt64
+  sharedBase      : UInt64
+  guestBase       : UInt64
+  isQemuVirt      : Bool
+  trapsStage2     : UInt64 := 0
+  trapsSmc        : UInt64 := 0
+  trapsHvc        : UInt64 := 0
+  trapsFbAccepted : UInt64 := 0
+  trapsFbDenied   : UInt64 := 0
+  faultTotal      : UInt64 := 0
 
 def initEl2MmuCaches (isQemuVirt : Bool) : BaseIO Unit := do
   let l1Pa ← Hal.mmuL1Pa
@@ -192,6 +196,18 @@ def handleTrap (stateRef : IO.Ref TrapState) (pumpNetFn : BaseIO Unit) (tfPa esr
     if op == hvcYield || op == hvcNetKick then
       pumpNetFn
       Hal.wr64 tfPa 1
+      return ()
+
+    if op == hvcFbSubmit then
+      let a2 ← Hal.rd64 (tfPa + 24)
+      let accepted ← Oled.handleHvcFbSubmit st.guestBase st.sharedBase st.isQemuVirt a0 a1 a2
+      let stCur ← stateRef.get
+      if accepted then
+        stateRef.set { stCur with trapsFbAccepted := stCur.trapsFbAccepted + 1 }
+        Hal.wr64 tfPa 0
+      else
+        stateRef.set { stCur with trapsFbDenied := stCur.trapsFbDenied + 1 }
+        Hal.wr64 tfPa 0xFFFFFFFFFFFFFFFF
       return ()
 
     if op == hvcExit then

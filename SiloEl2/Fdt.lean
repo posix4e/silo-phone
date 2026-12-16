@@ -21,6 +21,7 @@ private structure FdtHdr where
 
 structure FdtInfo where
   isQemuVirt  : Bool := false
+  isStallion  : Bool := false
   uartBase    : UInt64 := 0
   initrdStart : UInt64 := 0
   initrdEnd   : UInt64 := 0
@@ -51,6 +52,23 @@ private def startsWithCstr (base : UInt64) (prefixStr : String) : BaseIO Bool :=
     let b ← Hal.rd8 (base + i.toUInt64)
     if b != utf.get! i then return false
   return true
+
+@[inline] private def asciiLower (b : UInt8) : UInt8 :=
+  if b >= 65 && b <= 90 then b + 32 else b
+
+private def containsAsciiCi (hay needle : String) : Bool :=
+  let h := hay.toUTF8
+  let n := needle.toUTF8
+  if n.size == 0 || n.size > h.size then false
+  else Id.run do
+    for i in [:h.size - n.size + 1] do
+      let mut ok := true
+      for j in [:n.size] do
+        if asciiLower (h.get! (i + j)) != asciiLower (n.get! j) then
+          ok := false
+          break
+      if ok then return true
+    return false
 
 private def readRegAddr (valPa len : UInt64) : BaseIO UInt64 := do
   if len >= 8 then Hal.rdBe64 valPa
@@ -108,10 +126,15 @@ partial def discover (fdtPa : UInt64) : BaseIO FdtInfo := do
       if depth == 1 && (← eqCstr pnamePa "model") then
         let m ← readCstr valPa 96
         let isVirt := (m == "linux,dummy-virt")
-        info := { info with model := m, isQemuVirt := info.isQemuVirt || isVirt }
+        let isStal := containsAsciiCi m "stallion" || containsAsciiCi m "pixel 10a"
+        info := { info with model := m, isQemuVirt := info.isQemuVirt || isVirt, isStallion := info.isStallion || isStal }
       else if depth == 1 && (← eqCstr pnamePa "compatible") then
         if (← startsWithCstr valPa "linux,dummy-virt") then
           info := { info with isQemuVirt := true }
+        else
+          let compat ← readCstr valPa 96
+          if containsAsciiCi compat "stallion" then
+            info := { info with isStallion := true }
       else if (← eqCstr pnamePa "compatible") then
         if (← eqCstr valPa "arm,pl011") then
           inPl011 := true

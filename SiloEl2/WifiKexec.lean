@@ -707,7 +707,9 @@ def pumpL2Once (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapState) (pump
           if eth.size >= 42 then
             l2PushRx st.sharedBase eth
 
-partial def runWifiDevLoop (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapState) : BaseIO Unit := do
+partial def runWifiDevLoop (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapState)
+    (tickFn : BaseIO Unit := pure ()) : BaseIO Unit := do
+  tickFn
   let w0 ← wRef.get
   if !w0.active || !w0.booted then return ()
   let _ ← drainTxCmpl wRef
@@ -778,7 +780,7 @@ partial def runWifiDevLoop (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.Trap
         Hal.dcacheCivac wifiDmaBase 0x00200000
         if useEl1 then Hal.dcacheCivac kexecEl1Pa ((wFinal.el1Len.toUInt64 + 63) &&& (~~~(63 : UInt64)))
         Hal.kexecJump kexecKernelPa wFinal.runtimeBase ((wFinal.kernLen.toUInt64 + 7) &&& (~~~(7 : UInt64))) wFinal.fdtPa 0x00200000
-  runWifiDevLoop wRef stRef
+  runWifiDevLoop wRef stRef tickFn
 
 end WifiKexec
 

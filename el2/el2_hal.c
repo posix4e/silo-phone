@@ -20,6 +20,9 @@ extern void     el2_enter_el1(uint64_t entry, uint64_t sp_el1, uint64_t a0,
 extern uint64_t el2_call_el1(void * ctx, uint64_t entry, uint64_t sp_el1,
                              uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
 extern void     el2_return_from_el1(void * ctx, uint64_t ret_val) __attribute__((noreturn));
+extern uint64_t el2_psci_call(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t use_hvc);
+extern uint64_t el2_smc4_raw(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3);
+extern uint32_t el2_probe_read32(uint64_t addr);
 extern void     el2_psci_system_off(void) __attribute__((noreturn));
 extern void     el2_kexec_trampoline(void);
 extern void     el2_kexec_trampoline_end(void);
@@ -135,6 +138,13 @@ LEAN_EXPORT uint64_t el2_hal_s2_l2_pa(void)      { return (uint64_t)(uintptr_t)g
 LEAN_EXPORT uint64_t el2_hal_ret_ctx_active(void) { return g_el1_ret_ctx.active; }
 LEAN_EXPORT uint64_t el2_hal_heap_live(void)      { return (uint64_t)ln_uk_heap_live_bytes(); }
 LEAN_EXPORT uint64_t el2_hal_heap_peak(void)      { return (uint64_t)ln_uk_heap_peak_bytes(); }
+LEAN_EXPORT uint64_t el2_hal_smc4(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3) {
+    return el2_smc4_raw(fid, a1, a2, a3);
+}
+LEAN_EXPORT uint32_t el2_hal_probe_rd32(uint64_t pa) { return el2_probe_read32(pa); }
+LEAN_EXPORT uint64_t el2_hal_psci_call(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t use_hvc) {
+    return el2_psci_call(fid, a1, a2, a3, use_hvc);
+}
 
 /* ----------------------------------------------------------------------------
  * System Registers, Cache/Memory Barriers & EL1/Kexec Transitions

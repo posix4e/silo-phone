@@ -1,0 +1,398 @@
+import SiloEl2.Hal
+import SiloEl2.Console
+
+/-! Pure Lean 4 Pixel 10a (`stallion`) / QEMU OLED Driver & Split-Trust Compositor.
+
+- Zero C framebuffer/font code (`font8x8` embedded directly in Lean as packed `UInt64` rows).
+- Linear (`@*`) `Hal.FbSurface` capability owns the hardware framebuffer bounds.
+- Split-trust EL2 top band (`y < 176`) is strictly inaccessible to EL1 (`HVC_FB_SUBMIT = 5`).
+- PIN entry overlay (`y >= 176`) wipes all pixels and flushes D-cache on exit.
+-/
+
+namespace SiloEl2
+
+namespace Oled
+
+def trustedTopY : UInt32 := 176
+
+def colBlack : UInt32 := 0xFF0B0E14
+def colBarBg : UInt32 := 0xFF0F172A
+def colCardBg: UInt32 := 0xFF1E293B
+def colCyan  : UInt32 := 0xFF22D3EE
+def colGreen : UInt32 := 0xFF22C55E
+def colAmber : UInt32 := 0xFFF59E0B
+def colRed   : UInt32 := 0xFFEF4444
+def colWhite : UInt32 := 0xFFF8FAFC
+def colMuted : UInt32 := 0xFF94A3B8
+
+@[inline] def isSplitTrustBandAllowed (minY : UInt64) : Bool :=
+  minY >= trustedTopY.toUInt64
+
+theorem splitTrustBand_spec :
+    isSplitTrustBandAllowed 0 = false ∧
+    isSplitTrustBandAllowed 175 = false ∧
+    isSplitTrustBandAllowed 176 = true ∧
+    isSplitTrustBandAllowed 2424 = true := by
+  decide
+
+/-! ## 1. Embedded 8x8 ASCII Font (0x20..0x7E, MSB-left packed as `UInt64`) -/
+
+private def fontRows64 : Array UInt64 := #[
+  0x0000000000000000, -- ' ' 0x20
+  0x183C3C1818001800, -- '!' 0x21
+  0x6C6C240000000000, -- '"' 0x22
+  0x6C6CFE6CFE6C6C00, -- '#' 0x23
+  0x187EC07C06FC1800, -- '$' 0x24
+  0xC6CC183066C60000, -- '%' 0x25
+  0x386C3876DCCC7600, -- '&' 0x26
+  0x1818300000000000, -- '\'' 0x27
+  0x0C18303030180C00, -- '(' 0x28
+  0x30180C0C0C183000, -- ')' 0x29
+  0x00663CFF3C660000, -- '*' 0x2A
+  0x0018187E18180000, -- '+' 0x2B
+  0x0000000000181830, -- ',' 0x2C
+  0x0000007E00000000, -- '-' 0x2D
+  0x0000000000181800, -- '.' 0x2E
+  0x060C183060C08000, -- '/' 0x2F
+  0x7CC6CEDEF6E67C00, -- '0' 0x30
+  0x1838181818187E00, -- '1' 0x31
+  0x7CC6061C3066FE00, -- '2' 0x32
+  0x7CC6063C06C67C00, -- '3' 0x33
+  0x1C3C6CCCFE0C1E00, -- '4' 0x34
+  0xFEC0FC0606C67C00, -- '5' 0x35
+  0x3860C0FCC6C67C00, -- '6' 0x36
+  0xFEC60C1830303000, -- '7' 0x37
+  0x7CC6C67CC6C67C00, -- '8' 0x38
+  0x7CC6C67E060C7800, -- '9' 0x39
+  0x0018180000181800, -- ':' 0x3A
+  0x0018180000181830, -- ';' 0x3B
+  0x0C18306030180C00, -- '<' 0x3C
+  0x00007E007E000000, -- '=' 0x3D
+  0x6030180C18306000, -- '>' 0x3E
+  0x7CC60C1818001800, -- '?' 0x3F
+  0x7CC6DEDEDEC07800, -- '@' 0x40
+  0x386CC6FEC6C6C600, -- 'A' 0x41
+  0xFC66667C6666FC00, -- 'B' 0x42
+  0x3C66C0C0C0663C00, -- 'C' 0x43
+  0xF86C6666666CF800, -- 'D' 0x44
+  0xFE6268786862FE00, -- 'E' 0x45
+  0xFE6268786860F000, -- 'F' 0x46
+  0x3C66C0C0CE663E00, -- 'G' 0x47
+  0xC6C6C6FEC6C6C600, -- 'H' 0x48
+  0x3C18181818183C00, -- 'I' 0x49
+  0x1E0C0C0CCCCC7800, -- 'J' 0x4A
+  0xE6666C786C66E600, -- 'K' 0x4B
+  0xF06060606266FE00, -- 'L' 0x4C
+  0xC6EEFEFED6C6C600, -- 'M' 0x4D
+  0xC6E6F6DECEC6C600, -- 'N' 0x4E
+  0x7CC6C6C6C6C67C00, -- 'O' 0x4F
+  0xFC66667C6060F000, -- 'P' 0x50
+  0x7CC6C6C6D6DE7C0E, -- 'Q' 0x51
+  0xFC66667C6C66E600, -- 'R' 0x52
+  0x7CC6E0780EC67C00, -- 'S' 0x53
+  0xFE5A181818183C00, -- 'T' 0x54
+  0xC6C6C6C6C6C67C00, -- 'U' 0x55
+  0xC6C6C6C66C381000, -- 'V' 0x56
+  0xC6C6D6FEFEEEC600, -- 'W' 0x57
+  0xC66C38386CC6C600, -- 'X' 0x58
+  0x6666663C18183C00, -- 'Y' 0x59
+  0xFEC68C183266FE00, -- 'Z' 0x5A
+  0x3C30303030303C00, -- '[' 0x5B
+  0xC06030180C060200, -- '\' 0x5C
+  0x3C0C0C0C0C0C3C00, -- ']' 0x5D
+  0x10386CC600000000, -- '^' 0x5E
+  0x00000000000000FF, -- '_' 0x5F
+  0x30180C0000000000, -- '`' 0x60
+  0x0000780C7CCC7600, -- 'a' 0x61
+  0xE0607C666666DC00, -- 'b' 0x62
+  0x00007CC6C0C67C00, -- 'c' 0x63
+  0x1C0C7CCCCCCC7600, -- 'd' 0x64
+  0x00007CC6FEC07C00, -- 'e' 0x65
+  0x386C60F86060F000, -- 'f' 0x66
+  0x000076CCCC7C0CF8, -- 'g' 0x67
+  0xE0606C766666E600, -- 'h' 0x68
+  0x1800381818183C00, -- 'i' 0x69
+  0x06000E060666663C, -- 'j' 0x6A
+  0xE060666C786CE600, -- 'k' 0x6B
+  0x3818181818183C00, -- 'l' 0x6C
+  0x0000ECFED6D6C600, -- 'm' 0x6D
+  0x0000DC6666666600, -- 'n' 0x6E
+  0x00007CC6C6C67C00, -- 'o' 0x6F
+  0x0000DC66667C60F0, -- 'p' 0x70
+  0x000076CCCC7C0C1E, -- 'q' 0x71
+  0x0000DC766060F000, -- 'r' 0x72
+  0x00007CC07C06FC00, -- 's' 0x73
+  0x3030FC3030361C00, -- 't' 0x74
+  0x0000CCCCCCCC7600, -- 'u' 0x75
+  0x0000C6C66C381000, -- 'v' 0x76
+  0x0000C6D6FEFE6C00, -- 'w' 0x77
+  0x0000C66C386CC600, -- 'x' 0x78
+  0x0000C6C6C67E06FC, -- 'y' 0x79
+  0x0000FE8C1832FE00, -- 'z' 0x7A
+  0x0E18187018180E00, -- '{' 0x7B
+  0x1818180018181800, -- '|' 0x7C
+  0x7018180E18187000, -- '}' 0x7D
+  0x76DC000000000000, -- '~' 0x7E
+  0xFFFFFFFFFFFFFFFF  -- DEL 0x7F
+]
+
+@[inline] private def glyphWord (c : UInt8) : UInt64 :=
+  if c >= 0x20 && c <= 0x7F then
+    let idx := (c - 0x20).toNat
+    if h : idx < fontRows64.size then fontRows64[idx] else 0
+  else 0
+
+/-! ## 2. Live Surface Slot (for Trap-Time HVC_FB_SUBMIT) -/
+
+structure ActiveSurface where
+  fbBase   : UInt64 := 0
+  width    : UInt32 := 0
+  height   : UInt32 := 0
+  stride   : UInt32 := 0
+  maxBytes : UInt64 := 0
+  deriving Inhabited
+
+initialize activeSurfaceRef : IO.Ref (Option ActiveSurface) ← IO.mkRef none
+
+private def recordSurface (fbBase : UInt64) (w h stride : UInt32) (maxBytes : UInt64) : BaseIO Unit :=
+  activeSurfaceRef.set (some { fbBase := fbBase, width := w, height := h, stride := stride, maxBytes := maxBytes })
+
+/-! ## 3. Hardware DPP Splash Probe (Pure Lean) -/
+
+private partial def scanDppChannels (base : UInt64) (ch : UInt32) : BaseIO (Option (UInt64 × UInt32 × UInt32 × UInt32)) := do
+  if ch >= 7 then return none
+  let dpp := base + (ch.toUInt64 <<< 12)
+  let addr ← Hal.probeRd32 (dpp + 0x0040)
+  let img  ← Hal.probeRd32 (dpp + 0x001C)
+  if addr != 0 && addr != 0xDEADFA17 && img != 0xDEADFA17 then
+    let w := img &&& 0xFFFF
+    let h := img >>> 16
+    if w >= 480 && w <= 4096 && h >= 480 && h <= 4096 then
+      let srcWReg ← Hal.probeRd32 (dpp + 0x0010)
+      let srcW := if srcWReg != 0xDEADFA17 then srcWReg &&& 0xFFFFFF else w
+      let strReg ← Hal.probeRd32 (dpp + 0x0050)
+      let stride :=
+        if strReg != 0xDEADFA17 && (strReg &&& 0x80000000) != 0 then
+          strReg &&& 0xFFFFFF
+        else
+          (if srcW >= w then srcW else w) * 4
+      if stride >= w * 4 then
+        return some (addr.toUInt64, w, h, stride)
+  scanDppChannels base (ch + 1)
+
+def probeSplash (isQemuVirt isStallion : Bool) : BaseIO (@* Hal.FbSurface) := do
+  if isQemuVirt then
+    let w : UInt32 := 1080
+    let h : UInt32 := 2424
+    let stride : UInt32 := w * 4
+    let maxBytes : UInt64 := h.toUInt64 * stride.toUInt64
+    recordSurface 0x46800000 w h stride maxBytes
+    return Hal.mkFbSurface 0x46800000 w h stride maxBytes
+  let found ← match ← scanDppChannels 0x19900000 0 with
+    | some v => pure (some v)
+    | none => scanDppChannels 0x19D00000 0
+  match found with
+  | some (pa, w, h, stride) =>
+    let maxBytes := h.toUInt64 * stride.toUInt64
+    recordSurface pa w h stride maxBytes
+    return Hal.mkFbSurface pa w h stride maxBytes
+  | none =>
+    let w : UInt32 := if isStallion then 1080 else 1344
+    let h : UInt32 := if isStallion then 2424 else 2992
+    let stride : UInt32 := w * 4
+    let maxBytes := h.toUInt64 * stride.toUInt64
+    recordSurface 0xFAC00000 w h stride maxBytes
+    return Hal.mkFbSurface 0xFAC00000 w h stride maxBytes
+
+/-! ## 4. Framebuffer Primitives, Trusted Top Bar, PIN Overlay & Wipe -/
+
+def flushRows (fbBase : UInt64) (stride y0 rows : UInt32) : BaseIO Unit := do
+  if fbBase == 0 || rows == 0 then return ()
+  let off := y0.toUInt64 * stride.toUInt64
+  let bytes := rows.toUInt64 * stride.toUInt64
+  Hal.dcacheClean (fbBase + off) bytes
+
+def readPixel (fb : @& Hal.FbSurface) (x y : UInt32) : BaseIO UInt32 := do
+  if fb.fbBase == 0 || x >= fb.width || y >= fb.height then return 0
+  Hal.rd32 (fb.fbBase + y.toUInt64 * fb.stride.toUInt64 + x.toUInt64 * 4)
+
+private partial def fillSpan32 (pa : UInt64) (rem : UInt32) (argb : UInt32) : BaseIO Unit := do
+  if rem == 0 then return ()
+  Hal.wr32 pa argb
+  fillSpan32 (pa + 4) (rem - 1) argb
+
+def fillRect (fb : @& Hal.FbSurface) (x y w h : UInt32) (argb : UInt32) : BaseIO Unit := do
+  if fb.fbBase == 0 || x >= fb.width || y >= fb.height || w == 0 || h == 0 then return ()
+  let cw := if x + w <= fb.width then w else fb.width - x
+  let ch := if y + h <= fb.height then h else fb.height - y
+  for dy in [:ch.toNat] do
+    let rowPa := fb.fbBase + (y + dy.toUInt32).toUInt64 * fb.stride.toUInt64 + x.toUInt64 * 4
+    fillSpan32 rowPa cw argb
+
+def drawCharScaled (fb : @& Hal.FbSurface) (x y scale : UInt32) (c : UInt8) (fg bg : UInt32) : BaseIO Unit := do
+  if fb.fbBase == 0 || scale == 0 then return ()
+  let gw := glyphWord c
+  for r in [:8] do
+    let rowBits := ((gw >>> (56 - r * 8).toUInt64) &&& 0xFF)
+    for col in [:8] do
+      let bit := (rowBits >>> (7 - col).toUInt64) &&& 1
+      let pxCol := if bit == 1 then fg else bg
+      let px := x + col.toUInt32 * scale
+      let py := y + r.toUInt32 * scale
+      if px + scale <= fb.width && py + scale <= fb.height then
+        if scale == 1 then
+          Hal.wr32 (fb.fbBase + py.toUInt64 * fb.stride.toUInt64 + px.toUInt64 * 4) pxCol
+        else
+          fillRect fb px py scale scale pxCol
+
+def drawString (fb : @& Hal.FbSurface) (x y scale : UInt32) (s : String) (fg bg : UInt32) : BaseIO Unit := do
+  let utf := s.toUTF8
+  let adv := 8 * scale
+  for h : i in [:utf.size] do
+    let cx := x + i.toUInt32 * adv
+    if cx + adv <= fb.width then
+      drawCharScaled fb cx y scale utf[i] fg bg
+
+/-- Draws the immutable EL2 Trusted Top Band strictly inside `y in [0, 176)`. -/
+def drawTrustedTopBar (fb : @& Hal.FbSurface) (boardTag : String) (wifiUp usbUp : Bool) (faults : UInt64) : BaseIO Unit := do
+  fillRect fb 0 0 fb.width (trustedTopY - 2) colBarBg
+  fillRect fb 0 (trustedTopY - 2) fb.width 2 colCyan
+  drawString fb 32 32 3 ("SILO EL2 | " ++ boardTag) colWhite colBarBg
+  let netTag := if wifiUp then "WIFI:UP " else "WIFI:-- "
+  let usbTag := if usbUp then "USB:UP " else "USB:-- "
+  drawString fb 32 88 2 (netTag ++ usbTag ++ "FAULTS:" ++ Nat.repr faults.toNat) colCyan colBarBg
+  flushRows fb.fbBase fb.stride 0 trustedTopY
+
+/-- Draws the EL2-trusted Vault PIN entry overlay strictly in `y >= 176`. -/
+def drawPinOverlay (fb : @& Hal.FbSurface) (enteredCount : UInt32) (lockedOut : Bool) (attemptsLeft : UInt32) : BaseIO Unit := do
+  let cardX : UInt32 := 120
+  let cardY : UInt32 := 320
+  let cardW : UInt32 := if fb.width > 240 then fb.width - 240 else 480
+  let cardH : UInt32 := 620
+  fillRect fb cardX cardY cardW cardH colCardBg
+  fillRect fb cardX cardY cardW 4 colCyan
+  drawString fb (cardX + 40) (cardY + 32) 3 "SILO VAULT PIN" colWhite colCardBg
+  let subMsg := if lockedOut then "LOCKED OUT - REBOOT FASTBOOT"
+                else "ENTER PIN (" ++ Nat.repr attemptsLeft.toNat ++ " ATTEMPTS LEFT)"
+  let subCol := if lockedOut then colRed else colAmber
+  drawString fb (cardX + 40) (cardY + 84) 2 subMsg subCol colCardBg
+  let masked := match enteredCount with
+    | 0 => "_ _ _ _ _ _"
+    | 1 => "* _ _ _ _ _"
+    | 2 => "* * _ _ _ _"
+    | 3 => "* * * _ _ _"
+    | 4 => "* * * * _ _"
+    | 5 => "* * * * * _"
+    | _ => "* * * * * *"
+  fillRect fb (cardX + 40) (cardY + 136) (cardW - 80) 56 colBlack
+  drawString fb (cardX + 64) (cardY + 152) 3 masked colGreen colBlack
+  drawString fb (cardX + 40) (cardY + 230) 2 "[1]   [2]   [3]" colWhite colCardBg
+  drawString fb (cardX + 40) (cardY + 300) 2 "[4]   [5]   [6]" colWhite colCardBg
+  drawString fb (cardX + 40) (cardY + 370) 2 "[7]   [8]   [9]" colWhite colCardBg
+  drawString fb (cardX + 40) (cardY + 440) 2 "[CLR] [0]  [OK]" colCyan colCardBg
+  flushRows fb.fbBase fb.stride cardY cardH
+
+/-- Zeroes and flushes the PIN overlay band `[320..940)` so zero PIN remnants remain on OLED. -/
+def wipePinOverlay (fb : @& Hal.FbSurface) : BaseIO Unit := do
+  fillRect fb 120 320 (if fb.width > 240 then fb.width - 240 else 480) 620 colBlack
+  flushRows fb.fbBase fb.stride 320 620
+
+/-! ## 5. Split-Trust EL1 Compositor (`HVC_FB_SUBMIT = 5`) -/
+
+private def compositeCore
+    (fbBase : UInt64) (dstW dstH dstStride : UInt32)
+    (el1FbPa minY : UInt64) (vpW vpH : UInt32) : BaseIO Bool := do
+  if !isSplitTrustBandAllowed minY then return false
+  if fbBase == 0 || el1FbPa == 0 then return false
+  if vpW == 0 || vpH == 0 || vpW != dstW || vpH > dstH then return false
+  let y0 := minY.toUInt32
+  let yEnd := if vpH <= dstH then vpH else dstH
+  if yEnd <= y0 then return false
+  let srcStride := vpW * 4
+  if srcStride == dstStride then
+    let off := y0.toUInt64 * dstStride.toUInt64
+    let bytes := (yEnd - y0).toUInt64 * dstStride.toUInt64
+    Hal.memmove (fbBase + off) (el1FbPa + off) bytes
+  else
+    let copyBytes := if dstStride < srcStride then dstStride else srcStride
+    for dy in [:(yEnd - y0).toNat] do
+      let y := y0 + dy.toUInt32
+      Hal.memmove (fbBase + y.toUInt64 * dstStride.toUInt64) (el1FbPa + y.toUInt64 * srcStride.toUInt64) copyBytes.toUInt64
+  flushRows fbBase dstStride y0 (yEnd - y0)
+  return true
+
+def compositeEl1Fb (fb : @& Hal.FbSurface) (el1FbPa minY : UInt64) (vpW vpH : UInt32) : BaseIO Bool :=
+  compositeCore fb.fbBase fb.width fb.height fb.stride el1FbPa minY vpW vpH
+
+/-- Trap handler for `LN_UK_HVC_FB_SUBMIT (op == 5)`:
+    `a0 = fbHash`, `a1 = minY`, `a2 = (vpW <<< 16) ||| vpH`.
+    Shared slots `[sharedBase + 320 .. +368]`: `ownerHash`, `issues`, `nodes`, `glyphs`, `fbPa`, `fbBytes`, `fastMode`. -/
+def handleHvcFbSubmit (guestBase sharedBase : UInt64) (isQemuVirt : Bool)
+    (fbHash minY vp : UInt64) : BaseIO Bool := do
+  if !isSplitTrustBandAllowed minY then return false
+  let vpW := ((vp >>> 16) &&& 0xFFFF).toUInt32
+  let vpH := (vp &&& 0xFFFF).toUInt32
+  let validGeom := (vpW == 1080 && vpH == 2424) || (vpW == 1344 && vpH == 2992)
+  if !validGeom then return false
+  let ownerHash ← Hal.rd64 (sharedBase + 320)
+  let issues    ← Hal.rd64 (sharedBase + 328)
+  let fbPa      ← Hal.rd64 (sharedBase + 352)
+  let fbBytes   ← Hal.rd64 (sharedBase + 360)
+  let fastMode  ← Hal.rd64 (sharedBase + 368)
+  if fbHash == 0 || ownerHash == 0 || issues != 0 then return false
+  if fbPa != 0 then
+    let expectBytes : UInt64 := vpW.toUInt64 * vpH.toUInt64 * 4
+    if fbBytes != expectBytes || (fbPa &&& 15) != 0 || guestBase == 0 then return false
+    if fbPa < guestBase || fbPa + fbBytes > guestBase + 0x02000000 then return false
+    Hal.dcacheCivac fbPa fbBytes
+    if !isQemuVirt && fastMode == 0 then
+      let gotHash ← Hal.fnv1a64Mem fbPa fbBytes.toNat
+      if gotHash != fbHash then return false
+    match ← activeSurfaceRef.get with
+    | none => return true
+    | some s =>
+      if s.fbBase == 0 then return true
+      return ← compositeCore s.fbBase s.width s.height s.stride fbPa minY vpW vpH
+  return true
+
+/-! ## 6. Self-Test (QEMU & Hardware) -/
+
+def selfTestOled (fb : @& Hal.FbSurface) (guestBase scratchBase : UInt64) : BaseIO Bool := do
+  -- Clear top bar + test band corners cleanly before testing
+  fillRect fb 0 0 fb.width 360 colBlack
+  drawTrustedTopBar fb "STALLION-TEST" true true 0
+  let pBar ← readPixel fb 10 10
+  let pDiv ← readPixel fb 10 (trustedTopY - 2)
+  let barOk := pBar == colBarBg && pDiv == colCyan
+
+  drawPinOverlay fb 3 false 5
+  let pPin ← readPixel fb 200 400
+  let pinDrawn := pPin == colCardBg
+  wipePinOverlay fb
+  let pWiped ← readPixel fb 200 400
+  let pinWiped := pWiped == colBlack
+
+  -- Stage a test EL1 framebuffer inside guestBase + 0x01000000 (10.5 MiB fits cleanly in 32 MiB guest RAM)
+  let testFbPa := guestBase + 0x01000000
+  let rowOff := 200 * fb.stride.toUInt64
+  -- Write sentinel into row 200 and poison row 10 in EL1 source buffer
+  Hal.wr32 (testFbPa + 10 * fb.stride.toUInt64 + 10 * 4) colRed
+  Hal.wr32 (testFbPa + rowOff + 100 * 4) colGreen
+
+  -- Attempt 1: minY = 100 < 176 MUST be rejected by EL2 split-trust guard
+  let denied ← compositeEl1Fb fb testFbPa 100 fb.width fb.height
+  -- Attempt 2: minY = 176 MUST succeed and never touch trusted bar pixel (10, 10)
+  let accepted ← compositeEl1Fb fb testFbPa trustedTopY.toUInt64 fb.width fb.height
+  let pBarAfter ← readPixel fb 10 10
+  let pEl1After ← readPixel fb 100 200
+  let clipOk := (!denied) && accepted && (pBarAfter == colBarBg) && (pEl1After == colGreen)
+
+  let ok := barOk && pinDrawn && pinWiped && clipOk
+  Console.puts scratchBase "QEMU Oled       : "
+  if ok then Console.println scratchBase "PASS (bar/pin-wipe/split-trust<176)"
+  else Console.println scratchBase "FAIL"
+  return ok
+
+end Oled
+
+end SiloEl2

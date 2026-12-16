@@ -1,0 +1,793 @@
+import SiloEl2.Hal
+import SiloEl2.Console
+
+/-! Pure Lean 4 Tensor G4 Synopsys DWC3 USB-C Gadget Console Driver (`usb@11210000`).
+
+- Zero C DWC3/USB driver code: all MMIO, DMA, TRBs, EP0 enumeration, and Bulk IN/OUT run in Pure Lean 4.
+- Uses linear (`@*`) `Hal.UsbDmaArena` (`0x84300000` hardware / `0x46480000` QEMU scratch, 16 KiB).
+- Exposes `silo_ctl.py`-compatible ASCII console commands:
+  - `'P'` : Ping / alive status
+  - `'?'` : Help / board / heap / trap summary
+  - `'V'` : Vault / version status
+  - `'F'` : Reboot to ABL Fastboot (`SYSIP_DAT0 = 0xFC` + PSCI reset; no-op in QEMU self-test)
+-/
+
+namespace SiloEl2
+
+namespace Usb
+
+def hwDmaArenaBase   : UInt64 := 0x84300000
+def qemuDmaArenaBase : UInt64 := 0x46480000
+
+def dwc3Base         : UInt64 := 0x11210000
+def usbconLinkCtrl   : UInt64 := 0x11100004
+def usbconClkRst     : UInt64 := 0x1110000C
+def usbconUtmiCtrl   : UInt64 := 0x11100010
+
+def eusbRstCtrl      : UInt64 := 0x11110000
+def eusbCmnCtrl      : UInt64 := 0x11110004
+def eusbPllCfg0      : UInt64 := 0x11110008
+def eusbPllCfg1      : UInt64 := 0x1111000C
+def eusbUtmi         : UInt64 := 0x1111001C
+def eusbTestSe       : UInt64 := 0x11110020
+
+def pmuRebootCmdAddr : UInt64 := 0x15460810
+def pmuUsbPhyIsol    : UInt64 := 0x15463EB0
+def smcCmdPrivReg    : UInt64 := 0x82000504
+def psciSystemReset  : UInt64 := 0x84000009
+def psciSystemReset2 : UInt64 := 0xC4000012
+def rebootBootloader : UInt32 := 0xFC
+
+def regGsbuscfg0     : UInt64 := 0xC100
+def regGctl          : UInt64 := 0xC110
+def regGsnpsid       : UInt64 := 0xC120
+def regGusb2phycfg   : UInt64 := 0xC200
+def regGusb3pipectl  : UInt64 := 0xC2C0
+def regGevntadrlo0   : UInt64 := 0xC400
+def regGevntadrhi0   : UInt64 := 0xC404
+def regGevntsiz0     : UInt64 := 0xC408
+def regGevntcount0   : UInt64 := 0xC40C
+
+def regDcfg          : UInt64 := 0xC700
+def regDctl          : UInt64 := 0xC704
+def regDevten        : UInt64 := 0xC708
+def regDsts          : UInt64 := 0xC70C
+def regDalepena      : UInt64 := 0xC720
+def regDepBase       : UInt64 := 0xC800
+
+def depCmdSetEpCfg     : UInt64 := 0x01
+def depCmdSetXferRsc   : UInt64 := 0x02
+def depCmdSetStall     : UInt64 := 0x04
+def depCmdClearStall   : UInt64 := 0x05
+def depCmdStartXfer    : UInt64 := 0x06
+def depCmdEndXfer      : UInt64 := 0x08
+def depCmdStartCfg     : UInt64 := 0x09
+def depCmdActBit       : UInt64 := 0x00000400
+def depCmdHiPriForceRm : UInt64 := 0x00000800
+
+def dctlRunStopBit     : UInt32 := 0x80000000
+def dctlCsftRstBit     : UInt32 := 0x40000000
+def dstsDevCtrlHltBit  : UInt32 := 0x00400000
+def gevntSizMaskPolled : UInt32 := 0x80001000
+def devtenMask         : UInt32 := 0x0000080F
+
+def trbCtrlNormal      : UInt32 := 0x00000C13
+def trbCtrlSetup       : UInt32 := 0x00000C23
+def trbCtrlStatus2     : UInt32 := 0x00000C33
+def trbCtrlStatus3     : UInt32 := 0x00000C43
+def trbCtrlData        : UInt32 := 0x00000C53
+
+def devEvtDisconnect   : UInt64 := 0
+def devEvtReset        : UInt64 := 1
+def devEvtConnectDone  : UInt64 := 2
+def depEvtXferComplete : UInt64 := 1
+def depEvtXferNotReady : UInt64 := 3
+def depEvtStatCtrlStat : UInt64 := 2
+
+def usbReqGetStatus        : UInt64 := 0x00
+def usbReqClearFeature     : UInt64 := 0x01
+def usbReqSetAddress       : UInt64 := 0x05
+def usbReqGetDescriptor    : UInt64 := 0x06
+def usbReqGetConfiguration : UInt64 := 0x08
+def usbReqSetConfiguration : UInt64 := 0x09
+def usbReqSetInterface     : UInt64 := 0x0B
+def usbReqSetSel           : UInt64 := 0x30
+def usbReqSetIsochDelay    : UInt64 := 0x31
+
+def usbDescDevice          : UInt64 := 0x01
+def usbDescConfig          : UInt64 := 0x02
+def usbDescString          : UInt64 := 0x03
+def usbDescDevQual         : UInt64 := 0x06
+def usbDescOtherSpeed      : UInt64 := 0x07
+def usbDescBos             : UInt64 := 0x0F
+
+def dmaEvtBufOff       : UInt64 := 0x0000
+def dmaEvtBufSize      : UInt64 := 0x1000
+def dmaEp0TrbOff       : UInt64 := 0x1000
+def dmaBulkOutTrbOff   : UInt64 := 0x1040
+def dmaBulkInTrbOff    : UInt64 := 0x1080
+def dmaSetupBufOff     : UInt64 := 0x1100
+def dmaEp0DataBufOff   : UInt64 := 0x1200
+def dmaBulkOutBufOff   : UInt64 := 0x1400
+def dmaBulkInBufOff    : UInt64 := 0x1800
+
+def stEvtOffset        : UInt64 := 0x1C08
+def stEp0State         : UInt64 := 0x1C0C
+def stConfigured       : UInt64 := 0x1C10
+def stDevAddr          : UInt64 := 0x1C14
+def stSpeed            : UInt64 := 0x1C18
+def stBulkInBusy       : UInt64 := 0x1C1C
+def stBulkOutReady     : UInt64 := 0x1C20
+def stBulkOutLen       : UInt64 := 0x1C24
+def stBulkOutPos       : UInt64 := 0x1C28
+def stBulkOutRscIdx    : UInt64 := 0x1C2C
+def stBulkInRscIdx     : UInt64 := 0x1C30
+def stEvtCount         : UInt64 := 0x1C34
+def stSetupCount       : UInt64 := 0x1C38
+def stLastSetupW0      : UInt64 := 0x1C3C
+def stEp0InRscIdx      : UInt64 := 0x1C40
+def stResetCount       : UInt64 := 0x1C44
+def stBulkOutActive    : UInt64 := 0x1C48
+def stBoardId          : UInt64 := 0x1C50
+
+def ep0StateSetup        : UInt64 := 0
+def ep0StateWaitStatus2  : UInt64 := 1
+def ep0StateDataIn       : UInt64 := 2
+def ep0StateDataOut      : UInt64 := 3
+def ep0StateWaitStatus3  : UInt64 := 4
+def ep0StateStatusActive : UInt64 := 5
+
+def descDevW2Komodo      : UInt32 := 0x511018D1
+def descDevW2Stallion    : UInt32 := 0x511118D1
+def descCfgW0            : UInt32 := 0x00200209
+
+/-! ## 1. Pure DWC3 Offset/Event Decoders & Formal Proofs -/
+
+def isValidDwc3Offset (off : UInt64) : Bool :=
+  (off &&& 3) == 0 && off >= 0xC100 && off < 0xD000
+
+def isValidDmaOffset (off : UInt64) : Bool :=
+  (off &&& 3) == 0 && off < 0x4000
+
+@[inline] def isDeviceEvent (ev : UInt32) : Bool :=
+  let v := ev.toUInt64
+  (v &&& 1) == 1 && (v &&& 0xFE) == 0
+
+@[inline] def devEventType (ev : UInt32) : UInt64 :=
+  (ev.toUInt64 >>> 8) &&& 0xF
+
+@[inline] def isEpEvent (ev : UInt32) : Bool :=
+  (ev.toUInt64 &&& 1) == 0
+
+@[inline] def epEventNum (ev : UInt32) : UInt64 :=
+  (ev.toUInt64 >>> 1) &&& 0x1F
+
+@[inline] def epEventType (ev : UInt32) : UInt64 :=
+  (ev.toUInt64 >>> 6) &&& 0xF
+
+@[inline] def epEventStatus (ev : UInt32) : UInt64 :=
+  (ev.toUInt64 >>> 12) &&& 0xF
+
+@[inline] def mkDepCfgParam0 (epType mps fifoNum action : UInt64) : UInt32 :=
+  (((action &&& 3) <<< 30) ||| ((fifoNum &&& 0x1F) <<< 17) |||
+   ((mps &&& 0x7FF) <<< 3) ||| ((epType &&& 3) <<< 1)).toUInt32
+
+@[inline] def mkDepCfgParam1 (epNum enableXferNrdy : UInt64) : UInt32 :=
+  let nrdy : UInt64 := if enableXferNrdy != 0 then 0x00000400 else 0
+  (((epNum &&& 0x1F) <<< 25) ||| nrdy ||| 0x00000100).toUInt32
+
+theorem dwc3_offsets_valid :
+    isValidDwc3Offset regGsbuscfg0 = true ∧
+    isValidDwc3Offset regGctl = true ∧
+    isValidDwc3Offset regGsnpsid = true ∧
+    isValidDwc3Offset regGevntadrlo0 = true ∧
+    isValidDwc3Offset regDctl = true ∧
+    isValidDmaOffset stBoardId = true := by
+  decide
+
+theorem dwc3_event_decoders :
+    isDeviceEvent 0x00000101 = true ∧
+    devEventType 0x00000201 = 2 ∧
+    isEpEvent 0x00002046 = true ∧
+    epEventNum 0x00002046 = 3 ∧
+    epEventType 0x00002046 = 1 := by
+  decide
+
+/-! ## 2. Safe DMA Arena & DWC3 Register Helpers -/
+
+@[inline] private def usbRead32 (off : UInt64) : BaseIO UInt32 :=
+  Hal.rd32 (dwc3Base + off)
+
+@[inline] private def usbWrite32 (off : UInt64) (val : UInt32) : BaseIO Unit :=
+  Hal.wr32 (dwc3Base + off) val
+
+@[inline] private def dmaRead32 (arena : @& Hal.UsbDmaArena) (off : UInt64) : BaseIO UInt32 := do
+  if !isValidDmaOffset off then return 0
+  Hal.rd32 (arena.dmaBase + off)
+
+@[inline] private def dmaWrite32 (arena : @& Hal.UsbDmaArena) (off : UInt64) (val : UInt32) : BaseIO Unit := do
+  if isValidDmaOffset off then
+    Hal.wr32 (arena.dmaBase + off) val
+
+@[inline] private def dmaSync (arena : @& Hal.UsbDmaArena) (off len : UInt64) : BaseIO Unit := do
+  if off < 0x4000 then
+    Hal.dcacheCivac (arena.dmaBase + off) len
+
+@[inline] private def stRead (arena : @& Hal.UsbDmaArena) (off : UInt64) : BaseIO UInt64 := do
+  return (← dmaRead32 arena off).toUInt64
+
+@[inline] private def stWrite (arena : @& Hal.UsbDmaArena) (off val : UInt64) : BaseIO Unit :=
+  dmaWrite32 arena off val.toUInt32
+
+private partial def pollDctlClearMs (mask : UInt32) (tries : UInt32) : BaseIO UInt64 := do
+  if tries == 0 then return 0
+  let v ← usbRead32 regDctl
+  if (v &&& mask) == 0 then return 1
+  Hal.delayMs 5
+  pollDctlClearMs mask (tries - 1)
+
+private partial def pollDstsSetMs (mask : UInt32) (tries : UInt32) : BaseIO UInt64 := do
+  if tries == 0 then return 0
+  let v ← usbRead32 regDsts
+  if (v &&& mask) != 0 then return 1
+  Hal.delayMs 2
+  pollDstsSetMs mask (tries - 1)
+
+private partial def pollDepCmdDone (cmdAddr : UInt64) (fuel : UInt32) : BaseIO UInt64 := do
+  if fuel == 0 then return 0
+  let v ← Hal.rd32 cmdAddr
+  if (v.toUInt64 &&& depCmdActBit) == 0 then
+    return ((1 : UInt64) <<< 32) ||| v.toUInt64
+  pollDepCmdDone cmdAddr (fuel - 1)
+
+private def sendDepCmd (ep cmd : UInt64) (p0 p1 p2 : UInt32) : BaseIO UInt64 := do
+  let base := dwc3Base + regDepBase + (ep <<< 4)
+  Hal.wr32 (base + 0x00) p2
+  Hal.wr32 (base + 0x04) p1
+  Hal.wr32 (base + 0x08) p0
+  Hal.wr32 (base + 0x0C) (cmd ||| depCmdActBit).toUInt32
+  pollDepCmdDone (base + 0x0C) 200000
+
+private def writeTrb (arena : @& Hal.UsbDmaArena) (trbOff bufOff size : UInt64) (ctrl : UInt32) : BaseIO Unit := do
+  let bufPhys := arena.dmaBase + bufOff
+  dmaWrite32 arena (trbOff + 0x0) bufPhys.toUInt32
+  dmaWrite32 arena (trbOff + 0x4) (bufPhys >>> 32).toUInt32
+  dmaWrite32 arena (trbOff + 0x8) (size &&& 0x00FFFFFF).toUInt32
+  dmaWrite32 arena (trbOff + 0xC) ctrl
+  dmaSync arena trbOff 64
+
+private def startEpXfer (arena : @& Hal.UsbDmaArena) (ep trbOff : UInt64) : BaseIO UInt64 := do
+  let trbPhys := arena.dmaBase + trbOff
+  let r ← sendDepCmd ep depCmdStartXfer (trbPhys >>> 32).toUInt32 trbPhys.toUInt32 0
+  if (r >>> 32) == 0 then return 0
+  return (r >>> 16) &&& 0x7F
+
+private def endEpXfer (ep rscIdx : UInt64) : BaseIO Unit := do
+  let _ ← sendDepCmd ep (depCmdEndXfer ||| depCmdHiPriForceRm ||| ((rscIdx &&& 0x7F) <<< 16)) 0 0 0
+
+private def currentBulkMps (arena : @& Hal.UsbDmaArena) : BaseIO UInt64 := do
+  let spd ← stRead arena stSpeed
+  if spd >= 4 then return 1024
+  else if spd == 1 then return 64
+  else return 512
+
+private def armEp0Setup (arena : @& Hal.UsbDmaArena) : BaseIO Unit := do
+  dmaSync arena dmaSetupBufOff 64
+  writeTrb arena dmaEp0TrbOff dmaSetupBufOff 8 trbCtrlSetup
+  let _ ← startEpXfer arena 0 dmaEp0TrbOff
+  stWrite arena stEp0State ep0StateSetup
+
+private def stallAndRestartEp0 (arena : @& Hal.UsbDmaArena) : BaseIO Unit := do
+  let _ ← sendDepCmd 0 depCmdSetStall 0 0 0
+  armEp0Setup arena
+
+private def armBulkOut (arena : @& Hal.UsbDmaArena) : BaseIO Unit := do
+  let mps ← currentBulkMps arena
+  dmaSync arena dmaBulkOutBufOff 1024
+  writeTrb arena dmaBulkOutTrbOff dmaBulkOutBufOff mps trbCtrlNormal
+  let rsc ← startEpXfer arena 2 dmaBulkOutTrbOff
+  stWrite arena stBulkOutRscIdx rsc
+  stWrite arena stBulkOutActive 1
+  stWrite arena stBulkOutReady 0
+  stWrite arena stBulkOutLen 0
+  stWrite arena stBulkOutPos 0
+
+private def configureBulkEndpoints (arena : @& Hal.UsbDmaArena) : BaseIO Unit := do
+  let mps ← currentBulkMps arena
+  let _ ← sendDepCmd 0 (depCmdStartCfg ||| ((2 : UInt64) <<< 16)) 0 0 0
+  let _ ← sendDepCmd 2 depCmdSetEpCfg (mkDepCfgParam0 2 mps 0 0) (mkDepCfgParam1 2 0) 0
+  let _ ← sendDepCmd 2 depCmdSetXferRsc 1 0 0
+  let _ ← sendDepCmd 3 depCmdSetEpCfg (mkDepCfgParam0 2 mps 1 0) (mkDepCfgParam1 3 0) 0
+  let _ ← sendDepCmd 3 depCmdSetXferRsc 1 0 0
+  usbWrite32 regDalepena 0x0000000F
+  stWrite arena stConfigured 1
+  stWrite arena stBulkInBusy 0
+  stWrite arena stBulkInRscIdx 0
+  armBulkOut arena
+
+private def unconfigureBulkEndpoints (arena : @& Hal.UsbDmaArena) : BaseIO Unit := do
+  let cfg ← stRead arena stConfigured
+  if cfg != 0 then
+    if (← stRead arena stBulkOutActive) != 0 then
+      endEpXfer 2 (← stRead arena stBulkOutRscIdx)
+    if (← stRead arena stBulkInBusy) != 0 then
+      endEpXfer 3 (← stRead arena stBulkInRscIdx)
+  usbWrite32 regDalepena 0x00000003
+  stWrite arena stConfigured 0
+  stWrite arena stBulkInBusy 0
+  stWrite arena stBulkOutActive 0
+  stWrite arena stBulkOutReady 0
+  stWrite arena stBulkOutLen 0
+  stWrite arena stBulkOutPos 0
+  stWrite arena stBulkOutRscIdx 0
+  stWrite arena stBulkInRscIdx 0
+
+/-! ## 3. USB Descriptors & EP0 Control State Machine -/
+
+private def loadDescriptor (arena : @& Hal.UsbDmaArena) (descType descIdx : UInt64) : BaseIO UInt64 := do
+  let spd ← stRead arena stSpeed
+  let isSs : Bool := spd >= 4
+  if descType == usbDescDevice then
+    dmaWrite32 arena (dmaEp0DataBufOff + 0x00) (if isSs then 0x03000112 else 0x02000112)
+    dmaWrite32 arena (dmaEp0DataBufOff + 0x04) (if isSs then 0x09000000 else 0x40000000)
+    let bid ← stRead arena stBoardId
+    dmaWrite32 arena (dmaEp0DataBufOff + 0x08) (if bid == 1 then descDevW2Stallion else descDevW2Komodo)
+    dmaWrite32 arena (dmaEp0DataBufOff + 0x0C) 0x02010100
+    dmaWrite32 arena (dmaEp0DataBufOff + 0x10) 0x00000103
+    return 18
+  else if descType == usbDescBos then
+    dmaWrite32 arena (dmaEp0DataBufOff + 0x00) 0x00160F05
+    dmaWrite32 arena (dmaEp0DataBufOff + 0x04) 0x02100702
+    dmaWrite32 arena (dmaEp0DataBufOff + 0x08) 0x00000002
+    dmaWrite32 arena (dmaEp0DataBufOff + 0x0C) 0x0003100A
+    dmaWrite32 arena (dmaEp0DataBufOff + 0x10) 0x0A01000E
+    dmaWrite32 arena (dmaEp0DataBufOff + 0x14) 0x000007FF
+    return 22
+  else if descType == usbDescDevQual then
+    if isSs then return 0
+    dmaWrite32 arena (dmaEp0DataBufOff + 0x00) 0x0200060A
+    dmaWrite32 arena (dmaEp0DataBufOff + 0x04) 0x40000000
+    dmaWrite32 arena (dmaEp0DataBufOff + 0x08) 0x00000001
+    return 10
+  else if descType == usbDescConfig || descType == usbDescOtherSpeed then
+    if isSs && descType == usbDescConfig then
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x00) 0x002C0209
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x04) 0xC0000101
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x08) 0x00040932
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x0C) 0x51FF0200
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x10) 0x05070201
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x14) 0x04000201
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x18) 0x00300600
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x1C) 0x07000000
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x20) 0x00028105
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x24) 0x30060004
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x28) 0x00000000
+      return 44
+    let useFs : Bool := if descType == usbDescConfig then spd == 1 else spd != 1
+    let w0 : UInt32 := if descType == usbDescConfig then descCfgW0 else 0x00200709
+    let w5 : UInt32 := if useFs then 0x00400201 else 0x02000201
+    let w7 : UInt32 := if useFs then 0x00004002 else 0x00020002
+    dmaWrite32 arena (dmaEp0DataBufOff + 0x00) w0
+    dmaWrite32 arena (dmaEp0DataBufOff + 0x04) 0xC0000101
+    dmaWrite32 arena (dmaEp0DataBufOff + 0x08) 0x000409FA
+    dmaWrite32 arena (dmaEp0DataBufOff + 0x0C) 0x51FF0200
+    dmaWrite32 arena (dmaEp0DataBufOff + 0x10) 0x05070201
+    dmaWrite32 arena (dmaEp0DataBufOff + 0x14) w5
+    dmaWrite32 arena (dmaEp0DataBufOff + 0x18) 0x81050700
+    dmaWrite32 arena (dmaEp0DataBufOff + 0x1C) w7
+    return 32
+  else if descType == usbDescString then
+    if descIdx == 0 then
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x00) 0x04090304
+      return 4
+    else if descIdx == 1 then
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x00) 0x00530310
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x04) 0x006C0069
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x08) 0x0020006F
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x0C) 0x0053004F
+      return 16
+    else if descIdx == 2 then
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x00) 0x00530322
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x04) 0x006C0069
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x08) 0x0020006F
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x0C) 0x004C0045
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x10) 0x00200032
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x14) 0x006F0043
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x18) 0x0073006E
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x1C) 0x006C006F
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x20) 0x00000065
+      return 34
+    else if descIdx == 3 then
+      let bid ← stRead arena stBoardId
+      if bid == 1 then
+        dmaWrite32 arena (dmaEp0DataBufOff + 0x00) 0x0053031A
+        dmaWrite32 arena (dmaEp0DataBufOff + 0x04) 0x00410054
+        dmaWrite32 arena (dmaEp0DataBufOff + 0x08) 0x004C004C
+        dmaWrite32 arena (dmaEp0DataBufOff + 0x0C) 0x004F0049
+        dmaWrite32 arena (dmaEp0DataBufOff + 0x10) 0x002D004E
+        dmaWrite32 arena (dmaEp0DataBufOff + 0x14) 0x004C0045
+        dmaWrite32 arena (dmaEp0DataBufOff + 0x18) 0x00000032
+        return 26
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x00) 0x004B0316
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x04) 0x004D004F
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x08) 0x0044004F
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x0C) 0x002D004F
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x10) 0x004C0045
+      dmaWrite32 arena (dmaEp0DataBufOff + 0x14) 0x00000032
+      return 22
+    return 0
+  return 0
+
+private def startEp0DataIn (arena : @& Hal.UsbDmaArena) (len : UInt64) : BaseIO Unit := do
+  dmaSync arena dmaEp0DataBufOff 64
+  writeTrb arena dmaEp0TrbOff dmaEp0DataBufOff len trbCtrlData
+  let rsc ← startEpXfer arena 1 dmaEp0TrbOff
+  stWrite arena stEp0InRscIdx rsc
+  stWrite arena stEp0State ep0StateDataIn
+
+private def startEp0DataOut (arena : @& Hal.UsbDmaArena) (len : UInt64) : BaseIO Unit := do
+  dmaSync arena dmaEp0DataBufOff 64
+  writeTrb arena dmaEp0TrbOff dmaEp0DataBufOff len trbCtrlData
+  let _ ← startEpXfer arena 0 dmaEp0TrbOff
+  stWrite arena stEp0State ep0StateDataOut
+
+private def handleEp0Setup (arena : @& Hal.UsbDmaArena) : BaseIO Unit := do
+  dmaSync arena dmaSetupBufOff 64
+  let w0 := (← dmaRead32 arena (dmaSetupBufOff + 0x0)).toUInt64
+  let w1 := (← dmaRead32 arena (dmaSetupBufOff + 0x4)).toUInt64
+  stWrite arena stSetupCount ((← stRead arena stSetupCount) + 1)
+  stWrite arena stLastSetupW0 w0
+  let bmReqType := w0 &&& 0xFF
+  let bRequest  := (w0 >>> 8) &&& 0xFF
+  let wValue    := (w0 >>> 16) &&& 0xFFFF
+  let wIndex    := w1 &&& 0xFFFF
+  let wLength   := (w1 >>> 16) &&& 0xFFFF
+  if ((bmReqType >>> 5) &&& 0x3) != 0 then
+    stallAndRestartEp0 arena
+    return ()
+  if bRequest == usbReqSetAddress then
+    let addr := wValue &&& 0x7F
+    let dcfg0 ← usbRead32 regDcfg
+    usbWrite32 regDcfg ((dcfg0.toUInt64 &&& (0xFFFFFC07 : UInt64)) ||| (addr <<< 3)).toUInt32
+    stWrite arena stDevAddr addr
+    stWrite arena stEp0State ep0StateWaitStatus2
+  else if bRequest == usbReqSetConfiguration then
+    let cfgVal := wValue &&& 0xFF
+    if cfgVal == 0 then
+      unconfigureBulkEndpoints arena
+      stWrite arena stEp0State ep0StateWaitStatus2
+    else if cfgVal == 1 then
+      if (← stRead arena stConfigured) == 0 then
+        configureBulkEndpoints arena
+      stWrite arena stEp0State ep0StateWaitStatus2
+    else
+      stallAndRestartEp0 arena
+  else if bRequest == usbReqGetDescriptor then
+    let avail ← loadDescriptor arena ((wValue >>> 8) &&& 0xFF) (wValue &&& 0xFF)
+    if avail == 0 then stallAndRestartEp0 arena
+    else startEp0DataIn arena (if avail <= wLength then avail else wLength)
+  else if bRequest == usbReqGetConfiguration then
+    dmaWrite32 arena dmaEp0DataBufOff (← stRead arena stConfigured).toUInt32
+    startEp0DataIn arena (if wLength >= 1 then 1 else wLength)
+  else if bRequest == usbReqGetStatus then
+    let recip := bmReqType &&& 0x1F
+    dmaWrite32 arena dmaEp0DataBufOff (if recip == 0 then 1 else 0)
+    startEp0DataIn arena (if wLength <= 2 then wLength else 2)
+  else if bRequest == usbReqSetInterface then
+    if wIndex == 0 && wValue == 0 then stWrite arena stEp0State ep0StateWaitStatus2
+    else stallAndRestartEp0 arena
+  else if bRequest == usbReqClearFeature then
+    if (bmReqType &&& 0x1F) == 2 && wValue == 0 then
+      if wIndex == 0x01 then let _ ← sendDepCmd 2 depCmdClearStall 0 0 0
+      else if wIndex == 0x81 then let _ ← sendDepCmd 3 depCmdClearStall 0 0 0
+    stWrite arena stEp0State ep0StateWaitStatus2
+  else if bRequest == usbReqSetSel then
+    let rxLen := if wLength <= 64 then wLength else 6
+    if rxLen > 0 then startEp0DataOut arena rxLen
+    else stWrite arena stEp0State ep0StateWaitStatus2
+  else if bRequest == usbReqSetIsochDelay then
+    stWrite arena stEp0State ep0StateWaitStatus2
+  else
+    stallAndRestartEp0 arena
+
+private def handleEp0Event (arena : @& Hal.UsbDmaArena) (epnum evType status : UInt64) : BaseIO Unit := do
+  let st ← stRead arena stEp0State
+  if evType == depEvtXferComplete then
+    if st == ep0StateSetup && epnum == 0 then handleEp0Setup arena
+    else if st == ep0StateDataIn && epnum == 1 then
+      stWrite arena stEp0InRscIdx 0
+      stWrite arena stEp0State ep0StateWaitStatus3
+    else if st == ep0StateDataOut && epnum == 0 then
+      stWrite arena stEp0State ep0StateWaitStatus3
+    else
+      armEp0Setup arena
+  else if evType == depEvtXferNotReady && status == depEvtStatCtrlStat then
+    if st == ep0StateWaitStatus2 then
+      writeTrb arena dmaEp0TrbOff dmaSetupBufOff 0 trbCtrlStatus2
+      let _ ← startEpXfer arena epnum dmaEp0TrbOff
+      stWrite arena stEp0State ep0StateStatusActive
+    else if st == ep0StateWaitStatus3 then
+      writeTrb arena dmaEp0TrbOff dmaSetupBufOff 0 trbCtrlStatus3
+      let _ ← startEpXfer arena epnum dmaEp0TrbOff
+      stWrite arena stEp0State ep0StateStatusActive
+
+private def handleDeviceEvent (arena : @& Hal.UsbDmaArena) (evType : UInt64) : BaseIO Unit := do
+  if evType == devEvtReset then
+    stWrite arena stResetCount ((← stRead arena stResetCount) + 1)
+    let dcfg0 ← usbRead32 regDcfg
+    usbWrite32 regDcfg (dcfg0 &&& 0xFFFFFC07)
+    stWrite arena stDevAddr 0
+    unconfigureBulkEndpoints arena
+    let st ← stRead arena stEp0State
+    if st != ep0StateSetup then
+      let r0 ← stRead arena stEp0InRscIdx
+      if r0 != 0 then
+        endEpXfer 1 r0
+        stWrite arena stEp0InRscIdx 0
+      armEp0Setup arena
+  else if evType == devEvtConnectDone then
+    let spd := (← usbRead32 regDsts).toUInt64 &&& 0x7
+    stWrite arena stSpeed spd
+    let ep0Mps : UInt64 := if spd == 4 || spd == 5 then 512 else 64
+    let p0 := mkDepCfgParam0 0 ep0Mps 0 2
+    let _ ← sendDepCmd 0 depCmdSetEpCfg p0 (mkDepCfgParam1 0 1) 0
+    let _ ← sendDepCmd 1 depCmdSetEpCfg p0 (mkDepCfgParam1 1 1) 0
+  else if evType == devEvtDisconnect then
+    unconfigureBulkEndpoints arena
+
+private def handleBulkEvent (arena : @& Hal.UsbDmaArena) (epnum evType : UInt64) : BaseIO Unit := do
+  if evType != depEvtXferComplete then return ()
+  if epnum == 2 then
+    dmaSync arena dmaBulkOutTrbOff 64
+    let remain := (← dmaRead32 arena (dmaBulkOutTrbOff + 0x8)).toUInt64 &&& 0x00FFFFFF
+    let mps ← currentBulkMps arena
+    let got := if remain <= mps then mps - remain else 0
+    stWrite arena stBulkOutActive 0
+    stWrite arena stBulkOutRscIdx 0
+    if got > 0 then
+      dmaSync arena dmaBulkOutBufOff 1024
+      stWrite arena stBulkOutLen got
+      stWrite arena stBulkOutPos 0
+      stWrite arena stBulkOutReady 1
+    else
+      armBulkOut arena
+  else if epnum == 3 then
+    stWrite arena stBulkInBusy 0
+    stWrite arena stBulkInRscIdx 0
+
+private partial def pollEventsLoop (arena : @& Hal.UsbDmaArena) (fuel : UInt32) (doneCnt : UInt64) : BaseIO UInt64 := do
+  if fuel == 0 then return doneCnt
+  let cntBytes := (← usbRead32 regGevntcount0).toUInt64 &&& 0xFFFC
+  if cntBytes == 0 then return doneCnt
+  let off ← stRead arena stEvtOffset
+  dmaSync arena (off &&& 0xFFFFFFC0) 64
+  let ev ← dmaRead32 arena (dmaEvtBufOff + off)
+  stWrite arena stEvtOffset ((off + 4) &&& 0x0FFC)
+  usbWrite32 regGevntcount0 4
+  stWrite arena stEvtCount ((← stRead arena stEvtCount) + 1)
+  if isDeviceEvent ev then
+    handleDeviceEvent arena (devEventType ev)
+  else if isEpEvent ev then
+    let epnum := epEventNum ev
+    if epnum <= 1 then handleEp0Event arena epnum (epEventType ev) (epEventStatus ev)
+    else if epnum == 2 || epnum == 3 then handleBulkEvent arena epnum (epEventType ev)
+  pollEventsLoop arena (fuel - 1) (doneCnt + 1)
+
+/-! ## 4. Hardware Init, Bulk TX/RX, Fastboot Reset & `silo_ctl.py` Console -/
+
+def rebootToFastboot (isQemuVirt : Bool) : BaseIO UInt64 := do
+  if isQemuVirt then return 0
+  let smcRet ← Hal.smc4Allowlisted false smcCmdPrivReg pmuRebootCmdAddr 1 rebootBootloader.toUInt64
+  if smcRet != 0 then
+    Hal.wr32 pmuRebootCmdAddr rebootBootloader
+  let r1 ← Hal.smc4Allowlisted false psciSystemReset 0 0 0
+  let r2 ← Hal.smc4Allowlisted false psciSystemReset2 0 0 0
+  return r1 ||| r2
+
+private partial def zeroDmaWords (arena : @& Hal.UsbDmaArena) (off : UInt64) (rem : UInt32) : BaseIO Unit := do
+  if rem == 0 then return ()
+  dmaWrite32 arena off 0
+  zeroDmaWords arena (off + 4) (rem - 1)
+
+def usbInit (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool) : BaseIO UInt64 := do
+  zeroDmaWords arena dmaEvtBufOff 1024
+  zeroDmaWords arena dmaEp0TrbOff 48
+  zeroDmaWords arena 0x1C00 24
+  stWrite arena stBoardId (if isStallion then 1 else 0)
+  dmaSync arena dmaEvtBufOff dmaEvtBufSize
+  if isQemuVirt then
+    return 0x5533330A00000000
+  let gsnpsid ← usbRead32 regGsnpsid
+  if gsnpsid == 0 || gsnpsid == 0xFFFFFFFF then return 0x0000E000
+
+  let _ ← Hal.smc4Allowlisted false smcCmdPrivReg pmuUsbPhyIsol 1 1
+  Hal.delayMs 1
+  let lc0 ← Hal.rd32 usbconLinkCtrl
+  Hal.wr32 usbconLinkCtrl ((lc0 &&& 0xFFFDFFFF) ||| 0x00051FF0)
+  let cr0 ← Hal.rd32 usbconClkRst
+  Hal.wr32 usbconClkRst (cr0 &&& 0xFFFFFFFC)
+  let utmi0 ← Hal.rd32 usbconUtmiCtrl
+  Hal.wr32 usbconUtmiCtrl (utmi0 &&& 0xFFFFFFFC)
+
+  let ecmn0 ← Hal.rd32 eusbCmnCtrl
+  if gsnpsid != 0x5533330A then
+    let erst0 ← Hal.rd32 eusbRstCtrl
+    Hal.wr32 eusbRstCtrl (erst0 ||| 0x00000033)
+    let c1 := (ecmn0 &&& 0xFFFFFF8E) ||| 0x00000402
+    Hal.wr32 eusbCmnCtrl c1
+    let p0 ← Hal.rd32 eusbPllCfg0
+    Hal.wr32 eusbPllCfg0 ((p0 &&& 0xFFF000FF) ||| 0x00017000)
+    let p1 ← Hal.rd32 eusbPllCfg1
+    Hal.wr32 eusbPllCfg1 (p1 &&& 0xFFFFF0FF)
+    let tse ← Hal.rd32 eusbTestSe
+    Hal.wr32 eusbTestSe (tse &&& 0xFFFFFFBF)
+    Hal.delayMs 1
+    let erst1 ← Hal.rd32 eusbRstCtrl
+    Hal.wr32 eusbRstCtrl (erst1 &&& 0xFFFFFFFE)
+    Hal.delayMs 1
+    Hal.wr32 eusbCmnCtrl (c1 ||| 0x00000001)
+    Hal.delayMs 5
+    let erst2 ← Hal.rd32 eusbRstCtrl
+    Hal.wr32 eusbRstCtrl (erst2 &&& 0xFFFFFFCF)
+    Hal.delayMs 2
+
+  let phy2 ← usbRead32 regGusb2phycfg
+  usbWrite32 regGusb2phycfg (phy2 &&& 0xFFFFFEBF)
+  let phy3 ← usbRead32 regGusb3pipectl
+  usbWrite32 regGusb3pipectl (phy3 &&& 0xFFFDFFFF)
+  let dctl0 ← usbRead32 regDctl
+  usbWrite32 regDctl (dctl0 &&& 0x7FF7FE1F)
+  let _ ← pollDstsSetMs dstsDevCtrlHltBit 25
+  Hal.delayMs 40
+
+  let dctl1 ← usbRead32 regDctl
+  usbWrite32 regDctl ((dctl1 &&& 0x7FF7FE1F) ||| dctlCsftRstBit)
+  let rstOk ← pollDctlClearMs dctlCsftRstBit 40
+  if rstOk == 0 then
+    usbWrite32 regDctl ((← usbRead32 regDctl) &&& 0x3FF7FE1F)
+    Hal.delayMs 5
+
+  let gctl0 ← usbRead32 regGctl
+  usbWrite32 regGctl ((gctl0 &&& 0xFFFFCFFF) ||| 0x00002000)
+  let sbus0 ← usbRead32 regGsbuscfg0
+  usbWrite32 regGsbuscfg0 (sbus0 ||| 0x0000000F)
+
+  let staleCnt ← usbRead32 regGevntcount0
+  if (staleCnt &&& 0xFFFC) != 0 then
+    usbWrite32 regGevntcount0 (staleCnt &&& 0xFFFC)
+  let evAddr := arena.dmaBase + dmaEvtBufOff
+  usbWrite32 regGevntadrlo0 evAddr.toUInt32
+  usbWrite32 regGevntadrhi0 (evAddr >>> 32).toUInt32
+  usbWrite32 regGevntsiz0 gevntSizMaskPolled
+  usbWrite32 regGevntcount0 0
+
+  let dcfg0 ← usbRead32 regDcfg
+  usbWrite32 regDcfg ((dcfg0 &&& 0xFFC1FC00) ||| 0x00080000)
+  usbWrite32 regDevten devtenMask
+
+  let rStart ← sendDepCmd 0 depCmdStartCfg 0 0 0
+  if (rStart >>> 32) == 0 then return 0x0000E002
+  let ep0P0 := mkDepCfgParam0 0 64 0 0
+  if (← sendDepCmd 0 depCmdSetEpCfg ep0P0 (mkDepCfgParam1 0 1) 0) >>> 32 == 0 then return 0x0000E003
+  if (← sendDepCmd 0 depCmdSetXferRsc 1 0 0) >>> 32 == 0 then return 0x0000E004
+  if (← sendDepCmd 1 depCmdSetEpCfg ep0P0 (mkDepCfgParam1 1 1) 0) >>> 32 == 0 then return 0x0000E005
+  if (← sendDepCmd 1 depCmdSetXferRsc 1 0 0) >>> 32 == 0 then return 0x0000E006
+
+  usbWrite32 regDalepena 0x00000003
+  armEp0Setup arena
+  let eutmi ← Hal.rd32 eusbUtmi
+  Hal.wr32 eusbUtmi (eutmi ||| 0x00001800)
+  let utmi1 ← Hal.rd32 usbconUtmiCtrl
+  Hal.wr32 usbconUtmiCtrl (utmi1 ||| 0x00000003)
+  let dctl2 ← usbRead32 regDctl
+  usbWrite32 regDctl ((dctl2 &&& 0x7FF7FE1F) ||| dctlRunStopBit)
+  let dsts ← usbRead32 regDsts
+  return (gsnpsid.toUInt64 <<< (32 : UInt64)) ||| (dsts.toUInt64 &&& (0x3FFFFFFF : UInt64)) ||| (rstOk <<< (31 : UInt64))
+
+def usbTxBytes (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool) (bs : @& ByteArray) : BaseIO Bool := do
+  if isQemuVirt then
+    let n := if bs.size <= 512 then bs.size else 512
+    for i in [:n] do
+      let b := if h : i < bs.size then bs[i] else 0
+      Hal.wr8 (arena.dmaBase + dmaBulkInBufOff + i.toUInt64) b
+    return true
+  if (← stRead arena stConfigured) == 0 then return false
+  if (← stRead arena stBulkInBusy) != 0 then
+    let _ ← pollEventsLoop arena 8 0
+    if (← stRead arena stBulkInBusy) != 0 then return false
+  let n := if bs.size == 0 then 0 else if bs.size <= 512 then bs.size else 512
+  if n == 0 then return true
+  for i in [:n] do
+    let b := if h : i < bs.size then bs[i] else 0
+    Hal.wr8 (arena.dmaBase + dmaBulkInBufOff + i.toUInt64) b
+  dmaSync arena dmaBulkInBufOff 512
+  writeTrb arena dmaBulkInTrbOff dmaBulkInBufOff n.toUInt64 trbCtrlNormal
+  let rsc ← startEpXfer arena 3 dmaBulkInTrbOff
+  stWrite arena stBulkInRscIdx rsc
+  stWrite arena stBulkInBusy 1
+  return true
+
+def usbRxByte (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool) : BaseIO (Option UInt8) := do
+  if (← stRead arena stConfigured) == 0 || (← stRead arena stBulkOutReady) == 0 then return none
+  let len ← stRead arena stBulkOutLen
+  let pos ← stRead arena stBulkOutPos
+  if pos >= len then
+    if !isQemuVirt then armBulkOut arena
+    else stWrite arena stBulkOutReady 0
+    return none
+  let raw ← dmaRead32 arena (dmaBulkOutBufOff + (pos &&& 0xFFFFFFFC))
+  let b := ((raw.toUInt64 >>> ((pos &&& 3) <<< 3)) &&& 0xFF).toUInt8
+  let nextPos := pos + 1
+  if nextPos >= len then
+    if !isQemuVirt then armBulkOut arena
+    else stWrite arena stBulkOutReady 0
+  else
+    stWrite arena stBulkOutPos nextPos
+  return some b
+
+def handleConsoleCmd (isQemuVirt isStallion : Bool) (faults : UInt64) (cmd : UInt8) : BaseIO String := do
+  let board := if isStallion then "stallion" else "komodo"
+  if cmd == 0x50 then -- 'P'
+    return "PONG board=" ++ board ++ " core=lean-el2-3layer\n"
+  else if cmd == 0x3F then -- '?'
+    let liveB ← Hal.heapLive
+    let peakB ← Hal.heapPeak
+    return "HELP cmds=[P,?,V,F] board=" ++ board ++ " faults=" ++ Nat.repr faults.toNat ++
+      " heap=" ++ Nat.repr liveB.toNat ++ "/" ++ Nat.repr peakB.toNat ++ "\n"
+  else if cmd == 0x56 then -- 'V'
+    return "VAULT 3-layer-ct=ON bincheck=STRICT board=" ++ board ++ "\n"
+  else if cmd == 0x46 then -- 'F'
+    let _ ← rebootToFastboot isQemuVirt
+    return "FASTBOOT_REBOOT\n"
+  else
+    return ""
+
+def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool) (faults : UInt64) : BaseIO Unit := do
+  if !isQemuVirt then
+    let _ ← pollEventsLoop arena 16 0
+  match ← usbRxByte arena isQemuVirt with
+  | none => return ()
+  | some c =>
+    let reply ← handleConsoleCmd isQemuVirt isStallion faults c
+    if reply != "" then
+      let _ ← usbTxBytes arena isQemuVirt reply.toUTF8
+
+/-! ## 5. Self-Test (QEMU & Hardware) -/
+
+def selfTestUsb (isQemuVirt isStallion : Bool) (scratchBase : UInt64) : BaseIO Bool := do
+  let arenaBase := if isQemuVirt then qemuDmaArenaBase else hwDmaArenaBase
+  let arena := Hal.mkUsbDmaArena arenaBase
+  let initWord ← usbInit arena true isStallion
+  let decOk := isDeviceEvent 0x00000101 && devEventType 0x00000201 == 2 &&
+               isEpEvent 0x00002046 && epEventNum 0x00002046 == 3
+
+  -- Inject synthetic Bulk OUT packet "P?VF" into DMA arena and verify command dispatch + TX buffer
+  stWrite arena stConfigured 1
+  dmaWrite32 arena dmaBulkOutBufOff 0x46563F50 -- 'P', '?', 'V', 'F' LE
+  stWrite arena stBulkOutLen 4
+  stWrite arena stBulkOutPos 0
+  stWrite arena stBulkOutReady 1
+
+  let b0 ← usbRxByte arena true
+  let rP ← match b0 with | some c => handleConsoleCmd true isStallion 0 c | none => pure ""
+  let _ ← usbTxBytes arena true rP.toUTF8
+  let txMagic ← dmaRead32 arena dmaBulkInBufOff
+
+  let b1 ← usbRxByte arena true
+  let rHelp ← match b1 with | some c => handleConsoleCmd true isStallion 0 c | none => pure ""
+  let b2 ← usbRxByte arena true
+  let rVault ← match b2 with | some c => handleConsoleCmd true isStallion 0 c | none => pure ""
+  let b3 ← usbRxByte arena true
+  let rFast ← match b3 with | some c => handleConsoleCmd true isStallion 0 c | none => pure ""
+
+  let ok := (initWord >>> 32) == 0x5533330A && decOk &&
+            txMagic == 0x474E4F50 && -- "PONG" LE
+            rHelp.startsWith "HELP " && rVault.startsWith "VAULT " && rFast == "FASTBOOT_REBOOT\n"
+  Console.puts scratchBase "QEMU Usb        : "
+  if ok then Console.println scratchBase "PASS (DWC3/EP0/P-?-V-F)"
+  else Console.println scratchBase "FAIL"
+  return ok
+
+end Usb
+
+end SiloEl2

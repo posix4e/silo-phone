@@ -45,6 +45,9 @@ namespace Hal
 @[extern "el2_hal_return_el1"]     opaque returnEl1     (retVal : UInt64) : BaseIO Unit
 @[extern "el2_hal_psci_off"]       opaque psciOff       : BaseIO Unit
 @[extern "el2_hal_kexec_jump"]     opaque kexecJump     (src dst len fdt cleanLen : UInt64) : BaseIO Unit
+@[extern "el2_hal_smc4"]           opaque rawSmc4       (fid a1 a2 a3 : UInt64) : BaseIO UInt64
+@[extern "el2_hal_probe_rd32"]     opaque probeRd32     (pa : UInt64) : BaseIO UInt32
+@[extern "el2_hal_psci_call"]      opaque psciCall      (fid a1 a2 a3 useHvc : UInt64) : BaseIO UInt64
 
 /-- Linear (`@*`) Stage-2 isolation cage descriptor. -/
 structure Stage2Cage where
@@ -66,8 +69,61 @@ structure BcmBarWin where
   pcie1Cfg0Base : UInt64
   pcie2Core     : UInt64
 
+/-- Linear (`@*`) OLED framebuffer surface capability token. -/
+structure FbSurface where
+  fbBase   : UInt64
+  width    : UInt32
+  height   : UInt32
+  stride   : UInt32
+  maxBytes : UInt64
+
+/-- Linear (`@*`) DWC3 16 KiB uncached USB DMA arena capability token. -/
+structure UsbDmaArena where
+  dmaBase     : UInt64
+  evtOff      : UInt64
+  ep0TrbOff   : UInt64
+  bulkOutTrb  : UInt64
+  bulkInTrb   : UInt64
+  setupOff    : UInt64
+  ep0DataOff  : UInt64
+  bulkOutOff  : UInt64
+  bulkInOff   : UInt64
+  ctrlOff     : UInt64
+
+/-- Linear (`@*`) SPI20 FocalTech FT3683U touch controller bus token. -/
+structure SpiTouchBus where
+  spiBase    : UInt64
+  resetConPa : UInt64
+  resetDatPa : UInt64
+  intConPa   : UInt64
+  intDatPa   : UInt64
+
 @[inline] def mkStage2Cage (arenaBase sharedBase guestBase l1Pa l2Pa : UInt64) : @* Stage2Cage :=
   ⟨arenaBase, sharedBase, guestBase, l1Pa, l2Pa⟩
+
+@[inline] def mkFbSurface (fbBase : UInt64) (width height stride : UInt32) (maxBytes : UInt64) : @* FbSurface :=
+  ⟨fbBase, width, height, stride, maxBytes⟩
+
+@[inline] def mkUsbDmaArena (dmaBase : UInt64) : @* UsbDmaArena :=
+  ⟨dmaBase, 0x0000, 0x1000, 0x1040, 0x1080, 0x1100, 0x1200, 0x1400, 0x1800, 0x1C00⟩
+
+@[inline] def mkSpiTouchBus (spiBase resetConPa resetDatPa intConPa intDatPa : UInt64) : @* SpiTouchBus :=
+  ⟨spiBase, resetConPa, resetDatPa, intConPa, intDatPa⟩
+
+/-- Pure-Lean EL2 SMCCC allowlist for hardware bring-up and PMU/PSCI resets. -/
+def isSmcAllowlisted (fid a1 : UInt64) : Bool :=
+  if fid == 0x82000504 then
+    -- SMC_CMD_PRIV_REG: permit only Exynos PMU_ALIVE registers (e.g. SYSIP_DAT0 & USB PHY isol)
+    a1 >= 0x15460000 && a1 < 0x15470000
+  else
+    fid == 0x84000008 || fid == 0x84000009 || fid == 0xC4000012
+
+def smc4Allowlisted (isQemuVirt : Bool) (fid a1 a2 a3 : UInt64) : BaseIO UInt64 := do
+  if !isSmcAllowlisted fid a1 then return 0xFFFFFFFFFFFFFFFF
+  if isQemuVirt then
+    if fid == 0x84000008 then psciOff
+    return 0
+  rawSmc4 fid a1 a2 a3
 
 @[inline] def consumeTxDmaSlot (s : @* TxDmaSlot) : UInt16 :=
   (s.widx + 1) &&& 63

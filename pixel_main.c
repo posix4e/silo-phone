@@ -946,6 +946,7 @@ static uint64_t g_el1_live_trap_far = 0ULL;
 static uint32_t g_el1_fb_staged     = 0u;
 static uint32_t g_el1_fb_ready      = 0u;
 static uint32_t g_el1_fb_view       = 0u;
+static uint32_t g_el1_fb_live_init  = 0u;
 static uint64_t g_el1_fb_pa         = 0ULL;
 static uint64_t g_el1_fb_hash       = 0ULL;
 static uint64_t g_el1_fb_owner_hash = 0ULL;
@@ -1141,10 +1142,6 @@ static void fb_fill_rect(uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, uint3
 static void fb_clear(uint32_t argb) {
     if (!fb_target_base()) return;
     fb_fill_rect(0, 0, g_hw.fb_width, g_hw.fb_height, argb);
-    /* Emerald top accent bar cleanly below punch-hole camera */
-    if (g_hw.fb_width > 2u * FB_MARGIN_X) {
-        fb_fill_rect(FB_MARGIN_X, 156u, g_hw.fb_width - 2u * FB_MARGIN_X, 20u, FB_GREEN);
-    }
     g_fb_x = FB_MARGIN_X;
     g_fb_y = FB_MARGIN_Y;
     g_fb_force_full_present = 1;
@@ -1372,6 +1369,7 @@ static char g_boot_log[USB_TX_RING_SIZE];
 static uint32_t g_boot_log_len = 0;
 static int g_capture_boot_log = 1;
 static int g_con_to_usb = 1;
+static int g_con_to_fb = 0;
 
 static void usb_ring_push(char c) {
     uint32_t next = (g_usb_tx_head + 1u) & (USB_TX_RING_SIZE - 1u);
@@ -3881,7 +3879,7 @@ static void con_putc(char c) {
     if (g_el1_ret_ctx.active != 0ULL) return;
     if (c == '\n') uart_putc('\r');
     uart_putc(c);
-    fb_putc(c);
+    if (g_con_to_fb) fb_putc(c);
     if (g_capture_boot_log && g_boot_log_len < USB_TX_RING_SIZE - 1u) {
         g_boot_log[g_boot_log_len++] = c;
     }
@@ -20917,9 +20915,9 @@ static int el1_fb_interactive_step(uint32_t ev_type, int32_t ev_x, int32_t ev_y,
             }
             break;
         case 11ULL:
-            if (!is_stallion_board()) {
+            if (!is_stallion_board() && arg == 2ULL) {
                 g_el1_fb_view = 0u;
-                if (active_app) *active_app = (arg < 5ULL) ? (uint32_t)arg : 4u;
+                if (active_app) *active_app = 2u;
             }
             break;
         case 12ULL:
@@ -21007,6 +21005,7 @@ static void el1_fb_usb_receive_and_run(uint32_t bat_pct, uint32_t * s2mpu_mode,
 
     g_el1_fb_ready = 0u;
     g_el1_fb_view  = 0u;
+    g_el1_fb_live_init = 0u;
     g_el1_fb_pa    = 0ULL;
 
     uint8_t * dst = (uint8_t *)(uintptr_t)g_guest_base;
@@ -21088,6 +21087,7 @@ static void el1_fb_usb_receive_and_run(uint32_t bat_pct, uint32_t * s2mpu_mode,
             int lrc = el1_fb_interactive_step(0u, 0, 0, bat_pct, s2mpu_mode, modem_word, wifi_word,
                                               active_app, dial_state, ui_need_redraw,
                                               &l_tab, &l_act, &l_arg, &l_scr, &l_ms);
+            if (lrc == 0) g_el1_fb_live_init = 1u;
             usb_push_str("EL1 FB LIVE: rc="); usb_push_dec((uint64_t)(lrc == 0 ? 0 : 1));
             usb_push_str(" vp="); usb_push_dec((uint64_t)g_el1_fb_width);
             usb_push_str("x"); usb_push_dec((uint64_t)g_el1_fb_height);
@@ -21426,7 +21426,7 @@ static void cell_bg_draw_status_strip_if_dirty(uint32_t bat_pct) {
     if (g_hw.is_qemu_virt || !g_hw.fb_base || g_screen_blanked || g_lock_state != 0u) return;
     if (g_el1_fb_view == 1u && g_el1_fb_ready == 1u && g_call_state == 0u) {
         el2_draw_trusted_top_band(bat_pct);
-        fb_flush_rows(0u, (uint32_t)SILO_TRUSTED_TOP_BAND_PX);
+        fb_flush_rows(0u, silo_trusted_top_px());
     } else if (g_hw.fb_height >= 160u) {
         uint32_t col = FB_AMBER;
         const char * txt = cell_bg_status_text(&col);
@@ -23972,7 +23972,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
             uint32_t vault_fp32      = 0u;
             uint32_t vault_pressed   = 0xFFu;
 
-            uint32_t sys_subtab      = is_stallion_board() ? 0u : 1u; /* 0 = BOOT LOG, 1 = RADIO & NET, 2 = HW CHIPS */
+            uint32_t sys_subtab      = 1u; /* 1 = RADIO & NET, 2 = HW CHIPS, 3 = SETTINGS */
             uint32_t prev_radio_btn  = 0xFFu;
             uint32_t prev_hwdash_btn = 0xFFu;
             uint32_t s2mpu_mode      = 0u; /* 0 = LOCKED (DENY ALL), 1 = CAGED 2MB */
@@ -24038,9 +24038,9 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                 }
             }
             if (is_stallion_board()) {
-                /* Keep Stage-1 stallion on the crisp 1080x2424 Boot Console (no 1344-wide lock/shell overwrite). */
+                /* Keep Stage-1 stallion unlocked on clean dark canvas + top band (or live EL1 UI when ready). */
                 g_lock_state = 0u;
-                ui_need_redraw = 0;
+                ui_need_redraw = 1;
             }
             shield_init_boot(g_vault_gpt_b3);
             uint32_t last_lock_clk = 0xFFFFFFFFu;
@@ -24068,6 +24068,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                 } else if ((btns & 0x4ULL) != 0) {
                     g_fb_max_y = 0;
                     fb_clear(FB_BG);
+                    el2_draw_trusted_top_band(bat_pct);
                     con_puts_col(FB_AMBER, "\n[VOL-DOWN] Rebooting cleanly to Fastboot via RSBM+PMU+PSCI...\n");
                     fb_flush();
                     (void)silo_reboot_to_fastboot();
@@ -24082,6 +24083,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                         (void)silo_modem_power_off_s5400();
                         g_fb_max_y = 0;
                         fb_clear(FB_BG);
+                        el2_draw_trusted_top_band(bat_pct);
                         con_puts_col(FB_AMBER, "\n[POWER 3s] POWERING OFF cleanly via PSCI SYSTEM_OFF...\n");
                         fb_flush();
                         el2_psci_system_off();
@@ -24115,18 +24117,24 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                     pwr_shut_fired = 0u;
                 }
                 if (g_lock_state == 0u && (btns & 0x2ULL) != 0 && (prev_btns & 0x2ULL) == 0) {
-                    if (g_el1_fb_view == 1u && g_el1_fb_ready == 1u && g_call_state == 0u) {
+                    if (g_el1_fb_ready == 1u && g_call_state == 0u) {
+                        if (active_app == 2u) {
+                            cam_live_leave();
+                            active_app = 0u;
+                            prev_active_app = 0u;
+                        }
+                        g_el1_fb_view = 1u;
+                        g_el1_fb_live_init = 1u;
                         uint64_t t_tab = 0ULL, t_act = 0ULL, t_arg = 0ULL, t_scr = 0ULL, t_ms = 0ULL;
                         ui_haptic_click();
                         (void)el1_fb_interactive_step(3u, 0, 0, bat_pct, &s2mpu_mode, &modem_word,
                                                       &wifi_word, &active_app, &dial_state, &ui_need_redraw,
                                                       &t_tab, &t_act, &t_arg, &t_scr, &t_ms);
-                    } else {
-                        active_app = (active_app + 1u) % 5u;
+                    } else if (!is_stallion_board()) {
+                        active_app = (active_app + 1u) % 4u;
                         kbd_open = 0u;
                         prev_key = 0xFFu;
                         ui_need_redraw = 1;
-                        if (active_app == 4u) sys_need_full = 1;
                     }
                 }
                 prev_btns = btns;
@@ -24668,12 +24676,13 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                 else usb_push_hex64(gz_peek);
                                 usb_push_str("\n");
                             } else if (g_el1_fb_ready) {
-                                g_el1_fb_view = g_el1_fb_view ? 0u : 1u;
-                                if (g_el1_fb_view) {
+                                g_el1_fb_view = 1u;
+                                if (g_lock_state == 0u) {
                                     uint64_t t_tab = 0ULL, t_act = 0ULL, t_arg = 0ULL, t_scr = 0ULL, t_ms = 0ULL;
-                                    (void)el1_fb_interactive_step(0u, 0, 0, bat_pct, &s2mpu_mode, &modem_word,
-                                                                  &wifi_word, &active_app, &dial_state, &ui_need_redraw,
-                                                                  &t_tab, &t_act, &t_arg, &t_scr, &t_ms);
+                                    int gz_rc = el1_fb_interactive_step(0u, 0, 0, bat_pct, &s2mpu_mode, &modem_word,
+                                                                        &wifi_word, &active_app, &dial_state, &ui_need_redraw,
+                                                                        &t_tab, &t_act, &t_arg, &t_scr, &t_ms);
+                                    if (gz_rc == 0) g_el1_fb_live_init = 1u;
                                 }
                                 ui_need_redraw = 1;
                                 usb_push_str("EL1 FB VIEW: ");
@@ -25150,6 +25159,16 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                                               &t_tab, &t_act, &t_arg, &t_scr, &t_ms);
                             }
                         }
+                        goto after_touch_dispatch;
+                    }
+                    if (g_el1_fb_ready == 1u && g_call_state == 0u && active_app == 2u &&
+                        is_fresh_down && (ty < silo_trusted_top_px() || silo_shell_dock_hit_test(tx, ty) != 0xFFu)) {
+                        ui_haptic_click();
+                        cam_live_leave();
+                        active_app = 0u;
+                        prev_active_app = 0u;
+                        g_el1_fb_view = 1u;
+                        ui_need_redraw = 1;
                         goto after_touch_dispatch;
                     }
                     uint32_t dock_hit = silo_shell_dock_hit_test(tx, ty);
@@ -26236,7 +26255,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                     } else if (hb == 1u) {
                                         sys_subtab = 1u; prev_hwdash_btn = 0xFFu; ui_need_redraw = 1;
                                     } else if (hb == 2u) {
-                                        sys_subtab = 0u; prev_hwdash_btn = 0xFFu; sys_need_full = 1; ui_need_redraw = 1;
+                                        sys_subtab = 1u; prev_hwdash_btn = 0xFFu; ui_need_redraw = 1;
                                     }
                                 }
                             } else if (sys_subtab == 1u) {
@@ -26271,9 +26290,8 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                             s2mpu_mode = 0u;
                                             ui_need_redraw = 1;
                                         } else if (rb == 4u) {
-                                            sys_subtab = 0u;
+                                            sys_subtab = 3u;
                                             prev_radio_btn = 0xFFu;
-                                            sys_need_full = 1;
                                             ui_need_redraw = 1;
                                         } else if (rb == 5u) {
                                             /* Standalone on-phone 5G/LTE modem boot + Google Fi attach + ICMP/DNS self-test */
@@ -26316,9 +26334,9 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                     if (g_el1_fb_view == 1u && g_el1_fb_ready == 1u && g_call_state == 0u) {
                         if (!g_el1_touch_dragged && g_el1_touch_down_y >= 0) {
                             ui_haptic_click();
-                            if (!is_stallion_board() && g_el1_touch_down_y < (int32_t)silo_trusted_top_px()) {
-                                g_el1_fb_view = 0u;
-                                ui_need_redraw = 1;
+                            if (g_el1_touch_down_y < (int32_t)silo_trusted_top_px()) {
+                                el2_draw_trusted_top_band(bat_pct);
+                                fb_flush_rows(0u, silo_trusted_top_px());
                             } else if (g_el1_touch_down_y >= (int32_t)silo_trusted_top_px()) {
                                 uint64_t t_tab = 0ULL, t_act = 0ULL, t_arg = 0ULL, t_scr = 0ULL, t_ms = 0ULL;
                                 (void)el1_fb_interactive_step(1u, g_el1_touch_down_x, g_el1_touch_down_y,
@@ -26473,16 +26491,23 @@ after_touch_dispatch:
                                                    lclk, ldate, g_lock_pressed_key);
                         fb_flush();
                         ui_need_redraw = 0;
-                    } else if (g_el1_fb_view == 1u && g_el1_fb_ready == 1u && g_call_state == 0u) {
+                    } else if (g_el1_fb_ready == 1u && g_call_state == 0u && (is_stallion_board() || active_app != 2u)) {
+                        g_el1_fb_view = 1u;
+                        if (!g_el1_fb_live_init) {
+                            (void)el1_fb_interactive_step(0u, 0, 0, bat_pct, &s2mpu_mode, &modem_word,
+                                                          &wifi_word, &active_app, &dial_state, NULL,
+                                                          NULL, NULL, NULL, NULL, NULL);
+                            g_el1_fb_live_init = 1u;
+                        }
                         el2_draw_trusted_top_band(bat_pct);
                         el2_composite_el1_fb_region(g_hw.fb_height);
                         fb_flush();
                         did_full_flush = 1;
                         ui_need_redraw = 0;
                     } else if (is_stallion_board()) {
-                        /* Keep Stage-1 stallion Boot Console crisp without 1344-wide legacy SiloShell chrome */
+                        fb_clear(FB_BG);
                         el2_draw_trusted_top_band(bat_pct);
-                        fb_flush_rows(0u, silo_trusted_top_px());
+                        fb_flush();
                         did_full_flush = 1;
                         ui_need_redraw = 0;
                     } else {
@@ -26622,37 +26647,9 @@ after_touch_dispatch:
                             fb_draw_str_scaled(632u, 1953u, cs, 2u, cfg, cbg);
                         }
                     } else {
-                        /* Tab 4 (BOOT LOG sub-tab): boot log tail + "SETTINGS >", "HW CHIPS >" & "RADIO & NET >" pills */
-                        (void)silo_shell_draw_app_bg();
-                        settings_draw_pill(120u, 294u, 384u, 84u, "SETTINGS >", 3u, 0xFF33280Eu, FB_AMBER, FB_AMBER);
-                        fb_fill_rect(520u, 294u, 384u, 84u, 0xFF0E2A20u);
-                        fb_fill_rect(520u, 294u, 384u, 3u, FB_GREEN);
-                        fb_fill_rect(520u, 375u, 384u, 3u, FB_GREEN);
-                        fb_fill_rect(520u, 294u, 3u, 84u, FB_GREEN);
-                        fb_fill_rect(901u, 294u, 3u, 84u, FB_GREEN);
-                        fb_draw_str_scaled(584u, 324u, "HW CHIPS >", 3u, FB_GREEN, 0xFF0E2A20u);
-                        fb_fill_rect(920u, 294u, 384u, 84u, 0xFF0D2E38u);
-                        fb_fill_rect(920u, 294u, 384u, 3u, FB_CYAN);
-                        fb_fill_rect(920u, 375u, 384u, 3u, FB_CYAN);
-                        fb_fill_rect(920u, 294u, 3u, 84u, FB_CYAN);
-                        fb_fill_rect(1301u, 294u, 3u, 84u, FB_CYAN);
-                        fb_draw_str_scaled(956u, 324u, "RADIO & NET >", 3u, FB_CYAN, 0xFF0D2E38u);
-                        g_fb_max_y = 2020u;
-                        g_fb_x = FB_MARGIN_X;
-                        g_fb_y = 392u;
-                        uint32_t start_off = 0u;
-                        for (uint32_t i = 0; i + 16u < g_boot_log_len; i++) {
-                            if (g_boot_log[i] == '=' && g_boot_log[i + 4] == 'P' &&
-                                g_boot_log[i + 5] == 'U' && g_boot_log[i + 6] == 'R') {
-                                start_off = i;
-                                break;
-                            }
-                        }
-                        for (uint32_t i = start_off; i < g_boot_log_len; i++) {
-                            fb_putc(g_boot_log[i]);
-                        }
+                        fb_clear(FB_BG);
+                        el2_draw_trusted_top_band(bat_pct);
                         sys_need_full = 0;
-                        last_sec = ~0ULL; /* Trigger immediate live telemetry block draw below */
                     }
                     (void)silo_shell_draw_chrome(active_app, prev_dock, bat_pct, shell_flags,
                                                  g_beeper_total_unread, (uint32_t)sec);
@@ -26707,88 +26704,8 @@ after_touch_dispatch:
                         }
                     }
 
-                    if (!g_screen_blanked && g_lock_state == 0u &&
-                        !(g_el1_fb_view == 1u && g_el1_fb_ready == 1u && g_call_state == 0u) &&
-                        active_app == 4u && sys_subtab == 0u) {
-                        uint64_t r_soc  = (!is_stallion_board() || g_stallion_i2c6_ok) ? silo_fg_read16(0x07) : 0ULL;
-                        uint64_t r_volt = (!is_stallion_board() || g_stallion_i2c6_ok) ? silo_fg_read16(0x1A) : 0ULL;
-                        uint64_t r_temp = (!is_stallion_board() || g_stallion_i2c6_ok) ? silo_fg_read16(0x1B) : 0ULL;
-                        uint64_t r_curr = (!is_stallion_board() || g_stallion_i2c6_ok) ? silo_fg_read16(0x1C) : 0ULL;
-                        uint64_t usb_st = usb_online ? silo_usb_status() : 0ULL;
-
-                        fb_fill_rect(0u, 2040u, g_hw.fb_width, 680u, FB_BG);
-                        g_fb_max_y = 2720u;
-                        g_fb_x = FB_MARGIN_X;
-                        g_fb_y = 2050u;
-
-                        con_puts_col(FB_CYAN, "=== LIVE PURE-LEAN TELEMETRY (ZERO LINUX) ===\n");
-                        con_puts("Uptime / WDT       : "); con_putdec(sec); con_puts(" s  Buttons=");
-                        con_puts((btns & 1) ? "[PWR]" : "pwr"); con_puts(" ");
-                        con_puts((btns & 2) ? "[VOL+]" : "vol+"); con_puts(" ");
-                        con_puts((btns & 4) ? "[VOL-]\n" : "vol-\n");
-
-                        if (usb_online) {
-                            uint64_t usb_reg = silo_usb_regs_diag();
-                            con_puts("USB DWC3 Gadget    : cfg="); con_putdec(usb_st & 1ULL);
-                            con_puts(" addr="); con_putdec((usb_st >> 1) & 0x7FULL);
-                            con_puts(" evts="); con_putdec(usb_st >> 32);
-                            con_puts(" rx="); con_putdec(usb_rx_total);
-                            con_puts(" dsts="); con_puthex(usb_reg >> 32); con_puts("\n");
-                        }
-
-                        con_puts("SNT1 Net Tunnel    : rx="); con_putdec(g_net_rx_pkts);
-                        con_puts(" tx="); con_putdec(g_net_tx_pkts);
-                        con_puts(" PCIePD="); con_puthex(pcie_pd & 0xFFFFFFFFULL); con_puts("\n");
-
-                        con_puts("Vault BLAKE3 / CT  : B3="); con_puthex(g_vault_gpt_b3);
-                        con_puts(" wipes="); con_putdec(total_secret_wipes);
-                        con_puts(" ("); con_putdec(total_secret_bytes_wiped); con_puts(" B)\n");
-
-                        con_puts("Battery RepSOC     : ");
-                        if (r_soc >> 32) {
-                            uint64_t raw = r_soc & 0xFFFFULL;
-                            con_putdec(raw >> 8); con_puts(".");
-                            uint64_t frac = ((raw & 0xFFULL) * 100ULL) >> 8;
-                            if (frac < 10) con_puts("0");
-                            con_putdec(frac); con_puts(" %   VCell=");
-                        } else {
-                            con_puts("-- %   VCell=");
-                        }
-                        if (r_volt >> 32) {
-                            uint64_t mv = ((r_volt & 0xFFFFULL) * 78125ULL) / 1000000ULL;
-                            con_putdec(mv); con_puts(" mV\n");
-                        } else {
-                            con_puts("-- mV\n");
-                        }
-
-                        con_puts("Battery Temp / mA  : ");
-                        if (r_temp >> 32) {
-                            int16_t raw = (int16_t)(r_temp & 0xFFFFULL);
-                            int32_t deg = raw / 256;
-                            int32_t frac = ((raw >= 0 ? raw : -raw) & 0xFF) * 10 / 256;
-                            if (deg < 0) { con_puts("-"); deg = -deg; }
-                            con_putdec((uint64_t)deg); con_puts("."); con_putdec((uint64_t)frac);
-                            con_puts(" C   I=");
-                        } else {
-                            con_puts("-- C   I=");
-                        }
-                        if (r_curr >> 32) {
-                            int16_t raw = (int16_t)(r_curr & 0xFFFFULL);
-                            int64_t ma = ((int64_t)raw * 15625LL) / 100000LL;
-                            if (ma < 0) { con_puts("-"); ma = -ma; } else { con_puts("+"); }
-                            con_putdec((uint64_t)ma); con_puts(" mA\n");
-                        } else {
-                            con_puts("-- mA\n");
-                        }
-
-                        if (last_touch >> 32) {
-                            con_puts("Last Touch (x, y)  : (");
-                            con_putdec(last_touch & 0xFFFFULL); con_puts(", ");
-                            con_putdec((last_touch >> 16) & 0xFFFFULL); con_puts(")\n");
-                        }
-                        con_puts_col(FB_GREEN, "DOCK = Switch Apps | VOL+ = Next Tab | VOL- = Fastboot\n");
-                        fb_flush_rows(2040u, 680u);
-                    }
+                    (void)last_touch;
+                    (void)usb_rx_total;
                     (void)sys_need_full;
                 }
             }
@@ -26905,6 +26822,7 @@ void pixel_main(uint64_t fdt_pa, uint64_t runtime_base) {
 
     /* Immediately tame Tensor G4 watchdogs via pure Lean 4 driver before anything else */
     uint64_t wdt_prev = silo_wdt_tame();
+    if (!g_hw.is_qemu_virt) el2_draw_trusted_top_band(0xFFu);
 
     con_puts_col(FB_GREEN, "SILO EL2 - PURE LEAN 4 UNIKERNEL (ZERO LINUX)\n");
     con_puts("------------------------------------------------------------\n");

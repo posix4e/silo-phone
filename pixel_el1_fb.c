@@ -515,8 +515,6 @@ static void build_settings_screen(struct jbuf * j, uint64_t flags, uint64_t pack
     build_net_summary(cell_up, wifi_ready, ping_rtt, http_st, j);
     jb_ch(j, ',');
     jb_button(j, "Fetch Web", "secondary", 1);
-    jb_raw(j, ",{\"t\":\"divider\"},");
-    jb_button(j, "Open Legacy EL2 UI", "plain", 1);
     jb_raw(j, "],\"footer\":\"Live Stage-2 peripheral isolation status\",\"header\":\"Radio & S2MPU\",\"t\":\"section\"}");
 
     jb_raw(j, "],\"t\":\"list\"}],\"depth\":0,\"largeTitle\":true,\"refreshable\":false,\"t\":\"screen\",\"title\":\"Settings\"}");
@@ -603,12 +601,12 @@ static void build_beeper_screen(struct jbuf * j, uint64_t flags, uint64_t pack71
     jb_raw(j, "\"},");
     build_net_summary(cell_up, wifi_rdy, ping_rtt, http_st, j);
     jb_raw(j, ",{\"t\":\"divider\"},");
-    jb_button(j, "Open Live Beeper", "primary", 1);
-    jb_raw(j, "],\"footer\":\"Open full EL2 Inbox, Thread View, and QWERTY composer\",\"header\":\"Inbox\",\"t\":\"section\"}");
+    jb_button(j, "Refresh Network", "secondary", 1);
+    jb_raw(j, "],\"footer\":\"Live Beeper Direct Sync status\",\"header\":\"Inbox\",\"t\":\"section\"}");
     jb_raw(j, "],\"t\":\"list\"}],\"depth\":0,\"largeTitle\":true,\"refreshable\":false,\"t\":\"screen\",\"title\":\"Beeper\"}");
 }
 
-static void build_vault_screen(struct jbuf * j, uint64_t flags, uint64_t pack70) {
+static void build_vault_screen(struct jbuf * j, uint64_t flags, uint64_t pack70, int has_camera) {
     int lockdown       = (int)((flags >> 0) & 1ULL);
     int aoc_ready      = (int)((flags >> 6) & 1ULL);
     uint32_t bat_pct   = (uint32_t)((flags >> 24) & 0xFFULL);
@@ -632,10 +630,11 @@ static void build_vault_screen(struct jbuf * j, uint64_t flags, uint64_t pack70)
     jb_labeled(j, "USB",   s2mpu_label(s2_usb));
     jb_raw(j, "],\"footer\":\"Hardware-enforced Stage-2 isolation summary\",\"header\":\"Hardware Vault\",\"t\":\"section\"},");
 
-    jb_raw(j, "{\"c\":[");
-    jb_button(j, "Open Vault & Keys", "primary", 1); jb_ch(j, ',');
-    jb_button(j, "Open Live Camera", "secondary", 1);
-    jb_raw(j, "],\"footer\":\"Launch native EL2 Vault or Rear UW Camera view\",\"header\":\"Device Apps\",\"t\":\"section\"},");
+    if (has_camera) {
+        jb_raw(j, "{\"c\":[");
+        jb_button(j, "Open Live Camera", "secondary", 1);
+        jb_raw(j, "],\"footer\":\"Launch Rear UW Camera view\",\"header\":\"Device Apps\",\"t\":\"section\"},");
+    }
 
     jb_raw(j, "{\"c\":[");
     jb_button(j, "Lock Device", "destructive", 1);
@@ -660,7 +659,8 @@ static int build_live_wire_json(struct el1_ui_state * st,
     } else if (st->selected_tab == 1u) {
         build_beeper_screen(&j, flags, pack71);
     } else if (st->selected_tab == 2u) {
-        build_vault_screen(&j, flags, pack70);
+        int has_camera = (st->vp_packed != ((1080ULL << 16) | 2424ULL)) ? 1 : 0;
+        build_vault_screen(&j, flags, pack70, has_camera);
     } else {
         st->selected_tab = 3u;
         build_settings_screen(&j, flags, pack70, pack71);
@@ -716,7 +716,6 @@ static void dispatch_tap(struct el1_ui_state * st, int px, int py,
         else if (str_eq_el1(lbl, "Boot 5G Modem"))      { *out_action_id = 5ULL; }
         else if (str_eq_el1(lbl, "Lock Modem"))         { *out_action_id = 6ULL; }
         else if (str_eq_el1(lbl, "Fetch Web"))          { *out_action_id = 7ULL; }
-        else if (str_eq_el1(lbl, "Open Legacy EL2 UI")) { *out_action_id = 11ULL; *out_action_arg = 4ULL; }
     } else if (st->selected_tab == 0u) {
         if (lbl[0] >= '0' && lbl[0] <= '9' && lbl[1] == '\0') {
             *out_action_id = 8ULL;
@@ -729,14 +728,12 @@ static void dispatch_tap(struct el1_ui_state * st, int px, int py,
             st->call_route ^= 1u;
         }
     } else if (st->selected_tab == 1u) {
-        if (str_eq_el1(lbl, "Open Live Beeper")) {
-            *out_action_id = 11ULL;
-            *out_action_arg = 1ULL;
+        if (str_eq_el1(lbl, "Refresh Network")) {
+            *out_action_id = 7ULL;
         }
     } else if (st->selected_tab == 2u) {
-        if (str_eq_el1(lbl, "Open Vault & Keys"))     { *out_action_id = 11ULL; *out_action_arg = 3ULL; }
-        else if (str_eq_el1(lbl, "Open Live Camera")) { *out_action_id = 11ULL; *out_action_arg = 2ULL; }
-        else if (str_eq_el1(lbl, "Lock Device"))      { *out_action_id = 12ULL; }
+        if (str_eq_el1(lbl, "Open Live Camera")) { *out_action_id = 11ULL; *out_action_arg = 2ULL; }
+        else if (str_eq_el1(lbl, "Lock Device")) { *out_action_id = 12ULL; }
     }
 }
 

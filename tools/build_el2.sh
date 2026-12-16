@@ -49,7 +49,11 @@ EL2_COMMON_CFLAGS=(
 )
 
 echo "2. Compiling pixel_boot.S + el2_hal.c + ln_unikernel_rt.c + EL2 Lean IR..."
-"$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -o build/el2/pixel_boot.o pixel_boot.S
+EMBED_EL1_FLAG=()
+if [ -f "build/mirage_DnsHttpClient.img" ]; then
+  EMBED_EL1_FLAG+=("-DSILO_EMBED_EL1_IMG=\"build/mirage_DnsHttpClient.img\"")
+fi
+"$CC" -c "${EL2_COMMON_CFLAGS[@]}" "${EMBED_EL1_FLAG[@]}" -Oz -o build/el2/pixel_boot.o pixel_boot.S
 "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -Wall -Wextra -Werror -o build/el2/el2_hal.o el2/el2_hal.c
 "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -Wall -Wextra -Werror -o build/el2/ln_unikernel_rt.o "$LN_UK_DIR/ln_unikernel_rt.c"
 

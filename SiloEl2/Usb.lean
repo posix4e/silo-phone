@@ -788,7 +788,7 @@ private partial def usbTxChunkLoop (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bo
   if isQemuVirt then
     let _ ← usbTxBytes arena true bs
     return ()
-  if !(← waitBulkInIdle arena 150) then return ()
+  if !(← waitBulkInIdle arena 1500) then return ()
   let rem := bs.size - off
   let chunk := if rem <= 512 then rem else 512
   for i in [:chunk] do
@@ -800,7 +800,7 @@ private partial def usbTxChunkLoop (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bo
   let rsc ← startEpXfer arena 3 dmaBulkInTrbOff
   stWrite arena stBulkInRscIdx rsc
   stWrite arena stBulkInBusy 1
-  let _ ← waitBulkInIdle arena 150
+  let _ ← waitBulkInIdle arena 1500
   usbTxChunkLoop arena isQemuVirt bs (off + chunk)
 
 def usbTxChunked (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool) (bs : @& ByteArray) : BaseIO Unit :=
@@ -813,7 +813,7 @@ def handleConsoleCmd (isQemuVirt isStallion : Bool) (faults : UInt64) (cmd : UIn
   else if cmd == 0x3F then -- '?'
     let liveB ← Hal.heapLive
     let peakB ← Hal.heapPeak
-    return "HELP cmds=[P,?,V,F] board=" ++ board ++ " faults=" ++ Nat.repr faults.toNat ++
+    return "HELP cmds=[P,?,V,M,u,w,GF,F] board=" ++ board ++ " faults=" ++ Nat.repr faults.toNat ++
       " heap=" ++ Nat.repr liveB.toNat ++ "/" ++ Nat.repr peakB.toNat ++ "\n"
   else if cmd == 0x56 then -- 'V'
     return "VAULT 3-layer-ct=ON bincheck=STRICT board=" ++ board ++ "\n"
@@ -823,8 +823,71 @@ def handleConsoleCmd (isQemuVirt isStallion : Bool) (faults : UInt64) (cmd : UIn
   else
     return ""
 
+private partial def usbRxByteTimeout (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
+    (t0 timeoutMs : UInt64) : BaseIO (Option UInt8) := do
+  if !isQemuVirt then
+    let _ ← pollEventsLoop arena 32 0
+  match ← usbRxByte arena isQemuVirt with
+  | some b => return some b
+  | none =>
+    if (← Hal.timeMs) - t0 >= timeoutMs then return none
+    Hal.delayMs 1
+    usbRxByteTimeout arena isQemuVirt t0 timeoutMs
+
+private partial def usbRxExactToMemLoop (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
+    (dstPa rem timeoutMs tLast : UInt64) : BaseIO Bool := do
+  if rem == 0 then return true
+  if !isQemuVirt then
+    let _ ← pollEventsLoop arena 32 0
+  if (← stRead arena stConfigured) != 0 && (← stRead arena stBulkOutReady) != 0 then
+    let len ← stRead arena stBulkOutLen
+    let pos ← stRead arena stBulkOutPos
+    if pos < len then
+      let avail := len - pos
+      let take := if avail < rem then avail else rem
+      Hal.memmove dstPa (arena.dmaBase + dmaBulkOutBufOff + pos) take
+      Hal.dcacheCivac dstPa take
+      let nextPos := pos + take
+      if nextPos >= len then
+        if !isQemuVirt then armBulkOut arena
+        else stWrite arena stBulkOutReady 0
+      else
+        stWrite arena stBulkOutPos nextPos
+      let now ← Hal.timeMs
+      return ← usbRxExactToMemLoop arena isQemuVirt (dstPa + take) (rem - take) timeoutMs now
+    else
+      if !isQemuVirt then armBulkOut arena
+      else stWrite arena stBulkOutReady 0
+  let now ← Hal.timeMs
+  if now - tLast >= timeoutMs then return false
+  usbRxExactToMemLoop arena isQemuVirt dstPa rem timeoutMs tLast
+
+def usbRxExactToMem (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
+    (dstPa totalLen timeoutMs : UInt64) : BaseIO Bool := do
+  let now ← Hal.timeMs
+  usbRxExactToMemLoop arena isQemuVirt dstPa totalLen timeoutMs now
+
+private def receiveEl1OverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
+    (scratchBase guestBase : UInt64) : BaseIO (Option (UInt64 × UInt64)) := do
+  if guestBase == 0 then return none
+  let hdrPa := scratchBase + 0x5800
+  if !(← usbRxExactToMem arena isQemuVirt hdrPa 64 1500) then return none
+  let magic ← Hal.rd64LeMem hdrPa
+  if magic != 0x46314C454F4C4953 then return none -- "SILOEL1F" LE
+  let plen ← Hal.rd64LeMem (hdrPa + 8)
+  let ehash ← Hal.rd64LeMem (hdrPa + 16)
+  if plen == 0 || plen > 0x00200000 then return none
+  if !(← usbRxExactToMem arena isQemuVirt guestBase plen 5000) then return none
+  let got ← Hal.fnv1a64Mem guestBase plen.toNat
+  if got != ehash then return none
+  Hal.dcacheCivac guestBase plen
+  return some (plen, ehash)
+
 def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
-    (scratchBase faults : UInt64) : BaseIO Unit := do
+    (scratchBase faults : UInt64)
+    (guestBase : UInt64 := 0)
+    (onExtraCmd : UInt8 → BaseIO String := fun _ => pure "")
+    (onEl1Loaded : UInt64 → UInt64 → BaseIO String := fun _ _ => pure "") : BaseIO Unit := do
   if !isQemuVirt then
     let _ ← pollEventsLoop arena 16 0
   match ← usbRxByte arena isQemuVirt with
@@ -838,10 +901,25 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
       usbTxChunked arena isQemuVirt hdr
       usbTxChunked arena isQemuVirt logBytes
       usbTxChunked arena isQemuVirt eofTag
+    else if c == 0x47 then -- 'G' (expect 'F' + SILOEL1F stream)
+      let t0 ← Hal.timeMs
+      match ← usbRxByteTimeout arena isQemuVirt t0 500 with
+      | some 0x46 =>
+        match ← receiveEl1OverUsb arena isQemuVirt scratchBase guestBase with
+        | some (plen, ehash) =>
+          let msg ← onEl1Loaded plen ehash
+          if msg != "" then usbTxChunked arena isQemuVirt msg.toUTF8
+        | none =>
+          usbTxChunked arena isQemuVirt "EL1 FB LOAD: ERR stream/magic/hash\n".toUTF8
+      | _ => pure ()
     else
       let reply ← handleConsoleCmd isQemuVirt isStallion faults c
       if reply != "" then
         usbTxChunked arena isQemuVirt reply.toUTF8
+      else
+        let extra ← onExtraCmd c
+        if extra != "" then
+          usbTxChunked arena isQemuVirt extra.toUTF8
 
 /-! ## 5. Self-Test (QEMU & Hardware) -/
 
@@ -871,9 +949,21 @@ def selfTestUsb (isQemuVirt isStallion : Bool) (scratchBase : UInt64) : BaseIO B
   let b3 ← usbRxByte arena true
   let rFast ← match b3 with | some c => handleConsoleCmd true isStallion 0 c | none => pure ""
 
+  -- Verify multi-byte usbRxExactToMem stream copy in synthetic QEMU DMA ring
+  dmaWrite32 arena (dmaBulkOutBufOff + 0) 0x46314C45
+  dmaWrite32 arena (dmaBulkOutBufOff + 4) 0x11223344
+  dmaWrite32 arena (dmaBulkOutBufOff + 8) 0xAABBCCDD
+  stWrite arena stBulkOutLen 12
+  stWrite arena stBulkOutPos 0
+  stWrite arena stBulkOutReady 1
+  let dstTest := scratchBase + 0x6000
+  let rxExactOk ← usbRxExactToMem arena true dstTest 12 100
+  let rxTail ← Hal.rd32 (dstTest + 8)
+
   let ok := (initWord >>> 32) == 0x5533330A && decOk &&
             txMagic == 0x474E4F50 && -- "PONG" LE
-            rHelp.startsWith "HELP " && rVault.startsWith "VAULT " && rFast == "FASTBOOT_REBOOT\n"
+            rHelp.startsWith "HELP " && rVault.startsWith "VAULT " && rFast == "FASTBOOT_REBOOT\n" &&
+            rxExactOk && rxTail == 0xAABBCCDD
   Console.puts scratchBase "QEMU Usb        : "
   if ok then Console.println scratchBase "PASS (DWC3/EP0/P-?-V-F)"
   else Console.println scratchBase "FAIL"

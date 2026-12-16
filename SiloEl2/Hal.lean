@@ -50,6 +50,8 @@ namespace Hal
 @[extern "el2_hal_psci_call"]      opaque psciCall      (fid a1 a2 a3 useHvc : UInt64) : BaseIO UInt64
 @[extern "el2_hal_scratch_pa"]     opaque scratchPa     : BaseIO UInt64
 @[extern "el2_hal_usb_dma_pa"]     opaque usbDmaPa      : BaseIO UInt64
+@[extern "el2_hal_embed_el1_start"] opaque embedEl1Start : BaseIO UInt64
+@[extern "el2_hal_embed_el1_end"]   opaque embedEl1End   : BaseIO UInt64
 
 /-- Linear (`@*`) Stage-2 isolation cage descriptor. -/
 structure Stage2Cage where

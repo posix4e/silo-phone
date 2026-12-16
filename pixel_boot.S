@@ -671,3 +671,26 @@ el2_lower_sync_entry:
     ldr x30,      [sp, #240]
     add sp, sp, #272
     eret
+
+.section .text.el2_embed, "ax"
+.globl el2_hal_embed_el1_start
+el2_hal_embed_el1_start:
+    adrp x0, silo_embedded_el1_start
+    add  x0, x0, :lo12:silo_embedded_el1_start
+    ret
+
+.globl el2_hal_embed_el1_end
+el2_hal_embed_el1_end:
+    adrp x0, silo_embedded_el1_end
+    add  x0, x0, :lo12:silo_embedded_el1_end
+    ret
+
+.section .rodata, "a"
+.balign 64
+.globl silo_embedded_el1_start
+.globl silo_embedded_el1_end
+silo_embedded_el1_start:
+#ifdef SILO_EMBED_EL1_IMG
+    .incbin SILO_EMBED_EL1_IMG
+#endif
+silo_embedded_el1_end:

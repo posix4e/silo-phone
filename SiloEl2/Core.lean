@@ -92,12 +92,94 @@ def el2LeanTrap (tfPa esr far : UInt64) : BaseIO Unit := do
     | none => pure ()
   Stage2.handleTrap stRef pumpFn tfPa esr far
 
+private def trimCtrlTail (s : String) : String :=
+  let utf := s.toUTF8
+  let rec trimIdx : Nat → Nat
+    | 0 => 0
+    | k' + 1 =>
+      let b := if h : k' < utf.size then utf[k'] else 0
+      if b == 0x0A || b == 0x0D then trimIdx k' else k' + 1
+  let endIdx := trimIdx utf.size
+  Id.run do
+    let mut chars : List Char := []
+    for i in [:endIdx] do
+      let b := if hb : i < utf.size then utf[i] else 32
+      chars := Char.ofNat b.toNat :: chars
+    return String.ofList chars.reverse
+
+private def runStagedEl1 (scratchBase sharedBase guestBase stagedLen : UInt64) : BaseIO String := do
+  if stagedLen == 0 then return "EL1 MirageOS: nothing staged"
+  Console.clearEl1Capture scratchBase
+  Hal.dcacheCivac guestBase stagedLen
+  Hal.icIallu
+  let rc ← Hal.callEl1 guestBase (guestBase + 0x00300000) 0 sharedBase guestBase (guestBase + Stage2.guestSize)
+  let cap ← Console.readEl1Capture scratchBase
+  let raw := match String.fromUTF8? cap with
+    | some s => trimCtrlTail s
+    | none => ""
+  return if raw == "" then "EL1 MirageOS rc=" ++ Nat.repr rc.toNat else raw
+
+private structure HwDashCtx where
+  fb          : Hal.FbSurface
+  boardTag    : String
+  pinGateOk   : Bool
+  ufsCap      : UInt64
+  pcieWord    : UInt64
+  touchWord   : UInt64
+  usbProbe    : UInt64
+  scratchBase : UInt64
+  sharedBase  : UInt64
+  guestBase   : UInt64
+  stagedLenRef : IO.Ref UInt64
+
+private def handleHotLoadedEl1 (ctx : HwDashCtx) (plen ehash : UInt64) : BaseIO String := do
+  ctx.stagedLenRef.set plen
+  let line ← runStagedEl1 ctx.scratchBase ctx.sharedBase ctx.guestBase plen
+  Console.puts ctx.scratchBase "EL1 HOTLOAD       : "; Console.println ctx.scratchBase line
+  Oled.drawBootDashboard ctx.fb ctx.boardTag ctx.pinGateOk true ctx.ufsCap ctx.pcieWord ctx.touchWord ctx.usbProbe line
+  return "EL1 FB LOAD: OK plen=" ++ Nat.repr plen.toNat ++
+    " hash=" ++ Console.hex64Str ehash ++ " out=" ++ line ++ "\n"
+
+private def fmtOptSpan (opt : Option (UInt64 × UInt64)) : String :=
+  match opt with
+  | some (l0, l1) => Console.hex64Str l0 ++ ".." ++ Console.hex64Str l1
+  | none => "none"
+
+private def runLiveUfsProbe (scratchBase : UInt64) : BaseIO String := do
+  let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
+    (Hal.mkS2mpuWindow 0x84400000 0x00010000) (scratchBase + 0x4400) 0
+  let ufsArena := Hal.mkUfsDmaArena 0x84400000
+  let cap ← Ufs.probeCaps false
+  let st ← Ufs.probeStatus false
+  let wake ← Ufs.ufsWakeAndLinkup false
+  let gpt ← Ufs.readGpt false ufsArena
+  let vA ← Ufs.findGptPartition false ufsArena "vendor_a"
+  let vB ← Ufs.findGptPartition false ufsArena "vendor_b"
+  let sup ← Ufs.findGptPartition false ufsArena "super"
+  return "UFS cap=" ++ Console.hex64Str cap ++ " st=" ++ Console.hex64Str st ++
+    " wake=" ++ Console.hex64Str wake ++ " gpt=" ++ Console.hex64Str gpt ++
+    " va=" ++ fmtOptSpan vA ++ " vb=" ++ fmtOptSpan vB ++ " sup=" ++ fmtOptSpan sup ++ "\n"
+
+private def runLivePcieProbe (scratchBase : UInt64) : BaseIO String := do
+  let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
+    (Hal.mkS2mpuWindow 0x84400000 0x00010000) (scratchBase + 0x4400) 0
+  let bus := WifiPcie.mkStallionPcie1Bus ()
+  let pwr ← WifiPcie.pcie1Powerup false bus
+  let bars ← if (pwr >>> 32) != 0 then WifiPcie.pcie1EnumBars false bus else pure 0
+  let bp ← if (bars >>> 32) != 0 then WifiPcie.bcmProbeBackplane false bus else pure 0
+  let erom ← if (bp >>> 32) != 0 then WifiPcie.bcmProbeErom false bus else pure 0
+  return "PCIE1 pwr=" ++ Console.hex64Str pwr ++ " bars=" ++ Console.hex64Str bars ++
+    " bp=" ++ Console.hex64Str bp ++ " erom=" ++ Console.hex64Str erom ++ "\n"
+
 private partial def runHwInteractiveLoop
     (fb : @& Hal.FbSurface) (touchBus : @& Hal.SpiTouchBus) (usbArena : @& Hal.UsbDmaArena)
-    (stRef : IO.Ref Stage2.TrapState) (scratchBase sharedBase touchCrcMode : UInt64)
-    (touchOnline isStallion : Bool) (taps : UInt64) : BaseIO Unit := do
+    (stRef : IO.Ref Stage2.TrapState) (scratchBase sharedBase guestBase touchCrcMode : UInt64)
+    (touchOnline isStallion : Bool)
+    (onExtraCmd : UInt8 → BaseIO String)
+    (onEl1Loaded : UInt64 → UInt64 → BaseIO String)
+    (taps : UInt64) : BaseIO Unit := do
   let stNow ← stRef.get
-  Usb.pollConsoleOnce usbArena false isStallion scratchBase stNow.faultTotal
+  Usb.pollConsoleOnce usbArena false isStallion scratchBase stNow.faultTotal guestBase onExtraCmd onEl1Loaded
   if ← Usb.isVolDownPressed false then
     let _ ← Usb.rebootToFastboot false
     return ()
@@ -118,7 +200,7 @@ private partial def runHwInteractiveLoop
     else
       pure taps
   Hal.delayMs 2
-  runHwInteractiveLoop fb touchBus usbArena stRef scratchBase sharedBase touchCrcMode touchOnline isStallion nextTaps
+  runHwInteractiveLoop fb touchBus usbArena stRef scratchBase sharedBase guestBase touchCrcMode touchOnline isStallion onExtraCmd onEl1Loaded nextTaps
 
 @[export silo_el2_lean_main]
 def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
@@ -227,18 +309,20 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
 
     Console.puts scratchBase "FDT initrd        : start="; Console.putHex64 scratchBase fdt.initrdStart
     Console.puts scratchBase " end="; Console.putHex64 scratchBase fdt.initrdEnd; Console.println scratchBase ""
-    let stagedLen ← stageEl1Initrd fdt.initrdStart fdt.initrdEnd guestBase
+    let initrdLen ← stageEl1Initrd fdt.initrdStart fdt.initrdEnd guestBase
+    let embedLen ←
+      if initrdLen > 0 then pure 0
+      else stageEl1Initrd (← Hal.embedEl1Start) (← Hal.embedEl1End) guestBase
+    let stagedLen := if initrdLen > 0 then initrdLen else embedLen
+    let stagedLenRef ← IO.mkRef stagedLen
     let mirageLine ←
       if stagedLen > 0 then do
-        Console.puts scratchBase "EL1 INITRD -> STAGED payload="; Console.putDec scratchBase stagedLen; Console.println scratchBase " B"
-        Console.clearEl1Capture scratchBase
-        Hal.dcacheCivac guestBase stagedLen
-        Hal.icIallu
-        let rc ← Hal.callEl1 guestBase (guestBase + 0x00300000) 0 sharedBase guestBase (guestBase + Stage2.guestSize)
-        let cap ← Console.readEl1Capture scratchBase
-        let line := match String.fromUTF8? cap with
-          | some s => if s == "" then "EL1 MirageOS rc=" ++ Nat.repr rc.toNat else s
-          | none => "EL1 MirageOS rc=" ++ Nat.repr rc.toNat
+        if initrdLen > 0 then
+          Console.puts scratchBase "EL1 INITRD -> STAGED payload="
+        else
+          Console.puts scratchBase "EL1 EMBED -> STAGED payload="
+        Console.putDec scratchBase stagedLen; Console.println scratchBase " B"
+        let line ← runStagedEl1 scratchBase sharedBase guestBase stagedLen
         Console.puts scratchBase "EL1 MirageOS      : "; Console.println scratchBase line
         pure line
       else do
@@ -285,7 +369,32 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       if usbProbe != 0xDEADFA17 then Usb.usbInit usbArena false isStallion
       else pure 0xDEADFA17
     Console.puts scratchBase "HW Usb DWC3       : "; Console.putHex64 scratchBase usbInitWord; Console.println scratchBase ""
-    runHwInteractiveLoop fb touchBus usbArena stRef scratchBase sharedBase touchCrcMode touchOnline isStallion 0
+    let dashCtx : HwDashCtx := {
+      fb := fb
+      boardTag := boardTag
+      pinGateOk := pinGateOk
+      ufsCap := ufsCap
+      pcieWord := pcieWord
+      touchWord := touchInitWord
+      usbProbe := usbProbe.toUInt64
+      scratchBase := scratchBase
+      sharedBase := sharedBase
+      guestBase := guestBase
+      stagedLenRef := stagedLenRef
+    }
+    let onExtraCmd : UInt8 → BaseIO String := fun c => do
+      if c == 0x4D then -- 'M'
+        let curLen ← dashCtx.stagedLenRef.get
+        let line ← runStagedEl1 dashCtx.scratchBase dashCtx.sharedBase dashCtx.guestBase curLen
+        return "MIRAGE len=" ++ Nat.repr curLen.toNat ++ " out=" ++ line ++ "\n"
+      else if c == 0x75 then -- 'u'
+        runLiveUfsProbe dashCtx.scratchBase
+      else if c == 0x77 then -- 'w'
+        runLivePcieProbe dashCtx.scratchBase
+      else
+        return ""
+    let onEl1Loaded : UInt64 → UInt64 → BaseIO String := handleHotLoadedEl1 dashCtx
+    runHwInteractiveLoop dashCtx.fb touchBus usbArena stRef dashCtx.scratchBase dashCtx.sharedBase dashCtx.guestBase touchCrcMode touchOnline isStallion onExtraCmd onEl1Loaded 0
     return ()
 
   let w ← wRef.get

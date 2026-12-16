@@ -15,14 +15,17 @@ import argparse
 import hashlib
 import hmac
 import math
+import operator
 import os
 import re
 import secrets
 import socket
 import struct
 import sys
+import tempfile
 import threading
 import time
+import wave
 
 # ============================================================================
 # ITU-T G.711 u-law Reference Helpers (Bit-Exact Parity With SiloSipPhone.lean)
@@ -91,6 +94,513 @@ def parse_rtp_packet(data: bytes) -> dict:
         "ssrc": ssrc,
         "payload": data[pay_off:],
     }
+
+
+def _ulaw_decode_s16(ulaw: int) -> int:
+    v = ulaw_decode(ulaw)
+    return v - 0x10000 if (v & 0x8000) else v
+
+
+ULAW_TO_PCM: tuple[int, ...] = tuple(_ulaw_decode_s16(i) for i in range(256))
+PCM_TO_ULAW: bytes = bytes(ulaw_encode(i) for i in range(65536))
+
+
+# ============================================================================
+# Tier 2 Voice Quality: Stats, Pacer, Real-Time Stdlib DSP & Opt-In WAV Tap
+# ============================================================================
+
+class RtpStreamStats:
+    """Tracks per-direction RFC 3550 jitter, loss, reordering, levels & AEC ERLE."""
+
+    def __init__(self, label: str = "rtp"):
+        self.label = label
+        self.pkts = 0
+        self.lost = 0
+        self.reordered = 0
+        self.dups = 0
+        self.jitter_ms = 0.0
+        self.max_gap_ms = 0.0
+        self.peak = 0
+        self.clipped = 0
+        self.silence_frames = 0
+        self._sum_sq = 0.0
+        self._n_samples = 0
+        self._last_seq: int | None = None
+        self._last_ts: float | None = None
+        self._pre_aec_e = 0.0
+        self._post_aec_e = 0.0
+        self._last_log_ts = 0.0
+
+    def update(
+        self,
+        seq: int,
+        payload: bytes,
+        arrival_ts: float,
+        pre_aec_energy: float = 0.0,
+        post_aec_energy: float = 0.0,
+    ) -> None:
+        self.pkts += 1
+        seq16 = seq & 0xFFFF
+        if self._last_seq is None:
+            self._last_seq = seq16
+        else:
+            d = ((seq16 - self._last_seq + 0x8000) & 0xFFFF) - 0x8000
+            if d == 0:
+                self.dups += 1
+            elif d < 0:
+                self.reordered += 1
+            else:
+                if d > 1:
+                    self.lost += d - 1
+                self._last_seq = seq16
+        if self._last_ts is not None:
+            gap_ms = max(0.0, (arrival_ts - self._last_ts) * 1000.0)
+            if gap_ms > self.max_gap_ms:
+                self.max_gap_ms = gap_ms
+            transit_diff = abs(gap_ms - 20.0)
+            self.jitter_ms += (transit_diff - self.jitter_ms) / 16.0
+        self._last_ts = arrival_ts
+        if payload:
+            lut = ULAW_TO_PCM
+            fsq = 0.0
+            fpeak = self.peak
+            fclip = 0
+            for b in payload:
+                s = lut[b]
+                fsq += s * s
+                a = -s if s < 0 else s
+                if a > fpeak:
+                    fpeak = a
+                if a >= 31500:
+                    fclip += 1
+            self.peak = fpeak
+            self.clipped += fclip
+            self._sum_sq += fsq
+            self._n_samples += len(payload)
+            frms = math.sqrt(fsq / len(payload))
+            if frms < 100.0:
+                self.silence_frames += 1
+        if pre_aec_energy > 0.0:
+            self._pre_aec_e += pre_aec_energy
+            self._post_aec_e += post_aec_energy
+
+    @property
+    def rms_dbfs(self) -> float:
+        if self._n_samples <= 0 or self._sum_sq <= 0.0:
+            return -96.0
+        rms = math.sqrt(self._sum_sq / self._n_samples)
+        return 20.0 * math.log10(max(rms / 32768.0, 1e-6))
+
+    @property
+    def erle_db(self) -> float:
+        if self._pre_aec_e <= 0.0:
+            return 0.0
+        return 10.0 * math.log10(max(self._pre_aec_e, 1e-9) / max(self._post_aec_e, 1e-9))
+
+    def should_log(self, now: float, interval_s: float = 5.0) -> bool:
+        if self._last_log_ts == 0.0:
+            self._last_log_ts = now
+            return False
+        if (now - self._last_log_ts) >= interval_s:
+            self._last_log_ts = now
+            return True
+        return False
+
+    def summary(self) -> str:
+        return (
+            f"{self.label}: pkts={self.pkts} lost={self.lost} reord={self.reordered} "
+            f"dup={self.dups} jit={self.jitter_ms:.1f}ms maxGap={self.max_gap_ms:.1f}ms "
+            f"rms={self.rms_dbfs:.1f}dBFS peak={self.peak} clip={self.clipped} "
+            f"sil={self.silence_frames} erle={self.erle_db:.1f}dB"
+        )
+
+
+class VoiceDspPipeline:
+    """Real-time 8 kHz G.711 PCMU uplink DSP (stdlib only):
+    100 Hz HPF + delay-estimating 128-tap NLMS AEC + Geigel DTD + soft NLP +
+    soft noise gate + smooth RMS AGC + soft-knee limiter.
+    """
+
+    def __init__(
+        self,
+        frame_size: int = 160,
+        aec_taps: int = 128,
+        ref_cap: int = 2400,
+        mu: float = 0.25,
+        eps: float = 1e6,
+        enable_aec: bool = True,
+        enable_gate: bool = True,
+        enable_agc: bool = True,
+    ):
+        self.frame_size = frame_size
+        self.aec_taps = aec_taps
+        self.ref_cap = ref_cap
+        self.mu = mu
+        self.eps = eps
+        self.enable_aec = enable_aec
+        self.enable_gate = enable_gate
+        self.enable_agc = enable_agc
+
+        self.ref: list[float] = [0.0] * ref_cap
+        self.w: list[float] = [0.0] * aec_taps
+        self.delay = 0
+        self._delay_cand = 0
+        self._delay_hits = 0
+        self._delay_locked = False
+        self._frames = 0
+        self._far_frames = 0
+
+        self._hpf_x = 0.0
+        self._hpf_y = 0.0
+        self._nlp_gain = 1.0
+        self._gate_gain = 1.0
+        self._gate_hang = 0
+        self._agc_gain = 1.0
+        self.double_talk_frames = 0
+
+    def feed_far_end(self, pcmu_payload: bytes) -> None:
+        if not pcmu_payload:
+            return
+        lut = ULAW_TO_PCM
+        samples = [float(lut[b]) for b in pcmu_payload]
+        self.ref.extend(samples)
+        if len(self.ref) > self.ref_cap:
+            del self.ref[: len(self.ref) - self.ref_cap]
+        self._far_frames += 1
+
+    def _estimate_delay(self, near: list[float]) -> None:
+        n = len(near)
+        if n == 0:
+            return
+        ref = self.ref
+        rlen = len(ref)
+        ne = 0.0
+        for i in range(0, n, 4):
+            v = near[i]
+            ne += v * v
+        if ne < 1e6:
+            return
+        best_d = self.delay
+        best_corr = 0.0
+        cur_corr = 0.0
+        for d in range(0, 1601, 40):
+            base = rlen - n - d
+            if base < 0:
+                break
+            dot = 0.0
+            fe = 0.0
+            for i in range(0, n, 4):
+                xv = ref[base + i]
+                dot += xv * near[i]
+                fe += xv * xv
+            if fe < 1e6:
+                continue
+            nc = abs(dot) / math.sqrt(fe * ne)
+            if d == self.delay:
+                cur_corr = nc
+            if nc > best_corr:
+                best_corr = nc
+                best_d = d
+        if best_corr > 0.25 and (not self._delay_locked or best_corr > cur_corr + 0.15):
+            if best_d == self._delay_cand:
+                self._delay_hits += 1
+            else:
+                self._delay_cand = best_d
+                self._delay_hits = 1
+            if self._delay_hits >= 1 and not self._delay_locked:
+                self.delay = best_d
+                self._delay_locked = True
+                self.w = [0.0] * self.aec_taps
+            elif self._delay_hits >= 3:
+                self.delay = best_d
+                self.w = [0.0] * self.aec_taps
+                self._delay_hits = 0
+
+    def process_near_end(self, pcmu_payload: bytes) -> tuple[bytes, float, float]:
+        if not pcmu_payload:
+            return b"", 0.0, 0.0
+        lut = ULAW_TO_PCM
+        enc = PCM_TO_ULAW
+        n = len(pcmu_payload)
+        self._frames += 1
+
+        # Stage 1: DC + ~100 Hz 1st-order HPF
+        hx = self._hpf_x
+        hy = self._hpf_y
+        near = [0.0] * n
+        pre_e = 0.0
+        for i, b in enumerate(pcmu_payload):
+            x = float(lut[b])
+            y = x - hx + 0.92 * hy
+            hx = x
+            hy = y
+            near[i] = y
+            pre_e += y * y
+        self._hpf_x = hx
+        self._hpf_y = hy
+        pre_rms = math.sqrt(pre_e / n)
+
+        # Stage 2: Delay-estimating 128-tap NLMS AEC + Geigel DTD + soft NLP
+        out = near
+        post_e = pre_e
+        far_active = False
+        is_dt = False
+        if self.enable_aec and self._far_frames > 0:
+            if not self._delay_locked or (self._frames % 5) == 0:
+                self._estimate_delay(near)
+            ref = self.ref
+            rlen = len(ref)
+            taps = self.aec_taps
+            base = rlen - n - self.delay
+            if base < 0:
+                base = 0
+            # Aligned far-end energy around the chosen delay
+            fe = 0.0
+            f_end = min(rlen, base + n)
+            for idx in range(base, f_end):
+                rv = ref[idx]
+                fe += rv * rv
+            far_rms = math.sqrt(fe / max(1, f_end - base))
+            far_active = far_rms > 350.0
+            if far_active:
+                is_dt = pre_rms > 1.8 * max(far_rms, 100.0)
+                if is_dt:
+                    self.double_talk_frames += 1
+                w = self.w
+                mu = self.mu
+                eps = self.eps
+                mul = operator.mul
+                err_buf = [0.0] * n
+                post_e = 0.0
+                # Center echo tap at index taps - 64 inside the 128-tap slice so coarse +-20 step stays centered
+                pad_off = 64 - taps
+                max_start = rlen - taps
+                # Fast stride-4 NLMS update (effective mu=0.625 for stability margin + rapid convergence).
+                adapt = not is_dt
+                for i in range(n):
+                    pos = base + i + pad_off
+                    if pos < 0:
+                        pos = 0
+                    elif pos > max_start:
+                        pos = max_start
+                    xs = ref[pos : pos + taps]
+                    y_hat = sum(map(mul, w, xs))
+                    e = near[i] - y_hat
+                    err_buf[i] = e
+                    post_e += e * e
+                    if adapt and (i & 3) == 0:
+                        x_norm = sum(map(mul, xs, xs)) + eps
+                        k = (mu * 2.5 * e) / x_norm
+                        w = [wj + k * xj for wj, xj in zip(w, xs)]
+                self.w = w
+                out = err_buf
+                post_rms = math.sqrt(post_e / n)
+                if not is_dt and (post_rms < 0.75 * pre_rms or post_rms < 0.45 * far_rms):
+                    target_nlp = 0.178  # -15 dB residual echo floor (never hard zero)
+                else:
+                    target_nlp = 1.0
+            else:
+                target_nlp = 1.0
+            if is_dt:
+                self._nlp_gain = 1.0
+            else:
+                alpha_nlp = 0.65 if target_nlp > self._nlp_gain else 0.35
+                self._nlp_gain += (target_nlp - self._nlp_gain) * alpha_nlp
+            if self._nlp_gain < 0.999:
+                g = self._nlp_gain
+                out = [v * g for v in out]
+                post_e = sum(v * v for v in out)
+        else:
+            self._nlp_gain += (1.0 - self._nlp_gain) * 0.35
+
+        # Stage 3: Soft Noise Gate (-50 dBFS threshold, -12 dB floor, 60 ms hangover)
+        out_rms = math.sqrt(post_e / n)
+        if self.enable_gate:
+            if out_rms < 103.6:
+                if self._gate_hang > 0:
+                    self._gate_hang -= 1
+                    tgt_gate = 1.0
+                else:
+                    tgt_gate = 0.25
+            else:
+                self._gate_hang = 3
+                tgt_gate = 1.0
+            alpha = 0.4 if tgt_gate > self._gate_gain else 0.15
+            self._gate_gain += (tgt_gate - self._gate_gain) * alpha
+            if self._gate_gain < 0.999:
+                gg = self._gate_gain
+                out = [v * gg for v in out]
+                out_rms *= gg
+
+        # Stage 4: Smooth RMS AGC (-18 dBFS target, [-6 dB, +12 dB] clamp) + Soft Limiter
+        if self.enable_agc and out_rms > 350.0 and not (far_active and not is_dt and self._nlp_gain < 0.5):
+            desired = max(0.5, min(4.0, 4125.0 / out_rms))
+            coeff = 0.15 if desired < self._agc_gain else 0.05
+            self._agc_gain += (desired - self._agc_gain) * coeff
+        ag = self._agc_gain
+        res = bytearray(n)
+        for i, v in enumerate(out):
+            s = v * ag
+            if s > 28000.0:
+                ex = s - 28000.0
+                s = 28000.0 + ex / (1.0 + ex / 4000.0)
+            elif s < -28000.0:
+                ex = -s - 28000.0
+                s = -(28000.0 + ex / (1.0 + ex / 4000.0))
+            iv = int(round(s))
+            if iv > 32767:
+                iv = 32767
+            elif iv < -32768:
+                iv = -32768
+            res[i] = enc[iv & 0xFFFF]
+        return bytes(res), pre_e, post_e
+
+
+class DownlinkRtpPacer:
+    """Jitter-smoothing 20 ms monotonic RTP downlink pacer with attenuated PLC."""
+
+    def __init__(self, target_depth: int = 2, max_depth: int = 8, frame_interval_s: float = 0.020):
+        self.target_depth = max(1, int(target_depth))
+        self.max_depth = max(self.target_depth + 1, int(max_depth))
+        self.frame_interval_s = float(frame_interval_s)
+        self._buf: dict[int, tuple[int, int, int, bytes]] = {}  # seq16 -> (ts, ssrc, pt, payload)
+        self._init = False
+        self._primed = False
+        self._play_seq = 0
+        self._first_ts = 0.0
+        self._next_due = 0.0
+        self._plc_streak = 0
+        self._last_good_pcm: list[int] = [0] * 160
+        self._last_ts = 0
+        self._last_ssrc = 0
+        self._last_pt = 0
+        self.dropped = 0
+        self.plc_frames = 0
+        self.emitted = 0
+
+    def push(self, rtp_pkt: bytes, now: float | None = None) -> None:
+        try:
+            rp = parse_rtp_packet(rtp_pkt)
+        except ValueError:
+            return
+        t = time.monotonic() if now is None else now
+        seq = rp["seq"] & 0xFFFF
+        if not self._init:
+            self._init = True
+            self._play_seq = seq
+            self._first_ts = t
+            self._primed = False
+        d = ((seq - self._play_seq + 0x8000) & 0xFFFF) - 0x8000
+        if d < -8 or d > 64:
+            self._buf.clear()
+            self._play_seq = seq
+            self._first_ts = t
+            self._primed = False
+            self._plc_streak = 0
+            d = 0
+        if d < 0:
+            if not self._primed and d >= -8:
+                self._play_seq = seq
+                d = 0
+            else:
+                self.dropped += 1
+                return
+        if seq in self._buf:
+            return
+        self._buf[seq] = (rp["ts"], rp["ssrc"], rp["pt"], rp["payload"])
+        if len(self._buf) > self.max_depth:
+            while len(self._buf) > 3:
+                if self._buf.pop(self._play_seq, None) is not None:
+                    self.dropped += 1
+                self._play_seq = (self._play_seq + 1) & 0xFFFF
+
+    def pop_due(self, now: float | None = None) -> bytes | None:
+        if not self._init:
+            return None
+        t = time.monotonic() if now is None else now
+        if not self._primed:
+            if len(self._buf) >= self.target_depth or (t - self._first_ts) >= self.frame_interval_s * 2.0:
+                self._primed = True
+                self._next_due = t
+            else:
+                return None
+        if (t - self._next_due) > self.frame_interval_s * 8.0:
+            self._next_due = t
+        if t < self._next_due:
+            return None
+        self._next_due += self.frame_interval_s
+
+        entry = self._buf.pop(self._play_seq, None)
+        if entry is not None:
+            ts, ssrc, pt, pay = entry
+            self._last_ts = ts
+            self._last_ssrc = ssrc
+            self._last_pt = pt
+            lut = ULAW_TO_PCM
+            self._last_good_pcm = [lut[b] for b in pay] if pay else [0] * 160
+            self._plc_streak = 0
+            pkt = build_rtp_packet(self._play_seq, ts, ssrc, pay, pt=pt)
+            self._play_seq = (self._play_seq + 1) & 0xFFFF
+            self.emitted += 1
+            return pkt
+
+        if self._buf or self._plc_streak < 3:
+            fades = (0.75, 0.50, 0.25)
+            fade = fades[self._plc_streak] if self._plc_streak < 3 else 0.0
+            enc = PCM_TO_ULAW
+            pay = bytes(enc[int(round(s * fade)) & 0xFFFF] for s in self._last_good_pcm)
+            ts = (self._last_ts + 160) & 0xFFFFFFFF
+            self._last_ts = ts
+            pkt = build_rtp_packet(self._play_seq, ts, self._last_ssrc, pay, pt=self._last_pt)
+            self._plc_streak += 1
+            self.plc_frames += 1
+            self.emitted += 1
+            if self._buf:
+                self._play_seq = (self._play_seq + 1) & 0xFFFF
+            elif self._plc_streak >= 3:
+                self._primed = False
+            return pkt
+        self._primed = False
+        return None
+
+
+class CallWavTap:
+    """Opt-in 8 kHz mono 16-bit PCM WAV recorder for call diagnostics (`--wav-tap`)."""
+
+    def __init__(self, out_dir: str, call_id: str):
+        os.makedirs(out_dir, exist_ok=True)
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", call_id or "call")[:64]
+        self._files: dict[str, wave.Wave_write] = {}
+        self.paths: dict[str, str] = {}
+        for kind in ("downlink", "uplink_raw", "uplink_clean"):
+            path = os.path.join(out_dir, f"{safe}_{kind}.wav")
+            wf = wave.open(path, "wb")
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(8000)
+            self._files[kind] = wf
+            self.paths[kind] = path
+        self._closed = False
+
+    def write_pcmu(self, kind: str, pcmu_payload: bytes) -> None:
+        if self._closed or not pcmu_payload:
+            return
+        wf = self._files.get(kind)
+        if wf is None:
+            return
+        lut = ULAW_TO_PCM
+        pcm = struct.pack(f"<{len(pcmu_payload)}h", *(lut[b] for b in pcmu_payload))
+        wf.writeframesraw(pcm)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for wf in self._files.values():
+            try:
+                wf.close()
+            except Exception:
+                pass
 
 
 # ============================================================================
@@ -1013,6 +1523,10 @@ class SiloSipTrunkB2BUA:
         nat_keepalive_sec: float = 25.0,
         bridge_router: CallBridgeRouter | None = None,
         default_pixel_addr: tuple[str, int] | None = None,
+        enable_dsp: bool = False,
+        enable_pacer: bool = False,
+        audio_stats: bool = False,
+        wav_tap_dir: str = "",
     ):
         self.bind_ip = bind_ip
         self.local_sip_port = local_sip_port
@@ -1114,6 +1628,12 @@ class SiloSipTrunkB2BUA:
         self.rtp_p2i_total = 0
         self.rtp_i2p_total = 0
 
+        self.enable_dsp = bool(enable_dsp)
+        self.enable_pacer = bool(enable_pacer)
+        self.audio_stats = bool(audio_stats)
+        self.wav_tap_dir = (wav_tap_dir or "").strip()
+        self.last_call_stats: list[str] = []
+
         self.registered = False
         self._reg_call_id = f"reg-{secrets.token_hex(6)}@{self.ext_ip}"
         self._reg_from_tag = secrets.token_hex(4)
@@ -1137,6 +1657,101 @@ class SiloSipTrunkB2BUA:
     def _log(self, msg: str) -> None:
         if not self.quiet:
             print(msg, flush=True)
+
+    def _ensure_call_audio(self, call: dict) -> None:
+        with self._lock:
+            if "rx_stats" not in call:
+                cid = call.get("trunk_call_id") or call.get("pixel_call_id") or "call"
+                call["rx_stats"] = RtpStreamStats(f"UL({cid[:12]})")
+                call["tx_stats"] = RtpStreamStats(f"DL({cid[:12]})")
+                call["dsp"] = VoiceDspPipeline() if self.enable_dsp else None
+                call["pacer"] = DownlinkRtpPacer() if self.enable_pacer else None
+                call["wav_tap"] = CallWavTap(self.wav_tap_dir, cid) if self.wav_tap_dir else None
+
+    def _finalize_call_audio(self, call: dict | None) -> None:
+        if not call:
+            return
+        wt = call.pop("wav_tap", None)
+        if wt is not None:
+            wt.close()
+        rx_st = call.pop("rx_stats", None)
+        tx_st = call.pop("tx_stats", None)
+        if rx_st is not None and tx_st is not None and (rx_st.pkts > 0 or tx_st.pkts > 0):
+            line = f"[AUDIO] {rx_st.summary()} | {tx_st.summary()}"
+            self.last_call_stats.append(line)
+            if self.enable_dsp or self.audio_stats:
+                self._log(line)
+
+    def _process_uplink_rtp(self, call: dict, data: bytes) -> bytes:
+        now = time.monotonic()
+        self._ensure_call_audio(call)
+        try:
+            rp = parse_rtp_packet(data)
+        except ValueError:
+            return data
+        pay = rp["payload"]
+        wt = call.get("wav_tap")
+        if wt is not None:
+            wt.write_pcmu("uplink_raw", pay)
+        dsp = call.get("dsp")
+        pre_e = 0.0
+        post_e = 0.0
+        out_data = data
+        if dsp is not None and rp["pt"] == 0 and pay:
+            clean_pay, pre_e, post_e = dsp.process_near_end(pay)
+            if wt is not None:
+                wt.write_pcmu("uplink_clean", clean_pay)
+            out_data = build_rtp_packet(rp["seq"], rp["ts"], rp["ssrc"], clean_pay, pt=rp["pt"])
+        st = call.get("rx_stats")
+        if st is not None:
+            st.update(rp["seq"], pay, now, pre_e, post_e)
+            if self.audio_stats and st.should_log(now):
+                self._log(f"[AUDIO] {st.summary()}")
+        return out_data
+
+    def _handle_downlink_rtp(self, call: dict, data: bytes, dst: tuple[str, int]) -> None:
+        now = time.monotonic()
+        self._ensure_call_audio(call)
+        pacer = call.get("pacer")
+        if pacer is not None:
+            pacer.push(data, now)
+            return
+        self._emit_downlink_rtp(call, data, dst, now)
+
+    def _emit_downlink_rtp(self, call: dict, data: bytes, dst: tuple[str, int], now: float) -> None:
+        try:
+            rp = parse_rtp_packet(data)
+            pay = rp["payload"]
+            dsp = call.get("dsp")
+            if dsp is not None and rp["pt"] == 0 and pay:
+                dsp.feed_far_end(pay)
+            wt = call.get("wav_tap")
+            if wt is not None:
+                wt.write_pcmu("downlink", pay)
+            st = call.get("tx_stats")
+            if st is not None:
+                st.update(rp["seq"], pay, now)
+                if self.audio_stats and st.should_log(now):
+                    self._log(f"[AUDIO] {st.summary()}")
+        except ValueError:
+            pass
+        self._send_pixel_rtp(data, dst)
+
+    def _downlink_pacer_loop(self) -> None:
+        while not self._stop.is_set():
+            now = time.monotonic()
+            to_send: list[tuple[dict, bytes, tuple[str, int]]] = []
+            with self._lock:
+                for call in self.calls.values():
+                    if call["trunk_state"] in ("ringing", "answered") and call["pixel_rtp_addr"] is not None:
+                        pacer = call.get("pacer")
+                        if pacer is not None:
+                            pkt = pacer.pop_due(now)
+                            if pkt is not None:
+                                to_send.append((call, pkt, call["pixel_rtp_addr"]))
+            for call, pkt, dst in to_send:
+                self._emit_downlink_rtp(call, pkt, dst, now)
+            time.sleep(0.005)
 
     @staticmethod
     def _detect_outbound_ip(peer_ip: str, peer_port: int) -> str:
@@ -1438,6 +2053,7 @@ class SiloSipTrunkB2BUA:
                 self.pixel_to_trunk.pop(call["pixel_call_id"], None)
         if call is None:
             return False
+        self._finalize_call_audio(call)
         if call["trunk_state"] in ("dialing", "ringing"):
             self._send_pixel_sip(self._build_pixel_cancel(call), call["pixel_sip_addr"])
         else:
@@ -1875,6 +2491,7 @@ class SiloSipTrunkB2BUA:
                 if call is None:
                     self._log(f"[PIXEL] Unmatched {method} (unknown dialog)")
                 if call is not None:
+                    self._finalize_call_audio(call)
                     leg = call.get("leg", "trunk")
                     if leg == "bridge":
                         cb = call.get("bridge_event_cb")
@@ -1989,6 +2606,7 @@ class SiloSipTrunkB2BUA:
             with self._lock:
                 self.calls.pop(tcid, None)
                 self.pixel_to_trunk.pop(cid, None)
+            self._finalize_call_audio(call)
             if leg == "inbound":
                 parts = msg["start"].split(" ", 2)
                 reason = parts[2].strip() if len(parts) >= 3 and parts[2].strip() else (
@@ -2228,6 +2846,7 @@ class SiloSipTrunkB2BUA:
                     addr,
                 )
                 if ringing and call is not None:
+                    self._finalize_call_audio(call)
                     self._send_inbound_sip(
                         make_sip_response(
                             call["remote_invite_msg"], 487, "Request Terminated",
@@ -2248,6 +2867,7 @@ class SiloSipTrunkB2BUA:
                     addr,
                 )
                 if call is not None:
+                    self._finalize_call_audio(call)
                     self._send_pixel_sip(self._build_pixel_bye(call), call["pixel_sip_addr"])
                     dur = time.monotonic() - call["started"]
                     self._log(
@@ -2288,6 +2908,7 @@ class SiloSipTrunkB2BUA:
                         addr,
                     )
                     if call is not None:
+                        self._finalize_call_audio(call)
                         self._send_pixel_sip(self._build_pixel_bye(call), call["pixel_sip_addr"])
                         dur = time.monotonic() - call["started"]
                         self._log(
@@ -2433,6 +3054,7 @@ class SiloSipTrunkB2BUA:
                 with self._lock:
                     self.calls.pop(cid, None)
                     self.pixel_to_trunk.pop(call["pixel_call_id"], None)
+                self._finalize_call_audio(call)
                 self._send_pixel_sip(
                     make_sip_response(
                         call["pixel_invite_msg"], status, "Auth Failed",
@@ -2518,6 +3140,7 @@ class SiloSipTrunkB2BUA:
                 with self._lock:
                     self.calls.pop(cid, None)
                     self.pixel_to_trunk.pop(call["pixel_call_id"], None)
+                self._finalize_call_audio(call)
                 self._send_pixel_sip(
                     make_sip_response(
                         call["pixel_invite_msg"], status, "Rejected",
@@ -2568,11 +3191,12 @@ class SiloSipTrunkB2BUA:
                                 first_p2r_cid = cand["trunk_call_id"]
             if first_p2r_cid and dst is not None:
                 self._log(f"[INBOUND] First Pixel->remote RTP packet (cid={first_p2r_cid}, dst={dst[0]}:{dst[1]})")
+            out_data = self._process_uplink_rtp(cand, data) if cand is not None else data
             if bridge_cb is not None:
-                bridge_cb(bridge_cid, data)
+                bridge_cb(bridge_cid, out_data)
             elif dst is not None and rsock is not None:
                 try:
-                    rsock.sendto(data, dst)
+                    rsock.sendto(out_data, dst)
                 except OSError:
                     pass
 
@@ -2585,17 +3209,19 @@ class SiloSipTrunkB2BUA:
             except OSError:
                 break
             dst = None
+            cand = None
             with self._lock:
                 for call in self.calls.values():
                     if call.get("leg", "trunk") == "trunk" and call["trunk_state"] in ("ringing", "answered"):
                         call["trunk_rtp_addr"] = addr
                         if call["pixel_rtp_addr"] is not None:
+                            cand = call
                             dst = call["pixel_rtp_addr"]
                             call["rtp_t2p"] += 1
                             self.rtp_t2p_total += 1
                         break
-            if dst is not None:
-                self._send_pixel_rtp(data, dst)
+            if dst is not None and cand is not None:
+                self._handle_downlink_rtp(cand, data, dst)
 
     def _inbound_rtp_loop(self) -> None:
         while not self._stop.is_set():
@@ -2606,12 +3232,14 @@ class SiloSipTrunkB2BUA:
             except OSError:
                 break
             dst = None
+            cand = None
             first_r2p_cid = ""
             with self._lock:
                 for call in self.calls.values():
                     if call.get("leg") == "inbound" and call["trunk_state"] in ("ringing", "answered"):
                         call["trunk_rtp_addr"] = addr
                         if call["pixel_rtp_addr"] is not None:
+                            cand = call
                             dst = call["pixel_rtp_addr"]
                             call["rtp_t2p"] += 1
                             self.rtp_t2p_total += 1
@@ -2621,14 +3249,16 @@ class SiloSipTrunkB2BUA:
                         break
             if first_r2p_cid and dst is not None:
                 self._log(f"[INBOUND] First remote->Pixel RTP packet (cid={first_r2p_cid}, dst={dst[0]}:{dst[1]})")
-            if dst is not None:
-                self._send_pixel_rtp(data, dst)
+            if dst is not None and cand is not None:
+                self._handle_downlink_rtp(cand, data, dst)
 
     def start(self) -> None:
         targets = [
             self._pixel_sip_loop,
             self._pixel_rtp_loop,
         ]
+        if self.enable_pacer:
+            targets.append(self._downlink_pacer_loop)
         if self.trunk_enabled:
             targets.extend([self._trunk_sip_loop, self._trunk_rtp_loop])
         if self.register:
@@ -2647,6 +3277,12 @@ class SiloSipTrunkB2BUA:
         self._in_reg_wake.set()
         for t in self._threads:
             t.join(timeout=1.0)
+        with self._lock:
+            leftover = list(self.calls.values())
+            self.calls.clear()
+            self.pixel_to_trunk.clear()
+        for call in leftover:
+            self._finalize_call_audio(call)
         for sock in (
             self.pixel_sip_sock,
             self.pixel_rtp_sock,
@@ -2679,6 +3315,10 @@ def run_trunk_proxy(
     inbound_sip_user: str = "",
     inbound_sip_domain: str = "",
     nat_keepalive_sec: float = 25.0,
+    enable_dsp: bool = True,
+    enable_pacer: bool = True,
+    audio_stats: bool = False,
+    wav_tap_dir: str = "",
 ) -> int:
     password = os.environ.get("SIP_PASSWORD", "")
     if trunk_host and not password:
@@ -2713,6 +3353,10 @@ def run_trunk_proxy(
         inbound_register=bool(inbound_sip_host),
         nat_keepalive_sec=nat_keepalive_sec,
         bridge_router=CallBridgeRouter(),
+        enable_dsp=enable_dsp,
+        enable_pacer=enable_pacer,
+        audio_stats=audio_stats,
+        wav_tap_dir=wav_tap_dir,
     )
     b2b.start()
     legs = []
@@ -3608,7 +4252,7 @@ def run_self_test() -> int:
     tests.append("TwiML Bin XML generator (--print-twiml-bin exact 4 lines)")
 
     # Helper mock Twilio Voice SIP Domain (REGISTER 401/407 + CRLF/OPTIONS keepalive + inbound <Dial><Sip> INVITE)
-    def _start_mock_twilio_domain(auth_code: int = 401):
+    def _start_mock_twilio_domain(auth_code: int = 401, drain_media: bool = True):
         sig = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sig.bind(("127.0.0.1", 0))
         sig.settimeout(0.2)
@@ -3680,11 +4324,15 @@ def run_self_test() -> int:
                 st["rtp_rx"] += 1
                 st["last_rtp"] = (pkt, addr)
         t1 = threading.Thread(target=_loop, daemon=True)
-        t2 = threading.Thread(target=_med_loop, daemon=True)
-        t1.start(); t2.start()
+        t2 = threading.Thread(target=_med_loop, daemon=True) if drain_media else None
+        t1.start()
+        if t2 is not None:
+            t2.start()
         def _close():
             st["stop"].set()
-            t1.join(timeout=1.0); t2.join(timeout=1.0)
+            t1.join(timeout=1.0)
+            if t2 is not None:
+                t2.join(timeout=1.0)
             sig.close(); med.close()
         return st, sig, med, _close
 
@@ -3711,7 +4359,8 @@ def run_self_test() -> int:
     # 18. Unified outbound trunk + inbound Twilio SIP Domain (401 & 407 REGISTER + CRLF/OPTIONS keepalive)
     #     + Pixel REGISTER table + inbound INVITE -> 480 when unregistered -> 180 -> 200 -> bidirectional RTP -> BYE
     mc_u, _, mc_u_close = _start_strict_mock_carrier("answer")
-    tw_d, tw_sig, tw_med, tw_close = _start_mock_twilio_domain(auth_code=401)
+    tw_d, tw_sig, tw_med, tw_close = _start_mock_twilio_domain(auth_code=401, drain_media=False)
+    tw_med.settimeout(2.0)
     ub2b = SiloSipTrunkB2BUA(
         bind_ip="127.0.0.1", local_sip_port=0, local_rtp_port=0,
         trunk_host="127.0.0.1", trunk_port=mc_u["sig_port"], trunk_user="u1", trunk_password="pw1",
@@ -4210,6 +4859,189 @@ def run_self_test() -> int:
     finally:
         rr26_px.close(); rr26_sig.close(); rr26_b2b.stop()
 
+    # 27. RtpStreamStats loss, reorder, dup, RFC 3550 jitter, RMS/peak checks
+    st27 = RtpStreamStats("test")
+    tone27 = make_pcmu_sine_frame(1000.0, 0, 160, amp=16000.0)
+    st27.update(10, tone27, 1.000)
+    st27.update(11, tone27, 1.020)
+    st27.update(11, tone27, 1.021)  # dup
+    st27.update(13, tone27, 1.060)  # lost seq 12
+    st27.update(12, tone27, 1.065)  # reordered
+    assert st27.pkts == 5 and st27.dups == 1 and st27.lost == 1 and st27.reordered == 1
+    assert st27.jitter_ms > 0.0 and st27.peak > 15000 and -12.0 < st27.rms_dbfs < -6.0
+    assert "lost=1" in st27.summary() and "reord=1" in st27.summary()
+    tests.append("RtpStreamStats loss/reorder/dup/jitter/RMS/peak telemetry")
+
+    # 28. DownlinkRtpPacer out-of-order reassembly, 20 ms pacing & PLC fade on drop
+    pac28 = DownlinkRtpPacer(target_depth=2, max_depth=8, frame_interval_s=0.020)
+    p0 = build_rtp_packet(100, 1600, 0x1234, make_pcmu_sine_frame(440.0, 0, 160, amp=12000.0))
+    p1 = build_rtp_packet(101, 1760, 0x1234, make_pcmu_sine_frame(440.0, 160, 160, amp=12000.0))
+    p3 = build_rtp_packet(103, 2080, 0x1234, make_pcmu_sine_frame(440.0, 480, 160, amp=12000.0))
+    pac28.push(p1, now=10.000)
+    assert pac28.pop_due(now=10.005) is None  # waiting for target_depth=2
+    pac28.push(p0, now=10.010)
+    pac28.push(p3, now=10.015)  # seq 102 missing
+    out0 = parse_rtp_packet(pac28.pop_due(now=10.020))
+    assert out0["seq"] == 100
+    assert pac28.pop_due(now=10.030) is None  # too early (<20 ms)
+    out1 = parse_rtp_packet(pac28.pop_due(now=10.041))
+    assert out1["seq"] == 101
+    out2 = parse_rtp_packet(pac28.pop_due(now=10.062))
+    assert out2["seq"] == 102 and pac28.plc_frames == 1
+    # Attenuated PLC peak strictly smaller than p1 peak
+    assert 0 < rtp_peak_amplitude(out2["payload"]) < rtp_peak_amplitude(out1["payload"])
+    out3 = parse_rtp_packet(pac28.pop_due(now=10.083))
+    assert out3["seq"] == 103
+    tests.append("DownlinkRtpPacer OOO reassembly, 20 ms pacing & PLC fade")
+
+    # 29. VoiceDspPipeline: 100 ms delayed echo cancellation (>=12 dB ERLE), double-talk, HPF DC, AGC & speed
+    dsp29 = VoiceDspPipeline()
+    far_hist: list[bytes] = []
+    pre_sum = 0.0
+    post_sum = 0.0
+    t_start = time.perf_counter()
+    for fi in range(80):  # 1.6 s of non-100ms-periodic far-end multi-tone
+        far_pay = bytes(
+            PCM_TO_ULAW[
+                int(round(
+                    6000.0 * math.sin(2.0 * math.pi * 431.0 * (fi * 160 + i) / 8000.0)
+                    + 5000.0 * math.sin(2.0 * math.pi * 719.0 * (fi * 160 + i) / 8000.0)
+                    + 3000.0 * math.sin(2.0 * math.pi * 1129.0 * (fi * 160 + i) / 8000.0)
+                )) & 0xFFFF
+            ]
+            for i in range(160)
+        )
+        dsp29.feed_far_end(far_pay)
+        far_hist.append(far_pay)
+        # 100 ms delayed echo (5 frames) at 0.65x attenuation + tiny DC offset (+500)
+        if fi >= 5:
+            src_pay = far_hist[fi - 5]
+            near_pay = bytes(
+                PCM_TO_ULAW[max(-32768, min(32767, int(ULAW_TO_PCM[b] * 0.65) + 500)) & 0xFFFF]
+                for b in src_pay
+            )
+        else:
+            near_pay = bytes(PCM_TO_ULAW[500] for _ in range(160))
+        _, pe, po = dsp29.process_near_end(near_pay)
+        if fi >= 35:
+            pre_sum += pe
+            post_sum += po
+    ms_per_frame = ((time.perf_counter() - t_start) * 1000.0) / 80.0
+    erle29 = 10.0 * math.log10(max(pre_sum, 1e-9) / max(post_sum, 1e-9))
+    assert dsp29.delay == 800, f"Expected delay=800, got {dsp29.delay}"
+    assert erle29 >= 12.0, f"AEC ERLE too low: {erle29:.1f} dB (delay={dsp29.delay})"
+    assert ms_per_frame < 5.0, f"DSP too slow: {ms_per_frame:.2f} ms/frame"
+    # Double-talk preservation: loud near-end 1 kHz sine survives over far-end
+    dt_near = make_pcmu_sine_frame(1000.0, 0, 160, amp=18000.0)
+    dt_out, _, _ = dsp29.process_near_end(dt_near)
+    assert rtp_peak_amplitude(dt_out) > 8000, f"Double-talk crushed: peak={rtp_peak_amplitude(dt_out)}"
+    # HPF DC removal & AGC boost on quiet signal
+    dsp_dc = VoiceDspPipeline(enable_aec=False, enable_gate=False, enable_agc=False)
+    dc_pay = bytes(PCM_TO_ULAW[4000] for _ in range(160))
+    for _ in range(15):
+        dc_out, _, _ = dsp_dc.process_near_end(dc_pay)
+    assert rtp_peak_amplitude(dc_out) < 500, f"DC not rejected: peak={rtp_peak_amplitude(dc_out)}"
+    dsp_agc = VoiceDspPipeline(enable_aec=False, enable_gate=False, enable_agc=True)
+    quiet = make_pcmu_sine_frame(600.0, 0, 160, amp=1200.0)
+    for _ in range(25):
+        q_out, _, _ = dsp_agc.process_near_end(quiet)
+    assert rtp_peak_amplitude(q_out) > rtp_peak_amplitude(quiet) * 1.5
+    tests.append(f"VoiceDspPipeline AEC ({erle29:.1f}dB ERLE, {ms_per_frame:.2f}ms/f), DTD, HPF & AGC")
+
+    # 30. CallWavTap valid 8 kHz mono WAV creation & cleanup in temp dir
+    with tempfile.TemporaryDirectory() as td30:
+        wt30 = CallWavTap(td30, "call/30@test:5060")
+        f30 = make_pcmu_sine_frame(440.0, 0, 160, amp=8000.0)
+        for kind in ("downlink", "uplink_raw", "uplink_clean"):
+            wt30.write_pcmu(kind, f30)
+        wt30.close()
+        for kind, path in wt30.paths.items():
+            assert os.path.isfile(path)
+            with wave.open(path, "rb") as wf:
+                assert (wf.getnchannels(), wf.getsampwidth(), wf.getframerate(), wf.getnframes()) == (1, 2, 8000, 160)
+    tests.append("CallWavTap writes valid 8 kHz mono 16-bit WAV streams")
+
+    # 31. End-to-end SiloSipTrunkB2BUA with enable_dsp=True, enable_pacer=True & stats verification
+    e31_trunk = SiloSipEchoServer(bind_ip="127.0.0.1", sip_port=0, rtp_port=0, ring_ms=30, mode="echo")
+    e31_trunk.start()
+    e31_b2b = SiloSipTrunkB2BUA(
+        bind_ip="127.0.0.1",
+        local_sip_port=0,
+        local_rtp_port=0,
+        trunk_host="127.0.0.1",
+        trunk_port=e31_trunk.actual_sip_port,
+        trunk_user="dsp31",
+        trunk_password="pw",
+        register=False,
+        quiet=True,
+        enable_dsp=True,
+        enable_pacer=True,
+        audio_stats=False,
+    )
+    e31_b2b.start()
+    p31_sip = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); p31_sip.bind(("127.0.0.1", 0)); p31_sip.settimeout(2.0)
+    p31_rtp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); p31_rtp.bind(("127.0.0.1", 0)); p31_rtp.settimeout(2.0)
+    try:
+        ps31 = p31_sip.getsockname()[1]
+        pr31 = p31_rtp.getsockname()[1]
+        sdp31 = make_sdp_body("127.0.0.1", pr31)
+        inv31 = (
+            f"INVITE sip:100@127.0.0.1:{e31_b2b.actual_pixel_sip_port} SIP/2.0\r\n"
+            f"Via: SIP/2.0/UDP 127.0.0.1:{ps31};branch=z9hG4bK31i\r\n"
+            "From: <sip:px@127.0.0.1>;tag=px31\r\n"
+            f"To: <sip:100@127.0.0.1>\r\n"
+            "Call-ID: dsp31-call@127.0.0.1\r\nCSeq: 1 INVITE\r\n"
+            f"Contact: <sip:px@127.0.0.1:{ps31}>\r\n"
+            f"Content-Type: application/sdp\r\nContent-Length: {len(sdp31)}\r\n\r\n"
+        ).encode("ascii") + sdp31
+        p31_sip.sendto(inv31, ("127.0.0.1", e31_b2b.actual_pixel_sip_port))
+        got_200 = False
+        r200_31 = None
+        for _ in range(5):
+            r = parse_sip_message(p31_sip.recvfrom(4096)[0])
+            if r["status"] == 200:
+                got_200 = True
+                r200_31 = r
+                break
+        assert got_200 and r200_31 is not None
+        ack31 = (
+            f"ACK sip:100@127.0.0.1:{e31_b2b.actual_pixel_sip_port} SIP/2.0\r\n"
+            f"Via: SIP/2.0/UDP 127.0.0.1:{ps31};branch=z9hG4bK31a\r\n"
+            "From: <sip:px@127.0.0.1>;tag=px31\r\n"
+            f"To: {r200_31['headers']['to']}\r\n"
+            "Call-ID: dsp31-call@127.0.0.1\r\nCSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n"
+        ).encode("ascii")
+        p31_sip.sendto(ack31, ("127.0.0.1", e31_b2b.actual_pixel_sip_port))
+        for si in range(6):
+            pay = make_pcmu_sine_frame(660.0, si * 160, 160, amp=12000.0)
+            p31_rtp.sendto(build_rtp_packet(si + 1, (si + 1) * 160, 0x3131, pay), ("127.0.0.1", e31_b2b.actual_pixel_rtp_port))
+            time.sleep(0.015)
+        rx31 = 0
+        deadline = time.monotonic() + 1.0
+        while rx31 < 3 and time.monotonic() < deadline:
+            try:
+                pkt31, _ = p31_rtp.recvfrom(2048)
+                rp31 = parse_rtp_packet(pkt31)
+                if rp31["pt"] == 0 and len(rp31["payload"]) == 160:
+                    rx31 += 1
+            except socket.timeout:
+                break
+        assert rx31 >= 3, f"Expected >=3 paced echoed RTP packets, got {rx31}"
+        bye31 = (
+            f"BYE sip:100@127.0.0.1:{e31_b2b.actual_pixel_sip_port} SIP/2.0\r\n"
+            f"Via: SIP/2.0/UDP 127.0.0.1:{ps31};branch=z9hG4bK31b\r\n"
+            "From: <sip:px@127.0.0.1>;tag=px31\r\n"
+            f"To: {r200_31['headers']['to']}\r\n"
+            "Call-ID: dsp31-call@127.0.0.1\r\nCSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n"
+        ).encode("ascii")
+        p31_sip.sendto(bye31, ("127.0.0.1", e31_b2b.actual_pixel_sip_port))
+        assert parse_sip_message(p31_sip.recvfrom(4096)[0])["status"] == 200
+        e31_b2b.stop()
+        assert e31_b2b.rtp_p2t_total >= 6 and e31_b2b.rtp_t2p_total >= 3
+        tests.append(f"E2E B2BUA enable_dsp=True enable_pacer=True echo ({rx31} paced pkts)")
+    finally:
+        p31_sip.close(); p31_rtp.close(); e31_b2b.stop(); e31_trunk.stop()
+
     for i, name in enumerate(tests, 1):
         print(f"  [PASS {i}/{len(tests)}] {name}")
     print(f"ALL {len(tests)}/{len(tests)} Silo SIP/RTP sip_gateway.py self-tests PASSED!")
@@ -4248,6 +5080,10 @@ def main() -> int:
     ap.add_argument("--inbound-sip-user", default="", help="Inbound SIP Domain credential username")
     ap.add_argument("--inbound-sip-domain", default="", help="Optional inbound SIP Domain realm/host (defaults to --inbound-sip-host)")
     ap.add_argument("--nat-keepalive-sec", type=float, default=25.0, help="Inbound NAT keepalive interval in seconds (CRLF + OPTIONS; default: 25)")
+    ap.add_argument("--no-dsp", action="store_true", help="Disable Mac-side uplink DSP (HPF/AEC/gate/AGC)")
+    ap.add_argument("--no-pacer", action="store_true", help="Disable Mac-side 20 ms downlink RTP pacer & PLC")
+    ap.add_argument("--audio-stats", action="store_true", help="Log periodic 5s and end-of-call RTP quality stats")
+    ap.add_argument("--wav-tap", default="", metavar="DIR", help="Opt-in directory to write 8 kHz mono diagnostic WAV files")
     ap.add_argument("--print-twiml-bin", nargs=2, metavar=("SIP_USER", "SIP_DOMAIN"), help="Print exact 4-line Twilio TwiML Bin XML and exit")
     args = ap.parse_args()
 
@@ -4279,6 +5115,10 @@ def main() -> int:
             inbound_sip_user=args.inbound_sip_user,
             inbound_sip_domain=args.inbound_sip_domain,
             nat_keepalive_sec=args.nat_keepalive_sec,
+            enable_dsp=not args.no_dsp,
+            enable_pacer=not args.no_pacer,
+            audio_stats=args.audio_stats,
+            wav_tap_dir=args.wav_tap,
         )
     if args.echo_server:
         auth_password = args.password or os.environ.get("SIP_PASSWORD", "")

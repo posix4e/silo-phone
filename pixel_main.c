@@ -233,6 +233,7 @@ extern uint64_t silo_aoc_ring_write_pcm16_frame(uint64_t ctrlPhys, uint32_t svcI
 extern uint64_t silo_aoc_ring_read_pcm16_frame(uint64_t ctrlPhys, uint32_t svcIdx, uint32_t dir, uint32_t maxSamples);
 extern uint64_t silo_aoc_ring_flush_read(uint64_t ctrlPhys, uint32_t svcIdx, uint32_t dir);
 extern uint32_t silo_aoc_pcm16_decimate_48k_to_8k(uint32_t outSamples);
+extern uint32_t silo_aoc_pcm16_decimate_48k_to_8k_fir(uint32_t outSamples);
 extern uint32_t silo_aoc_pcm16_upsample_8k_to_48k(uint32_t inSamples);
 extern uint32_t silo_aoc_pcm16_upsample_8k_mono_to_48k_stereo(uint32_t inSamples, uint32_t prevSample);
 extern uint64_t silo_aoc_decode_chipid(uint32_t r00, uint32_t r10);
@@ -855,6 +856,8 @@ extern lean_obj_res silo_call_ui_draw(uint32_t callState, uint32_t routeMode,
                                       uint32_t elapsedSec, uint32_t rtpPkts,
                                       uint32_t vuLevel, uint32_t flags,
                                       uint32_t pressedBtn);
+extern lean_obj_res silo_call_ui_draw_live_tick(uint32_t elapsedSec, uint32_t rtpPkts,
+                                                uint32_t vuLevel, uint32_t flags);
 /* Pure-Lean 4 Radio & Net Dashboard UI (drivers/ui/SiloRadioUi.lean) */
 extern uint32_t silo_radio_hit_test(uint32_t x, uint32_t y);
 extern uint64_t silo_radio_btn_bounds(uint32_t btnId);
@@ -16051,6 +16054,9 @@ static uint32_t aoc_svc_br(uint32_t svcIdx, uint32_t dir) {
 static uint32_t g_tx48_rd                = 0u;
 static uint32_t g_tx48_wr                = 0u;
 static uint32_t g_tx48_cnt               = 0u;
+static int16_t  g_tx48_fir_hist[18];
+static int32_t  g_tx8_hpf_x              = 0;
+static int32_t  g_tx8_hpf_y              = 0;
 static uint32_t g_aoc_voip_rx_prev       = 0u;
 static uint32_t g_aoc_voip_mic144_on     = 0u;
 static uint32_t g_aoc_voip_br40_start    = 0u;
@@ -16060,11 +16066,67 @@ static uint32_t g_aoc_voip_bw54_start    = 0u;
 static uint32_t g_aoc_voip_mic_svc       = 54u;
 static uint32_t g_aoc_voip_cap0_on       = 0u;
 static uint32_t g_aoc_voip_bw59_start    = 0u;
+static uint32_t g_aoc_voip_tx_ovr        = 0u;
+static uint32_t g_aoc_voip_rx_late       = 0u;
+static uint32_t g_aoc_voip_rx_plc        = 0u;
+static int      g_call_live_dirty        = 0;
+static uint64_t g_aoc_voip_rate_cnt      = 0ULL;
+static uint32_t g_aoc_voip_rate_logged   = 0u;
+static uint32_t g_aoc_voip_tx_nz         = 0u;
+static uint32_t g_aoc_voip_tx_tot        = 0u;
+static uint32_t g_aoc_voip_tx_pkts       = 0u;
+static uint32_t g_aoc_voip_tx_miss       = 0u;
+static uint32_t g_aoc_voip_rx_frames     = 0u;
+static uint32_t g_aoc_voip_rx_drop       = 0u;
+static uint64_t g_aoc_voip_last_poll_cnt = 0ULL;
+static uint32_t g_aoc_voip_max_poll_us   = 0u;
+static uint32_t g_aoc_amp_unmuted        = 0u;
+
+/* Flip to 0x1u or 0x2u once tethered pixel pro 9 verifies physical L vs R earpiece amp on komodo */
+#define SILO_EARPIECE_AMP_MASK 0x3u
+
+/* 16-slot downlink RTP jitter buffer + PLC state in EL2 Arena (0x04E89000..0x04E8AFFF, < 6 KiB; ZERO .bss!) */
+#define RX_JBUF_PA     (g_arena_base + 0x04E89000ULL)
+#define RX_JBUF_SLOTS  16u
+typedef struct {
+    uint16_t seq;
+    uint16_t valid;
+    uint16_t len;
+    uint16_t pad;
+    int16_t  pcm[160];
+} rx_jbuf_slot_t;
+typedef struct {
+    rx_jbuf_slot_t slots[RX_JBUF_SLOTS];
+    int16_t        last_good[160];
+} rx_jbuf_arena_t;
+static uint32_t g_rxjb_init          = 0u;
+static uint32_t g_rxjb_primed        = 0u;
+static uint16_t g_rxjb_play_seq      = 0u;
+static uint32_t g_rxjb_queued        = 0u;
+static uint32_t g_rxjb_plc_streak    = 0u;
+static uint64_t g_rxjb_first_cnt     = 0ULL;
+static uint64_t g_rxjb_last_play_cnt = 0ULL;
+
+static void rx_jbuf_reset(void) {
+    if (g_arena_base != 0ULL) {
+        memset((void *)(uintptr_t)RX_JBUF_PA, 0, sizeof(rx_jbuf_arena_t));
+    }
+    g_rxjb_init          = 0u;
+    g_rxjb_primed        = 0u;
+    g_rxjb_play_seq      = 0u;
+    g_rxjb_queued        = 0u;
+    g_rxjb_plc_streak    = 0u;
+    g_rxjb_first_cnt     = 0ULL;
+    g_rxjb_last_play_cnt = 0ULL;
+}
 
 static void tx48_fifo_reset(void) {
-    g_tx48_rd  = 0u;
-    g_tx48_wr  = 0u;
-    g_tx48_cnt = 0u;
+    g_tx48_rd   = 0u;
+    g_tx48_wr   = 0u;
+    g_tx48_cnt  = 0u;
+    for (uint32_t i = 0u; i < 18u; i++) g_tx48_fir_hist[i] = 0;
+    g_tx8_hpf_x = 0;
+    g_tx8_hpf_y = 0;
 }
 
 static void tx48_fifo_drain_cap0(void) {
@@ -16088,25 +16150,176 @@ static void tx48_fifo_drain_cap0(void) {
         }
         if (ns < 240u) break;
     }
-    /* Keep latency <= 20 ms: if > 1920 samples (40 ms) queued, drop oldest down to 960 (20 ms) */
+    /* Bound latency inside 2048-sample (42.7 ms) Arena FIFO: if > 1920 (40 ms), drop oldest down to 960 (20 ms) */
     if (g_tx48_cnt > 1920u) {
         uint32_t drop = g_tx48_cnt - 960u;
         g_tx48_rd = (g_tx48_rd + drop) & (TX48_FIFO_CAP - 1u);
         g_tx48_cnt -= drop;
+        for (uint32_t i = 0u; i < 18u; i++) g_tx48_fir_hist[i] = 0;
+        g_aoc_voip_tx_ovr++;
     }
 }
-static uint64_t g_aoc_voip_rate_cnt     = 0ULL;
-static uint32_t g_aoc_voip_rate_logged  = 0u;
-static uint32_t g_aoc_voip_tx_nz        = 0u;
-static uint32_t g_aoc_voip_tx_tot       = 0u;
-static uint32_t g_aoc_voip_tx_pkts      = 0u;
-static uint32_t g_aoc_voip_tx_miss      = 0u;
-static uint32_t g_aoc_voip_rx_frames    = 0u;
-static uint32_t g_aoc_voip_rx_drop      = 0u;
-static uint64_t g_aoc_voip_last_poll_cnt = 0ULL;
-static uint32_t g_aoc_voip_max_poll_us  = 0u;
-static uint32_t g_aoc_amp_unmuted       = 0u;
 
+static void rx_jbuf_push(uint16_t seq, const int16_t * pcm, uint32_t len, uint64_t cnt) {
+    if (g_arena_base == 0ULL || !pcm || len == 0u) return;
+    if (len > 160u) len = 160u;
+    rx_jbuf_arena_t * jb = (rx_jbuf_arena_t *)(uintptr_t)RX_JBUF_PA;
+    if (!g_rxjb_init) {
+        g_rxjb_play_seq  = seq;
+        g_rxjb_init      = 1u;
+        g_rxjb_primed    = 0u;
+        g_rxjb_first_cnt = cnt;
+    }
+    int16_t d = (int16_t)(seq - g_rxjb_play_seq);
+    if (d < -8 || d > 32) {
+        for (uint32_t i = 0u; i < RX_JBUF_SLOTS; i++) jb->slots[i].valid = 0u;
+        g_rxjb_queued     = 0u;
+        g_rxjb_play_seq   = seq;
+        g_rxjb_primed     = 0u;
+        g_rxjb_plc_streak = 0u;
+        g_rxjb_first_cnt  = cnt;
+        d = 0;
+    }
+    if (d < 0) {
+        if (!g_rxjb_primed && d >= -8) {
+            g_rxjb_play_seq = seq;
+            d = 0;
+        } else {
+            g_aoc_voip_rx_late++;
+            return;
+        }
+    }
+    while (d >= (int16_t)RX_JBUF_SLOTS) {
+        rx_jbuf_slot_t * old = &jb->slots[g_rxjb_play_seq & (RX_JBUF_SLOTS - 1u)];
+        if (old->valid && old->seq == g_rxjb_play_seq) {
+            old->valid = 0u;
+            if (g_rxjb_queued > 0u) g_rxjb_queued--;
+        }
+        g_rxjb_play_seq++;
+        g_aoc_voip_rx_drop++;
+        d = (int16_t)(seq - g_rxjb_play_seq);
+    }
+    rx_jbuf_slot_t * slot = &jb->slots[seq & (RX_JBUF_SLOTS - 1u)];
+    if (slot->valid && slot->seq == seq) {
+        return; /* Exact duplicate */
+    }
+    uint32_t was_valid = slot->valid ? 1u : 0u;
+    slot->seq   = seq;
+    slot->valid = 1u;
+    slot->len   = (uint16_t)len;
+    slot->pad   = 0u;
+    for (uint32_t i = 0u; i < len; i++) slot->pcm[i] = pcm[i];
+    if (!was_valid) g_rxjb_queued++;
+    if (g_rxjb_queued > 6u) {
+        while (g_rxjb_queued > 3u) {
+            rx_jbuf_slot_t * old = &jb->slots[g_rxjb_play_seq & (RX_JBUF_SLOTS - 1u)];
+            if (old->valid && old->seq == g_rxjb_play_seq) {
+                old->valid = 0u;
+                g_rxjb_queued--;
+                g_aoc_voip_rx_drop++;
+            }
+            g_rxjb_play_seq++;
+        }
+    }
+}
+
+static void rx_jbuf_write_frame_to_aoc40(const int16_t * pcm, uint32_t n) {
+    if (!pcm || n == 0u) return;
+    if (n > 160u) n = 160u;
+    int all_ok = 1;
+    uint32_t off = 0u;
+    /* Clean/invalidate ring [40] descriptor + 16 KiB data once before the chunk loop */
+    aoc_civac_svc_ring(40u, 1u);
+    while (off < n) {
+        uint32_t chunk = n - off;
+        if (chunk > 20u) chunk = 20u;
+        for (uint32_t ci = 0u; ci < chunk; ci++) {
+            uint16_t u = (uint16_t)pcm[off + ci];
+            g_net_rx_buf[ci * 2u]      = (uint8_t)(u & 0xFFu);
+            g_net_rx_buf[ci * 2u + 1u] = (uint8_t)((u >> 8) & 0xFFu);
+        }
+        uint32_t out_s = silo_aoc_pcm16_upsample_8k_mono_to_48k_stereo(chunk, g_aoc_voip_rx_prev);
+        g_aoc_voip_rx_prev = (uint32_t)(uint16_t)pcm[off + chunk - 1u];
+        if (out_s == 0u || out_s > 240u) { all_ok = 0; break; }
+        for (uint32_t bi = 0u; bi < out_s * 2u; bi++) g_net_rx_buf[bi] = g_net_tx_buf[bi];
+        uint64_t wr40 = silo_aoc_ring_write_pcm16_frame(0x95C00000ULL, 40u, 1u, out_s);
+        if (!(wr40 >> 63)) { all_ok = 0; break; }
+        off += chunk;
+    }
+    /* Clean/invalidate ring [40] descriptor + 16 KiB data once after the chunk loop */
+    aoc_civac_svc_ring(40u, 1u);
+    __asm__ __volatile__("dsb sy" ::: "memory");
+    if (all_ok) g_aoc_voip_rx_frames++;
+    else g_aoc_voip_rx_drop++;
+}
+
+static void rx_jbuf_drain_playout(uint64_t cnt, uint64_t frq) {
+    if (g_arena_base == 0ULL || g_call_state != 3u || !g_aoc_voip_active || !g_aoc_ready_for_audio || !g_rxjb_init) {
+        return;
+    }
+    rx_jbuf_arena_t * jb = (rx_jbuf_arena_t *)(uintptr_t)RX_JBUF_PA;
+    uint64_t step = frq / 50ULL;
+    if (step == 0ULL) return;
+    if (!g_rxjb_primed) {
+        if (g_rxjb_queued >= 2u || (cnt - g_rxjb_first_cnt) >= (frq * 3ULL) / 50ULL) {
+            g_rxjb_primed        = 1u;
+            g_rxjb_last_play_cnt = cnt - step;
+        } else {
+            return;
+        }
+    }
+    if ((cnt - g_rxjb_last_play_cnt) >= step * 8ULL) {
+        g_rxjb_last_play_cnt = cnt - step;
+    }
+    for (int f = 0; f < 3 && (cnt - g_rxjb_last_play_cnt) >= step; f++) {
+        g_rxjb_last_play_cnt += step;
+        rx_jbuf_slot_t * slot = &jb->slots[g_rxjb_play_seq & (RX_JBUF_SLOTS - 1u)];
+        if (slot->valid && slot->seq == g_rxjb_play_seq) {
+            uint32_t len = (slot->len > 160u) ? 160u : (uint32_t)slot->len;
+            rx_jbuf_write_frame_to_aoc40(slot->pcm, len);
+            for (uint32_t i = 0u; i < len; i++) jb->last_good[i] = slot->pcm[i];
+            for (uint32_t i = len; i < 160u; i++) jb->last_good[i] = 0;
+            slot->valid = 0u;
+            if (g_rxjb_queued > 0u) g_rxjb_queued--;
+            g_rxjb_plc_streak = 0u;
+            g_rxjb_play_seq++;
+        } else if (g_rxjb_queued > 0u || g_rxjb_plc_streak < 4u) {
+            static const int32_t plc_fade[4] = { 12, 8, 4, 2 };
+            int16_t plc[160];
+            int32_t g = (g_rxjb_plc_streak < 4u) ? plc_fade[g_rxjb_plc_streak] : 0;
+            for (uint32_t i = 0u; i < 160u; i++) {
+                int32_t v = (int32_t)jb->last_good[i] * g;
+                plc[i] = (int16_t)((v < 0) ? -((-v) >> 4) : (v >> 4));
+            }
+            rx_jbuf_write_frame_to_aoc40(plc, 160u);
+            g_aoc_voip_rx_plc++;
+            g_rxjb_plc_streak++;
+            if (g_rxjb_queued > 0u) {
+                g_rxjb_play_seq++;
+            } else if (g_rxjb_plc_streak >= 4u) {
+                g_rxjb_primed = 0u;
+                break;
+            }
+        } else {
+            g_rxjb_primed = 0u;
+            break;
+        }
+    }
+}
+
+static void aoc_apply_call_amp_route(void) {
+    if (!g_aoc_amp_unmuted || g_hw.is_qemu_virt || is_stallion_board() || (g_audio_mask & 3u) == 0u) return;
+    uint32_t spk = (g_call_flags & 0x02u) ? 1u : 0u;
+    uint64_t vc  = spk ? 0xBD00ULL : 0xBA00ULL;
+    uint32_t mask = spk ? 0x3u : SILO_EARPIECE_AMP_MASK;
+    for (uint64_t amp = 0ULL; amp < 2ULL; amp++) {
+        if ((mask >> amp) & 1u) {
+            (void)silo_audio_set_playback_enable(amp, 1ULL, vc);
+        } else {
+            (void)silo_audio_set_playback_enable(amp, 0ULL, 0ULL);
+        }
+    }
+}
 static void aoc_bringup_run(int log_usb);
 
 static void aoc_voip_stop(void) {
@@ -16142,9 +16355,12 @@ static void aoc_voip_stop(void) {
         usb_push_str("/"); usb_push_dec((uint64_t)g_aoc_voip_tx_tot);
         usb_push_str(" txP="); usb_push_dec((uint64_t)g_aoc_voip_tx_pkts);
         usb_push_str(" txMiss="); usb_push_dec((uint64_t)g_aoc_voip_tx_miss);
+        usb_push_str(" txOvr="); usb_push_dec((uint64_t)g_aoc_voip_tx_ovr);
         usb_push_str(" rxF="); usb_push_dec((uint64_t)g_aoc_voip_rx_frames);
         usb_push_str(" rxP="); usb_push_dec((uint64_t)g_call_rtp_pkts);
         usb_push_str(" rxDrop="); usb_push_dec((uint64_t)g_aoc_voip_rx_drop);
+        usb_push_str(" rxLate="); usb_push_dec((uint64_t)g_aoc_voip_rx_late);
+        usb_push_str(" rxPlc="); usb_push_dec((uint64_t)g_aoc_voip_rx_plc);
         usb_push_str(" maxPollUs="); usb_push_dec((uint64_t)g_aoc_voip_max_poll_us);
         usb_push_str(" micSvc="); usb_push_dec((uint64_t)g_aoc_voip_mic_svc);
         usb_push_str(" muteL="); usb_push_hex64(v0); usb_push_str("/"); usb_push_hex64(m0);
@@ -16160,7 +16376,9 @@ static void aoc_voip_stop(void) {
     g_aoc_voip_mic144_on     = 0u;
     g_aoc_voip_mic_svc       = 54u;
     g_aoc_voip_rx_prev       = 0u;
+    rx_jbuf_reset();
     tx48_fifo_reset();
+    g_call_live_dirty        = 0;
     g_aoc_voip_rate_logged   = 0u;
     g_aoc_voip_last_poll_cnt = 0ULL;
     g_aoc_amp_unmuted        = 0u;
@@ -16199,9 +16417,9 @@ static void aoc_voip_start(void) {
     ul_ok += aoc_send_ctrl_cmd(11u, l2, &rl2);
     l2 = silo_aoc_build_mic_dc_blocker(aoc_next_seq(), 1u);
     dc_ok = aoc_send_ctrl_cmd(11u, l2, &rl2);
-    l2 = silo_aoc_build_mic_hw_gain(aoc_next_seq(), 0u, 240u); /* +24.0 dB HP max legal */
+    l2 = silo_aoc_build_mic_hw_gain(aoc_next_seq(), 0u, 180u); /* +18.0 dB HP (6 dB headroom vs +24 max) */
     hwg_ok = aoc_send_ctrl_cmd(11u, l2, &rl2);
-    l2 = silo_aoc_build_mic_hw_gain(aoc_next_seq(), 1u, 240u); /* +24.0 dB LP max legal */
+    l2 = silo_aoc_build_mic_hw_gain(aoc_next_seq(), 1u, 180u); /* +18.0 dB LP (6 dB headroom vs +24 max) */
     (void)aoc_send_ctrl_cmd(11u, l2, &rl2);
     aoc_log_mic_hw_and_clk("VOIP");
     l2 = silo_aoc_build_cap_mic_prepare(aoc_next_seq(), 1u);
@@ -16213,11 +16431,18 @@ static void aoc_voip_start(void) {
     ul_ok += aoc_send_ctrl_cmd(11u, l2, &rl2);
 
     uint64_t vol = (g_call_flags & 0x02u) ? 0xBD00ULL : 0xBA00ULL; /* -12 dB speaker / -24 dB default */
+    uint32_t amp_mask = (g_call_flags & 0x02u) ? 0x3u : SILO_EARPIECE_AMP_MASK;
     uint64_t d0 = 0ULL, d1 = 0ULL;
     uint32_t amp_ok = 0u;
+    uint32_t amp_need = 0u;
     if (!is_stallion_board() && (g_audio_mask & 3u) != 0u) {
         for (uint64_t amp = 0ULL; amp < 2ULL; amp++) {
             (void)silo_audio_set_tdm_config(amp, 48000ULL, 6144000ULL, 32ULL, amp);
+            if (!((amp_mask >> amp) & 1u)) {
+                (void)silo_audio_set_playback_enable(amp, 0ULL, 0ULL);
+                continue;
+            }
+            amp_need++;
             uint64_t en = silo_audio_set_playback_enable(amp, 1ULL, vol);
             uint64_t dg = silo_audio_diag_regs(amp);
             if (amp == 0ULL) d0 = dg; else d1 = dg;
@@ -16236,7 +16461,7 @@ static void aoc_voip_start(void) {
                 break;
             }
         }
-        g_aoc_amp_unmuted = (amp_ok == 2u) ? 1u : 0u;
+        g_aoc_amp_unmuted = (amp_need > 0u && amp_ok == amp_need) ? 1u : 0u;
     }
     uint64_t cnt = 0ULL;
     __asm__ volatile("mrs %0, cntpct_el0" : "=r"(cnt));
@@ -16244,7 +16469,9 @@ static void aoc_voip_start(void) {
     g_aoc_voip_cap0_on       = (ul_ok >= 5u) ? 1u : 0u;
     g_aoc_voip_mic144_on     = 0u;
     g_aoc_voip_rx_prev       = 0u;
+    rx_jbuf_reset();
     tx48_fifo_reset();
+    g_call_live_dirty        = 0;
     g_aoc_voip_br40_start    = aoc_svc_br(40u, 1u);
     g_aoc_voip_bw40_start    = aoc_svc_bw(40u, 1u);
     g_aoc_voip_bw54_start    = aoc_svc_bw(54u, 0u);
@@ -16255,8 +16482,11 @@ static void aoc_voip_start(void) {
     g_aoc_voip_tx_tot        = 0u;
     g_aoc_voip_tx_pkts       = 0u;
     g_aoc_voip_tx_miss       = 0u;
+    g_aoc_voip_tx_ovr        = 0u;
     g_aoc_voip_rx_frames     = 0u;
     g_aoc_voip_rx_drop       = 0u;
+    g_aoc_voip_rx_late       = 0u;
+    g_aoc_voip_rx_plc        = 0u;
     g_aoc_voip_last_poll_cnt = 0ULL;
     g_aoc_voip_max_poll_us   = 0u;
     g_aoc_voip_active        = (dl_ok >= 3u) ? 1u : 0u;
@@ -16922,7 +17152,7 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
             g_call_last_sec_cnt += frq;
             g_call_elapsed_sec++;
         }
-        if (ui_need_redraw) *ui_need_redraw = 1;
+        g_call_live_dirty = 1;
     }
     if (g_sip_reg_state == 1u && g_sip_reg_start_cnt != 0ULL && (cnt - g_sip_reg_start_cnt) >= 10ULL * frq) {
         g_sip_reg_state = 3u;
@@ -16953,79 +17183,106 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
         tx48_fifo_drain_cap0();
     }
     if (g_call_state == 3u && rtp_peer_ip != 0u && (g_call_route == 0u || g_call_route == 2u)) {
-        /* Phase-locked 50 pkt/s RTP TX with bounded catch-up (max 4/poll) so UI/I2C stalls never halve rate */
-        uint64_t step = frq / 50ULL;
-        if (step > 0ULL && (g_call_last_rtp_tx == 0ULL || (cnt - g_call_last_rtp_tx) >= step * 8ULL)) {
-            g_call_last_rtp_tx = cnt - step;
+        if (g_aoc_voip_active && g_aoc_ready_for_audio) {
+            /* Log exact 1 s byte rates on [40], [54], and [59] */
+            if (!g_aoc_voip_rate_logged && g_aoc_voip_rate_cnt != 0ULL && (cnt - g_aoc_voip_rate_cnt) >= frq) {
+                g_aoc_voip_rate_logged = 1u;
+                uint32_t dt_ms = (uint32_t)(((cnt - g_aoc_voip_rate_cnt) * 1000ULL) / frq);
+                uint32_t dbr40 = aoc_svc_br(40u, 1u) - g_aoc_voip_br40_start;
+                uint32_t dbw40 = aoc_svc_bw(40u, 1u) - g_aoc_voip_bw40_start;
+                uint32_t dbw54 = aoc_svc_bw(54u, 0u) - g_aoc_voip_bw54_start;
+                uint32_t dbw59 = aoc_svc_bw(59u, 0u) - g_aoc_voip_bw59_start;
+                usb_push_str("VOIP RATE: dtMs="); usb_push_dec((uint64_t)dt_ms);
+                usb_push_str(" dBr40="); usb_push_dec((uint64_t)dbr40);
+                usb_push_str(" dBw40="); usb_push_dec((uint64_t)dbw40);
+                usb_push_str(" dBw54="); usb_push_dec((uint64_t)dbw54);
+                usb_push_str(" dBw59="); usb_push_dec((uint64_t)dbw59);
+                usb_push_str("\n");
+            }
         }
-        for (int txb = 0; txb < 4 && step > 0ULL && (cnt - g_call_last_rtp_tx) >= step; txb++) {
-            g_call_last_rtp_tx += step;
-            if (!use_cell && txb > 0) (void)wifi_flow_drain_tx_cmpl();
-            uint32_t smhi = 0u, smlo = 0u, dmhi = 0u, dmlo = 0u;
-            net_macs_for(use_cell, rtp_peer_mhi, rtp_peer_mlo, &smhi, &smlo, &dmhi, &dmlo);
-            uint32_t tone = ((g_call_flags & 1u) || g_call_dtmf_tone == 0u) ? 3u : g_call_dtmf_tone;
-            uint32_t mic_samples = 0u;
-            if (g_aoc_voip_active && g_aoc_ready_for_audio) {
-                /* Log exact 1 s byte rates on [40], [54], and [59] */
-                if (!g_aoc_voip_rate_logged && g_aoc_voip_rate_cnt != 0ULL && (cnt - g_aoc_voip_rate_cnt) >= frq) {
-                    g_aoc_voip_rate_logged = 1u;
-                    uint32_t dt_ms = (uint32_t)(((cnt - g_aoc_voip_rate_cnt) * 1000ULL) / frq);
-                    uint32_t dbr40 = aoc_svc_br(40u, 1u) - g_aoc_voip_br40_start;
-                    uint32_t dbw40 = aoc_svc_bw(40u, 1u) - g_aoc_voip_bw40_start;
-                    uint32_t dbw54 = aoc_svc_bw(54u, 0u) - g_aoc_voip_bw54_start;
-                    uint32_t dbw59 = aoc_svc_bw(59u, 0u) - g_aoc_voip_bw59_start;
-                    usb_push_str("VOIP RATE: dtMs="); usb_push_dec((uint64_t)dt_ms);
-                    usb_push_str(" dBr40="); usb_push_dec((uint64_t)dbr40);
-                    usb_push_str(" dBw40="); usb_push_dec((uint64_t)dbw40);
-                    usb_push_str(" dBw54="); usb_push_dec((uint64_t)dbw54);
-                    usb_push_str(" dBw59="); usb_push_dec((uint64_t)dbw59);
-                    usb_push_str("\n");
-                }
-                if (g_aoc_voip_mic_svc == 54u) {
-                    tx48_fifo_drain_cap0();
-                    if (g_tx48_cnt >= 960u) {
-                        int16_t * fifo = (int16_t *)(uintptr_t)TX48_FIFO_PA;
-                        uint8_t out8[320];
-                        for (uint32_t half = 0u; half < 2u; half++) {
-                            for (uint32_t si = 0u; si < 480u; si++) {
-                                uint16_t u = (uint16_t)fifo[g_tx48_rd];
-                                g_tx48_rd = (g_tx48_rd + 1u) & (TX48_FIFO_CAP - 1u);
-                                g_tx48_cnt--;
-                                g_net_rx_buf[si * 2u]      = (uint8_t)(u & 0xFFu);
-                                g_net_rx_buf[si * 2u + 1u] = (uint8_t)((u >> 8) & 0xFFu);
-                            }
-                            (void)silo_aoc_pcm16_decimate_48k_to_8k(80u);
-                            for (uint32_t bi = 0u; bi < 160u; bi++) out8[half * 160u + bi] = g_net_tx_buf[bi];
-                        }
-                        uint32_t pk = 0u;
-                        for (uint32_t bi = 0u; bi < 320u; bi++) g_net_rx_buf[bi] = out8[bi];
-                        for (uint32_t si = 0u; si < 160u; si++) {
-                            int16_t sp = (int16_t)((uint16_t)out8[si * 2u] | ((uint16_t)out8[si * 2u + 1u] << 8));
-                            if (sp != 0) g_aoc_voip_tx_nz++;
-                            uint32_t a = (uint32_t)(sp < 0 ? -(int32_t)sp : (int32_t)sp);
-                            if (a > pk) pk = a;
-                            g_aoc_voip_tx_tot++;
-                        }
-                        g_call_vu_level = silo_mic_pcm_vu_level(pk);
-                        mic_samples = 160u;
-                    } else {
-                        g_aoc_voip_tx_miss++;
+        int live_aoc_mic = (g_aoc_voip_active && g_aoc_ready_for_audio && g_aoc_voip_mic_svc == 54u &&
+                            !(g_call_flags & 1u) && g_call_dtmf_tone == 0u);
+        if (live_aoc_mic) {
+            /* Pace live mic RTP TX directly from AoC capture clock (eliminates clock-domain txMiss gaps!) */
+            tx48_fifo_drain_cap0();
+            for (int txb = 0; txb < 4 && g_tx48_cnt >= 960u; txb++) {
+                if (!use_cell && txb > 0) (void)wifi_flow_drain_tx_cmpl();
+                int16_t * fifo = (int16_t *)(uintptr_t)TX48_FIFO_PA;
+                uint8_t out8[320];
+                for (uint32_t half = 0u; half < 2u; half++) {
+                    for (uint32_t hi = 0u; hi < 18u; hi++) {
+                        uint16_t hu = (uint16_t)g_tx48_fir_hist[hi];
+                        g_net_rx_buf[hi * 2u]      = (uint8_t)(hu & 0xFFu);
+                        g_net_rx_buf[hi * 2u + 1u] = (uint8_t)((hu >> 8) & 0xFFu);
                     }
+                    for (uint32_t si = 0u; si < 480u; si++) {
+                        int16_t sv = fifo[g_tx48_rd];
+                        uint16_t u = (uint16_t)sv;
+                        g_tx48_rd = (g_tx48_rd + 1u) & (TX48_FIFO_CAP - 1u);
+                        g_tx48_cnt--;
+                        g_net_rx_buf[(18u + si) * 2u]      = (uint8_t)(u & 0xFFu);
+                        g_net_rx_buf[(18u + si) * 2u + 1u] = (uint8_t)((u >> 8) & 0xFFu);
+                        if (si >= 462u) g_tx48_fir_hist[si - 462u] = sv;
+                    }
+                    (void)silo_aoc_pcm16_decimate_48k_to_8k_fir(80u);
+                    for (uint32_t bi = 0u; bi < 160u; bi++) out8[half * 160u + bi] = g_net_tx_buf[bi];
+                }
+                uint32_t pk = 0u;
+                for (uint32_t si = 0u; si < 160u; si++) {
+                    int16_t sp = (int16_t)((uint16_t)out8[si * 2u] | ((uint16_t)out8[si * 2u + 1u] << 8));
+                    int32_t x  = (int32_t)sp;
+                    int32_t py = g_tx8_hpf_y * 15;
+                    int32_t pdec = (py < 0) ? -((-py) >> 4) : (py >> 4);
+                    int32_t y  = x - g_tx8_hpf_x + pdec;
+                    if (y > 32767) y = 32767;
+                    else if (y < -32768) y = -32768;
+                    g_tx8_hpf_x = x;
+                    g_tx8_hpf_y = y;
+                    int16_t fy = (int16_t)y;
+                    uint16_t fu = (uint16_t)fy;
+                    out8[si * 2u]      = (uint8_t)(fu & 0xFFu);
+                    out8[si * 2u + 1u] = (uint8_t)((fu >> 8) & 0xFFu);
+                    if (fy != 0) g_aoc_voip_tx_nz++;
+                    uint32_t a = (uint32_t)(fy < 0 ? -(int32_t)fy : (int32_t)fy);
+                    if (a > pk) pk = a;
+                    g_aoc_voip_tx_tot++;
+                }
+                for (uint32_t bi = 0u; bi < 320u; bi++) g_net_rx_buf[bi] = out8[bi];
+                g_call_vu_level = silo_mic_pcm_vu_level(pk);
+                uint32_t smhi = 0u, smlo = 0u, dmhi = 0u, dmlo = 0u;
+                net_macs_for(use_cell, rtp_peer_mhi, rtp_peer_mlo, &smhi, &smlo, &dmhi, &dmlo);
+                uint64_t rtp_len = silo_sip_build_rtp_pcm_buf(
+                    smhi, smlo, dmhi, dmlo, net_src_ip_for(use_cell), rtp_peer_ip, g_call_rtp_port,
+                    g_call_rtp_seq++, g_call_rtp_ts, 0x5110BEEFu, 160u);
+                g_call_rtp_ts += 160u;
+                g_call_last_rtp_tx = cnt;
+                if (rtp_len == 214ULL) {
+                    if (net_l2_tx_frame(use_cell, g_net_tx_buf, 214u)) g_aoc_voip_tx_pkts++;
                 }
             }
-            uint64_t rtp_len = 0ULL;
-            if (mic_samples > 0u && !(g_call_flags & 1u) && g_call_dtmf_tone == 0u) {
-                rtp_len = silo_sip_build_rtp_pcm_buf(
-                    smhi, smlo, dmhi, dmlo, net_src_ip_for(use_cell), rtp_peer_ip, g_call_rtp_port,
-                    g_call_rtp_seq++, g_call_rtp_ts, 0x5110BEEFu, mic_samples);
-            } else {
-                rtp_len = silo_sip_build_rtp_pcmu(
+        } else {
+            /* Discard queued mic audio while muted/DTMF so unmute never plays stale samples */
+            if (g_aoc_voip_active && g_aoc_ready_for_audio && g_aoc_voip_mic_svc == 54u && g_tx48_cnt > 0u) {
+                tx48_fifo_reset();
+            }
+            /* Timer-paced 50 pkt/s RTP TX for mute/DTMF/AoC-inactive fallback */
+            uint64_t step = frq / 50ULL;
+            if (step > 0ULL && (g_call_last_rtp_tx == 0ULL || (cnt - g_call_last_rtp_tx) >= step * 8ULL)) {
+                g_call_last_rtp_tx = cnt - step;
+            }
+            for (int txb = 0; txb < 4 && step > 0ULL && (cnt - g_call_last_rtp_tx) >= step; txb++) {
+                g_call_last_rtp_tx += step;
+                if (!use_cell && txb > 0) (void)wifi_flow_drain_tx_cmpl();
+                uint32_t smhi = 0u, smlo = 0u, dmhi = 0u, dmlo = 0u;
+                net_macs_for(use_cell, rtp_peer_mhi, rtp_peer_mlo, &smhi, &smlo, &dmhi, &dmlo);
+                uint32_t tone = ((g_call_flags & 1u) || g_call_dtmf_tone == 0u) ? 3u : g_call_dtmf_tone;
+                uint64_t rtp_len = silo_sip_build_rtp_pcmu(
                     smhi, smlo, dmhi, dmlo, net_src_ip_for(use_cell), rtp_peer_ip, g_call_rtp_port,
                     g_call_rtp_seq++, g_call_rtp_ts, 0x5110BEEFu, tone);
-            }
-            g_call_rtp_ts += 160u;
-            if (rtp_len == 214ULL) {
-                if (net_l2_tx_frame(use_cell, g_net_tx_buf, 214u)) g_aoc_voip_tx_pkts++;
+                g_call_rtp_ts += 160u;
+                if (rtp_len == 214ULL) {
+                    if (net_l2_tx_frame(use_cell, g_net_tx_buf, 214u)) g_aoc_voip_tx_pkts++;
+                }
             }
         }
     }
@@ -17197,6 +17454,7 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
             uint64_t rr = silo_sip_parse_rtp_pcmu(rlen, g_call_local_rtp_port);
             if (rr >> 63) {
                 uint32_t peak = (uint32_t)((rr >> 48) & 0x7FFFu);
+                uint16_t seq  = (uint16_t)((rr >> 16) & 0xFFFFULL);
                 uint32_t n = silo_sip_decode_rtp_pcm_buf(rlen);
                 if (n > 160u) n = 160u;
                 for (uint32_t i = 0u; i < n; i++) {
@@ -17204,30 +17462,7 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
                     g_call_rx_pcm[i] = (int16_t)u;
                 }
                 if (g_aoc_voip_active && g_aoc_ready_for_audio && n > 0u) {
-                    /* Upsample 8 kHz mono -> 48 kHz 2-ch stereo (12x) in 20-sample chunks (out_s <= 240 int16) */
-                    int all_ok = 1;
-                    uint32_t off = 0u;
-                    while (off < n) {
-                        uint32_t chunk = n - off;
-                        if (chunk > 20u) chunk = 20u;
-                        for (uint32_t ci = 0u; ci < chunk; ci++) {
-                            uint16_t u = (uint16_t)g_call_rx_pcm[off + ci];
-                            g_net_rx_buf[ci * 2u]      = (uint8_t)(u & 0xFFu);
-                            g_net_rx_buf[ci * 2u + 1u] = (uint8_t)((u >> 8) & 0xFFu);
-                        }
-                        uint32_t out_s = silo_aoc_pcm16_upsample_8k_mono_to_48k_stereo(chunk, g_aoc_voip_rx_prev);
-                        g_aoc_voip_rx_prev = (uint32_t)(uint16_t)g_call_rx_pcm[off + chunk - 1u];
-                        if (out_s == 0u || out_s > 240u) { all_ok = 0; break; }
-                        for (uint32_t bi = 0u; bi < out_s * 2u; bi++) g_net_rx_buf[bi] = g_net_tx_buf[bi];
-                        aoc_civac_svc_ring(40u, 1u);
-                        uint64_t wr40 = silo_aoc_ring_write_pcm16_frame(0x95C00000ULL, 40u, 1u, out_s);
-                        aoc_civac_svc_ring(40u, 1u);
-                        if (!(wr40 >> 63)) { all_ok = 0; break; }
-                        off += chunk;
-                    }
-                    __asm__ __volatile__("dsb sy" ::: "memory");
-                    if (all_ok) g_aoc_voip_rx_frames++;
-                    else g_aoc_voip_rx_drop++;
+                    rx_jbuf_push(seq, g_call_rx_pcm, n, cnt);
                 }
                 g_call_vu_level = (peak * 15u) / 32767u;
                 g_call_rtp_pkts++;
@@ -17324,6 +17559,7 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
             continue;
         }
     }
+    rx_jbuf_drain_playout(cnt, frq);
 }
 
 static uint32_t beeper_msg_copy(char * dst, uint32_t cap, uint32_t pos, const char * s) {
@@ -25207,11 +25443,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                                         g_call_flags ^= 0x01u; /* MUTE */
                                     } else if (cb == 1u) {
                                         g_call_flags ^= 0x02u; /* SPEAKER: -24 dB (0xBA00) <-> -12 dB (0xBD00) */
-                                        if (g_aoc_amp_unmuted && !g_hw.is_qemu_virt && !is_stallion_board()) {
-                                            uint64_t vc = (g_call_flags & 0x02u) ? 0xBD00ULL : 0xBA00ULL;
-                                            (void)silo_audio_set_volume(0ULL, vc);
-                                            (void)silo_audio_set_volume(1ULL, vc);
-                                        }
+                                        aoc_apply_call_amp_route();
                                     } else if (cb == 2u) {
                                         /* 250 ms momentary DTMF burst (never latches on!) */
                                         uint64_t dcnt = 0ULL, dfrq = 24576000ULL;
@@ -26656,7 +26888,17 @@ after_touch_dispatch:
                     fb_flush();
                     did_full_flush = 1;
                     ui_need_redraw = 0;
+                    g_call_live_dirty = 0;
                     if (g_call_state == 3u) wifi_poll_bg_udp_and_sip(&ui_need_redraw);
+                    }
+                }
+                if (!g_screen_blanked && g_call_live_dirty && !ui_need_redraw) {
+                    g_call_live_dirty = 0;
+                    if (g_lock_state == 0u && active_app == 0u && g_call_state == 3u) {
+                        (void)silo_call_ui_draw_live_tick(g_call_elapsed_sec, g_call_rtp_pkts, g_call_vu_level, g_call_flags);
+                        fb_flush_rows(430u, 52u);
+                        fb_flush_rows(902u, 244u);
+                        wifi_poll_bg_udp_and_sip(&ui_need_redraw);
                     }
                 }
 
@@ -26673,7 +26915,7 @@ after_touch_dispatch:
                     last_sec = sec;
                     (void)silo_wdt_tame();
 
-                    if ((!is_stallion_board() || g_stallion_i2c6_ok) && (g_call_state != 3u || (sec % 5ULL) == 0ULL)) {
+                    if ((!is_stallion_board() || g_stallion_i2c6_ok) && g_call_state != 3u) {
                         hw_refresh_max77779_telemetry();
                         if (g_batt_soc_pct <= 100u) {
                             bat_pct = g_batt_soc_pct;
@@ -26697,7 +26939,7 @@ after_touch_dispatch:
                             /* Refresh ONLY EL2 trusted top band y in [0, top_h) */
                             el2_draw_trusted_top_band(bat_pct);
                             fb_flush_rows(0u, silo_trusted_top_px());
-                        } else if (!did_full_flush) {
+                        } else if (!did_full_flush && g_call_state != 3u) {
                             /* Tear-free 1 Hz Top Status Bar refresh (ONLY y = 170..268!) */
                             (void)silo_shell_draw_status_bar(bat_pct, shell_flags, g_beeper_total_unread, (uint32_t)sec);
                             fb_flush_rows(170u, 98u);

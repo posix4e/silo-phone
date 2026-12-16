@@ -721,4 +721,20 @@ def callUiDraw
     callUiDrawBtn 2 (if pBtn == 2 then 1 else 0) (if (flg &&& flagDtmfSent) != 0 then 1 else 0)
     callUiDrawBtn 3 (if pBtn == 3 then 1 else 0) 0
 
+/-- Dirty-rect updater for live `IN CALL` telemetry only: elapsed `MM:SS` (`y=434..474`),
+    RTP packet count (`y=906..930`), VU readout (`y=1004..1028`), and 15-bar VU meter (`y=1064..1140`).
+    Avoids full-screen framebuffer redraws during active calls. -/
+@[export silo_call_ui_draw_live_tick]
+def callUiDrawLiveTick (elapsedSec rtpPkts vuLevel flags : UInt32) : BaseIO Unit := do
+  let flg := flags.toUInt64
+  let muted := (flg &&& flagMuted) != 0
+  let vuClamped :=
+    if muted then (0 : UInt64)
+    else if vuLevel.toUInt64 <= 15 then vuLevel.toUInt64
+    else 15
+  drawMmSs 752 434 5 colWhite colPanel elapsedSec.toUInt64
+  drawDec4 336 906 3 colWhite colPanel rtpPkts.toUInt64
+  drawDec2 1104 1004 3 colWhite colPanel vuClamped
+  drawVuSegmentsLoop 96 0 vuClamped
+
 end SiloCallUi

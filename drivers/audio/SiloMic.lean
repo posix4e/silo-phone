@@ -1884,6 +1884,76 @@ def aocPcm16Decimate48kTo8k (outSamples : UInt32) : BaseIO UInt32 := do
   decimate48kTo8kLoop 0 n
   return outSamples
 
+-- Signed rounding divide by 1024 (`(mag + 512) >>> 10` preserving sign), clamped to signed 16-bit.
+-- Zero `lean_uint64_mul` or `lean_uint64_div`.
+def sra10S16Pure (acc : UInt64) : UInt64 :=
+  let neg := (acc &&& ((1 : UInt64) <<< 63)) != 0
+  let mag := if neg then (0 : UInt64) - acc else acc
+  let q := (mag + 512) >>> 10
+  let signed := if neg then (0 : UInt64) - q else q
+  clampS16 signed
+
+/-- 19-tap symmetric Hamming-windowed low-pass FIR step (`48 kHz -> 8 kHz`, fc=3.4 kHz, sum=1024).
+    Taps: `[-2, -2, 0, 8, 25, 53, 87, 120, 145, 156, 145, 120, 87, 53, 25, 8, 0, -2, -2]`.
+    Uses pure shift-add folded symmetry (zero `lean_uint64_mul` / `lean_uint64_div`). -/
+def fir19StepPure
+    (s0 s1 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s17 s18 : UInt64) : UInt64 :=
+  let p0 := signExtS16 s0 + signExtS16 s18
+  let p1 := signExtS16 s1 + signExtS16 s17
+  let p3 := signExtS16 s3 + signExtS16 s15
+  let p4 := signExtS16 s4 + signExtS16 s14
+  let p5 := signExtS16 s5 + signExtS16 s13
+  let p6 := signExtS16 s6 + signExtS16 s12
+  let p7 := signExtS16 s7 + signExtS16 s11
+  let p8 := signExtS16 s8 + signExtS16 s10
+  let c  := signExtS16 s9
+  let t0 := (0 : UInt64) - (p0 <<< 1)                                          -- * (-2)
+  let t1 := (0 : UInt64) - (p1 <<< 1)                                          -- * (-2)
+  let t3 := p3 <<< 3                                                           -- * 8
+  let t4 := (p4 <<< 4) + (p4 <<< 3) + p4                                       -- * 25
+  let t5 := (p5 <<< 5) + (p5 <<< 4) + (p5 <<< 2) + p5                          -- * 53
+  let t6 := (p6 <<< 6) + (p6 <<< 4) + (p6 <<< 2) + (p6 <<< 1) + p6             -- * 87
+  let t7 := (p7 <<< 7) - (p7 <<< 3)                                            -- * 120
+  let t8 := (p8 <<< 7) + (p8 <<< 4) + p8                                       -- * 145
+  let tc := (c <<< 7) + (c <<< 4) + (c <<< 3) + (c <<< 2)                      -- * 156
+  sra10S16Pure (t0 + t1 + t3 + t4 + t5 + t6 + t7 + t8 + tc)
+
+private partial def decimate48kTo8kFirLoop (idx count : UInt64) : BaseIO Unit := do
+  if idx >= count then return ()
+  let b := (idx <<< 2) + (idx <<< 1) -- idx * 6 (zero mul helper)
+  let s0  ← rxReadS16Le b
+  let s1  ← rxReadS16Le (b + 1)
+  let s3  ← rxReadS16Le (b + 3)
+  let s4  ← rxReadS16Le (b + 4)
+  let s5  ← rxReadS16Le (b + 5)
+  let s6  ← rxReadS16Le (b + 6)
+  let s7  ← rxReadS16Le (b + 7)
+  let s8  ← rxReadS16Le (b + 8)
+  let s9  ← rxReadS16Le (b + 9)
+  let s10 ← rxReadS16Le (b + 10)
+  let s11 ← rxReadS16Le (b + 11)
+  let s12 ← rxReadS16Le (b + 12)
+  let s13 ← rxReadS16Le (b + 13)
+  let s14 ← rxReadS16Le (b + 14)
+  let s15 ← rxReadS16Le (b + 15)
+  let s17 ← rxReadS16Le (b + 17)
+  let s18 ← rxReadS16Le (b + 18)
+  let y := fir19StepPure s0 s1 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s17 s18
+  txWriteS16Le idx y
+  decimate48kTo8kFirLoop (idx + 1) count
+
+/-- 6:1 anti-aliasing 19-tap Hamming FIR PCM16 decimator (`48 kHz -> 8 kHz`):
+    reads `6 * outSamples + 18` signed LE PCM16 samples (`<= 498` = `996 B`) from `rx_buf`
+    and writes `outSamples` (`1..80`, `<= 160 B`) signed LE PCM16 samples to `tx_buf[0 .. 2*outSamples-1]`
+    (strictly keeps `tx_buf[1024..1423]` SIP ctx intact!).
+    Returns `outSamples`, or `0` if `outSamples == 0 || outSamples > 80`. -/
+@[export silo_aoc_pcm16_decimate_48k_to_8k_fir]
+def aocPcm16Decimate48kTo8kFir (outSamples : UInt32) : BaseIO UInt32 := do
+  let n := outSamples.toUInt64
+  if n == 0 || n > 80 then return 0
+  decimate48kTo8kFirLoop 0 n
+  return outSamples
+
 private partial def upsample8kTo48kLoop (idx count : UInt64) : BaseIO Unit := do
   if idx >= count then return ()
   let s ← rxReadS16Le idx
@@ -2600,6 +2670,29 @@ theorem pcm16_voip_frame_helpers_verified :
     interp6S16Pure 0 10 3 = 6 ∧                -- non-multiple-of-6 trunc-toward-zero
     interp6S16Pure 0x8000 0x7FFF 0 = 0xAAAA ∧  -- -32768 + 10922 = -21846
     (40 * 12 * 2 < 1024) := by
+  decide
+
+theorem pcm16_fir19_decimate_verified :
+    -- Exact unity DC gain across full signed 16-bit range
+    fir19StepPure 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 = 0 ∧
+    fir19StepPure 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 = 1000 ∧
+    fir19StepPure 0xFC18 0xFC18 0xFC18 0xFC18 0xFC18 0xFC18 0xFC18 0xFC18 0xFC18 0xFC18 0xFC18 0xFC18 0xFC18 0xFC18 0xFC18 0xFC18 0xFC18 = 0xFC18 ∧
+    fir19StepPure 0x7FFF 0x7FFF 0x7FFF 0x7FFF 0x7FFF 0x7FFF 0x7FFF 0x7FFF 0x7FFF 0x7FFF 0x7FFF 0x7FFF 0x7FFF 0x7FFF 0x7FFF 0x7FFF 0x7FFF = 0x7FFF ∧
+    fir19StepPure 0x8000 0x8000 0x8000 0x8000 0x8000 0x8000 0x8000 0x8000 0x8000 0x8000 0x8000 0x8000 0x8000 0x8000 0x8000 0x8000 0x8000 = 0x8000 ∧
+    -- Impulse response weights (sum = 1024)
+    fir19StepPure 0 0 0 0 0 0 0 0 1024 0 0 0 0 0 0 0 0 = 156 ∧
+    fir19StepPure 1024 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 = 0xFFFE ∧
+    fir19StepPure 0 0 0 0 0 0 0 1024 0 0 0 0 0 0 0 0 0 = 145 ∧
+    fir19StepPure 0 0 0 0 0 0 1024 0 0 0 0 0 0 0 0 0 0 = 120 ∧
+    fir19StepPure 0 0 0 0 0 1024 0 0 0 0 0 0 0 0 0 0 0 = 87 ∧
+    fir19StepPure 0 0 0 0 1024 0 0 0 0 0 0 0 0 0 0 0 0 = 53 ∧
+    fir19StepPure 0 0 0 1024 0 0 0 0 0 0 0 0 0 0 0 0 0 = 25 ∧
+    fir19StepPure 0 0 1024 0 0 0 0 0 0 0 0 0 0 0 0 0 0 = 8 ∧
+    -- Clamp guards on sra10S16Pure
+    sra10S16Pure (40000 * 1024) = 0x7FFF ∧
+    sra10S16Pure ((0 : UInt64) - (40000 * 1024)) = 0x8000 ∧
+    ((80 * 6 + 18) * 2 = 996) ∧
+    (80 * 2 < 1024) := by
   decide
 
 end SiloMic

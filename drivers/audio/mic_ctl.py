@@ -687,6 +687,32 @@ class SiloUsbMicLink:
         raise TimeoutError(f"Timed out waiting for SMIC ACK (cmd={cmd}, seq={seq})")
 
 
+FIR19_TAPS = (-2, -2, 0, 8, 25, 53, 87, 120, 145, 156, 145, 120, 87, 53, 25, 8, 0, -2, -2)
+
+
+def fir19_step_s16(window19: list[int]) -> int:
+    """Mirror of `SiloMic.fir19StepPure` (19-tap symmetric Hamming LPF, sum=1024)."""
+    assert len(window19) == 19
+    acc = 0
+    for tap, sample in zip(FIR19_TAPS, window19):
+        acc += tap * _sign_ext_s16(sample)
+    neg = acc < 0
+    mag = -acc if neg else acc
+    q = (mag + 512) >> 10
+    s = -q if neg else q
+    return max(-32768, min(32767, s)) & 0xFFFF
+
+
+def decimate_48k_to_8k_fir(samples48: list[int], out_samples: int) -> list[int]:
+    """Mirror of `SiloMic.aocPcm16Decimate48kTo8kFir` (reads `6*out_samples + 18` samples)."""
+    if out_samples <= 0 or out_samples > 80:
+        return []
+    need = 6 * out_samples + 18
+    if len(samples48) < need:
+        raise ValueError(f"need {need} samples, got {len(samples48)}")
+    return [fir19_step_s16(samples48[i * 6 : i * 6 + 19]) for i in range(out_samples)]
+
+
 def run_self_test() -> int:
     # 1. CRC-16-CCITT canonical vector & protocol magic disjointness
     assert crc16_ccitt(b"123456789") == 0x29B1
@@ -942,8 +968,31 @@ def run_self_test() -> int:
     assert interp6_s16(-32768, 32767, 5) == 0x7FFF and interp6_s16(32767, -32768, 5) == 0x8000
     assert interp6_s16(-32768, 32767, 0) == 0xAAAA
     assert len(upsample_8k_mono_to_48k_stereo([0] * 40, 0)) == 480
-    print("  [PASS 22/22] Wave 8 Phase 8 8k mono -> 48k stereo linear upsampler (<= 960 B)")
-    print("ALL 22/22 Silo Mic mic_ctl.py self-tests PASSED!")
+    print("  [PASS 22/23] Wave 8 Phase 8 8k mono -> 48k stereo linear upsampler (<= 960 B)")
+
+    # 23. 19-tap Hamming FIR anti-aliasing decimator (48 kHz -> 8 kHz)
+    import math as _math
+    assert sum(FIR19_TAPS) == 1024 and FIR19_TAPS == FIR19_TAPS[::-1]
+    for dc in (0, 1000, -1000, 32767, -32768):
+        assert fir19_step_s16([dc] * 19) == (dc & 0xFFFF)
+    assert fir19_step_s16([0] * 9 + [1024] + [0] * 9) == 156
+    assert fir19_step_s16([1024] + [0] * 18) == ((-2) & 0xFFFF)
+    assert decimate_48k_to_8k_fir([], 0) == []
+    assert decimate_48k_to_8k_fir([0] * 500, 81) == []
+    def _rms_tone(freq_hz: float) -> float:
+        n_in = 6 * 80 + 18
+        sig = [int(round(16000.0 * _math.sin(2.0 * _math.pi * freq_hz * i / 48000.0))) for i in range(n_in)]
+        out = [_sign_ext_s16(v) for v in decimate_48k_to_8k_fir(sig, 80)]
+        return _math.sqrt(sum(v * v for v in out) / len(out))
+    rms_1k = _rms_tone(1000.0)
+    rms_8k = _rms_tone(8000.0)
+    rms_12k = _rms_tone(12000.0)
+    rej_8k = 20.0 * _math.log10(rms_1k / max(rms_8k, 1e-9))
+    rej_12k = 20.0 * _math.log10(rms_1k / max(rms_12k, 1e-9))
+    assert rej_8k >= 45.0, f"8 kHz alias rejection too low: {rej_8k:.1f} dB"
+    assert rej_12k >= 45.0, f"12 kHz alias rejection too low: {rej_12k:.1f} dB"
+    print(f"  [PASS 23/23] 19-tap FIR decimator unity DC & alias rejection (8k={rej_8k:.1f} dB, 12k={rej_12k:.1f} dB)")
+    print("ALL 23/23 Silo Mic mic_ctl.py self-tests PASSED!")
     return 0
 
 

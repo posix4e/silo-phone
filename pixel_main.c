@@ -27,6 +27,8 @@ extern uint64_t silo_ufs_probe_caps(void);
 extern uint64_t silo_ufs_probe_status(void);
 extern uint64_t silo_ufs_probe_utrl_base(void);
 extern uint64_t silo_ufs_dme_get(uint64_t attrId, uint64_t genSelIdx);
+extern uint64_t silo_ufs_dme_peer_get(uint64_t attrId, uint64_t genSelIdx);
+extern uint64_t silo_ufs_read_attr(uint64_t dmaPhysBase, uint64_t attrIdn);
 extern uint64_t silo_ufs_probe_fmp_state(void);
 extern uint64_t silo_ufs_wake_and_linkup(void);
 extern uint64_t silo_ufs_nop_ping(uint64_t dmaPhysBase);
@@ -35,6 +37,7 @@ extern uint64_t silo_ufs_read_block(uint64_t dmaPhysBase, uint64_t lun, uint64_t
 extern uint64_t silo_ufs_read_blocks(uint64_t dmaPhysBase, uint64_t dataPhysBase, uint64_t lun, uint64_t lba, uint64_t blocks);
 extern uint64_t silo_ufs_dme_set(uint64_t attrId, uint64_t genSelIdx, uint64_t val);
 extern uint64_t silo_ufs_set_hs_gear(uint64_t targetGear, uint64_t hsSeries, uint64_t pwrMode);
+extern uint64_t silo_ufs_set_hs_gear_ex(uint64_t targetGear, uint64_t hsSeries, uint64_t pwrMode, uint64_t adaptType);
 extern uint64_t silo_ufs_read_gpt(uint64_t dmaPhysBase);
 extern uint64_t silo_ufs_write_block(uint64_t dmaPhysBase, uint64_t lun, uint64_t lba);
 extern uint64_t silo_touch_init(void);
@@ -4222,9 +4225,15 @@ lean_obj_res el2_dma_sync(uint64_t toDevice) {
 #define UFS_MULTI_DATA_BASE 0x84E60000ULL /* 64 KiB (16 x 4 KiB) Arena bounce, zero .bss */
 #define UFS_MULTI_REF_BASE  0x84E71000ULL /* 64 KiB ref buffer for 'I' probe (disjoint from d16_tail @ 0x84E70000) */
 #define UFS_MULTI_MAX_BLKS  16u
-static int      g_ufs_multi_state = -1; /* -1=untried (auto 16B JEDEC multi-blk w/ 0xE2/0xE5 recover), 0=fallback, 1=OK */
-static uint64_t g_boot_to_usb_ms  = 0ULL;
-static uint32_t g_gpt_scan_done   = 0u;
+#define UFS_DIRECT_MAX_BLKS 128u /* 512 KiB (128 x 4 KiB) direct JEDEC PRDT into 4 KiB-aligned dst */
+static int      g_ufs_multi_state  = -1; /* -1=untried (auto 16B JEDEC multi-blk w/ 0xE2/0xE5 recover), 0=fallback, 1=OK */
+static int      g_ufs_direct_state = -1; /* -1=untried (auto 128x4KiB direct DMA), 0=fallback, 1=OK */
+static uint64_t g_boot_to_usb_ms   = 0ULL;
+static uint32_t g_gpt_scan_done    = 0u;
+
+static inline int ufs_direct_buf_ok(const void * dst, uint32_t rem_bytes) {
+    return (dst != NULL) && ((((uintptr_t)dst) & 0xFFFULL) == 0ULL) && (rem_bytes >= 8192u);
+}
 
 static void ufs_recover_link_raw(uint64_t ufs_dma) {
     (void)silo_ufs_wake_and_linkup();
@@ -4279,6 +4288,37 @@ static void el2_dcache_ivac_range(uint64_t start, uint64_t size) {
         __asm__ __volatile__("dc ivac, %0" :: "r"(p) : "memory");
     }
     __asm__ __volatile__("dsb sy" ::: "memory");
+}
+
+static uint32_t ufs_read_blocks_direct(uint32_t lun, uint64_t lba, uint32_t nblocks, uint8_t * dst) {
+    uint64_t ufs_dma = (uint64_t)(uintptr_t)g_ufs_dma_buf;
+    if (g_hw.is_qemu_virt || g_ufs_multi_state == 0 || g_ufs_direct_state == 0) return 0u;
+    if (nblocks < 2u || !dst || ((((uintptr_t)dst) & 0xFFFULL) != 0ULL)) return 0u;
+    if (nblocks > UFS_DIRECT_MAX_BLKS) nblocks = UFS_DIRECT_MAX_BLKS;
+    uint64_t bytes = (uint64_t)nblocks * 4096ULL;
+    uint64_t dst_pa = (uint64_t)(uintptr_t)dst;
+    el2_dcache_civac_range(dst_pa, bytes);
+    uint64_t mr = silo_ufs_read_blocks(ufs_dma, dst_pa, (uint64_t)lun, lba, (uint64_t)nblocks);
+    el2_dcache_ivac_range(dst_pa, bytes);
+    if ((mr >> 32) == 1ULL) {
+        if (g_ufs_direct_state < 0) {
+            g_ufs_direct_state = 1;
+            con_puts("[UFS] direct READ(10) OK ("); con_putdec((uint64_t)nblocks); con_puts("x4KiB)\n");
+            usb_push_str("[UFS] direct READ(10) OK ("); usb_push_dec((uint64_t)nblocks); usb_push_str("x4KiB)\n");
+            usb_flush_tx_ms(10u);
+        }
+        return nblocks;
+    }
+    g_ufs_direct_state = 0;
+    con_puts("[UFS] direct READ(10) fallback n="); con_putdec((uint64_t)nblocks);
+    con_puts(" err="); con_puthex(mr); con_puts("\n");
+    usb_push_str("[UFS] direct READ(10) fallback n="); usb_push_dec((uint64_t)nblocks);
+    usb_push_str(" err="); usb_push_hex64(mr); usb_push_str("\n");
+    usb_flush_tx_ms(10u);
+    if ((mr >> 56) == 0xE5ULL || (mr >> 56) == 0xE2ULL) {
+        ufs_recover_link(ufs_dma);
+    }
+    return 0u;
 }
 
 /* Reads up to nblocks contiguous 4 KiB blocks into *out_ptr. Returns blocks actually read (0 on error). */
@@ -4457,6 +4497,62 @@ static void ufs_dump_uec(const char * tag) {
     usb_push_str("\n"); usb_flush_tx_ms(10u);
 }
 
+static int ufs_enable_best_link_speed(uint64_t ufs_dma) {
+    if (g_hw.is_qemu_virt) return 0;
+    uint8_t * ref = (uint8_t *)(uintptr_t)UFS_MULTI_REF_BASE;
+    for (uint32_t b = 0u; b < 16u; b++) {
+        uint64_t r = silo_ufs_read_block(ufs_dma, 0ULL, 1ULL + (uint64_t)b);
+        if ((r >> 32) != 1ULL) {
+            return ufs_enable_pwm_2lane(ufs_dma) ? 2 : 0;
+        }
+        memcpy(ref + (uint64_t)b * 4096ULL, &g_ufs_dma_buf[0x1000u], 4096u);
+    }
+    uint32_t maxg = (uint32_t)(silo_ufs_dme_get(0x1587ULL, 0ULL) & 0xFFULL);
+    static const struct {
+        uint32_t gear;
+        uint32_t ser;
+        uint32_t pwr;
+        uint32_t adapt;
+        const char * tag;
+    } cands[4] = {
+        { 4u, 2u, 0x11u, 1u, "HS-G4 Rate-B" },
+        { 3u, 2u, 0x11u, 3u, "HS-G3 Rate-B" },
+        { 1u, 2u, 0x11u, 3u, "HS-G1 Rate-B" },
+        { 1u, 1u, 0x11u, 3u, "HS-G1 Rate-A" },
+    };
+    for (uint32_t i = 0u; i < 4u; i++) {
+        if (cands[i].gear > maxg) continue;
+        uint64_t gr = silo_ufs_set_hs_gear_ex((uint64_t)cands[i].gear, (uint64_t)cands[i].ser,
+                                              (uint64_t)cands[i].pwr, (uint64_t)cands[i].adapt);
+        uint64_t nop = ((gr >> 48) == 0x8001ULL) ? silo_ufs_nop_ping(ufs_dma) : 0ULL;
+        uint64_t ms16 = 0ULL, ms1m = 0ULL; uint32_t m = 0u;
+        if ((gr >> 48) == 0x8001ULL && (nop >> 32) == 1ULL &&
+            ufs_verify_16_and_bench(ufs_dma, ref, &ms16, &ms1m, &m)) {
+            con_puts_col(FB_GREEN, "UFS Link Speed     : ");
+            con_puts_col(FB_GREEN, cands[i].tag);
+            con_puts_col(FB_GREEN, " 2-LANE (");
+            if (ms1m > 0ULL) {
+                con_putdec(1000ULL / ms1m);
+                con_puts_col(FB_GREEN, " MB/s");
+            } else {
+                con_puts_col(FB_GREEN, "ms16=");
+                con_putdec(ms16);
+            }
+            con_puts_col(FB_GREEN, ", verified 16/16)\n");
+            return 1;
+        }
+        con_puts("  [UFS] "); con_puts(cands[i].tag);
+        con_puts(" skip gr="); con_puthex(gr);
+        con_puts(" nop="); con_puthex(nop);
+        con_puts(" m="); con_putdec((uint64_t)m); con_puts("/16\n");
+        ufs_recover_link_raw(ufs_dma);
+    }
+    return ufs_enable_pwm_2lane(ufs_dma) ? 2 : 0;
+}
+
+static int cell_bg_is_active(void);
+static void modem_udl_slab_invalidate_global(void);
+
 static void ufs_probe_hs_gear_cmd(void) {
     if (g_hw.is_qemu_virt || !g_ufs_gpt_ready) {
         usb_push_str("UFS HS: unavailable\n");
@@ -4464,12 +4560,19 @@ static void ufs_probe_hs_gear_cmd(void) {
     }
     uint64_t maxG = silo_ufs_dme_get(0x1587ULL, 0ULL);
     uint64_t ufs_dma = (uint64_t)(uintptr_t)g_ufs_dma_buf;
+    uint64_t bref = silo_ufs_read_attr(ufs_dma, 0x0AULL);
+    uint64_t peer_pm = silo_ufs_dme_peer_get(0x1571ULL, 0ULL);
     usb_push_str("UFS HS CAPS: maxHs="); usb_push_dec(maxG & 0xFFULL);
     usb_push_str(" pma140=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x13204140ULL));
     usb_push_str(" cal0=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x13204C74ULL));
     usb_push_str(" cal1=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x13205474ULL));
     usb_push_str(" u044=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x13280044ULL));
+    usb_push_str(" u2808=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x13282808ULL));
     usb_push_str(" 1us=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x1320110CULL));
+    usb_push_str(" v03c=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x1320113CULL));
+    usb_push_str(" refclk_sel=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x13201208ULL));
+    usb_push_str(" bRefClk=0x"); usb_push_hex64(bref);
+    usb_push_str(" peerPm=0x"); usb_push_hex64(peer_pm);
     usb_push_str(" v210=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x13201210ULL));
     usb_push_str(" v214=0x"); usb_push_hex64((uint64_t)el2_hw_read32(0x13201214ULL));
     usb_push_str("\n"); usb_flush_tx_ms(10u);
@@ -4485,39 +4588,26 @@ static void ufs_probe_hs_gear_cmd(void) {
     usb_push_str("UFS HS BASE: m="); usb_push_dec(m); usb_push_str("/16 ms16="); usb_push_dec(ms16);
     usb_push_str(" ms1M="); usb_push_dec(ms1m); usb_push_str("\n"); usb_flush_tx_ms(10u);
 
-    static const uint32_t ser_list[2] = { 1u, 2u };
-    uint32_t win = 0u, win_ser = 1u, win_pwr = 0x11u;
-    for (uint32_t c = 0u; c < 2u; c++) {
-        uint64_t gr = silo_ufs_set_hs_gear(1ULL, (uint64_t)ser_list[c], 0x11ULL);
-        uint64_t nop = silo_ufs_nop_ping(ufs_dma);
-        uint32_t is_r = el2_hw_read32(0x13200020ULL);
-        uint32_t hcs_r = el2_hw_read32(0x13200030ULL);
-        int ok = 0; ms16 = 0ULL; ms1m = 0ULL; m = 0u;
-        if (((gr >> 48) == 0x8001ULL) && (nop >> 32) == 1ULL) {
-            ok = ufs_verify_16_and_bench(ufs_dma, ref, &ms16, &ms1m, &m);
-        }
-        usb_push_str("  HS G1(s"); usb_push_dec((uint64_t)ser_list[c]);
-        usb_push_str("): res=0x"); usb_push_hex64(gr);
-        usb_push_str(" nop=0x"); usb_push_hex64(nop);
-        usb_push_str(" m="); usb_push_dec((uint64_t)m); usb_push_str("/16 ms1M="); usb_push_dec(ms1m);
-        if (ms1m > 0ULL) { usb_push_str(" MBps="); usb_push_dec(1000ULL / ms1m); }
-        usb_push_str(" is=0x"); usb_push_hex64((uint64_t)is_r);
-        usb_push_str(" hcs=0x"); usb_push_hex64((uint64_t)hcs_r);
-        usb_push_str("\n"); usb_flush_tx_ms(10u);
-        if (ok) { win = 1u; win_ser = ser_list[c]; break; }
-        ufs_dump_uec("G1_fail");
-        ufs_recover_link_raw(ufs_dma);
-    }
-    if (!win) {
-        (void)ufs_enable_pwm_2lane(ufs_dma);
-        return;
-    }
-    static const uint32_t gears[2] = { 3u, 4u };
+    static const struct {
+        uint32_t gear;
+        uint32_t ser;
+        uint32_t pwr;
+        uint32_t adapt;
+        const char * lbl;
+    } trials[6] = {
+        { 1u, 1u, 0x11u, 3u, "G1(s1,a3,p11)" },
+        { 1u, 1u, 0x11u, 1u, "G1(s1,a1,p11)" },
+        { 1u, 2u, 0x11u, 3u, "G1(s2,a3,p11)" },
+        { 1u, 1u, 0x44u, 3u, "G1(s1,a3,p44)" },
+        { 3u, 2u, 0x11u, 3u, "G3(s2,a3,p11)" },
+        { 4u, 2u, 0x11u, 1u, "G4(s2,a1,p11)" },
+    };
     uint32_t maxg = (uint32_t)(maxG & 0xFFULL);
-    for (uint32_t i = 0u; i < 2u; i++) {
-        uint32_t tg = gears[i];
-        if (tg > maxg) break;
-        uint64_t gr = silo_ufs_set_hs_gear((uint64_t)tg, (uint64_t)win_ser, (uint64_t)win_pwr);
+    uint32_t win = 0u;
+    for (uint32_t c = 0u; c < 6u; c++) {
+        if (trials[c].gear > maxg) continue;
+        uint64_t gr = silo_ufs_set_hs_gear_ex((uint64_t)trials[c].gear, (uint64_t)trials[c].ser,
+                                              (uint64_t)trials[c].pwr, (uint64_t)trials[c].adapt);
         uint64_t nop = silo_ufs_nop_ping(ufs_dma);
         uint32_t is_r = el2_hw_read32(0x13200020ULL);
         uint32_t hcs_r = el2_hw_read32(0x13200030ULL);
@@ -4525,7 +4615,7 @@ static void ufs_probe_hs_gear_cmd(void) {
         if (((gr >> 48) == 0x8001ULL) && (nop >> 32) == 1ULL) {
             ok = ufs_verify_16_and_bench(ufs_dma, ref, &ms16, &ms1m, &m);
         }
-        usb_push_str("  HS G"); usb_push_dec((uint64_t)tg);
+        usb_push_str("  HS "); usb_push_str(trials[c].lbl);
         usb_push_str(": res=0x"); usb_push_hex64(gr);
         usb_push_str(" nop=0x"); usb_push_hex64(nop);
         usb_push_str(" m="); usb_push_dec((uint64_t)m); usb_push_str("/16 ms16="); usb_push_dec(ms16);
@@ -4534,11 +4624,48 @@ static void ufs_probe_hs_gear_cmd(void) {
         usb_push_str(" is=0x"); usb_push_hex64((uint64_t)is_r);
         usb_push_str(" hcs=0x"); usb_push_hex64((uint64_t)hcs_r);
         usb_push_str("\n"); usb_flush_tx_ms(10u);
-        if (!ok) {
-            ufs_dump_uec("Gn_fail");
+        if (ok) {
+            win = 1u;
+            if (trials[c].gear >= 4u) break;
+        } else {
+            ufs_dump_uec("HS_fail");
             ufs_recover_link_raw(ufs_dma);
-            (void)ufs_enable_pwm_2lane(ufs_dma);
-            break;
+        }
+    }
+    if (!win) {
+        (void)ufs_enable_pwm_2lane(ufs_dma);
+    }
+    /* Benchmark direct 128-block (512 KiB) READ(10) into MODEM_UDL_SLAB_BASE (0x86800000) */
+    if (!cell_bg_is_active()) {
+        modem_udl_slab_invalidate_global();
+        uint8_t * slab = (uint8_t *)0x86800000ULL;
+        const uint64_t bytes512 = 128ULL * 4096ULL;
+        uint64_t frq = 0ULL, t0 = 0ULL, t1 = 0ULL;
+        __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(frq));
+        if (!frq) frq = 24576000ULL;
+        el2_dcache_civac_range(0x86800000ULL, bytes512);
+        __asm__ __volatile__("mrs %0, cntpct_el0" : "=r"(t0));
+        uint64_t dr = silo_ufs_read_blocks(ufs_dma, 0x86800000ULL, 0ULL, 1ULL, 128ULL);
+        __asm__ __volatile__("mrs %0, cntpct_el0" : "=r"(t1));
+        el2_dcache_ivac_range(0x86800000ULL, bytes512);
+        uint64_t ms512 = ((t1 - t0) * 1000ULL) / frq;
+        uint32_t m16 = 0u;
+        for (uint32_t b = 0u; b < 16u; b++) {
+            int eq = 1;
+            const uint8_t * a = slab + (uint64_t)b * 4096ULL;
+            const uint8_t * r = ref + (uint64_t)b * 4096ULL;
+            for (uint32_t j = 0u; j < 4096u; j++) { if (a[j] != r[j]) { eq = 0; break; } }
+            if (eq) m16++;
+        }
+        usb_push_str("  UFS DIRECT128: res=0x"); usb_push_hex64(dr);
+        usb_push_str(" ms512K="); usb_push_dec(ms512);
+        usb_push_str(" m16="); usb_push_dec((uint64_t)m16); usb_push_str("/16\n");
+        usb_flush_tx_ms(10u);
+        if ((dr >> 32) != 1ULL || m16 != 16u) {
+            if ((dr >> 56) == 0xE2ULL || (dr >> 56) == 0xE5ULL) {
+                ufs_recover_link_raw(ufs_dma);
+                (void)ufs_enable_pwm_2lane(ufs_dma);
+            }
         }
     }
 }
@@ -5047,7 +5174,23 @@ static void ext4_copy_from_leaf_extent(const ext4_ctx_t * fs, uint64_t ufs_dma_p
     while (b < b_end) {
         uint64_t lba = 0ULL;
         uint32_t rem = b_end - b;
-        if (rem > UFS_MULTI_MAX_BLKS) rem = UFS_MULTI_MAX_BLKS;
+        uint64_t cstart_all = estart + (uint64_t)b * 4096ULL;
+        int can_direct = (g_ufs_direct_state != 0 && !g_hw.is_qemu_virt &&
+                          g_ufs_multi_state != 0 && cstart_all >= rstart);
+        uint32_t direct_cap = 0u;
+        uint8_t * direct_dst = NULL;
+        if (can_direct) {
+            uint64_t dst_off = cstart_all - rstart;
+            uint64_t dst_rem = (rend > cstart_all) ? (rend - cstart_all) : 0ULL;
+            if (dst_rem >= 8192ULL && ufs_direct_buf_ok(&out_buf[dst_off], (uint32_t)dst_rem)) {
+                direct_cap = (uint32_t)(dst_rem >> 12);
+                if (direct_cap > rem) direct_cap = rem;
+                if (direct_cap > UFS_DIRECT_MAX_BLKS) direct_cap = UFS_DIRECT_MAX_BLKS;
+                direct_dst = &out_buf[dst_off];
+            }
+        }
+        uint32_t max_req = (direct_cap >= 2u) ? direct_cap : UFS_MULTI_MAX_BLKS;
+        if (rem > max_req) rem = max_req;
         uint32_t run = 1u;
         if (fs->lp_ext_cnt == 0u) {
             lba = fs->part_lba + (uint64_t)pblk + (uint64_t)b;
@@ -5066,10 +5209,17 @@ static void ext4_copy_from_leaf_extent(const ext4_ctx_t * fs, uint64_t ufs_dma_p
             }
             if (lba == 0ULL) return;
         }
+        if (direct_dst != NULL && run >= 2u) {
+            uint32_t got_d = ufs_read_blocks_direct(fs->lun, lba, run, direct_dst);
+            if (got_d > 0u) {
+                b += got_d;
+                continue;
+            }
+            if (run > UFS_MULTI_MAX_BLKS) run = UFS_MULTI_MAX_BLKS;
+        }
         const uint8_t * src = NULL;
         uint32_t got = ufs_read_blocks_arena(fs->lun, lba, run, &src);
         if (got == 0u || !src) return;
-        uint64_t cstart_all = estart + (uint64_t)b * 4096ULL;
         uint64_t cend_all   = cstart_all + (uint64_t)got * 4096ULL;
         uint64_t cstart     = (cstart_all > rstart) ? cstart_all : rstart;
         uint64_t cend       = (cend_all < rend) ? cend_all : rend;
@@ -5578,6 +5728,10 @@ static void modem_udl_slab_invalidate(modem_udl_slab_t * s) {
     s->tag_ino   = 0u;
     s->base_off  = 0u;
     s->valid_len = 0u;
+}
+
+static void modem_udl_slab_invalidate_global(void) {
+    modem_udl_slab_invalidate(&g_udl_slab);
 }
 
 static void modem_udl_slab_reset(modem_udl_slab_t * s, uint8_t * buf, uint32_t cap) {
@@ -22549,6 +22703,13 @@ static void cell_bg_qemu_selftest(void) {
     g_cfg_airplane = saved_air;
     g_cfg_cell_en  = saved_cen;
 
+    int ufs_dir_ok = (UFS_DIRECT_MAX_BLKS == 128u &&
+                      (MODEM_UDL_SLAB_BASE & 0xFFFULL) == 0ULL &&
+                      ufs_direct_buf_ok((const void *)(uintptr_t)MODEM_UDL_SLAB_BASE, MODEM_UDL_SLAB_SIZE) &&
+                      !ufs_direct_buf_ok((const void *)(uintptr_t)(MODEM_UDL_SLAB_BASE + 512ULL), 16384u) &&
+                      !ufs_direct_buf_ok((const void *)(uintptr_t)MODEM_UDL_SLAB_BASE, 4096u)) ? 1 : 0;
+    if (!ufs_dir_ok) slab_ok = 0;
+
     if (slab_ok && sm_ok && abort_ok) {
         con_puts("QEMU CellBG/Slab   : PASS ticks="); con_putdec((uint64_t)ticks);
         con_puts(" wifiOverlap="); con_putdec((uint64_t)wifi_overlap);
@@ -23038,9 +23199,10 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                 con_puts("UFS fDeviceInit    : ");
                 if ((dinit >> 32) == 1ULL) {
                     con_puts_col(FB_GREEN, "READY\n");
-                    if (ufs_enable_pwm_2lane((uint64_t)(uintptr_t)g_ufs_dma_buf)) {
-                        con_puts_col(FB_GREEN, "UFS Link Speed     : PWM-G1 2-LANE (2x)\n");
-                    } else {
+                    int lspd = ufs_enable_best_link_speed((uint64_t)(uintptr_t)g_ufs_dma_buf);
+                    if (lspd == 2) {
+                        con_puts_col(FB_GREEN, "UFS Link Speed     : PWM-G1 2-LANE (2x, HS fallback)\n");
+                    } else if (lspd == 0) {
                         ufs_recover_link_raw((uint64_t)(uintptr_t)g_ufs_dma_buf);
                         con_puts_col(FB_AMBER, "UFS Link Speed     : PWM-G1 1-LANE (fallback)\n");
                     }

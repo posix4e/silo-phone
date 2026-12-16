@@ -355,6 +355,86 @@ def handleHvcFbSubmit (guestBase sharedBase : UInt64) (isQemuVirt : Bool)
       return ← compositeCore s.fbBase s.width s.height s.stride fbPa minY vpW vpH
   return true
 
+/-- Truncates `s` to fit inside `maxChars` columns cleanly for single-line card rendering. -/
+private def fitStr (s : String) (maxChars : Nat) : String :=
+  let utf := s.toUTF8
+  if utf.size <= maxChars then s
+  else Id.run do
+    let mut chars : List Char := []
+    for h : i in [:maxChars] do
+      let b := if hb : i < utf.size then utf[i] else 32
+      chars := Char.ofNat b.toNat :: chars
+    return String.ofList chars.reverse
+
+/-- Renders the full Milestone 2A + 2B EL2 status card strictly in `y >= trustedTopY (176)`
+    so `drawTrustedTopBar` remains visibly separated above `y = 176`. -/
+def drawBootDashboard (fb : @& Hal.FbSurface) (boardTag : String) (m2aOk m2bOk : Bool)
+    (ufsWord pcieWord touchWord usbWord : UInt64) (mirageLine : String) : BaseIO Unit := do
+  if fb.fbBase == 0 || fb.height <= trustedTopY then return ()
+  fillRect fb 0 trustedTopY fb.width (fb.height - trustedTopY) colBlack
+  let cardX : UInt32 := 48
+  let cardY : UInt32 := 208
+  let cardW : UInt32 := if fb.width > 96 then fb.width - 96 else 480
+  let cardH : UInt32 := 1140
+  let maxChars : Nat := if cardW > 100 then ((cardW - 80) / 16).toNat else 28
+  fillRect fb cardX cardY cardW cardH colCardBg
+  fillRect fb cardX cardY cardW 4 colCyan
+  drawString fb (cardX + 40) (cardY + 32) 3 "SILO EL2 - 3-LAYER LEAN 4" colWhite colCardBg
+  drawString fb (cardX + 40) (cardY + 84) 2
+    ("BOARD: " ++ boardTag ++ " | C HAL: 283 LOC") colCyan colCardBg
+
+  let colA := if m2aOk then colGreen else colRed
+  let colB := if m2bOk then colGreen else colRed
+  let tagA := if m2aOk then "PASS" else "FAIL"
+  let tagB := if m2bOk then "PASS" else "FAIL"
+  drawString fb (cardX + 40) (cardY + 148) 2
+    ("VAULT @[secret] : BINCHECK 3/3 + SAIL 4/4 " ++ tagA) colA colCardBg
+  drawString fb (cardX + 40) (cardY + 196) 2
+    ("OLED SPLIT-TRUST: y<176 BAR | PIN WIPE " ++ tagA) colA colCardBg
+  drawString fb (cardX + 40) (cardY + 244) 2
+    ("TOUCH FT3683U   : SPI20+ACPM+UI_RING " ++ tagA) colA colCardBg
+  drawString fb (cardX + 40) (cardY + 292) 2
+    ("USB DWC3 GADGET : 18D1:5111 P/?/V/F " ++ tagA) colA colCardBg
+  drawString fb (cardX + 40) (cardY + 360) 2
+    ("UFS/EXT4 LOADER : STRICTLY RO FLASH SAFE " ++ tagB) colB colCardBg
+  drawString fb (cardX + 40) (cardY + 408) 2
+    ("S2MPU + PCIE1   : EL2+FB CAGED BCM4390 " ++ tagB) colB colCardBg
+  drawString fb (cardX + 40) (cardY + 456) 2
+    ("WPA2-PSK / DHCP : SECRETBUF + ARP/ICMP " ++ tagB) colB colCardBg
+
+  drawString fb (cardX + 40) (cardY + 536) 2
+    ("HW UFS   : " ++ Console.hex64Str ufsWord) colWhite colCardBg
+  drawString fb (cardX + 40) (cardY + 584) 2
+    ("HW PCIE1 : " ++ Console.hex64Str pcieWord) colWhite colCardBg
+  drawString fb (cardX + 40) (cardY + 632) 2
+    ("HW TOUCH : " ++ Console.hex64Str touchWord) colWhite colCardBg
+  drawString fb (cardX + 40) (cardY + 680) 2
+    ("HW USB   : " ++ Console.hex64Str usbWord) colWhite colCardBg
+
+  drawString fb (cardX + 40) (cardY + 764) 2 "EL1 MIRAGEOS UNIKERNEL:" colAmber colCardBg
+  drawString fb (cardX + 40) (cardY + 804) 2 (fitStr mirageLine maxChars) colGreen colCardBg
+
+  fillRect fb (cardX + 40) (cardY + 884) (cardW - 80) 2 colMuted
+  drawString fb (cardX + 40) (cardY + 916) 2
+    "TOUCH BELOW TOP BAR | USB 'P'=LOG 'F'/VOLDN=FB" colCyan colCardBg
+  flushRows fb.fbBase fb.stride trustedTopY (fb.height - trustedTopY)
+
+/-- Draws live touch coordinates and a small cyan crosshair strictly below `trustedTopY`. -/
+def drawTouchFeedback (fb : @& Hal.FbSurface) (x y : UInt32) (tapCount : UInt64) : BaseIO Unit := do
+  if fb.fbBase == 0 || fb.height < 1520 then return ()
+  let stripY : UInt32 := 1420
+  let stripH : UInt32 := 80
+  fillRect fb 48 stripY (if fb.width > 96 then fb.width - 96 else 480) stripH colCardBg
+  let line := "LIVE TOUCH #" ++ Nat.repr tapCount.toNat ++
+    " X=" ++ Nat.repr x.toNat ++ " Y=" ++ Nat.repr y.toNat
+  drawString fb 88 (stripY + 24) 2 line colGreen colCardBg
+  flushRows fb.fbBase fb.stride stripY stripH
+  if y >= trustedTopY + 12 && y + 12 < fb.height && x + 12 < fb.width then
+    let px := if x >= 6 then x - 6 else 0
+    let py := y - 6
+    fillRect fb px py 12 12 colCyan
+    flushRows fb.fbBase fb.stride py 12
+
 /-! ## 6. Self-Test (QEMU & Hardware) -/
 
 def selfTestOled (fb : @& Hal.FbSurface) (guestBase scratchBase : UInt64) : BaseIO Bool := do

@@ -62,6 +62,12 @@ def putHex64 (scratchBase : UInt64) (v : UInt64) : BaseIO Unit :=
 def bootLogLen (scratchBase : UInt64) : BaseIO UInt32 := do
   return (← Hal.rd64 (scratchBase + hdrBootLenOff)).toUInt32
 
+def readBootLog (scratchBase : UInt64) : BaseIO ByteArray := do
+  let len ← bootLogLen scratchBase
+  if len == 0 then return ByteArray.emptyWithCapacity 0
+  let clamped := if len.toNat <= bootLogCap then len else bootLogCap.toUInt32
+  Hal.readBytes (scratchBase + bootLogOff) clamped
+
 def clearEl1Capture (scratchBase : UInt64) : BaseIO Unit := do
   Hal.wr64 (scratchBase + hdrEl1CapLenOff) 0
   Hal.wr8 (scratchBase + el1CapOff) 0

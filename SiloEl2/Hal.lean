@@ -48,6 +48,8 @@ namespace Hal
 @[extern "el2_hal_smc4"]           opaque rawSmc4       (fid a1 a2 a3 : UInt64) : BaseIO UInt64
 @[extern "el2_hal_probe_rd32"]     opaque probeRd32     (pa : UInt64) : BaseIO UInt32
 @[extern "el2_hal_psci_call"]      opaque psciCall      (fid a1 a2 a3 useHvc : UInt64) : BaseIO UInt64
+@[extern "el2_hal_scratch_pa"]     opaque scratchPa     : BaseIO UInt64
+@[extern "el2_hal_usb_dma_pa"]     opaque usbDmaPa      : BaseIO UInt64
 
 /-- Linear (`@*`) Stage-2 isolation cage descriptor. -/
 structure Stage2Cage where

@@ -37,6 +37,11 @@ def smcCmdPrivReg    : UInt64 := 0x82000504
 def psciSystemReset  : UInt64 := 0x84000009
 def psciSystemReset2 : UInt64 := 0xC4000012
 def rebootBootloader : UInt32 := 0xFC
+def gpa4DatAddr      : UInt64 := 0x154D0084
+def gpa4VolDownMask  : UInt32 := 0x00000002
+def hsi2c6Base       : UInt64 := 0x108D0000
+def max77779SpAddr   : UInt64 := 0x60
+def bmsRsbmValid     : UInt64 := 0x80000000
 
 def regGsbuscfg0     : UInt64 := 0xC100
 def regGctl          : UInt64 := 0xC110
@@ -575,14 +580,58 @@ private partial def pollEventsLoop (arena : @& Hal.UsbDmaArena) (fuel : UInt32) 
 
 /-! ## 4. Hardware Init, Bulk TX/RX, Fastboot Reset & `silo_ctl.py` Console -/
 
+private partial def pollI2cDone (fuel : UInt32) : BaseIO UInt32 := do
+  if fuel == 0 then return 0
+  let st ← Hal.rd32 (hsi2c6Base + 0x24)
+  if (st &&& 0x0F80) != 0 then
+    Hal.wr32 (hsi2c6Base + 0x24) st
+    return st
+  pollI2cDone (fuel - 1)
+
+private def spWrite16 (reg val16 : UInt64) : BaseIO UInt32 := do
+  let st0 ← Hal.rd32 (hsi2c6Base + 0x24)
+  Hal.wr32 (hsi2c6Base + 0x24) st0
+  Hal.wr32 (hsi2c6Base + 0x70) ((max77779SpAddr <<< 10).toUInt32)
+  Hal.wr32 (hsi2c6Base + 0x04) 0x00010013
+  let ctl0 ← Hal.rd32 (hsi2c6Base + 0x00)
+  Hal.wr32 (hsi2c6Base + 0x00) ((ctl0 &&& 0xFFFFFF3F) ||| 0x00000089)
+  let conf0 ← Hal.rd32 (hsi2c6Base + 0x40)
+  Hal.wr32 (hsi2c6Base + 0x40) (conf0 ||| 0x80000000)
+  Hal.wr32 (hsi2c6Base + 0x20) 0x0FC3
+  Hal.wr32 (hsi2c6Base + 0x44) 0x80020003
+  Hal.wr32 (hsi2c6Base + 0x34) (reg &&& 0xFF).toUInt32
+  Hal.wr32 (hsi2c6Base + 0x34) (val16 &&& 0xFF).toUInt32
+  Hal.wr32 (hsi2c6Base + 0x34) ((val16 >>> 8) &&& 0xFF).toUInt32
+  let st ← pollI2cDone 200000
+  Hal.wr32 (hsi2c6Base + 0x20) 0
+  return st
+
+private def writeMax77779Rsbm (mode : UInt32) : BaseIO Bool := do
+  let full : UInt64 := mode.toUInt64 ||| bmsRsbmValid
+  let s0 ← spWrite16 0x70 0x0000
+  let s1 ← spWrite16 0x80 (full &&& 0xFFFF)
+  let s2 ← spWrite16 0x81 ((full >>> 16) &&& 0xFFFF)
+  return (s0 &&& 0x0080) != 0 && (s1 &&& 0x0080) != 0 && (s2 &&& 0x0080) != 0
+
+def isVolDownPressed (isQemuVirt : Bool) : BaseIO Bool := do
+  if isQemuVirt then return false
+  let gpa4 ← Hal.rd32 gpa4DatAddr
+  return (gpa4 &&& gpa4VolDownMask) == 0
+
 def rebootToFastboot (isQemuVirt : Bool) : BaseIO UInt64 := do
   if isQemuVirt then return 0
   let smcRet ← Hal.smc4Allowlisted false smcCmdPrivReg pmuRebootCmdAddr 1 rebootBootloader.toUInt64
   if smcRet != 0 then
     Hal.wr32 pmuRebootCmdAddr rebootBootloader
-  let r1 ← Hal.smc4Allowlisted false psciSystemReset 0 0 0
-  let r2 ← Hal.smc4Allowlisted false psciSystemReset2 0 0 0
-  return r1 ||| r2
+  let rsbmOk ← writeMax77779Rsbm rebootBootloader
+  if rsbmOk then
+    let r1 ← Hal.smc4Allowlisted false psciSystemReset 0 0 0
+    let r2 ← Hal.smc4Allowlisted false psciSystemReset2 0 0 0
+    return r1 ||| r2
+  else
+    let r2 ← Hal.smc4Allowlisted false psciSystemReset2 0 0 0
+    let r1 ← Hal.smc4Allowlisted false psciSystemReset 0 0 0
+    return r2 ||| r1
 
 private partial def zeroDmaWords (arena : @& Hal.UsbDmaArena) (off : UInt64) (rem : UInt32) : BaseIO Unit := do
   if rem == 0 then return ()
@@ -725,6 +774,38 @@ def usbRxByte (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool) : BaseIO (Option 
     stWrite arena stBulkOutPos nextPos
   return some b
 
+private partial def waitBulkInIdle (arena : @& Hal.UsbDmaArena) (tries : UInt32) : BaseIO Bool := do
+  if (← stRead arena stBulkInBusy) == 0 then return true
+  if tries == 0 then return false
+  let _ ← pollEventsLoop arena 16 0
+  if (← stRead arena stBulkInBusy) == 0 then return true
+  Hal.delayMs 1
+  waitBulkInIdle arena (tries - 1)
+
+private partial def usbTxChunkLoop (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
+    (bs : @& ByteArray) (off : Nat) : BaseIO Unit := do
+  if off >= bs.size then return ()
+  if isQemuVirt then
+    let _ ← usbTxBytes arena true bs
+    return ()
+  if !(← waitBulkInIdle arena 150) then return ()
+  let rem := bs.size - off
+  let chunk := if rem <= 512 then rem else 512
+  for i in [:chunk] do
+    let idx := off + i
+    let b := if h : idx < bs.size then bs[idx] else 0
+    Hal.wr8 (arena.dmaBase + dmaBulkInBufOff + i.toUInt64) b
+  dmaSync arena dmaBulkInBufOff 512
+  writeTrb arena dmaBulkInTrbOff dmaBulkInBufOff chunk.toUInt64 trbCtrlNormal
+  let rsc ← startEpXfer arena 3 dmaBulkInTrbOff
+  stWrite arena stBulkInRscIdx rsc
+  stWrite arena stBulkInBusy 1
+  let _ ← waitBulkInIdle arena 150
+  usbTxChunkLoop arena isQemuVirt bs (off + chunk)
+
+def usbTxChunked (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool) (bs : @& ByteArray) : BaseIO Unit :=
+  usbTxChunkLoop arena isQemuVirt bs 0
+
 def handleConsoleCmd (isQemuVirt isStallion : Bool) (faults : UInt64) (cmd : UInt8) : BaseIO String := do
   let board := if isStallion then "stallion" else "komodo"
   if cmd == 0x50 then -- 'P'
@@ -742,15 +823,25 @@ def handleConsoleCmd (isQemuVirt isStallion : Bool) (faults : UInt64) (cmd : UIn
   else
     return ""
 
-def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool) (faults : UInt64) : BaseIO Unit := do
+def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
+    (scratchBase faults : UInt64) : BaseIO Unit := do
   if !isQemuVirt then
     let _ ← pollEventsLoop arena 16 0
   match ← usbRxByte arena isQemuVirt with
   | none => return ()
   | some c =>
-    let reply ← handleConsoleCmd isQemuVirt isStallion faults c
-    if reply != "" then
-      let _ ← usbTxBytes arena isQemuVirt reply.toUTF8
+    if c == 0x50 then -- 'P': stream PONG + full live boot log + <EOF> for silo_ctl.py
+      let board := if isStallion then "stallion" else "komodo"
+      let hdr := ("PONG board=" ++ board ++ " core=lean-el2-3layer\n").toUTF8
+      let logBytes ← Console.readBootLog scratchBase
+      let eofTag := "\n<EOF>\n".toUTF8
+      usbTxChunked arena isQemuVirt hdr
+      usbTxChunked arena isQemuVirt logBytes
+      usbTxChunked arena isQemuVirt eofTag
+    else
+      let reply ← handleConsoleCmd isQemuVirt isStallion faults c
+      if reply != "" then
+        usbTxChunked arena isQemuVirt reply.toUTF8
 
 /-! ## 5. Self-Test (QEMU & Hardware) -/
 

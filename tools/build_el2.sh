@@ -207,6 +207,10 @@ print(f"   x86_64 Sym: {[s['symbol'] for s in kept]}")
 PY
 "$BINCHECK" sail-audit --manifest build/vault_x86_64.secret.json --binary build/vault_x86_64.elf --strict
 
+if [ -f "build/mirage_DnsHttpClient.img" ]; then
+  python3 mkbootv4.py build/silo-lean-el2.Image build/silo-lean-el2-boot.img --ramdisk build/mirage_DnsHttpClient.img
+fi
+
 if [ -n "$QEMU_INITRD" ]; then
   echo "6. Booting build/silo-lean-el2.Image + initrd $QEMU_INITRD in QEMU..."
   python3 - "$QEMU_INITRD" <<'PY'

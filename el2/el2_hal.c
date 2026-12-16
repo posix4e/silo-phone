@@ -37,6 +37,9 @@ static uint64_t g_el2_mmu_l1[512]     __attribute__((aligned(4096)));
 static uint64_t g_el2_mmu_l2_gb3[512] __attribute__((aligned(4096)));
 static uint64_t g_s2_l1[512]          __attribute__((aligned(4096)));
 static uint64_t g_s2_l2[512]          __attribute__((aligned(4096)));
+static uint8_t  g_el2_heap[1048576]   __attribute__((aligned(16)));
+static uint8_t  g_el2_scratch[32768]  __attribute__((aligned(4096)));
+static uint8_t  g_usb_dma_arena[16384] __attribute__((aligned(4096)));
 
 struct el2_el1_ret_ctx {
     uint64_t x19_to_x28[10];
@@ -138,6 +141,8 @@ LEAN_EXPORT uint64_t el2_hal_s2_l2_pa(void)      { return (uint64_t)(uintptr_t)g
 LEAN_EXPORT uint64_t el2_hal_ret_ctx_active(void) { return g_el1_ret_ctx.active; }
 LEAN_EXPORT uint64_t el2_hal_heap_live(void)      { return (uint64_t)ln_uk_heap_live_bytes(); }
 LEAN_EXPORT uint64_t el2_hal_heap_peak(void)      { return (uint64_t)ln_uk_heap_peak_bytes(); }
+LEAN_EXPORT uint64_t el2_hal_scratch_pa(void)     { return (uint64_t)(uintptr_t)g_el2_scratch; }
+LEAN_EXPORT uint64_t el2_hal_usb_dma_pa(void)     { return (uint64_t)(uintptr_t)g_usb_dma_arena; }
 LEAN_EXPORT uint64_t el2_hal_smc4(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3) {
     return el2_smc4_raw(fid, a1, a2, a3);
 }
@@ -255,10 +260,7 @@ LEAN_EXPORT lean_object * el2_hal_kexec_jump(uint64_t src_pa, uint64_t dst_pa,
  * ---------------------------------------------------------------------------- */
 
 void pixel_main(uint64_t fdt_pa, uint64_t runtime_base) {
-    /* 4 MiB Perceus heap safely clear of EL2 image, QEMU initrd, Wi-Fi DMA, kexec, and EL1 arena */
-    uintptr_t heap_start = (runtime_base < 0x80000000ULL) ? 0x46000000u : 0x86000000u;
-    uintptr_t heap_end   = heap_start + 0x00400000u;
-    ln_uk_heap_init(heap_start, heap_end);
+    ln_uk_heap_init((uintptr_t)g_el2_heap, (uintptr_t)(g_el2_heap + sizeof(g_el2_heap)));
     lean_object * r = initialize_silo_SiloEl2_Core(1u);
     if (r) lean_dec(r);
     silo_el2_lean_main(fdt_pa, runtime_base);
@@ -274,7 +276,12 @@ void el2_handle_lower_sync(uint64_t * tf) {
 
 void el2_panic_ext(uint64_t esr, uint64_t elr, uint64_t far,
                    uint64_t lr, uint64_t sp, uint64_t vec_kind) {
-    (void)esr; (void)elr; (void)far; (void)lr; (void)sp; (void)vec_kind;
+    (void)esr; (void)far; (void)lr; (void)sp; (void)vec_kind;
+    if (elr >= 0x80000000ULL) {
+        volatile uint32_t * p = (volatile uint32_t *)0xFAC00000ULL;
+        for (uint32_t i = 0u; i < 1080u * 16u; i++) p[i] = 0xFFFF0000u;
+        el2_dcache_clean_range(0xFAC00000ULL, 1080ULL * 16ULL * 4ULL);
+    }
     for (;;) __asm__ __volatile__("wfe" ::: "memory");
 }
 

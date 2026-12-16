@@ -90,6 +90,11 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/SipPhone.c"
   ".lake/build/ir/SiloEl2/Audio.c"
   ".lake/build/ir/SiloEl2/VoiceCall.c"
+  ".lake/build/ir/SiloEl2/CameraHw.c"
+  ".lake/build/ir/SiloEl2/CameraSensor.c"
+  ".lake/build/ir/SiloEl2/CameraCsis.c"
+  ".lake/build/ir/SiloEl2/CameraDebayer.c"
+  ".lake/build/ir/SiloEl2/Camera.c"
   ".lake/build/ir/SiloEl2/Core.c"
 )
 
@@ -277,6 +282,10 @@ for req in [
     "QEMU Modem      : PASS",
     "QEMU SipPhone   : PASS",
     "QEMU Audio      : PASS",
+    "QEMU CamHw      : PASS",
+    "QEMU CamSensor  : PASS",
+    "QEMU CamCsis    : PASS",
+    "QEMU CamDebayer : PASS",
     "QEMU M2B ColdBoot : PASS",
     "STATUS: ALL CHECKS PASSED!",
 ]:

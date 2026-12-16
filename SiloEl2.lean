@@ -21,4 +21,9 @@ import SiloEl2.Modem
 import SiloEl2.SipPhone
 import SiloEl2.Audio
 import SiloEl2.VoiceCall
+import SiloEl2.CameraHw
+import SiloEl2.CameraSensor
+import SiloEl2.CameraCsis
+import SiloEl2.CameraDebayer
+import SiloEl2.Camera
 import SiloEl2.Core

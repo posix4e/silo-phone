@@ -144,15 +144,18 @@ structure S2mpuWindow where
   ⟨basePa, sizeBytes⟩
 
 /-- Pure-Lean EL2 SMCCC allowlist for hardware bring-up and PMU/PSCI resets. -/
-def isSmcAllowlisted (fid a1 : UInt64) : Bool :=
+def isSmcAllowlisted (fid a1 a2 : UInt64) : Bool :=
   if fid == 0x82000504 then
-    -- SMC_CMD_PRIV_REG: permit only Exynos PMU_ALIVE registers (SYSIP_DAT0, USB/PCIe1 PHY isol)
+    -- SMC_CMD_PRIV_REG: permit only Exynos PMU_ALIVE registers (SYSIP_DAT0, USB/PCIe1/ISPFE PHY isol)
     a1 >= 0x15460000 && a1 < 0x15470000
+  else if fid == 0x82000410 then
+    -- SMC_CMD_PREPARE_PD_ONOFF: permit only pd_ispfe TZPC save/restore (0x1C010204)
+    (a1 == 0 || a1 == 1) && a2 == 0x1C010204
   else
     fid == 0xC2001850 || fid == 0x84000008 || fid == 0x84000009 || fid == 0xC4000012
 
 def smc4Allowlisted (isQemuVirt : Bool) (fid a1 a2 a3 : UInt64) : BaseIO UInt64 := do
-  if !isSmcAllowlisted fid a1 then return 0xFFFFFFFFFFFFFFFF
+  if !isSmcAllowlisted fid a1 a2 then return 0xFFFFFFFFFFFFFFFF
   if isQemuVirt then
     if fid == 0x84000008 then psciOff
     return 0

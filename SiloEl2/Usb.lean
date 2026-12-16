@@ -806,6 +806,25 @@ private partial def usbTxChunkLoop (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bo
 def usbTxChunked (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool) (bs : @& ByteArray) : BaseIO Unit :=
   usbTxChunkLoop arena isQemuVirt bs 0
 
+private partial def usbTxPhysLoop (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
+    (pa len off : UInt64) : BaseIO Unit := do
+  if off >= len then return ()
+  if isQemuVirt then return ()
+  if !(← waitBulkInIdle arena 1500) then return ()
+  let rem := len - off
+  let chunk : UInt64 := if rem <= 512 then rem else 512
+  Hal.memmove (arena.dmaBase + dmaBulkInBufOff) (pa + off) chunk
+  dmaSync arena dmaBulkInBufOff 512
+  writeTrb arena dmaBulkInTrbOff dmaBulkInBufOff chunk trbCtrlNormal
+  let rsc ← startEpXfer arena 3 dmaBulkInTrbOff
+  stWrite arena stBulkInRscIdx rsc
+  stWrite arena stBulkInBusy 1
+  let _ ← waitBulkInIdle arena 1500
+  usbTxPhysLoop arena isQemuVirt pa len (off + chunk)
+
+def usbTxPhysMem (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool) (pa len : UInt64) : BaseIO Unit :=
+  usbTxPhysLoop arena isQemuVirt pa len 0
+
 def handleConsoleCmd (isQemuVirt isStallion : Bool) (faults : UInt64) (cmd : UInt8) : BaseIO String := do
   let board := if isStallion then "stallion" else "komodo"
   if cmd == 0x50 then -- 'P'
@@ -968,7 +987,8 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
     (onEl1Scroll : UInt64 → BaseIO String := fun _ => pure "")
     (onBeeperCfg : UInt32 → UInt16 → ByteArray → BaseIO String := fun _ _ _ => pure "")
     (onSipCfg : UInt32 → UInt16 → BaseIO String := fun _ _ => pure "")
-    (onBeeperPubCfg : UInt32 → UInt16 → ByteArray → ByteArray → ByteArray → BaseIO String := fun _ _ _ _ _ => pure "") : BaseIO Unit := do
+    (onBeeperPubCfg : UInt32 → UInt16 → ByteArray → ByteArray → ByteArray → BaseIO String := fun _ _ _ _ _ => pure "")
+    (onCamCap : UInt8 → BaseIO (String × Option (UInt64 × UInt64)) := fun _ => pure ("", none)) : BaseIO Unit := do
   if !isQemuVirt then
     let _ ← pollEventsLoop arena 16 0
   match ← usbRxByte arena isQemuVirt with
@@ -1038,6 +1058,16 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
           if msg != "" then usbTxChunked arena isQemuVirt msg.toUTF8
         | none =>
           usbTxChunked arena isQemuVirt "SIP CFG: ERR stream/args\n".toUTF8
+      | some 0x43 =>
+        let t1 ← Hal.timeMs
+        let sub := match ← usbRxByteTimeout arena isQemuVirt t1 300 with
+          | some s => s
+          | none => 0
+        let (hdr, optMem) ← onCamCap sub
+        if hdr != "" then usbTxChunked arena isQemuVirt hdr.toUTF8
+        match optMem with
+        | some (pa, len) => usbTxPhysMem arena isQemuVirt pa len
+        | none => pure ()
       | _ => pure ()
     else
       let reply ← handleConsoleCmd isQemuVirt isStallion faults c

@@ -1185,7 +1185,7 @@ static int build_live_wire_json(struct el1_ui_state * st,
     } else if (st->selected_tab == 1u) {
         build_beeper_screen(&j, st, bshm, flags, pack71);
     } else if (st->selected_tab == 2u) {
-        int has_camera = (st->vp_packed != ((1080ULL << 16) | 2424ULL)) ? 1 : 0;
+        int has_camera = 1;
         build_vault_screen(&j, flags, pack70, has_camera);
     } else {
         st->selected_tab = 3u;

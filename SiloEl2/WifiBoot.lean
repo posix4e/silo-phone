@@ -73,6 +73,19 @@ private structure CtrlRingState where
   deriving Inhabited
 
 initialize ctrlRef : IO.Ref CtrlRingState ← IO.mkRef {}
+initialize savedDevKeyRef   : IO.Ref UInt64    ← IO.mkRef 0
+initialize savedSsidRef     : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
+initialize savedPskRef      : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
+initialize savedAutoJoinRef : IO.Ref Bool      ← IO.mkRef false
+
+def getSavedCreds : BaseIO (Bool × UInt64 × ByteArray × ByteArray) := do
+  return (← savedAutoJoinRef.get, ← savedDevKeyRef.get, ← savedSsidRef.get, ← savedPskRef.get)
+
+def setSavedCreds (autoJoin : Bool) (devKey : UInt64) (ssid psk : @& ByteArray) : BaseIO Unit := do
+  savedAutoJoinRef.set autoJoin
+  savedDevKeyRef.set devKey
+  savedSsidRef.set ssid
+  savedPskRef.set psk
 
 private def formatIpv4 (ip : UInt32) : String :=
   Nat.repr ((ip >>> 24) &&& 0xFF).toNat ++ "." ++
@@ -1299,6 +1312,7 @@ def joinWifiAndDhcp
   let _ ← WifiKexec.drainTxCmpl wRef
   let cDone ← ctrlRef.get
   ctrlRef.set { cDone with curSsid := ssid, joinState := 3, statusMsg := "Connected", scanGen := cDone.scanGen + 1 }
+  setSavedCreds true devKey ssid psk
   syncEl1WifiShm effShared wRef
 
   return "WIFI JOIN: OK MAC=" ++ formatMac c1.macHi c1.macLo ++

@@ -3,6 +3,8 @@ import SiloEl2.Hal
 import SiloEl2.Console
 import SiloEl2.WifiWpa
 import SiloEl2.WifiKexec
+import SiloEl2.Tls13
+import SiloEl2.Beeper
 import SiloEl2.SipPhone
 import SiloEl2.Audio
 
@@ -17,6 +19,42 @@ initialize gwIpRef    : IO.Ref UInt32 ← IO.mkRef 0
 initialize gwPortRef  : IO.Ref UInt16 ← IO.mkRef 5060
 initialize gwMacHiRef : IO.Ref UInt32 ← IO.mkRef 0
 initialize gwMacLoRef : IO.Ref UInt32 ← IO.mkRef 0
+
+-- WAN SIP (0=LAN UDP relay, 1=WAN UDP Digest, 2=WAN TLS 1.3 Digest)
+initialize sipModeRef    : IO.Ref UInt8     ← IO.mkRef 0
+initialize sipHostRef    : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
+initialize sipDomainRef  : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
+initialize sipUserRef    : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
+initialize sipPassRef    : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
+initialize sipSpkiPinRef : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
+
+-- RFC 2617 Digest Auth challenge cache + NAT keepalive / WAN TLS state (`0x84E80000` arena)
+initialize sipRealmRef       : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
+initialize sipNonceRef       : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
+initialize sipIsProxyAuthRef : IO.Ref Bool      ← IO.mkRef false
+initialize sipRegAuthTryRef  : IO.Ref UInt8     ← IO.mkRef 0
+initialize sipCallAuthTryRef : IO.Ref UInt8     ← IO.mkRef 0
+initialize sipNextKaMsRef    : IO.Ref UInt64    ← IO.mkRef 0
+initialize sipNextDnsMsRef   : IO.Ref UInt64    ← IO.mkRef 0
+
+private def sipTlsArenaPa : UInt64 := 0x84E80000
+private def sipTlsRxPa    : UInt64 := 0x84E90000
+private def sipTlsTxPa    : UInt64 := 0x84E90800
+private def sipTlsMsgPa   : UInt64 := 0x84E91000
+private def sipTlsMsgCap  : Nat    := 8192
+
+initialize sipTlsPhaseRef    : IO.Ref UInt8  ← IO.mkRef 0 -- 0=idle,1=syn,2=hs,3=est
+initialize sipTlsDstMacHiRef : IO.Ref UInt32 ← IO.mkRef 0
+initialize sipTlsDstMacLoRef : IO.Ref UInt32 ← IO.mkRef 0
+initialize sipTlsDstIpRef    : IO.Ref UInt32 ← IO.mkRef 0
+initialize sipTlsMyIpRef     : IO.Ref UInt32 ← IO.mkRef 0
+initialize sipTlsSportRef    : IO.Ref UInt16 ← IO.mkRef 52600
+initialize sipTlsPortRef     : IO.Ref UInt16 ← IO.mkRef 5061
+initialize sipTlsMySeqRef    : IO.Ref UInt32 ← IO.mkRef 0
+initialize sipTlsSrvSeqRef   : IO.Ref UInt32 ← IO.mkRef 0
+initialize sipTlsRxLenRef    : IO.Ref Nat    ← IO.mkRef 0
+initialize sipTlsNextTryRef  : IO.Ref UInt64 ← IO.mkRef 0
+initialize sipTlsNextPortRef : IO.Ref UInt16 ← IO.mkRef 52600
 
 -- SIP registration state (0=idle, 1=registering, 2=regOk, 3=regFail)
 initialize regStateRef  : IO.Ref UInt8  ← IO.mkRef 0
@@ -126,10 +164,95 @@ private def resolveGwMac (wRef : IO.Ref WifiKexec.WdevState) (targetIp : UInt32)
   let t0 ← Hal.timeMs
   arpWaitLoop wRef req nextHop t0 t0 150
 
+private def nextSipTlsPort : BaseIO UInt16 := do
+  let p ← sipTlsNextPortRef.get
+  let nxt : UInt16 := if p >= 59999 then 52600 else p + 1
+  sipTlsNextPortRef.set nxt
+  return nxt
+
 private def txBuiltFrame (wRef : IO.Ref WifiKexec.WdevState) (len : UInt64) : BaseIO Bool := do
   if len < 42 || len > 1518 then return false
   let frame ← SipPhone.readTxFrame len.toUInt32
   WifiKexec.txEthFrame wRef frame
+
+private def sendTcpChunkOnSipTls (wRef : IO.Ref WifiKexec.WdevState) (bytes : @& ByteArray) : BaseIO Unit := do
+  let w ← wRef.get
+  let dstMacHi ← sipTlsDstMacHiRef.get
+  let dstMacLo ← sipTlsDstMacLoRef.get
+  let myIp ← sipTlsMyIpRef.get
+  let dstIp ← sipTlsDstIpRef.get
+  let sport ← sipTlsSportRef.get
+  let dport ← sipTlsPortRef.get
+  let mut seq ← sipTlsMySeqRef.get
+  let srvSeq ← sipTlsSrvSeqRef.get
+  let mut off : Nat := 0
+  while off < bytes.size do
+    let rem := bytes.size - off
+    let chunk := if rem <= 1400 then rem else 1400
+    let mut sub := ByteArray.emptyWithCapacity chunk
+    for i in [:chunk] do
+      sub := sub.push (bytes.get! (off + i))
+    let frm := Beeper.buildIpv4TcpFrame dstMacHi dstMacLo w.myMacHi w.myMacLo myIp dstIp
+      sport dport seq srvSeq 0x18 32768 sub
+    let _ ← WifiKexec.txEthFrame wRef frm
+    seq := seq + chunk.toUInt32
+    off := off + chunk
+  sipTlsMySeqRef.set seq
+
+private def flushSipTlsPendingTx (wRef : IO.Ref WifiKexec.WdevState) (pendLen : Nat) : BaseIO Unit := do
+  let mut off : Nat := 0
+  while off < pendLen do
+    let rem := pendLen - off
+    let want := if rem <= 1400 then rem else 1400
+    let got := (← Tls13.tlsReadTxChunk off.toUInt32 want.toUInt32).toNat
+    if got == 0 then break
+    let chunk ← Tls13.readTxBytes got
+    Tls13.zeroTx got
+    sendTcpChunkOnSipTls wRef chunk
+    off := off + got
+
+private def closeSipTlsSess (wRef : IO.Ref WifiKexec.WdevState) (sendCloseNotify : Bool) : BaseIO Unit := do
+  let ph ← sipTlsPhaseRef.get
+  if ph >= 2 then
+    Tls13.setBufBases sipTlsArenaPa sipTlsRxPa sipTlsTxPa
+    if sendCloseNotify && (← Tls13.tlsGetState) == Tls13.stEstablished then
+      let cnl := (← Tls13.tlsBuildCloseNotify).toNat
+      if cnl > 0 then
+        let cnBytes ← Tls13.readTxBytes cnl
+        Tls13.zeroTx cnl
+        sendTcpChunkOnSipTls wRef cnBytes
+    let _ ← Tls13.tlsWipe
+    Tls13.zeroRx 1536
+    Tls13.zeroTx 1536
+    Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
+  sipTlsPhaseRef.set 0
+  sipTlsRxLenRef.set 0
+
+private def sendSipTlsAppBytes (wRef : IO.Ref WifiKexec.WdevState) (pay : @& ByteArray) : BaseIO Bool := do
+  if (← sipTlsPhaseRef.get) != 3 || pay.size == 0 || pay.size > 1500 then return false
+  Tls13.setBufBases sipTlsArenaPa sipTlsRxPa sipTlsTxPa
+  if (← Tls13.tlsGetState) != Tls13.stEstablished then
+    Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
+    return false
+  Tls13.writeRxBytes 0 pay
+  let rsz := (← Tls13.tlsEncryptAppDataRx pay.size.toUInt32).toNat
+  Tls13.zeroRx pay.size
+  if rsz == 0 then
+    Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
+    return false
+  let enc ← Tls13.readTxBytes rsz
+  Tls13.zeroTx rsz
+  sendTcpChunkOnSipTls wRef enc
+  Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
+  return true
+
+private def sendBuiltSip (wRef : IO.Ref WifiKexec.WdevState) (flen : UInt64) : BaseIO Bool := do
+  if flen < 42 || flen > 1518 then return false
+  if (← sipModeRef.get) == 2 then
+    let pay ← SipPhone.readBuiltSipPayload flen true
+    sendSipTlsAppBytes wRef pay
+  else
+    txBuiltFrame wRef flen
 
 private def sendIncomingReply (wRef : IO.Ref WifiKexec.WdevState) (replyCode : UInt32) : BaseIO Bool := do
   let w ← wRef.get
@@ -143,7 +266,7 @@ private def sendIncomingReply (wRef : IO.Ref WifiKexec.WdevState) (replyCode : U
   let tag ← incToTagRef.get
   let flen ← SipPhone.buildSipIncomingReply replyCode w.myMacHi w.myMacLo dMacHi dMacLo
     w.dhcpIp pIp (if pPort != 0 then pPort else 5060) tag
-  txBuiltFrame wRef flen
+  sendBuiltSip wRef flen
 
 private def sendIncomingBye (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
   let w ← wRef.get
@@ -160,7 +283,7 @@ private def sendIncomingBye (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool :=
   callCseqRef.set cseq
   let flen ← SipPhone.buildSipIncomingBye w.myMacHi w.myMacLo dMacHi dMacLo
     w.dhcpIp pIp (if pPort != 0 then pPort else 5060) tag cseq
-  txBuiltFrame wRef flen
+  sendBuiltSip wRef flen
 
 def probeAudio (isStallion : Bool) : BaseIO String := do
   if isStallion then
@@ -184,20 +307,29 @@ def pulseMsgNotif (_isStallion : Bool) : BaseIO Unit := pure ()
 def sendRegister (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
   let gwIp ← gwIpRef.get
   let gwPort ← gwPortRef.get
+  let mode ← sipModeRef.get
   let w ← wRef.get
   if !w.active || w.dhcpIp == 0 || gwIp == 0 then return false
+  if mode == 2 && (← sipTlsPhaseRef.get) != 3 then return false
   let some (dMacHi, dMacLo) ← resolveGwMac wRef gwIp | return false
   let cid ← regCidRef.get
   let curCseq ← regCseqRef.get
   let cseq := curCseq + 1
   regCseqRef.set cseq
-  let port32 : UInt32 := if gwPort == 0 then 5060 else gwPort.toUInt32
-  let sipUser := (if w.isStallion then "stallion" else "komodo").toUTF8
-  let rxBase ← SipPhone.rxBufBaseRef.get
-  Hal.writeBytes (rxBase + 32) sipUser 0 sipUser.size.toUInt32
-  let regLens : UInt64 := sipUser.size.toUInt64 <<< 8
-  let flen ← SipPhone.buildSipRegister w.myMacHi w.myMacLo dMacHi dMacLo w.dhcpIp gwIp port32 cid cseq 120 regLens
-  if !(← txBuiltFrame wRef flen) then return false
+  let port32 : UInt32 := if gwPort == 0 then (if mode == 2 then 5061 else 5060) else gwPort.toUInt32
+  SipPhone.setExpectedSipPort port32.toUInt16
+  let cfgUser ← sipUserRef.get
+  let sipUser := if cfgUser.size > 0 then cfgUser else (if w.isStallion then "stallion" else "komodo").toUTF8
+  let sipDom ← sipDomainRef.get
+  let sipPass ← sipPassRef.get
+  let rlm ← sipRealmRef.get
+  let nnc ← sipNonceRef.get
+  let isProxy ← sipIsProxyAuthRef.get
+  let doAuth := sipPass.size > 0 && rlm.size > 0 && nnc.size > 0
+  let lens ← SipPhone.stageAuthFields (ByteArray.emptyWithCapacity 0) sipUser sipDom sipPass rlm nnc isProxy doAuth
+  let flen ← SipPhone.buildSipRegister w.myMacHi w.myMacLo dMacHi dMacLo w.dhcpIp gwIp port32 cid cseq 120 lens
+  SipPhone.zeroStageRx
+  if !(← sendBuiltSip wRef flen) then return false
   if (← regStateRef.get) != 2 then
     regStateRef.set 1
   lastRegMsRef.set (← Hal.timeMs)
@@ -209,8 +341,15 @@ def provision (wRef : IO.Ref WifiKexec.WdevState) (gwIp : UInt32) (gwPort : UInt
   if prevIp != gwIp then
     gwMacHiRef.set 0
     gwMacLoRef.set 0
+    closeSipTlsSess wRef false
+  let effPort := if gwPort == 0 then 5060 else gwPort
+  sipModeRef.set 0
   gwIpRef.set gwIp
-  gwPortRef.set (if gwPort == 0 then 5060 else gwPort)
+  gwPortRef.set effPort
+  SipPhone.setExpectedSipPort effPort
+  sipRealmRef.set (ByteArray.emptyWithCapacity 0)
+  sipNonceRef.set (ByteArray.emptyWithCapacity 0)
+  sipRegAuthTryRef.set 0
   regStateRef.set 0
   uiDirtyRef.set true
   let ok ← sendRegister wRef
@@ -218,6 +357,39 @@ def provision (wRef : IO.Ref WifiKexec.WdevState) (gwIp : UInt32) (gwPort : UInt
   return "SIP CFG: ok port=" ++ Nat.repr (← gwPortRef.get).toNat ++
     " tx=" ++ (if ok then "1" else "0") ++
     " reg=" ++ Nat.repr rSt.toNat ++ "\n"
+
+def provisionWan (wRef : IO.Ref WifiKexec.WdevState) (mode : UInt8) (gwIp : UInt32) (gwPort : UInt16)
+    (host dom user pass pin : @& ByteArray) : BaseIO String := do
+  closeSipTlsSess wRef false
+  gwMacHiRef.set 0
+  gwMacLoRef.set 0
+  let effMode : UInt8 := if mode > 2 then 1 else mode
+  let effPort : UInt16 := if gwPort == 0 then (if effMode == 2 then 5061 else 5060) else gwPort
+  sipModeRef.set effMode
+  gwPortRef.set effPort
+  SipPhone.setExpectedSipPort effPort
+  sipHostRef.set host
+  sipDomainRef.set dom
+  sipUserRef.set user
+  sipPassRef.set pass
+  sipSpkiPinRef.set pin
+  sipRealmRef.set (ByteArray.emptyWithCapacity 0)
+  sipNonceRef.set (ByteArray.emptyWithCapacity 0)
+  sipRegAuthTryRef.set 0
+  sipCallAuthTryRef.set 0
+  regStateRef.set 0
+  uiDirtyRef.set true
+  let resolvedIp ←
+    if gwIp != 0 then pure gwIp
+    else if host.size > 0 then
+      match ← Beeper.resolveDnsA wRef host with
+      | some ip => pure ip
+      | none => pure 0
+    else pure 0
+  gwIpRef.set resolvedIp
+  let ok ← if effMode == 2 then pure true else sendRegister wRef
+  return "SIP WAN: mode=" ++ Nat.repr effMode.toNat ++ " ip=" ++ Nat.repr resolvedIp.toNat ++
+    " port=" ++ Nat.repr effPort.toNat ++ " tx=" ++ (if ok then "1" else "0") ++ "\n"
 
 def autoProvisionFromHost (wRef : IO.Ref WifiKexec.WdevState) (hostIp : UInt32) : BaseIO Unit := do
   if (← gwIpRef.get) == 0 && hostIp != 0 then
@@ -251,16 +423,33 @@ def startOutgoingCall (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (d
   if !w.active || w.dhcpIp == 0 || gwIp == 0 || dialLen == 0 then return false
   let some (dMacHi, dMacLo) ← resolveGwMac wRef gwIp | return false
   let ascii := bcdToAsciiBytes dialBcd dialLen
-  let nLen ← stageDialAsciiToRx ascii
-  if nLen == 0 then return false
+  if ascii.size == 0 then return false
   let prevCid ← callIdRef.get
   let cid := prevCid + 1
   callIdRef.set cid
   callCseqRef.set 1
   dialAsciiRef.set ascii
-  let port32 : UInt32 := if gwPort == 0 then 5060 else gwPort.toUInt32
-  let flen ← SipPhone.buildSipInvitePort w.myMacHi w.myMacLo dMacHi dMacLo w.dhcpIp gwIp port32 cid 1 nLen
-  if !(← txBuiltFrame wRef flen) then return false
+  sipCallAuthTryRef.set 0
+  let mode ← sipModeRef.get
+  let port32 : UInt32 := if gwPort == 0 then (if mode == 2 then 5061 else 5060) else gwPort.toUInt32
+  SipPhone.setExpectedSipPort port32.toUInt16
+  let cfgUser ← sipUserRef.get
+  let flen ←
+    if cfgUser.size > 0 then
+      let sipDom ← sipDomainRef.get
+      let sipPass ← sipPassRef.get
+      let rlm ← sipRealmRef.get
+      let nnc ← sipNonceRef.get
+      let doAuth := sipPass.size > 0 && rlm.size > 0 && nnc.size > 0
+      let lens ← SipPhone.stageAuthFields ascii cfgUser sipDom sipPass rlm nnc (← sipIsProxyAuthRef.get) doAuth
+      let f ← SipPhone.buildSipInviteAuth w.myMacHi w.myMacLo dMacHi dMacLo w.dhcpIp gwIp port32 cid 1 lens
+      SipPhone.zeroStageRx
+      pure f
+    else
+      let nLen ← stageDialAsciiToRx ascii
+      if nLen == 0 then pure 0
+      else SipPhone.buildSipInvitePort w.myMacHi w.myMacLo dMacHi dMacLo w.dhcpIp gwIp port32 cid 1 nLen
+  if !(← sendBuiltSip wRef flen) then return false
   incActiveRef.set false
   peerIpRef.set gwIp
   peerPortRef.set port32
@@ -320,51 +509,67 @@ def hangupOrDecline (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : Ba
       callCseqRef.set cseq
       let flen ← SipPhone.buildSipAckOrByePort 1 w.myMacHi w.myMacLo dMacHi dMacLo
         w.dhcpIp pIp (if pPort != 0 then pPort else 5060) cid cseq nLen
-      sent ← txBuiltFrame wRef flen
+      sent ← sendBuiltSip wRef flen
   resetCallToIdle
   pulseClick isStallion
   return sent
 
-def onRxEth (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (eth : @& ByteArray) : BaseIO Unit := do
-  if eth.size < 42 || eth.size > 1518 then return ()
-  if eth.get! 12 != 0x08 || eth.get! 13 != 0x00 then return ()
-  if (eth.get! 14 &&& 0xF0) != 0x40 || (eth.get! 14 &&& 0x0F) < 5 then return ()
-  if eth.get! 23 != 17 then return ()
-  let ihlBytes := (eth.get! 14 &&& 0x0F).toNat * 4
-  let udpOff := 14 + ihlBytes
-  if eth.size < udpOff + 8 then return ()
-  let dstPort := ((eth.get! (udpOff + 2)).toUInt32 <<< 8) ||| (eth.get! (udpOff + 3)).toUInt32
-  if dstPort != 5060 && dstPort != 5062 then return ()
+private def retryInviteWithChallenge (wRef : IO.Ref WifiKexec.WdevState) (ethLen32 : UInt32) : BaseIO Bool := do
+  let ch ← SipPhone.parseAuthChallenge ethLen32
+  if (ch >>> 63) == 0 then return false
+  let (rlm, nnc) ← SipPhone.readChallengeRealmNonce ch
+  let isProxy := ((ch >>> 48) &&& 1) != 0
+  sipRealmRef.set rlm
+  sipNonceRef.set nnc
+  sipIsProxyAuthRef.set isProxy
+  sipCallAuthTryRef.set ((← sipCallAuthTryRef.get) + 1)
+  let w ← wRef.get
+  if !w.active || w.dhcpIp == 0 then return false
+  let pIp ← peerIpRef.get
+  let pPort ← peerPortRef.get
+  let effPort := if pPort != 0 then pPort else 5060
+  let dMacHi ← peerMacHiRef.get
+  let dMacLo ← peerMacLoRef.get
+  let ascii ← dialAsciiRef.get
+  let cid ← callIdRef.get
+  let curCseq ← callCseqRef.get
+  let nLen ← stageDialAsciiToRx ascii
+  let ackLen ← SipPhone.buildSipAckOrByePort 0 w.myMacHi w.myMacLo dMacHi dMacLo
+    w.dhcpIp pIp effPort cid curCseq nLen
+  let _ ← sendBuiltSip wRef ackLen
+  let nextCseq := curCseq + 1
+  callCseqRef.set nextCseq
+  let cfgUser ← sipUserRef.get
+  let sipDom ← sipDomainRef.get
+  let sipPass ← sipPassRef.get
+  let lens ← SipPhone.stageAuthFields ascii cfgUser sipDom sipPass rlm nnc isProxy true
+  let invLen ← SipPhone.buildSipInviteAuth w.myMacHi w.myMacLo dMacHi dMacLo w.dhcpIp pIp effPort cid nextCseq lens
+  SipPhone.zeroStageRx
+  sendBuiltSip wRef invLen
 
-  SipPhone.loadRxFrame eth
-  let srcMacHi : UInt32 := ((eth.get! 6).toUInt32 <<< 8) ||| (eth.get! 7).toUInt32
-  let srcMacLo : UInt32 := ((eth.get! 8).toUInt32 <<< 24) ||| ((eth.get! 9).toUInt32 <<< 16) |||
-                           ((eth.get! 10).toUInt32 <<< 8) ||| (eth.get! 11).toUInt32
-  let srcIp : UInt32 := SiloPlatform.read32Be eth 26
-  if srcIp != 0 && srcIp == (← gwIpRef.get) then
-    gwMacHiRef.set srcMacHi
-    gwMacLoRef.set srcMacLo
-
-  if dstPort == 5062 then
-    if (← callStateRef.get) == 3 then
-      let rr ← SipPhone.parseRtpPcmu eth.size.toUInt32 5062
-      if (rr >>> 63) != 0 then
-        let prevRx ← rtpRxPktsRef.get
-        let rxN := prevRx + 1
-        rtpRxPktsRef.set rxN
-        if rxN == 1 || (rxN % 25) == 0 then
-          uiDirtyRef.set true
-    return ()
-
-  -- dstPort == 5060 (SIP)
+private def handleSipPacketInRxBuf (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool)
+    (ethLen32 : UInt32) (srcMacHi srcMacLo srcIp : UInt32) : BaseIO Unit := do
   let rStNow ← regStateRef.get
   if rStNow == 1 || rStNow == 2 then
-    let rsr ← SipPhone.parseSipResponse eth.size.toUInt32 (← regCidRef.get)
+    let rsr ← SipPhone.parseSipResponse ethLen32 (← regCidRef.get)
     if (rsr >>> 63) != 0 then
       let rst := ((rsr >>> 32) &&& 0xFFFF).toUInt32
       if rst == 200 then
         regStateRef.set 2
+        sipRegAuthTryRef.set 0
         uiDirtyRef.set true
+      else if (rst == 401 || rst == 407) && (← sipPassRef.get).size > 0 && (← sipRegAuthTryRef.get) < 2 then
+        let ch ← SipPhone.parseAuthChallenge ethLen32
+        if (ch >>> 63) != 0 then
+          let (rlm, nnc) ← SipPhone.readChallengeRealmNonce ch
+          sipRealmRef.set rlm
+          sipNonceRef.set nnc
+          sipIsProxyAuthRef.set (((ch >>> 48) &&& 1) != 0)
+          sipRegAuthTryRef.set ((← sipRegAuthTryRef.get) + 1)
+          let _ ← sendRegister wRef
+        else
+          regStateRef.set 3
+          uiDirtyRef.set true
       else if rst >= 400 then
         regStateRef.set 3
         uiDirtyRef.set true
@@ -372,12 +577,17 @@ def onRxEth (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (eth : @& By
 
   let cs ← callStateRef.get
   if cs != 0 then
-    let sr ← SipPhone.parseSipResponse eth.size.toUInt32 (← callIdRef.get)
+    let sr ← SipPhone.parseSipResponse ethLen32 (← callIdRef.get)
     if (sr >>> 63) != 0 then
       let isBye := ((sr >>> 48) &&& 1) != 0
       let st := ((sr >>> 32) &&& 0xFFFF).toUInt32
       let rport := (sr &&& 0xFFFF).toUInt32
-      if isBye || st >= 400 then
+      if (st == 401 || st == 407) && (cs == 1 || cs == 2) &&
+         (← sipPassRef.get).size > 0 && (← sipCallAuthTryRef.get) < 2 then
+        if !(← retryInviteWithChallenge wRef ethLen32) then
+          resetCallToIdle
+          pulseClick isStallion
+      else if isBye || st >= 400 then
         resetCallToIdle
         pulseClick isStallion
       else if st == 180 || st == 183 then
@@ -406,11 +616,11 @@ def onRxEth (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (eth : @& By
           let dMacLo ← peerMacLoRef.get
           let flen ← SipPhone.buildSipAckOrByePort 0 w.myMacHi w.myMacLo dMacHi dMacLo
             w.dhcpIp pIp (if pPort != 0 then pPort else 5060) (← callIdRef.get) (← callCseqRef.get) nLen
-          let _ ← txBuiltFrame wRef flen
+          let _ ← sendBuiltSip wRef flen
         uiDirtyRef.set true
       return ()
 
-  let inc ← SipPhone.parseSipIncoming eth.size.toUInt32
+  let inc ← SipPhone.parseSipIncoming ethLen32
   if (inc >>> 63) == 0 then return ()
   let mk := ((inc >>> 56) &&& (0x7F : UInt64)).toUInt32
   let digLen : UInt64 := (inc >>> 48) &&& (0xFF : UInt64)
@@ -452,7 +662,7 @@ def onRxEth (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (eth : @& By
       if w.active && w.dhcpIp != 0 then
         let flen ← SipPhone.buildSipIncomingReply 486 w.myMacHi w.myMacLo srcMacHi srcMacLo
           w.dhcpIp srcIp (if srcPort != 0 then srcPort else 5060) (((← incToTagRef.get) + 7) &&& 0xFFFF)
-        let _ ← txBuiltFrame wRef flen
+        let _ ← sendBuiltSip wRef flen
       if ← incActiveRef.get then
         Hal.memmove (txBase + SipPhone.sipIncCtxOff) SipPhone.incCtxPa 400
   else if mk == 2 && (← callStateRef.get) == 5 then -- CANCEL
@@ -461,12 +671,12 @@ def onRxEth (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (eth : @& By
     if w.active && w.dhcpIp != 0 then
       let f200 ← SipPhone.buildSipIncomingReply 200 w.myMacHi w.myMacLo srcMacHi srcMacLo
         w.dhcpIp srcIp (if srcPort != 0 then srcPort else 5060) tag
-      let _ ← txBuiltFrame wRef f200
+      let _ ← sendBuiltSip wRef f200
       if ← incActiveRef.get then
         Hal.memmove (txBase + SipPhone.sipIncCtxOff) SipPhone.incCtxPa 400
       let f487 ← SipPhone.buildSipIncomingReply 487 w.myMacHi w.myMacLo srcMacHi srcMacLo
         w.dhcpIp srcIp (if srcPort != 0 then srcPort else 5060) tag
-      let _ ← txBuiltFrame wRef f487
+      let _ ← sendBuiltSip wRef f487
     resetCallToIdle
     pulseClick isStallion
   else if mk == 3 then -- BYE
@@ -474,23 +684,270 @@ def onRxEth (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (eth : @& By
     if w.active && w.dhcpIp != 0 then
       let f200 ← SipPhone.buildSipIncomingReply 200 w.myMacHi w.myMacLo srcMacHi srcMacLo
         w.dhcpIp srcIp (if srcPort != 0 then srcPort else 5060) (← incToTagRef.get)
-      let _ ← txBuiltFrame wRef f200
+      let _ ← sendBuiltSip wRef f200
     resetCallToIdle
     pulseClick isStallion
 
+private partial def drainSipTlsMsgs (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (fuel : Nat) : BaseIO Unit := do
+  if fuel == 0 then return ()
+  let tot ← sipTlsRxLenRef.get
+  if tot == 0 then return ()
+  -- Skip leading CRLF keepalives
+  let mut start : Nat := 0
+  while start < tot do
+    let b ← Hal.rd8 (sipTlsMsgPa + start.toUInt64)
+    if b == 0x0D || b == 0x0A then start := start + 1 else break
+  if start > 0 then
+    let rem := tot - start
+    if rem > 0 then Hal.memmove sipTlsMsgPa (sipTlsMsgPa + start.toUInt64) rem.toUInt64
+    sipTlsRxLenRef.set rem
+    drainSipTlsMsgs wRef isStallion (fuel - 1)
+    return ()
+  -- Find "\r\n\r\n" header terminator
+  let mut hdrEnd : Nat := 0
+  if tot >= 4 then
+    for i in [0 : tot - 3] do
+      let b0 ← Hal.rd8 (sipTlsMsgPa + i.toUInt64)
+      let b1 ← Hal.rd8 (sipTlsMsgPa + (i + 1).toUInt64)
+      let b2 ← Hal.rd8 (sipTlsMsgPa + (i + 2).toUInt64)
+      let b3 ← Hal.rd8 (sipTlsMsgPa + (i + 3).toUInt64)
+      if b0 == 0x0D && b1 == 0x0A && b2 == 0x0D && b3 == 0x0A then
+        hdrEnd := i + 4
+        break
+  if hdrEnd == 0 then return ()
+  -- Simple Content-Length check (scan hdr for "content-length:")
+  let mut clVal : Nat := 0
+  for i in [:hdrEnd] do
+    if i + 15 <= hdrEnd then
+      let b0 ← Hal.rd8 (sipTlsMsgPa + i.toUInt64)
+      let b7 ← Hal.rd8 (sipTlsMsgPa + (i + 7).toUInt64)
+      let b14 ← Hal.rd8 (sipTlsMsgPa + (i + 14).toUInt64)
+      if (b0 == 0x43 || b0 == 0x63) && b7 == 0x2D && b14 == 0x3A then
+        let mut q := i + 15
+        while q < hdrEnd do
+          let c ← Hal.rd8 (sipTlsMsgPa + q.toUInt64)
+          if c == 0x20 || c == 0x09 then q := q + 1 else break
+        let mut v : Nat := 0
+        while q < hdrEnd do
+          let c ← Hal.rd8 (sipTlsMsgPa + q.toUInt64)
+          if c >= 0x30 && c <= 0x39 then v := v * 10 + (c - 0x30).toNat; q := q + 1
+          else break
+        clVal := v
+        break
+  let msgLen := hdrEnd + clVal
+  if tot < msgLen then return ()
+  let msgBytes ← Hal.readBytes sipTlsMsgPa msgLen.toUInt32
+  let rem := tot - msgLen
+  if rem > 0 then Hal.memmove sipTlsMsgPa (sipTlsMsgPa + msgLen.toUInt64) rem.toUInt64
+  sipTlsRxLenRef.set rem
+  let dstIp ← sipTlsDstIpRef.get
+  let myIp ← sipTlsMyIpRef.get
+  let dport ← sipTlsPortRef.get
+  let synLen ← SipPhone.stageSyntheticSipRx dstIp myIp dport msgBytes
+  handleSipPacketInRxBuf wRef isStallion synLen (← sipTlsDstMacHiRef.get) (← sipTlsDstMacLoRef.get) dstIp
+  drainSipTlsMsgs wRef isStallion (fuel - 1)
+
+private partial def feedSipTlsLoop
+    (wRef : IO.Ref WifiKexec.WdevState) (eth : @& ByteArray) (tOff segLen pos : Nat) (ph0 : UInt8) : BaseIO Bool := do
+  if pos >= segLen then return false
+  let rem := segLen - pos
+  let take := if rem <= 1500 then rem else 1500
+  Tls13.writeRxSlice 0 eth (tOff + pos) take
+  let fr ← Tls13.tlsFeedRx take.toUInt32
+  Tls13.zeroRx take
+  if (fr >>> 63) == 0 then return true
+  let st := (fr >>> 56) &&& 0xF
+  let txPend := ((fr >>> 32) &&& 0xFFFF).toNat
+  let mut ptAv := ((fr >>> 16) &&& 0xFFFF).toNat
+  let cons := (fr &&& 0xFFFF).toNat
+  if txPend > 0 then
+    flushSipTlsPendingTx wRef txPend
+  while ptAv > 0 do
+    let want := if ptAv <= 1500 then ptAv else 1500
+    let got := (← Tls13.tlsReadPtChunk want.toUInt32).toNat
+    if got == 0 then break
+    let curLen ← sipTlsRxLenRef.get
+    let space := if sipTlsMsgCap > curLen then sipTlsMsgCap - curLen else 0
+    let cp := if got <= space then got else space
+    if cp > 0 then
+      Tls13.copyTxToPhys (sipTlsMsgPa + curLen.toUInt64) cp
+      sipTlsRxLenRef.set (curLen + cp)
+    Tls13.zeroTx got
+    ptAv := ptAv - got
+  if st == Tls13.stEstablished && ph0 != 3 then
+    sipTlsPhaseRef.set 3
+    Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
+    let _ ← sendRegister wRef
+    Tls13.setBufBases sipTlsArenaPa sipTlsRxPa sipTlsTxPa
+  if st == Tls13.stClosed then return true
+  if cons == 0 then return false
+  feedSipTlsLoop wRef eth tOff segLen (pos + cons) (← sipTlsPhaseRef.get)
+
+private def handleSipTlsEth (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (eth : @& ByteArray) : BaseIO Unit := do
+  let ph ← sipTlsPhaseRef.get
+  if ph == 0 then return ()
+  let dstIp ← sipTlsDstIpRef.get
+  let myIp ← sipTlsMyIpRef.get
+  let dstPort ← sipTlsPortRef.get
+  let sport ← sipTlsSportRef.get
+  let some seg := Beeper.parseTcpSegmentMeta eth dstIp myIp dstPort sport | return ()
+  let segFlags := seg.flags
+  let segSeq := seg.seq
+  let segAck := seg.ack
+  let segTOff := seg.tOff
+  let segLen := seg.len
+  if (segFlags &&& 0x04) != 0 then
+    closeSipTlsSess wRef false
+    sipTlsNextTryRef.set ((← Hal.timeMs) + 3000)
+    return ()
+  if ph == 1 then
+    let mySeq0 ← sipTlsMySeqRef.get
+    if (segFlags &&& 0x12) == 0x12 && segAck == mySeq0 then
+      let w ← wRef.get
+      let srvSeq0 := segSeq + 1
+      sipTlsSrvSeqRef.set srvSeq0
+      let ackFrm := Beeper.buildIpv4TcpFrame (← sipTlsDstMacHiRef.get) (← sipTlsDstMacLoRef.get)
+        w.myMacHi w.myMacLo myIp dstIp sport dstPort mySeq0 srvSeq0 0x10 32768 (ByteArray.emptyWithCapacity 0)
+      let _ ← WifiKexec.txEthFrame wRef ackFrm
+      let sipHost ← sipHostRef.get
+      let spkiPin ← sipSpkiPinRef.get
+      Tls13.setBufBases sipTlsArenaPa sipTlsRxPa sipTlsTxPa
+      let _ ← Tls13.tlsInit 0
+      if spkiPin.size == 32 then
+        Tls13.writeRxBytes 0 spkiPin
+        let _ ← Tls13.tlsSetPinRx
+        Tls13.zeroRx 64
+      Tls13.zeroRx 192
+      Tls13.writeRxBytes 0 sipHost
+      let ticks ← Hal.cntpct
+      let rxPa := sipTlsRxPa
+      for wi in [:8] do
+        Hal.wr64 (rxPa + (128 + wi * 8).toUInt64) (ticks ^^^ (wi.toUInt64 * 0x9E3779B97F4A7C15) ^^^ w.devKey)
+      let chLen := (← Tls13.tlsBuildClientHelloRx sipHost.size.toUInt32).toNat
+      Tls13.zeroRx 192
+      if chLen == 0 then
+        closeSipTlsSess wRef false
+        sipTlsNextTryRef.set ((← Hal.timeMs) + 5000)
+        return ()
+      let chBytes ← Tls13.readTxBytes chLen
+      Tls13.zeroTx chLen
+      sendTcpChunkOnSipTls wRef chBytes
+      sipTlsRxLenRef.set 0
+      sipTlsPhaseRef.set 2
+      Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
+  else
+    let srvSeq ← sipTlsSrvSeqRef.get
+    if segLen > 0 then
+      if segSeq == srvSeq then
+        let srvSeq' := srvSeq + segLen.toUInt32
+        sipTlsSrvSeqRef.set srvSeq'
+        let w ← wRef.get
+        let ackFrm := Beeper.buildIpv4TcpFrame (← sipTlsDstMacHiRef.get) (← sipTlsDstMacLoRef.get)
+          w.myMacHi w.myMacLo myIp dstIp sport dstPort (← sipTlsMySeqRef.get) srvSeq' 0x10 32768 (ByteArray.emptyWithCapacity 0)
+        let _ ← WifiKexec.txEthFrame wRef ackFrm
+        Tls13.setBufBases sipTlsArenaPa sipTlsRxPa sipTlsTxPa
+        let closed ← feedSipTlsLoop wRef eth segTOff segLen 0 ph
+        Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
+        if !closed then
+          drainSipTlsMsgs wRef isStallion 4
+        if closed then
+          closeSipTlsSess wRef false
+          sipTlsNextTryRef.set ((← Hal.timeMs) + 3000)
+      else
+        let w ← wRef.get
+        let ackFrm := Beeper.buildIpv4TcpFrame (← sipTlsDstMacHiRef.get) (← sipTlsDstMacLoRef.get)
+          w.myMacHi w.myMacLo myIp dstIp sport dstPort (← sipTlsMySeqRef.get) srvSeq 0x10 32768 (ByteArray.emptyWithCapacity 0)
+        let _ ← WifiKexec.txEthFrame wRef ackFrm
+    if (segFlags &&& 0x01) != 0 then
+      closeSipTlsSess wRef false
+      sipTlsNextTryRef.set ((← Hal.timeMs) + 3000)
+
+def onRxEth (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (eth : @& ByteArray) : BaseIO Unit := do
+  if (← sipModeRef.get) == 2 then
+    handleSipTlsEth wRef isStallion eth
+  if eth.size < 42 || eth.size > 1518 then return ()
+  if eth.get! 12 != 0x08 || eth.get! 13 != 0x00 then return ()
+  if (eth.get! 14 &&& 0xF0) != 0x40 || (eth.get! 14 &&& 0x0F) < 5 then return ()
+  if eth.get! 23 != 17 then return ()
+  let ihlBytes := (eth.get! 14 &&& 0x0F).toNat * 4
+  let udpOff := 14 + ihlBytes
+  if eth.size < udpOff + 8 then return ()
+  let dstPort := ((eth.get! (udpOff + 2)).toUInt32 <<< 8) ||| (eth.get! (udpOff + 3)).toUInt32
+  let gwPort32 := (← gwPortRef.get).toUInt32
+  if dstPort != 5060 && dstPort != 5062 && dstPort != gwPort32 then return ()
+
+  SipPhone.loadRxFrame eth
+  let srcMacHi : UInt32 := ((eth.get! 6).toUInt32 <<< 8) ||| (eth.get! 7).toUInt32
+  let srcMacLo : UInt32 := ((eth.get! 8).toUInt32 <<< 24) ||| ((eth.get! 9).toUInt32 <<< 16) |||
+                           ((eth.get! 10).toUInt32 <<< 8) ||| (eth.get! 11).toUInt32
+  let srcIp : UInt32 := SiloPlatform.read32Be eth 26
+  if srcIp != 0 && srcIp == (← gwIpRef.get) then
+    gwMacHiRef.set srcMacHi
+    gwMacLoRef.set srcMacLo
+
+  if dstPort == 5062 then
+    if (← callStateRef.get) == 3 then
+      let rr ← SipPhone.parseRtpPcmu eth.size.toUInt32 5062
+      if (rr >>> 63) != 0 then
+        let prevRx ← rtpRxPktsRef.get
+        let rxN := prevRx + 1
+        rtpRxPktsRef.set rxN
+        if rxN == 1 || (rxN % 25) == 0 then
+          uiDirtyRef.set true
+    return ()
+
+  handleSipPacketInRxBuf wRef isStallion eth.size.toUInt32 srcMacHi srcMacLo srcIp
+
 def tick (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO (Bool × Bool) := do
   let w ← wRef.get
+  let now ← Hal.timeMs
+  let mode ← sipModeRef.get
+  if w.active && w.dhcpIp != 0 && (← gwIpRef.get) == 0 && (← sipHostRef.get).size > 0 && now >= (← sipNextDnsMsRef.get) then
+    sipNextDnsMsRef.set (now + 5000)
+    match ← Beeper.resolveDnsA wRef (← sipHostRef.get) with
+    | some ip => gwIpRef.set ip
+    | none => pure ()
   let gwIp ← gwIpRef.get
   if w.active && w.dhcpIp != 0 && gwIp != 0 then
-    let now ← Hal.timeMs
+    if mode == 2 && (← sipTlsPhaseRef.get) == 0 && now >= (← sipTlsNextTryRef.get) then
+      match ← resolveGwMac wRef gwIp with
+      | some (dMacHi, dMacLo) =>
+        let sport ← nextSipTlsPort
+        let dport := let p := (← gwPortRef.get); if p == 0 then 5061 else p
+        let iss : UInt32 := 0x53540000 + ((← Hal.cntpct) &&& 0xFFFF).toUInt32
+        let synFrm := Beeper.buildIpv4TcpFrame dMacHi dMacLo w.myMacHi w.myMacLo w.dhcpIp gwIp
+          sport dport iss 0 0x02 32768 (ByteArray.emptyWithCapacity 0)
+        let _ ← WifiKexec.txEthFrame wRef synFrm
+        sipTlsDstMacHiRef.set dMacHi
+        sipTlsDstMacLoRef.set dMacLo
+        sipTlsDstIpRef.set gwIp
+        sipTlsMyIpRef.set w.dhcpIp
+        sipTlsSportRef.set sport
+        sipTlsPortRef.set dport
+        sipTlsMySeqRef.set (iss + 1)
+        sipTlsPhaseRef.set 1
+      | none =>
+        sipTlsNextTryRef.set (now + 3000)
     let rSt ← regStateRef.get
     let lastReg ← lastRegMsRef.get
     let dueReg :=
       rSt == 0 ||
       (rSt != 2 && now - lastReg >= 10000) ||
       (rSt == 2 && now - lastReg >= 45000)
-    if dueReg then
+    if dueReg && (mode != 2 || (← sipTlsPhaseRef.get) == 3) then
       let _ ← sendRegister wRef
+    if (mode == 1 || mode == 2) && now >= (← sipNextKaMsRef.get) then
+      sipNextKaMsRef.set (now + 25000)
+      let ka := "\r\n\r\n".toUTF8
+      if mode == 2 && (← sipTlsPhaseRef.get) == 3 then
+        let _ ← sendSipTlsAppBytes wRef ka
+      else if mode == 1 then
+        match ← resolveGwMac wRef gwIp with
+        | some (dMacHi, dMacLo) =>
+          let dport := let p := (← gwPortRef.get); if p == 0 then 5060 else p
+          let kaFrm := Beeper.buildIpv4UdpFrame dMacHi dMacLo w.myMacHi w.myMacLo w.dhcpIp gwIp 5060 dport ka
+          let _ ← WifiKexec.txEthFrame wRef kaFrm
+        | none => pure ()
 
     let cs ← callStateRef.get
     if cs == 5 then
@@ -553,6 +1010,23 @@ def statusString : BaseIO String := do
     " rtpTx=" ++ Nat.repr txP.toNat ++
     " elapsed=" ++ Nat.repr el.toNat ++
     " audio=" ++ (if aud then "1" else "0") ++ "\n"
+
+def exportPersistCfg : BaseIO (UInt8 × UInt32 × UInt16 × ByteArray × ByteArray × ByteArray × ByteArray × ByteArray) := do
+  return (← sipModeRef.get, ← gwIpRef.get, ← gwPortRef.get,
+    ← sipHostRef.get, ← sipDomainRef.get, ← sipUserRef.get, ← sipPassRef.get, ← sipSpkiPinRef.get)
+
+def importPersistCfg (sipMode : UInt8) (gwIp : UInt32) (gwPort : UInt16)
+    (sipHost sipDomain sipUser sipPass sipSpkiPin : @& ByteArray) : BaseIO Unit := do
+  sipModeRef.set sipMode
+  gwIpRef.set gwIp
+  gwPortRef.set (if gwPort == 0 then (if sipMode == 2 then 5061 else 5060) else gwPort)
+  gwMacHiRef.set 0
+  gwMacLoRef.set 0
+  sipHostRef.set sipHost
+  sipDomainRef.set sipDomain
+  sipUserRef.set sipUser
+  sipPassRef.set sipPass
+  sipSpkiPinRef.set sipSpkiPin
 
 end VoiceCall
 

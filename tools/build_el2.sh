@@ -70,6 +70,7 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/Hal.c"
   ".lake/build/ir/SiloEl2/Fdt.c"
   ".lake/build/ir/SiloEl2/Console.c"
+  ".lake/build/ir/SiloEl2/Power.c"
   ".lake/build/ir/SiloEl2/Oled.c"
   ".lake/build/ir/SiloEl2/Touch.c"
   ".lake/build/ir/SiloEl2/Usb.c"
@@ -95,6 +96,7 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/CameraCsis.c"
   ".lake/build/ir/SiloEl2/CameraDebayer.c"
   ".lake/build/ir/SiloEl2/Camera.c"
+  ".lake/build/ir/SiloEl2/NvConfig.c"
   ".lake/build/ir/SiloEl2/Core.c"
 )
 

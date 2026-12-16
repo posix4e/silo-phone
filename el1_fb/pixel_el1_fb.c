@@ -95,8 +95,10 @@ struct el1_beeper_shm {
 struct el1_beeper_req {
     uint8_t chat_idx;
     uint8_t msg_len;
-    uint8_t rsvd[2];
+    uint8_t recip_len;
+    uint8_t kind; /* 0=reply existing chat, 1=start new chat/SMS */
     char    msg[128];
+    char    recip[48];
 };
 
 _Static_assert(sizeof(struct el1_beeper_chat_shm) == 160u, "beeper_chat_shm 160 B");
@@ -133,16 +135,21 @@ struct el1_ui_state {
     uint32_t    last_wifi_gen;
     char        wifi_sel_ssid[33];
     char        wifi_pw[65];
-    uint8_t     beeper_view;    /* 0=Inbox, 1=Thread + Reply Keyboard */
+    uint8_t     beeper_view;    /* 0=Inbox, 1=Thread + Reply Keyboard, 2=New Chat/SMS Compose */
     uint8_t     beeper_sel_idx;
     uint8_t     beeper_kbd_mode;
     uint8_t     beeper_msg_len;
+    uint8_t     beeper_recip_len;
+    uint8_t     beeper_compose_field; /* 0=To, 1=Message */
     uint8_t     last_beeper_view;
     uint8_t     last_beeper_sel;
     uint8_t     last_beeper_kbd;
     uint8_t     last_beeper_len;
+    uint8_t     last_beeper_recip_len;
+    uint8_t     last_beeper_compose_field;
     uint32_t    last_beeper_gen;
     char        beeper_msg[121];
+    char        beeper_recip[49];
     ln_fb_ctx_t ctx;
     char        json_buf[EL1_JSON_BUF_CAP];
 };
@@ -414,12 +421,17 @@ static int init_persistent_state(struct el1_ui_state * st, const ln_fb_config_t 
     st->beeper_sel_idx = 0u;
     st->beeper_kbd_mode = 0u;
     st->beeper_msg_len = 0u;
+    st->beeper_recip_len = 0u;
+    st->beeper_compose_field = 0u;
     st->last_beeper_view = 0xFFu;
     st->last_beeper_sel = 0xFFu;
     st->last_beeper_kbd = 0xFFu;
     st->last_beeper_len = 0xFFu;
+    st->last_beeper_recip_len = 0xFFu;
+    st->last_beeper_compose_field = 0xFFu;
     st->last_beeper_gen = 0xFFFFFFFFu;
     memset(st->beeper_msg, 0, sizeof(st->beeper_msg));
+    memset(st->beeper_recip, 0, sizeof(st->beeper_recip));
     memset(st->json_buf, 0, sizeof(st->json_buf));
     return init_ctx_in_arena(&st->ctx, cfg, a);
 }
@@ -454,12 +466,12 @@ static void jb_raw(struct jbuf * j, const char * s) {
 static void jb_qstr(struct jbuf * j, const char * s) {
     jb_ch(j, '"');
     while (*s && !j->overflow) {
-        char c = *s++;
+        unsigned char c = (unsigned char)(*s++);
         if (c == '"' || c == '\\') {
             jb_ch(j, '\\');
-            jb_ch(j, c);
-        } else if ((unsigned char)c >= 0x20u && (unsigned char)c <= 0x7Eu) {
-            jb_ch(j, c);
+            jb_ch(j, (char)c);
+        } else if (c >= 0x20u && c != 0x7Fu) {
+            jb_ch(j, (char)c);
         } else {
             jb_ch(j, ' ');
         }
@@ -588,15 +600,39 @@ static void build_net_summary(uint32_t cell_up, uint32_t wifi_ready, uint32_t pi
     jb_raw(j, "\"}");
 }
 
+static uint32_t utf8_safe_prefix_len(const char * s, uint32_t max_len) {
+    uint32_t n = 0u;
+    while (n < max_len && s[n] != '\0') n++;
+    while (n > 0u && (((uint8_t)s[n] & 0xC0u) == 0x80u)) n--;
+    if (n > 0u && ((uint8_t)s[n - 1u] >= 0xC0u)) {
+        uint8_t lead = (uint8_t)s[n - 1u];
+        uint32_t need = (lead >= 0xF0u) ? 4u : ((lead >= 0xE0u) ? 3u : 2u);
+        if (n + need - 1u > max_len || s[n] == '\0') n--;
+    }
+    return n;
+}
+
 static void jb_escaped(struct jbuf * j, const char * s, uint32_t max_len) {
     if (!s) return;
-    for (uint32_t i = 0u; i < max_len && s[i] != '\0'; i++) {
+    uint32_t lim = utf8_safe_prefix_len(s, max_len);
+    for (uint32_t i = 0u; i < lim && s[i] != '\0'; i++) {
         uint8_t ch = (uint8_t)s[i];
-        if (ch < 0x20u || ch > 0x7Eu) continue;
+        if (ch < 0x20u || ch == 0x7Fu) continue;
         if (ch == '"' || ch == '\\') {
             jb_ch(j, '\\');
         }
         jb_ch(j, (char)ch);
+    }
+}
+
+static void utf8_pop_last(char * buf, uint8_t * len_p) {
+    while (*len_p > 0u && (((uint8_t)buf[*len_p - 1u] & 0xC0u) == 0x80u)) {
+        (*len_p)--;
+        buf[*len_p] = '\0';
+    }
+    if (*len_p > 0u) {
+        (*len_p)--;
+        buf[*len_p] = '\0';
     }
 }
 
@@ -833,6 +869,7 @@ static void build_settings_screen(struct jbuf * j, const struct el1_ui_state * s
     uint32_t aoc_ready  = (uint32_t)((flags >> 6) & 1ULL);
     uint32_t sip_ok     = (uint32_t)((flags >> 7) & 1ULL);
     uint32_t bat_pct    = (uint32_t)((flags >> 24) & 0xFFULL);
+    int      bat_chg    = (int)((flags >> 12) & 1ULL);
 
     uint32_t s2_modem = (uint32_t)((pack70 >> 32) & 0xFULL);
     uint32_t s2_wifi  = (uint32_t)((pack70 >> 36) & 0xFULL);
@@ -890,7 +927,7 @@ static void build_settings_screen(struct jbuf * j, const struct el1_ui_state * s
     jb_labeled(j, "SIP Trunk", sip_ok ? "SIP REG OK" : (wifi_ready ? "Standby" : "Offline")); jb_ch(j, ',');
     jb_labeled(j, "AoC Audio", aoc_ready ? "Ready" : "Muted / Init"); jb_ch(j, ',');
     jb_raw(j, "{\"label\":\"Battery\",\"t\":\"labeled\",\"value\":\"");
-    if (bat_pct <= 100u) { jb_u64(j, bat_pct); jb_ch(j, '%'); }
+    if (bat_pct <= 100u) { jb_u64(j, bat_pct); jb_ch(j, '%'); if (bat_chg) jb_raw(j, " (CHG)"); }
     else { jb_raw(j, "--"); }
     jb_raw(j, "\"},{\"t\":\"divider\"},{\"c\":[");
     jb_button(j, "Boot 5G Modem", "primary", !airplane);
@@ -995,9 +1032,11 @@ static void append_u32_buf(char * out, uint32_t * p, uint32_t cap, uint32_t v) {
 }
 
 static void append_ascii_buf(char * out, uint32_t * p, uint32_t cap, const char * s, uint32_t max_in) {
-    for (uint32_t i = 0u; i < max_in && s[i] != '\0' && *p + 1u < cap; i++) {
+    uint32_t room = (*p + 1u < cap) ? (cap - 1u - *p) : 0u;
+    uint32_t lim = utf8_safe_prefix_len(s, (max_in < room) ? max_in : room);
+    for (uint32_t i = 0u; i < lim && s[i] != '\0' && *p + 1u < cap; i++) {
         uint8_t c = (uint8_t)s[i];
-        out[(*p)++] = (c >= 0x20u && c <= 0x7Eu) ? (char)c : ' ';
+        out[(*p)++] = (c >= 0x20u && c != 0x7Fu) ? (char)c : ' ';
     }
 }
 
@@ -1028,6 +1067,52 @@ static void build_beeper_screen(struct jbuf * j, const struct el1_ui_state * st,
     int has_bshm = (bshm && bshm->magic == EL1_BEEPER_SHM_MAGIC);
     uint32_t chat_cnt = has_bshm ? (uint32_t)bshm->chat_cnt : 0u;
     if (chat_cnt > 6u) chat_cnt = 6u;
+
+    if (st->beeper_view == 2u) {
+        char to_disp[56];
+        if (st->beeper_recip_len == 0u) {
+            const char * ph = "e.g. +15551234567";
+            uint32_t k = 0u;
+            while (ph[k] != '\0') { to_disp[k] = ph[k]; k++; }
+            to_disp[k] = '\0';
+        } else {
+            uint32_t n = (st->beeper_recip_len <= 48u) ? (uint32_t)st->beeper_recip_len : 48u;
+            for (uint32_t k = 0u; k < n; k++) to_disp[k] = st->beeper_recip[k];
+            if (st->beeper_compose_field == 0u) to_disp[n++] = '_';
+            to_disp[n] = '\0';
+        }
+        char body_disp[128];
+        if (st->beeper_msg_len == 0u) {
+            const char * ph = "Tap Body Field + type message";
+            uint32_t k = 0u;
+            while (ph[k] != '\0') { body_disp[k] = ph[k]; k++; }
+            body_disp[k] = '\0';
+        } else {
+            uint32_t n = (st->beeper_msg_len <= 120u) ? (uint32_t)st->beeper_msg_len : 120u;
+            for (uint32_t k = 0u; k < n; k++) body_disp[k] = st->beeper_msg[k];
+            if (st->beeper_compose_field == 1u) body_disp[n++] = '_';
+            body_disp[n] = '\0';
+        }
+        int can_send = (st->beeper_recip_len > 0u && st->beeper_msg_len > 0u);
+        jb_raw(j, "{\"back\":false,\"c\":[{\"c\":[");
+        jb_raw(j, "{\"c\":[{\"c\":[");
+        jb_button(j, "< Back", "plain", 1);
+        jb_ch(j, ',');
+        jb_button(j, "To Field", (st->beeper_compose_field == 0u) ? "primary" : "secondary", 1);
+        jb_ch(j, ',');
+        jb_button(j, "Body Field", (st->beeper_compose_field == 1u) ? "primary" : "secondary", 1);
+        jb_raw(j, "],\"t\":\"row\"},");
+        jb_labeled_esc(j, "Recipient", to_disp, 52u);
+        jb_ch(j, ',');
+        jb_labeled_esc(j, "Message", body_disp, 124u);
+        jb_ch(j, ',');
+        jb_raw(j, "{\"c\":[");
+        jb_button(j, "Start Chat", "primary", can_send);
+        jb_raw(j, "],\"t\":\"row\"}],\"footer\":\"Starts new SMS/chat over Beeper/Twilio Hub\",\"header\":\"New Message\",\"t\":\"section\"},");
+        build_kbd_section(j, st->beeper_kbd_mode, "START");
+        jb_raw(j, "],\"t\":\"list\"}],\"depth\":1,\"largeTitle\":false,\"refreshable\":false,\"t\":\"screen\",\"title\":\"Compose\"}");
+        return;
+    }
 
     if (st->beeper_view == 1u && has_bshm && st->beeper_sel_idx < chat_cnt) {
         const struct el1_beeper_chat_shm * cur = &bshm->chats[st->beeper_sel_idx];
@@ -1105,8 +1190,11 @@ static void build_beeper_screen(struct jbuf * j, const struct el1_ui_state * st,
         jb_ch(j, ',');
     }
     build_net_summary(cell_up, wifi_rdy, ping_rtt, http_st, j);
-    jb_raw(j, ",{\"t\":\"divider\"},");
+    jb_raw(j, ",{\"t\":\"divider\"},{\"c\":[");
     jb_button(j, "Refresh Beeper", "primary", 1);
+    jb_ch(j, ',');
+    jb_button(j, "New SMS", "secondary", 1);
+    jb_raw(j, "],\"t\":\"row\"}");
     jb_raw(j, "],\"footer\":\"Live Beeper Direct Sync status\",\"header\":\"Inbox\",\"t\":\"section\"},");
 
     jb_raw(j, "{\"c\":[");
@@ -1134,6 +1222,7 @@ static void build_vault_screen(struct jbuf * j, uint64_t flags, uint64_t pack70,
     int lockdown       = (int)((flags >> 0) & 1ULL);
     int aoc_ready      = (int)((flags >> 6) & 1ULL);
     uint32_t bat_pct   = (uint32_t)((flags >> 24) & 0xFFULL);
+    int      bat_chg   = (int)((flags >> 12) & 1ULL);
     uint32_t s2_modem  = (uint32_t)((pack70 >> 32) & 0xFULL);
     uint32_t s2_wifi   = (uint32_t)((pack70 >> 36) & 0xFULL);
     uint32_t s2_cam    = (uint32_t)((pack70 >> 40) & 0xFULL);
@@ -1145,7 +1234,7 @@ static void build_vault_screen(struct jbuf * j, uint64_t flags, uint64_t pack70,
     jb_labeled(j, "EL1 Cage", "32 MiB (Disjoint)"); jb_ch(j, ',');
     jb_labeled(j, "AoC Audio", aoc_ready ? "Ready" : "Muted / Init"); jb_ch(j, ',');
     jb_raw(j, "{\"label\":\"Battery\",\"t\":\"labeled\",\"value\":\"");
-    if (bat_pct <= 100u) { jb_u64(j, bat_pct); jb_ch(j, '%'); }
+    if (bat_pct <= 100u) { jb_u64(j, bat_pct); jb_ch(j, '%'); if (bat_chg) jb_raw(j, " (CHG)"); }
     else { jb_raw(j, "--"); }
     jb_raw(j, "\"},");
     jb_labeled(j, "MODEM", s2mpu_label(s2_modem)); jb_ch(j, ',');
@@ -1379,6 +1468,74 @@ static void dispatch_tap(struct el1_ui_state * st, volatile uint64_t * shm,
             st->call_route ^= 1u;
         }
     } else if (st->selected_tab == 1u) {
+        if (st->beeper_view == 2u) {
+            if (str_eq_el1(lbl, "< Back")) {
+                st->beeper_view = 0u;
+                st->beeper_msg_len = 0u;
+                st->beeper_recip_len = 0u;
+                zeroize_volatile_el1(st->beeper_msg, sizeof(st->beeper_msg));
+                zeroize_volatile_el1(st->beeper_recip, sizeof(st->beeper_recip));
+                reset_el1_scroll(st);
+            } else if (str_eq_el1(lbl, "To Field")) {
+                st->beeper_compose_field = 0u;
+            } else if (str_eq_el1(lbl, "Body Field")) {
+                st->beeper_compose_field = 1u;
+            } else if (str_eq_el1(lbl, "Aa")) {
+                st->beeper_kbd_mode = 1u;
+            } else if (str_eq_el1(lbl, "aa") || str_eq_el1(lbl, "abc")) {
+                st->beeper_kbd_mode = 0u;
+            } else if (str_eq_el1(lbl, "SYM")) {
+                st->beeper_kbd_mode = 2u;
+            } else if (str_eq_el1(lbl, "SPC")) {
+                if (st->beeper_compose_field == 1u && st->beeper_msg_len < 120u) {
+                    st->beeper_msg[st->beeper_msg_len++] = ' ';
+                    st->beeper_msg[st->beeper_msg_len] = '\0';
+                }
+            } else if (str_eq_el1(lbl, "<=")) {
+                if (st->beeper_compose_field == 0u) utf8_pop_last(st->beeper_recip, &st->beeper_recip_len);
+                else utf8_pop_last(st->beeper_msg, &st->beeper_msg_len);
+            } else if (str_eq_el1(lbl, "CLR")) {
+                if (st->beeper_compose_field == 0u) {
+                    st->beeper_recip_len = 0u;
+                    zeroize_volatile_el1(st->beeper_recip, sizeof(st->beeper_recip));
+                } else {
+                    st->beeper_msg_len = 0u;
+                    zeroize_volatile_el1(st->beeper_msg, sizeof(st->beeper_msg));
+                }
+            } else if (str_eq_el1(lbl, "Start Chat") || str_eq_el1(lbl, "START")) {
+                if (st->beeper_recip_len > 0u && st->beeper_msg_len > 0u) {
+                    struct el1_beeper_req * br =
+                        (struct el1_beeper_req *)((uint8_t *)(uintptr_t)shm + EL1_BEEPER_REQ_OFF);
+                    uint32_t ml = (st->beeper_msg_len <= 120u) ? (uint32_t)st->beeper_msg_len : 120u;
+                    uint32_t rl = (st->beeper_recip_len <= 48u) ? (uint32_t)st->beeper_recip_len : 48u;
+                    br->chat_idx = 0u;
+                    br->msg_len = (uint8_t)ml;
+                    br->recip_len = (uint8_t)rl;
+                    br->kind = 1u;
+                    for (uint32_t k = 0u; k < ml; k++) br->msg[k] = st->beeper_msg[k];
+                    for (uint32_t k = ml; k < 128u; k++) br->msg[k] = '\0';
+                    for (uint32_t k = 0u; k < rl; k++) br->recip[k] = st->beeper_recip[k];
+                    for (uint32_t k = rl; k < 48u; k++) br->recip[k] = '\0';
+                    __asm__ __volatile__("dmb ish" ::: "memory");
+                    st->beeper_msg_len = 0u;
+                    st->beeper_recip_len = 0u;
+                    st->beeper_view = 0u;
+                    zeroize_volatile_el1(st->beeper_msg, sizeof(st->beeper_msg));
+                    zeroize_volatile_el1(st->beeper_recip, sizeof(st->beeper_recip));
+                    reset_el1_scroll(st);
+                    *out_action_id = 21ULL;
+                }
+            } else if ((uint8_t)lbl[0] >= 0x20u && (uint8_t)lbl[0] <= 0x7Eu && lbl[1] == '\0') {
+                if (st->beeper_compose_field == 0u && st->beeper_recip_len < 48u) {
+                    st->beeper_recip[st->beeper_recip_len++] = lbl[0];
+                    st->beeper_recip[st->beeper_recip_len] = '\0';
+                } else if (st->beeper_compose_field == 1u && st->beeper_msg_len < 120u) {
+                    st->beeper_msg[st->beeper_msg_len++] = lbl[0];
+                    st->beeper_msg[st->beeper_msg_len] = '\0';
+                }
+            }
+            return;
+        }
         if (st->beeper_view == 1u) {
             if (str_eq_el1(lbl, "< Back")) {
                 st->beeper_view = 0u;
@@ -1400,9 +1557,7 @@ static void dispatch_tap(struct el1_ui_state * st, volatile uint64_t * shm,
                     st->beeper_msg[st->beeper_msg_len] = '\0';
                 }
             } else if (str_eq_el1(lbl, "<=")) {
-                if (st->beeper_msg_len > 0u) {
-                    st->beeper_msg[--st->beeper_msg_len] = '\0';
-                }
+                utf8_pop_last(st->beeper_msg, &st->beeper_msg_len);
             } else if (str_eq_el1(lbl, "CLR")) {
                 st->beeper_msg_len = 0u;
                 zeroize_volatile_el1(st->beeper_msg, sizeof(st->beeper_msg));
@@ -1413,8 +1568,8 @@ static void dispatch_tap(struct el1_ui_state * st, volatile uint64_t * shm,
                     uint32_t ml = (st->beeper_msg_len <= 120u) ? (uint32_t)st->beeper_msg_len : 120u;
                     br->chat_idx = st->beeper_sel_idx;
                     br->msg_len = (uint8_t)ml;
-                    br->rsvd[0] = 0u;
-                    br->rsvd[1] = 0u;
+                    br->recip_len = 0u;
+                    br->kind = 0u;
                     for (uint32_t k = 0u; k < ml; k++) br->msg[k] = st->beeper_msg[k];
                     for (uint32_t k = ml; k < 128u; k++) br->msg[k] = '\0';
                     __asm__ __volatile__("dmb ish" ::: "memory");
@@ -1433,6 +1588,15 @@ static void dispatch_tap(struct el1_ui_state * st, volatile uint64_t * shm,
         }
         if (str_eq_el1(lbl, "Refresh Beeper") || str_eq_el1(lbl, "Refresh Network")) {
             *out_action_id = 16ULL;
+        } else if (str_eq_el1(lbl, "New SMS")) {
+            st->beeper_view = 2u;
+            st->beeper_compose_field = 0u;
+            st->beeper_kbd_mode = 2u;
+            st->beeper_msg_len = 0u;
+            st->beeper_recip_len = 0u;
+            zeroize_volatile_el1(st->beeper_msg, sizeof(st->beeper_msg));
+            zeroize_volatile_el1(st->beeper_recip, sizeof(st->beeper_recip));
+            reset_el1_scroll(st);
         } else if (lbl[0] >= '1' && lbl[0] <= '6' && lbl[1] == '.' &&
                    bshm && bshm->magic == EL1_BEEPER_SHM_MAGIC) {
             uint32_t ci = (uint32_t)(lbl[0] - '1');
@@ -1551,6 +1715,8 @@ static void run_interactive_cmd(volatile uint64_t * shm, uint64_t guest_base, ui
                         st->last_beeper_sel != st->beeper_sel_idx ||
                         st->last_beeper_kbd != st->beeper_kbd_mode ||
                         st->last_beeper_len != st->beeper_msg_len ||
+                        st->last_beeper_recip_len != st->beeper_recip_len ||
+                        st->last_beeper_compose_field != st->beeper_compose_field ||
                         st->last_beeper_gen != cur_bgen);
 
     int render_ok = 1;
@@ -1575,6 +1741,8 @@ static void run_interactive_cmd(volatile uint64_t * shm, uint64_t guest_base, ui
             st->last_beeper_sel = st->beeper_sel_idx;
             st->last_beeper_kbd = st->beeper_kbd_mode;
             st->last_beeper_len = st->beeper_msg_len;
+            st->last_beeper_recip_len = st->beeper_recip_len;
+            st->last_beeper_compose_field = st->beeper_compose_field;
             st->last_beeper_gen = cur_bgen;
         }
     }

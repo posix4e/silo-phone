@@ -1,10 +1,12 @@
+import SiloPlatform.Types
 import SiloEl2.Hal
 import SiloEl2.Console
 
-/-! Pure Lean 4 Tensor G4 UFS 4.0 Read-Only Host Controller Driver (`ufs@13200000`).
+/-! Pure Lean 4 Tensor G4 UFS 4.0 Host Controller Driver (`ufs@13200000`).
 
-- Strictly READ-ONLY: zero SCSI WRITE(10), zero flash writes, zero destructive `HCE=0` resets
-  during normal probes/reads.
+- Strictly guarded `WRITE(10)`: allowed ONLY on LUN 0, LBA >= 34, strictly inside GPT allowlisted
+  non-critical partition (`klog`), with `SILO_NV1` header magic + read-before-write safety check +
+  read-back verification.
 - Gates all MMIO on `!isQemuVirt`.
 - Uses linear (`@*`) `Hal.UfsDmaArena` (`Hal.mkUfsDmaArena`) and existing `Hal` primitives only
   (zero new `@[extern]` declarations).
@@ -113,7 +115,9 @@ def uicCmdDmeLinkStartup : UInt32 := 0x00000016
 def uicCmdDmeH8Exit      : UInt32 := 0x00000017
 
 def utrdDw0Read10   : UInt32 := 0x15000000
+def utrdDw0Write10  : UInt32 := 0x13000000
 def utrdDw0NopOut   : UInt32 := 0x11000000
+def utrdDw0NoData   : UInt32 := 0x11000000
 def utrdOcsInvalid  : UInt32 := 0x0000000F
 
 def upiuTxnNopOut   : UInt64 := 0x00
@@ -122,8 +126,13 @@ def upiuTxnQueryReq : UInt64 := 0x16
 def upiuTxnNopIn    : UInt64 := 0x20
 def upiuTxnResponse : UInt64 := 0x21
 def upiuTxnQueryRsp : UInt64 := 0x36
+def upiuFlagsNone   : UInt64 := 0x00
 def upiuFlagsRead   : UInt64 := 0x40
-def scsiOpRead10    : UInt64 := 0x28
+def upiuFlagsWrite  : UInt64 := 0x20
+def scsiOpRead10      : UInt64 := 0x28
+def scsiOpWrite10     : UInt64 := 0x2A
+def scsiOpSyncCache10 : UInt64 := 0x35
+def write10FlagsFua   : UInt64 := 0x08
 
 def queryFuncStdRead  : UInt32 := 0x00000100
 def queryFuncStdWrite : UInt32 := 0x00008100
@@ -216,6 +225,12 @@ def cmdUpiuDw0 (txn flags lun tag : UInt64) : UInt32 :=
 def read10CdbDw4 (lba : UInt64) : UInt32 :=
   packBytes4 scsiOpRead10 0 (lba >>> 24) (lba >>> 16)
 
+def write10CdbDw4 (lba : UInt64) : UInt32 :=
+  packBytes4 scsiOpWrite10 write10FlagsFua (lba >>> 24) (lba >>> 16)
+
+def syncCache10CdbDw4 (lba : UInt64) : UInt32 :=
+  packBytes4 scsiOpSyncCache10 0 (lba >>> 24) (lba >>> 16)
+
 def read10CdbDw5 (lba blocks : UInt64) : UInt32 :=
   packBytes4 (lba >>> 8) lba 0 (blocks >>> 8)
 
@@ -224,6 +239,41 @@ def read10CdbDw6 (blocks : UInt64) : UInt32 :=
 
 def isValidGptSignature (lo hi : UInt32) : Bool :=
   ((hi.toUInt64 <<< 32) ||| lo.toUInt64) == gptMagic
+
+def siloNv1Magic : UInt64 := 0x31564E5F4F4C4953 -- "SILO_NV1" LE
+
+/-- Strict allowlist + explicit denylist for guarded UFS WRITE(10) NV persistence.
+    Verified on Pixel 10a (`stallion`) LUN0 GPT: `klog` (`32774..36869`, 16 MiB kernel panic log).
+    Never permits GPT headers, `boot*`, `init_boot*`, `vendor_boot*`, `super`, `persist`,
+    `efs*`, `modem*`, `userdata`, `metadata`, `trusty*`, `misc`, `frp`, `fips`, or `ufs_internal`. -/
+def isAllowedNvPartitionName (name : String) : Bool :=
+  if name.startsWith "boot" || name.startsWith "init_boot" || name.startsWith "vendor_boot" ||
+     name.startsWith "modem" || name.startsWith "efs" || name.startsWith "trusty" ||
+     name.startsWith "vbmeta" || name.startsWith "dtbo" || name.startsWith "pvmfw" ||
+     name == "super" || name == "persist" || name == "userdata" || name == "metadata" ||
+     name == "misc" || name == "frp" || name == "fips" || name == "ufs_internal" then
+    false
+  else
+    name == "klog"
+
+def isSafeNvWriteLba (lun lba firstLba lastLba : UInt64) : Bool :=
+  lun == 0 && lba >= 34 && firstLba >= 34 && firstLba <= lba && lba <= lastLba
+
+def isSafeNvWriteTarget (partName : String) (lun lba firstLba lastLba : UInt64) : Bool :=
+  isAllowedNvPartitionName partName && isSafeNvWriteLba lun lba firstLba lastLba
+
+theorem nv_write_guard_proof :
+    cmdUpiuDw0 upiuTxnCommand upiuFlagsWrite 0 0 = 0x00002001 ∧
+    write10CdbDw4 1 = 0x0000082A ∧
+    syncCache10CdbDw4 1 = 0x00000035 ∧
+    utrdDw0Write10 = 0x13000000 ∧
+    utrdDw0NoData = 0x11000000 ∧
+    isSafeNvWriteLba 0 36868 32774 36869 = true ∧
+    isSafeNvWriteLba 0 1 32774 36869 = false ∧
+    isSafeNvWriteLba 0 32773 32774 36869 = false ∧
+    isSafeNvWriteLba 1 36868 32774 36869 = false ∧
+    isSafeNvWriteLba 0 36870 32774 36869 = false := by
+  decide
 
 theorem ufs_hci_offsets_and_caps_proof :
     isValidHciOffset regCap = true ∧
@@ -534,6 +584,41 @@ def stageRead10Upiu (arena : @& Hal.UfsDmaArena) (dataPhysBase lun lba blocks : 
   fillPrdt4kLoop prdtPa 0 blocks dataPhysBase
   return true
 
+/-- Stages a single-block (4096-byte) SCSI `WRITE(10)` UPIU at `arena` without zeroing `dataPhysBase`. -/
+def stageWrite10Upiu (arena : @& Hal.UfsDmaArena) (dataPhysBase lun lba : UInt64) : BaseIO Bool := do
+  if lun != 0 || lba < 34 || dataPhysBase == 0 || (dataPhysBase &&& 0xFFF) != 0 then
+    return false
+  writeUtrdSlot0 arena utrdDw0Write10 utrdDw6Rsp utrdDw7Prdt1
+  let cmdPa := arenaCmdPa arena
+  let rspPa := arenaRspPa arena
+  let prdtPa := arenaPrdtPa arena
+  Hal.memzero cmdPa 64
+  Hal.memzero rspPa 64
+  Hal.memzero prdtPa 128
+  Hal.wr32LeMem (cmdPa + 0x00) (cmdUpiuDw0 upiuTxnCommand upiuFlagsWrite lun 0)
+  Hal.wr32LeMem (cmdPa + 0x0C) ufsBlockSizeBe
+  Hal.wr32LeMem (cmdPa + 0x10) (write10CdbDw4 lba)
+  Hal.wr32LeMem (cmdPa + 0x14) (read10CdbDw5 lba 1)
+  Hal.wr32LeMem (cmdPa + 0x18) read10CdbDw6One
+  fillPrdt4kLoop prdtPa 0 1 dataPhysBase
+  return true
+
+/-- Stages a SCSI `SYNCHRONIZE CACHE(10)` (`0x35`, `IMMED=0`) UPIU to flush device volatile cache to NAND. -/
+def stageSyncCache10Upiu (arena : @& Hal.UfsDmaArena) (lun lba blocks : UInt64) : BaseIO Bool := do
+  if lun != 0 || lba < 34 || blocks == 0 then
+    return false
+  writeUtrdSlot0 arena utrdDw0NoData utrdDw6Rsp utrdDw7Prdt0
+  let cmdPa := arenaCmdPa arena
+  let rspPa := arenaRspPa arena
+  Hal.memzero cmdPa 64
+  Hal.memzero rspPa 64
+  Hal.wr32LeMem (cmdPa + 0x00) (cmdUpiuDw0 upiuTxnCommand upiuFlagsNone lun 0)
+  Hal.wr32LeMem (cmdPa + 0x0C) 0
+  Hal.wr32LeMem (cmdPa + 0x10) (syncCache10CdbDw4 lba)
+  Hal.wr32LeMem (cmdPa + 0x14) (read10CdbDw5 lba blocks)
+  Hal.wr32LeMem (cmdPa + 0x18) (read10CdbDw6 blocks)
+  return true
+
 /-! ## 8. Slot-0 UTRL Submission, NOP OUT, READ ATTRIBUTE & SCSI READ(10) -/
 
 private def ensureLinkAwake (isQemuVirt : Bool) : BaseIO Bool := do
@@ -725,6 +810,17 @@ private def readBlockOnce (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (lun 
   if isQemuVirt then return 0
   submitSlot0Limit false arena true 1000000
 
+private def formatScsiSenseErr (arena : @& Hal.UfsDmaArena) (res txn rc stat : UInt64) : BaseIO UInt64 := do
+  let rspPa := arenaRspPa arena
+  let wKey ← Hal.rd32LeMem (rspPa + 0x24)
+  let wAsc ← Hal.rd32LeMem (rspPa + 0x2C)
+  let hcs  ← hciRd32 false regHcs
+  let senseKey := wKey.toUInt64 &&& 0x0F
+  let senseAsc := (wAsc.toUInt64 >>> 16) &&& 0xFF
+  return ((0xE7 : UInt64) <<< 56) ||| (senseAsc <<< 48) ||| (senseKey <<< 40) |||
+         (txn <<< 32) ||| (rc <<< 24) ||| (stat <<< 16) |||
+         ((hcs.toUInt64 &&& 0xFF) <<< 8) ||| (res &&& 0xFF)
+
 private partial def readBlockRetry (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     (lun lba tries : UInt64) : BaseIO UInt64 := do
   if isQemuVirt then return 0
@@ -738,15 +834,7 @@ private partial def readBlockRetry (isQemuVirt : Bool) (arena : @& Hal.UfsDmaAre
     Hal.delayMs 10
     readBlockRetry false arena lun lba (tries - 1)
   else
-    let rspPa := arenaRspPa arena
-    let wKey ← Hal.rd32LeMem (rspPa + 0x24)
-    let wAsc ← Hal.rd32LeMem (rspPa + 0x2C)
-    let hcs  ← hciRd32 false regHcs
-    let senseKey := wKey.toUInt64 &&& 0x0F
-    let senseAsc := (wAsc.toUInt64 >>> 16) &&& 0xFF
-    return ((0xE7 : UInt64) <<< 56) ||| (senseAsc <<< 48) ||| (senseKey <<< 40) |||
-           (txn <<< 32) ||| (rc <<< 24) ||| (stat <<< 16) |||
-           ((hcs.toUInt64 &&& 0xFF) <<< 8) ||| (res &&& 0xFF)
+    formatScsiSenseErr arena res txn rc stat
 
 def readBlock (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (lun lba : UInt64) : BaseIO UInt64 :=
   readBlockRetry isQemuVirt arena lun lba 6
@@ -768,19 +856,71 @@ private partial def readBlocksRetry (isQemuVirt : Bool) (arena : @& Hal.UfsDmaAr
     Hal.delayMs 10
     readBlocksRetry false arena dataPhysBase lun lba blocks (tries - 1)
   else
-    let rspPa := arenaRspPa arena
-    let wKey ← Hal.rd32LeMem (rspPa + 0x24)
-    let wAsc ← Hal.rd32LeMem (rspPa + 0x2C)
-    let hcs  ← hciRd32 false regHcs
-    let senseKey := wKey.toUInt64 &&& 0x0F
-    let senseAsc := (wAsc.toUInt64 >>> 16) &&& 0xFF
-    return ((0xE7 : UInt64) <<< 56) ||| (senseAsc <<< 48) ||| (senseKey <<< 40) |||
-           (txn <<< 32) ||| (rc <<< 24) ||| (stat <<< 16) |||
-           ((hcs.toUInt64 &&& 0xFF) <<< 8) ||| (res &&& 0xFF)
+    formatScsiSenseErr arena res txn rc stat
 
 def readBlocks (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     (dataPhysBase lun lba blocks : UInt64) : BaseIO UInt64 :=
   readBlocksRetry isQemuVirt arena dataPhysBase lun lba blocks 4
+
+private def writeBlockOnce (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (lun lba : UInt64) : BaseIO UInt64 := do
+  if isQemuVirt || lun != 0 || lba < 34 then return ((0xEC : UInt64) <<< 56)
+  let dataPa := arenaDataPa arena
+  let ok ← stageWrite10Upiu arena dataPa lun lba
+  if !ok then return ((0xE1 : UInt64) <<< 56)
+  Hal.dcacheClean dataPa ufsBlockSize
+  submitSlot0Limit false arena true 1000000
+
+private partial def writeBlockRetry (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (lun lba tries : UInt64) : BaseIO UInt64 := do
+  if isQemuVirt || lun != 0 || lba < 34 then return ((0xEC : UInt64) <<< 56)
+  let res ← writeBlockOnce false arena lun lba
+  if (res >>> 32) != 1 then return res
+  let txn  := (res >>> 24) &&& 0xFF
+  let rc   := (res >>> 16) &&& 0xFF
+  let stat := (res >>> 8) &&& 0xFF
+  if txn == upiuTxnResponse && rc == 0 && stat == 0 then return res
+  if stat == 0x02 && tries > 1 then
+    Hal.delayMs 10
+    writeBlockRetry false arena lun lba (tries - 1)
+  else
+    formatScsiSenseErr arena res txn rc stat
+
+private def syncCache10Once (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (lun lba blocks : UInt64) : BaseIO UInt64 := do
+  if isQemuVirt || lun != 0 || lba < 34 || blocks == 0 then return ((0xEC : UInt64) <<< 56)
+  let ok ← stageSyncCache10Upiu arena lun lba blocks
+  if !ok then return ((0xE1 : UInt64) <<< 56)
+  submitSlot0Limit false arena true 2000000
+
+private partial def syncCache10Retry (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (lun lba blocks tries : UInt64) : BaseIO UInt64 := do
+  if isQemuVirt then return 0
+  if lun != 0 || lba < 34 || blocks == 0 then return ((0xEC : UInt64) <<< 56)
+  let res ← syncCache10Once false arena lun lba blocks
+  if (res >>> 32) != 1 then return res
+  let txn  := (res >>> 24) &&& 0xFF
+  let rc   := (res >>> 16) &&& 0xFF
+  let stat := (res >>> 8) &&& 0xFF
+  if txn == upiuTxnResponse && rc == 0 && stat == 0 then return res
+  if stat == 0x02 && tries > 1 then
+    Hal.delayMs 10
+    syncCache10Retry false arena lun lba blocks (tries - 1)
+  else
+    formatScsiSenseErr arena res txn rc stat
+
+/-- Read-before-write safety check: existing block on flash must either carry `SILO_NV1` magic
+    or be completely erased (`all 0x00` or `all 0xFF`). Refuses any unknown/OEM block contents. -/
+def isExistingBlockSafeForNv1 (bufPa : UInt64) : BaseIO Bool := do
+  let m0 ← Hal.rd64LeMem bufPa
+  if m0 == siloNv1Magic then return true
+  let mut allZero := true
+  let mut allOnes := true
+  for i in [:512] do
+    let w ← Hal.rd64LeMem (bufPa + (i * 8).toUInt64)
+    if w != 0 then allZero := false
+    if w != 0xFFFFFFFFFFFFFFFF then allOnes := false
+    if !allZero && !allOnes then return false
+  return allZero || allOnes
 
 /-! ## 9. Read-Only GPT Header & Partition Table Scanner -/
 
@@ -860,6 +1000,146 @@ def findGptPartition (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
   let utf := targetAscii.toUTF8
   if utf.size == 0 || utf.size > 36 then return none
   scanGptBlocksLoop false arena partEntLba numEntries entrySz utf
+
+/-- Guards every SCSI `WRITE(10)` with:
+    1. Partition allowlist + explicit denylist (`isAllowedNvPartitionName`),
+    2. Live LUN0 GPT bounds check (`isSafeNvWriteTarget`),
+    3. `SILO_NV1` magic check on caller block (`blk4096`),
+    4. Read-before-write flash safety check (`isExistingBlockSafeForNv1`),
+    5. SCSI `WRITE(10)` + read-back FNV-1a verification. -/
+def writeNv1BlockGuarded (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (partName : String) (slotFromEnd : UInt64) (blk4096 : @& ByteArray) : BaseIO UInt64 := do
+  if isQemuVirt then return ((0xEC : UInt64) <<< 56) ||| 1
+  if blk4096.size != ufsBlockSize.toNat then return ((0xEC : UInt64) <<< 56) ||| 2
+  if !isAllowedNvPartitionName partName then return ((0xEC : UInt64) <<< 56) ||| 3
+  if SiloPlatform.read64Le blk4096 0 != siloNv1Magic then return ((0xEC : UInt64) <<< 56) ||| 4
+  let some (firstLba, lastLba) ← findGptPartition false arena partName
+    | return ((0xEC : UInt64) <<< 56) ||| 5
+  if lastLba < firstLba + slotFromEnd then return ((0xEC : UInt64) <<< 56) ||| 6
+  let targetLba := lastLba - slotFromEnd
+  if !isSafeNvWriteTarget partName 0 targetLba firstLba lastLba then
+    return ((0xEC : UInt64) <<< 56) ||| 7
+  let rPre ← readBlock false arena 0 targetLba
+  if (rPre >>> 32) != 1 then return rPre
+  let dataPa := arenaDataPa arena
+  if !(← isExistingBlockSafeForNv1 dataPa) then
+    return ((0xEE : UInt64) <<< 56) ||| (targetLba &&& 0xFFFFFFFF)
+  Hal.writeBytes dataPa blk4096 0 ufsBlockSize.toUInt32
+  let expHash := Hal.fnv1a64Bytes blk4096 ufsBlockSize.toNat
+  let rWr ← writeBlockRetry false arena 0 targetLba 6
+  if (rWr >>> 32) != 1 then return rWr
+  let rSync ← syncCache10Retry false arena 0 targetLba 1 6
+  if (rSync >>> 32) != 1 then return rSync
+  Hal.memzero dataPa ufsBlockSize
+  let rPost ← readBlock false arena 0 targetLba
+  if (rPost >>> 32) != 1 then return rPost
+  let gotHash ← Hal.fnv1a64Mem dataPa ufsBlockSize.toNat
+  if gotHash != expHash then
+    return ((0xEF : UInt64) <<< 56) ||| (targetLba &&& 0xFFFFFFFF)
+  return ((1 : UInt64) <<< 63) ||| targetLba
+
+def readNv1Block (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (partName : String) (slotFromEnd : UInt64) : BaseIO (Option (UInt64 × ByteArray)) := do
+  if isQemuVirt || !isAllowedNvPartitionName partName then return none
+  let some (firstLba, lastLba) ← findGptPartition false arena partName | return none
+  if lastLba < firstLba + slotFromEnd then return none
+  let targetLba := lastLba - slotFromEnd
+  if !isSafeNvWriteTarget partName 0 targetLba firstLba lastLba then return none
+  let r ← readBlock false arena 0 targetLba
+  if (r >>> 32) != 1 then return none
+  let dataPa := arenaDataPa arena
+  if (← Hal.rd64LeMem dataPa) != siloNv1Magic then return none
+  let blk ← Hal.readBytes dataPa ufsBlockSize.toUInt32
+  return some (targetLba, blk)
+
+/-- Read-only slot diagnostic for `SILO_NV1`: returns `"zero"`, `"ones"`, `"nv1(v=...,q=...)"`, or raw magic/read code. -/
+def diagNv1Slot (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (partName : String) (slotFromEnd : UInt64) : BaseIO String := do
+  if isQemuVirt || !isAllowedNvPartitionName partName then return "disallowed"
+  let some (firstLba, lastLba) ← findGptPartition false arena partName | return "nogpt"
+  if lastLba < firstLba + slotFromEnd then return "oob"
+  let targetLba := lastLba - slotFromEnd
+  if !isSafeNvWriteTarget partName 0 targetLba firstLba lastLba then return "unsafe"
+  let r ← readBlock false arena 0 targetLba
+  if (r >>> 32) != 1 then return "rd=" ++ Console.hex64Str r
+  let dataPa := arenaDataPa arena
+  let m0 ← Hal.rd64LeMem dataPa
+  if m0 == siloNv1Magic then
+    let ver ← Hal.rd32LeMem (dataPa + 8)
+    let seq ← Hal.rd32LeMem (dataPa + 12)
+    return "nv1(v=" ++ Nat.repr ver.toNat ++ ",q=" ++ Nat.repr seq.toNat ++ ")"
+  let mut allZero := true
+  let mut allOnes := true
+  for i in [:512] do
+    let w ← Hal.rd64LeMem (dataPa + (i * 8).toUInt64)
+    if w != 0 then allZero := false
+    if w != 0xFFFFFFFFFFFFFFFF then allOnes := false
+  if allZero then return "zero"
+  if allOnes then return "ones"
+  return "m=" ++ Console.hex64Str m0
+
+/-- Reads LUN0 primary GPT header (LBA 1) and returns its 16-byte DiskGUID (`+56..+71`). -/
+def readGptDiskGuid (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) : BaseIO (Option (UInt64 × UInt64)) := do
+  if isQemuVirt then return none
+  let res ← readBlock false arena 0 1
+  if (res >>> 32) != 1 then return none
+  let dataPa := arenaDataPa arena
+  let hdr ← parseGptHeader dataPa
+  if (hdr >>> 32) != 1 then return none
+  let g0 ← Hal.rd64LeMem (dataPa + 56)
+  let g1 ← Hal.rd64LeMem (dataPa + 64)
+  return some (g0, g1)
+
+private partial def readUtf16NameLoop (namePa : UInt64) (idx : UInt64) (acc : ByteArray) : BaseIO ByteArray := do
+  if idx >= 36 then return acc
+  let c ← Hal.rd16LeMem (namePa + idx * 2)
+  if c == 0 then return acc
+  let ch : UInt8 := if c >= 0x20 && c <= 0x7E then c.toUInt8 else 0x3F
+  readUtf16NameLoop namePa (idx + 1) (acc.push ch)
+
+private partial def dumpGptBlockLoop (blockPa entrySz count idx : UInt64) (acc : String) : BaseIO String := do
+  if idx >= count then return acc
+  let off := idx * entrySz
+  if off + entrySz > ufsBlockSize then return acc
+  let entPa := blockPa + off
+  let guidLo ← Hal.rd64LeMem (entPa + 0x00)
+  let guidHi ← Hal.rd64LeMem (entPa + 0x08)
+  if guidLo != 0 || guidHi != 0 then
+    let nameBa ← readUtf16NameLoop (entPa + 0x38) 0 (ByteArray.emptyWithCapacity 16)
+    let nameStr := match String.fromUTF8? nameBa with | some s => s | none => "?"
+    let firstLba ← Hal.rd64LeMem (entPa + 0x20)
+    let lastLba  ← Hal.rd64LeMem (entPa + 0x28)
+    let line := "  " ++ nameStr ++ ": " ++ Nat.repr firstLba.toNat ++ ".." ++ Nat.repr lastLba.toNat ++
+      " (" ++ Nat.repr (if lastLba >= firstLba then lastLba - firstLba + 1 else 0).toNat ++ " blks)\n"
+    dumpGptBlockLoop blockPa entrySz count (idx + 1) (acc ++ line)
+  else
+    dumpGptBlockLoop blockPa entrySz count (idx + 1) acc
+
+private partial def dumpGptBlocksLoop (arena : @& Hal.UfsDmaArena)
+    (curLba remEntries entrySz : UInt64) (acc : String) : BaseIO String := do
+  if remEntries == 0 then return acc
+  let res ← readBlock false arena 0 curLba
+  if (res >>> 32) != 1 then return acc ++ "ERR read_gpt_blk\n"
+  let maxInBlk := ufsBlockSize / entrySz
+  let inThisBlk := if remEntries < maxInBlk then remEntries else maxInBlk
+  let acc' ← dumpGptBlockLoop (arenaDataPa arena) entrySz inThisBlk 0 acc
+  dumpGptBlocksLoop arena (curLba + 1) (remEntries - inThisBlk) entrySz acc'
+
+/-- Read-only LUN0 GPT partition table dump for USB diagnostics (`'g'`). -/
+def dumpGptSummary (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) : BaseIO String := do
+  if isQemuVirt then return "GPT QEMU (no live LUN0)\n"
+  let res ← readBlock false arena 0 1
+  if (res >>> 32) != 1 then return "GPT ERR lba1\n"
+  let dataPa := arenaDataPa arena
+  let hdr ← parseGptHeader dataPa
+  if (hdr >>> 32) != 1 then return "GPT ERR invalid_hdr\n"
+  let numEntries := hdr &&& 0xFFFFFFFF
+  let partEntLba ← Hal.rd64LeMem (dataPa + gptPartEntLbaOff)
+  let entrySz := (← Hal.rd32LeMem (dataPa + gptEntSizeOff)).toUInt64
+  if entrySz < 128 || entrySz > 512 || partEntLba == 0 then return "GPT ERR bad_geom\n"
+  let capEntries := if numEntries <= 128 then numEntries else 128
+  let body ← dumpGptBlocksLoop arena partEntLba capEntries entrySz ""
+  return "GPT LUN0 (" ++ Nat.repr capEntries.toNat ++ " entries):\n" ++ body
 
 -- AOSP liblp (`super`) dynamic partition metadata constants (`metadata_format.h`)
 def lpHeaderMagic    : UInt64 := 0x414C5030 -- "0PLA"

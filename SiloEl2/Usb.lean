@@ -1,5 +1,6 @@
 import SiloEl2.Hal
 import SiloEl2.Console
+import SiloEl2.Power
 
 /-! Pure Lean 4 Tensor G4 Synopsys DWC3 USB-C Gadget Console Driver (`usb@11210000`).
 
@@ -85,7 +86,15 @@ def trbCtrlData        : UInt32 := 0x00000C53
 def devEvtDisconnect   : UInt64 := 0
 def devEvtReset        : UInt64 := 1
 def devEvtConnectDone  : UInt64 := 2
+def devEvtUlstChng     : UInt64 := 3
 def depEvtXferComplete : UInt64 := 1
+
+initialize vbusLastPresRef   : IO.Ref Bool   ← IO.mkRef true
+initialize vbusLastPollMsRef : IO.Ref UInt64 ← IO.mkRef 0
+initialize replugCountRef    : IO.Ref UInt32 ← IO.mkRef 0
+initialize txAbortCountRef   : IO.Ref UInt32 ← IO.mkRef 0
+initialize bulkInArmMsRef    : IO.Ref UInt64 ← IO.mkRef 0
+initialize devEvtDisconnRef  : IO.Ref UInt32 ← IO.mkRef 0
 def depEvtXferNotReady : UInt64 := 3
 def depEvtStatCtrlStat : UInt64 := 2
 
@@ -523,13 +532,11 @@ private def handleDeviceEvent (arena : @& Hal.UsbDmaArena) (evType : UInt64) : B
     usbWrite32 regDcfg (dcfg0 &&& 0xFFFFFC07)
     stWrite arena stDevAddr 0
     unconfigureBulkEndpoints arena
-    let st ← stRead arena stEp0State
-    if st != ep0StateSetup then
-      let r0 ← stRead arena stEp0InRscIdx
-      if r0 != 0 then
-        endEpXfer 1 r0
-        stWrite arena stEp0InRscIdx 0
-      armEp0Setup arena
+    let r0 ← stRead arena stEp0InRscIdx
+    if r0 != 0 then
+      endEpXfer 1 r0
+      stWrite arena stEp0InRscIdx 0
+    armEp0Setup arena
   else if evType == devEvtConnectDone then
     let spd := (← usbRead32 regDsts).toUInt64 &&& 0x7
     stWrite arena stSpeed spd
@@ -537,8 +544,19 @@ private def handleDeviceEvent (arena : @& Hal.UsbDmaArena) (evType : UInt64) : B
     let p0 := mkDepCfgParam0 0 ep0Mps 0 2
     let _ ← sendDepCmd 0 depCmdSetEpCfg p0 (mkDepCfgParam1 0 1) 0
     let _ ← sendDepCmd 1 depCmdSetEpCfg p0 (mkDepCfgParam1 1 1) 0
+    if (← stRead arena stEp0State) != ep0StateSetup then
+      armEp0Setup arena
   else if evType == devEvtDisconnect then
+    devEvtDisconnRef.set ((← devEvtDisconnRef.get) + 1)
     unconfigureBulkEndpoints arena
+    let dcfg0 ← usbRead32 regDcfg
+    usbWrite32 regDcfg (dcfg0 &&& 0xFFFFFC07)
+    stWrite arena stDevAddr 0
+    let r0 ← stRead arena stEp0InRscIdx
+    if r0 != 0 then
+      endEpXfer 1 r0
+      stWrite arena stEp0InRscIdx 0
+    armEp0Setup arena
 
 private def handleBulkEvent (arena : @& Hal.UsbDmaArena) (epnum evType : UInt64) : BaseIO Unit := do
   if evType != depEvtXferComplete then return ()
@@ -733,6 +751,58 @@ def usbInit (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool) : BaseIO
   let dsts ← usbRead32 regDsts
   return (gsnpsid.toUInt64 <<< (32 : UInt64)) ||| (dsts.toUInt64 &&& (0x3FFFFFFF : UInt64)) ||| (rstOk <<< (31 : UInt64))
 
+def stepVbusHotReplug (prevVbus curVbus : Bool) : UInt8 :=
+  if prevVbus && !curVbus then 1
+  else if !prevVbus && curVbus then 2
+  else 0
+
+def abortStuckBulkIn (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool) : BaseIO Unit := do
+  if (← stRead arena stBulkInBusy) == 0 then return ()
+  if !isQemuVirt then
+    let rsc ← stRead arena stBulkInRscIdx
+    if rsc != 0 then
+      endEpXfer 3 rsc
+  stWrite arena stBulkInBusy 0
+  stWrite arena stBulkInRscIdx 0
+  bulkInArmMsRef.set 0
+  txAbortCountRef.set ((← txAbortCountRef.get) + 1)
+
+private def checkVbusHotReplug (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool) : BaseIO Unit := do
+  if isQemuVirt then return ()
+  let now ← Hal.timeMs
+  let prevPoll ← vbusLastPollMsRef.get
+  if prevPoll != 0 && now < prevPoll + 250 then return ()
+  vbusLastPollMsRef.set now
+  match ← Power.readTcpcVbus false with
+  | none => return ()
+  | some curVbus =>
+    let prevVbus ← vbusLastPresRef.get
+    let act := stepVbusHotReplug prevVbus curVbus
+    if act != 0 then
+      vbusLastPresRef.set curVbus
+      if act == 1 then
+        devEvtDisconnRef.set ((← devEvtDisconnRef.get) + 1)
+        unconfigureBulkEndpoints arena
+        let dcfg0 ← usbRead32 regDcfg
+        usbWrite32 regDcfg (dcfg0 &&& 0xFFFFFC07)
+        stWrite arena stDevAddr 0
+        let dctl0 ← usbRead32 regDctl
+        usbWrite32 regDctl (dctl0 &&& (~~~dctlRunStopBit))
+      else if act == 2 then
+        replugCountRef.set ((← replugCountRef.get) + 1)
+        let dctl0 ← usbRead32 regDctl
+        usbWrite32 regDctl (dctl0 &&& (~~~dctlRunStopBit))
+        Hal.delayMs 5
+        unconfigureBulkEndpoints arena
+        let dcfg0 ← usbRead32 regDcfg
+        usbWrite32 regDcfg (dcfg0 &&& 0xFFFFFC07)
+        stWrite arena stDevAddr 0
+        let _ ← sendDepCmd 0 depCmdSetEpCfg (mkDepCfgParam0 0 64 0 2) (mkDepCfgParam1 0 1) 0
+        let _ ← sendDepCmd 1 depCmdSetEpCfg (mkDepCfgParam0 0 64 0 2) (mkDepCfgParam1 1 1) 0
+        armEp0Setup arena
+        let dctl1 ← usbRead32 regDctl
+        usbWrite32 regDctl (dctl1 ||| dctlRunStopBit)
+
 def usbTxBytes (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool) (bs : @& ByteArray) : BaseIO Bool := do
   if isQemuVirt then
     let n := if bs.size <= 512 then bs.size else 512
@@ -754,6 +824,7 @@ def usbTxBytes (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool) (bs : @& ByteArr
   let rsc ← startEpXfer arena 3 dmaBulkInTrbOff
   stWrite arena stBulkInRscIdx rsc
   stWrite arena stBulkInBusy 1
+  bulkInArmMsRef.set (← Hal.timeMs)
   return true
 
 def usbRxByte (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool) : BaseIO (Option UInt8) := do
@@ -775,10 +846,16 @@ def usbRxByte (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool) : BaseIO (Option 
   return some b
 
 private partial def waitBulkInIdle (arena : @& Hal.UsbDmaArena) (tries : UInt32) : BaseIO Bool := do
-  if (← stRead arena stBulkInBusy) == 0 then return true
-  if tries == 0 then return false
+  if (← stRead arena stBulkInBusy) == 0 then
+    bulkInArmMsRef.set 0
+    return true
+  if tries == 0 then
+    abortStuckBulkIn arena false
+    return false
   let _ ← pollEventsLoop arena 16 0
-  if (← stRead arena stBulkInBusy) == 0 then return true
+  if (← stRead arena stBulkInBusy) == 0 then
+    bulkInArmMsRef.set 0
+    return true
   Hal.delayMs 1
   waitBulkInIdle arena (tries - 1)
 
@@ -800,6 +877,7 @@ private partial def usbTxChunkLoop (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bo
   let rsc ← startEpXfer arena 3 dmaBulkInTrbOff
   stWrite arena stBulkInRscIdx rsc
   stWrite arena stBulkInBusy 1
+  bulkInArmMsRef.set (← Hal.timeMs)
   let _ ← waitBulkInIdle arena 1500
   usbTxChunkLoop arena isQemuVirt bs (off + chunk)
 
@@ -832,7 +910,12 @@ def handleConsoleCmd (isQemuVirt isStallion : Bool) (faults : UInt64) (cmd : UIn
   else if cmd == 0x3F then -- '?'
     let liveB ← Hal.heapLive
     let peakB ← Hal.heapPeak
-    return "HELP cmds=[P,?,V,M,u,w,W,S,D,B,b,c,x,r,k,a,GF,GT,GS,GJ,GB,GP,GV,F] board=" ++ board ++ " faults=" ++ Nat.repr faults.toNat ++
+    let rep ← replugCountRef.get
+    let abt ← txAbortCountRef.get
+    let dis ← devEvtDisconnRef.get
+    return "HELP cmds=[P,?,V,M,u,w,W,S,D,B,b,c,x,r,R,k,a,g,N,K,p,O,GF,GT,GS,GJ,GB,GP,GV,F] board=" ++ board ++
+      " faults=" ++ Nat.repr faults.toNat ++
+      " usb(replug=" ++ Nat.repr rep.toNat ++ ",disconn=" ++ Nat.repr dis.toNat ++ ",txAbort=" ++ Nat.repr abt.toNat ++ ")" ++
       " heap=" ++ Nat.repr liveB.toNat ++ "/" ++ Nat.repr peakB.toNat ++ "\n"
   else if cmd == 0x56 then -- 'V'
     return "VAULT 3-layer-ct=ON bincheck=STRICT board=" ++ board ++ "\n"
@@ -977,6 +1060,48 @@ private def receiveSipCfgOverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool
   if gwIp == 0 then return none
   return some (gwIp, gwPort)
 
+structure SipWanCfg where
+  mode   : UInt8
+  gwIp   : UInt32
+  gwPort : UInt16
+  host   : ByteArray
+  dom    : ByteArray
+  user   : ByteArray
+  pass   : ByteArray
+  pin    : ByteArray
+
+private def receiveSipWanCfgOverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
+    (scratchBase : UInt64) : BaseIO (Option SipWanCfg) := do
+  let hdrPa := scratchBase + 0x5A00
+  if !(← usbRxExactToMem arena isQemuVirt hdrPa 12 1500) then
+    Hal.memzero hdrPa 384
+    return none
+  let mode ← Hal.rd8 hdrPa
+  let gwIp ← Hal.rd32LeMem (hdrPa + 1)
+  let gwPort ← Hal.rd16LeMem (hdrPa + 5)
+  let hLen := (← Hal.rd8 (hdrPa + 7)).toUInt64
+  let dLen := (← Hal.rd8 (hdrPa + 8)).toUInt64
+  let uLen := (← Hal.rd8 (hdrPa + 9)).toUInt64
+  let pLen := (← Hal.rd8 (hdrPa + 10)).toUInt64
+  let hasPin := (← Hal.rd8 (hdrPa + 11)) != 0
+  if hLen > 64 || dLen > 64 || uLen > 64 || pLen > 96 then
+    Hal.memzero hdrPa 384
+    return none
+  let pinBytes : UInt64 := if hasPin then 32 else 0
+  let totalBody := pinBytes + hLen + dLen + uLen + pLen
+  let bodyPa := hdrPa + 0x10
+  if totalBody > 352 || !(← usbRxExactToMem arena isQemuVirt bodyPa totalBody 2000) then
+    Hal.memzero hdrPa 384
+    return none
+  let pin ← if hasPin then Hal.readBytes bodyPa 32 else pure (ByteArray.emptyWithCapacity 0)
+  let host ← if hLen > 0 then Hal.readBytes (bodyPa + pinBytes) hLen.toUInt32 else pure (ByteArray.emptyWithCapacity 0)
+  let dom  ← if dLen > 0 then Hal.readBytes (bodyPa + pinBytes + hLen) dLen.toUInt32 else pure (ByteArray.emptyWithCapacity 0)
+  let user ← if uLen > 0 then Hal.readBytes (bodyPa + pinBytes + hLen + dLen) uLen.toUInt32 else pure (ByteArray.emptyWithCapacity 0)
+  let pass ← if pLen > 0 then Hal.readBytes (bodyPa + pinBytes + hLen + dLen + uLen) pLen.toUInt32 else pure (ByteArray.emptyWithCapacity 0)
+  Hal.memzero hdrPa 384
+  Hal.dmb
+  return some { mode := mode, gwIp := gwIp, gwPort := gwPort, host := host, dom := dom, user := user, pass := pass, pin := pin }
+
 def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
     (scratchBase faults : UInt64)
     (guestBase : UInt64 := 0)
@@ -988,9 +1113,16 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
     (onBeeperCfg : UInt32 → UInt16 → ByteArray → BaseIO String := fun _ _ _ => pure "")
     (onSipCfg : UInt32 → UInt16 → BaseIO String := fun _ _ => pure "")
     (onBeeperPubCfg : UInt32 → UInt16 → ByteArray → ByteArray → ByteArray → BaseIO String := fun _ _ _ _ _ => pure "")
-    (onCamCap : UInt8 → BaseIO (String × Option (UInt64 × UInt64)) := fun _ => pure ("", none)) : BaseIO Unit := do
+    (onCamCap : UInt8 → BaseIO (String × Option (UInt64 × UInt64)) := fun _ => pure ("", none))
+    (onSipWanCfg : SipWanCfg → BaseIO String := fun _ => pure "") : BaseIO Unit := do
   if !isQemuVirt then
     let _ ← pollEventsLoop arena 16 0
+    checkVbusHotReplug arena false
+    if (← stRead arena stBulkInBusy) != 0 then
+      let armMs ← bulkInArmMsRef.get
+      let now ← Hal.timeMs
+      if armMs != 0 && now >= armMs + 1500 then
+        abortStuckBulkIn arena false
   match ← usbRxByte arena isQemuVirt with
   | none => return ()
   | some c =>
@@ -1068,6 +1200,13 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
         match optMem with
         | some (pa, len) => usbTxPhysMem arena isQemuVirt pa len
         | none => pure ()
+      | some 0x57 =>
+        match ← receiveSipWanCfgOverUsb arena isQemuVirt scratchBase with
+        | some cfg =>
+          let msg ← onSipWanCfg cfg
+          if msg != "" then usbTxChunked arena isQemuVirt msg.toUTF8
+        | none =>
+          usbTxChunked arena isQemuVirt "SIP WAN: ERR stream/args\n".toUTF8
       | _ => pure ()
     else
       let reply ← handleConsoleCmd isQemuVirt isStallion faults c
@@ -1117,10 +1256,19 @@ def selfTestUsb (isQemuVirt isStallion : Bool) (scratchBase : UInt64) : BaseIO B
   let rxExactOk ← usbRxExactToMem arena true dstTest 12 100
   let rxTail ← Hal.rd32 (dstTest + 8)
 
+  stWrite arena stBulkInBusy 1
+  abortStuckBulkIn arena true
+  let abortOk := (← stRead arena stBulkInBusy) == 0 && (← txAbortCountRef.get) >= 1
+  txAbortCountRef.set 0
+  let vbusOk :=
+    stepVbusHotReplug true false == 1 &&
+    stepVbusHotReplug false true == 2 &&
+    stepVbusHotReplug true true == 0
+
   let ok := (initWord >>> 32) == 0x5533330A && decOk &&
             txMagic == 0x474E4F50 && -- "PONG" LE
             rHelp.startsWith "HELP " && rVault.startsWith "VAULT " && rFast == "FASTBOOT_REBOOT\n" &&
-            rxExactOk && rxTail == 0xAABBCCDD
+            rxExactOk && rxTail == 0xAABBCCDD && abortOk && vbusOk
   Console.puts scratchBase "QEMU Usb        : "
   if ok then Console.println scratchBase "PASS (DWC3/EP0/P-?-V-F)"
   else Console.println scratchBase "FAIL"

@@ -309,14 +309,24 @@ def drawString (fb : @& Hal.FbSurface) (x y scale : UInt32) (s : String) (fg bg 
       drawCharScaled fb cx y scale utf[i] fg bg
 
 /-- Draws the immutable EL2 Trusted Top Band strictly inside `y in [0, 176)`. -/
-def drawTrustedTopBar (fb : @& Hal.FbSurface) (boardTag : String) (wifiUp usbUp : Bool) (faults : UInt64) : BaseIO Unit := do
+def drawTrustedTopBar (fb : @& Hal.FbSurface) (boardTag : String) (wifiUp usbUp : Bool) (faults : UInt64)
+    (batPct : UInt32 := 255) (charging : Bool := false) : BaseIO Unit := do
   fillRect fb 0 0 fb.width (trustedTopY - 2) colBarBg
   fillRect fb 0 (trustedTopY - 2) fb.width 2 colCyan
   drawString fb 32 32 3 ("SILO EL2 | " ++ boardTag) colWhite colBarBg
   let netTag := if wifiUp then "WIFI:UP " else "WIFI:-- "
   let usbTag := if usbUp then "USB:UP " else "USB:-- "
-  drawString fb 32 88 2 (netTag ++ usbTag ++ "FAULTS:" ++ Nat.repr faults.toNat) colCyan colBarBg
+  let batTag :=
+    if batPct <= 100 then
+      "BAT:" ++ Nat.repr batPct.toNat ++ (if charging then "%+ " else "% ")
+    else "BAT:-- "
+  drawString fb 32 88 2 (netTag ++ usbTag ++ batTag ++ "FAULTS:" ++ Nat.repr faults.toNat) colCyan colBarBg
   flushRows fb.fbBase fb.stride 0 trustedTopY
+
+/-- Blanks the entire OLED framebuffer to pure black for screen sleep / clean power-off. -/
+def blankScreen (fb : @& Hal.FbSurface) : BaseIO Unit := do
+  fillRect fb 0 0 fb.width fb.height colBlack
+  flushRows fb.fbBase fb.stride 0 fb.height
 
 /-- Draws the immutable EL2-trusted Beeper incoming message banner strictly inside `y in [0, trustedTopY)`. -/
 def drawBeeperNotifBar (fb : @& Hal.FbSurface) (_boardTag title preview : String) (unread : UInt8) : BaseIO Unit := do

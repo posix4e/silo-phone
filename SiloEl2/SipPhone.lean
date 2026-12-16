@@ -58,8 +58,12 @@ namespace SipPhone
 
 /-! ## 1. Narrow Extern Boundaries (Reuses Existing `pixel_main.c` Staging Callbacks — 0 New Externs!) -/
 
-initialize rxBufBaseRef : IO.Ref UInt64 ← IO.mkRef 0x844A0000
-initialize txBufBaseRef : IO.Ref UInt64 ← IO.mkRef 0x844A1000
+initialize rxBufBaseRef   : IO.Ref UInt64 ← IO.mkRef 0x844A0000
+initialize txBufBaseRef   : IO.Ref UInt64 ← IO.mkRef 0x844A1000
+initialize sipExpectPortRef : IO.Ref UInt64 ← IO.mkRef 5060
+
+def setExpectedSipPort (p : UInt16) : BaseIO Unit :=
+  sipExpectPortRef.set (if p == 0 then 5060 else p.toUInt64)
 
 def incCtxPa : UInt64 := 0x844A2000
 
@@ -746,7 +750,8 @@ def parseSipResponse (ethLen32 expectedCallId32 : UInt32) : BaseIO UInt64 := do
   if udpOff + udpHdrLen + 12 > ethHdrLen + ipTotalLen then return 0
   let sport ← rxReadU16BE udpOff
   let dport ← rxReadU16BE (udpOff + 2)
-  if sport != sipPortDefault && dport != sipPortDefault then return 0
+  let expPort ← sipExpectPortRef.get
+  if sport != sipPortDefault && dport != sipPortDefault && sport != expPort && dport != expPort then return 0
   let udpLen ← rxReadU16BE (udpOff + 4)
   if udpLen < udpHdrLen + 12 || udpOff + udpLen > ethHdrLen + ipTotalLen then return 0
   let udpCsum ← rxReadU16BE (udpOff + 6)
@@ -1529,7 +1534,8 @@ def parseAuthChallenge (ethLen32 : UInt32) : BaseIO UInt64 := do
   let udpOff := ethHdrLen + ipHdrLen
   let sport ← rxReadU16BE udpOff
   let dport ← rxReadU16BE (udpOff + 2)
-  if sport != sipPortDefault && dport != sipPortDefault then return 0
+  let expPort ← sipExpectPortRef.get
+  if sport != sipPortDefault && dport != sipPortDefault && sport != expPort && dport != expPort then return 0
   let udpLen ← rxReadU16BE (udpOff + 4)
   if udpLen < udpHdrLen + 24 || udpOff + udpLen > ethHdrLen + ipTotalLen then return 0
   let udpCsum ← rxReadU16BE (udpOff + 6)
@@ -2026,7 +2032,8 @@ def parseSipIncoming (ethLen32 : UInt32) : BaseIO UInt64 := do
   let udpOff := ethHdrLen + ipHdrLen
   let sport ← rxReadU16BE udpOff
   let dport ← rxReadU16BE (udpOff + 2)
-  if sport != sipPortDefault && dport != sipPortDefault then return 0
+  let expPort ← sipExpectPortRef.get
+  if sport != sipPortDefault && dport != sipPortDefault && sport != expPort && dport != expPort then return 0
   let udpLen ← rxReadU16BE (udpOff + 4)
   if udpLen < udpHdrLen + 12 || udpOff + udpLen > ethHdrLen + ipTotalLen then return 0
   let srcIp ← rxReadU32BE 26
@@ -2539,6 +2546,90 @@ theorem sip_incoming_packing_and_bcd_verified :
   decide
 
 
+/-- Stages `num/user/dom/pass/realm/nonce` into `rx_buf[0..303]` and returns `lens64` for `buildSipRegister`/`buildSipInviteAuth`. -/
+def stageAuthFields (num user dom pass realm nonce : @& ByteArray)
+    (isProxy doAuth : Bool) : BaseIO UInt64 := do
+  let rxPa ← rxBufBaseRef.get
+  SiloEl2.Hal.memzero rxPa 320
+  let wrClamped := fun (off : UInt64) (bs : @& ByteArray) (cap : Nat) => do
+    let n := if bs.size <= cap then bs.size else cap
+    if n > 0 then SiloEl2.Hal.writeBytes (rxPa + off) bs 0 n.toUInt32
+    pure n.toUInt64
+  let nLen ← wrClamped sipRxNumOff num sipRxNumMax.toNat
+  let uLen ← wrClamped sipRxUserOff user sipRxUserMax.toNat
+  let dLen ← wrClamped sipRxDomOff dom sipRxDomMax.toNat
+  let pLen ← wrClamped sipRxPassOff pass sipRxPassMax.toNat
+  let rLen ← wrClamped sipRxRealmOff realm sipRxRealmMax.toNat
+  let ncLen ← wrClamped sipRxNonceOff nonce sipRxNonceMax.toNat
+  let pFlag : UInt64 := if isProxy then ((1 : UInt64) <<< 48) else 0
+  let aFlag : UInt64 := if doAuth && rLen > 0 && ncLen > 0 then ((1 : UInt64) <<< 49) else 0
+  return nLen ||| (uLen <<< 8) ||| (dLen <<< 16) ||| (pLen <<< 24) |||
+    (rLen <<< 32) ||| (ncLen <<< 40) ||| pFlag ||| aFlag
+
+def zeroStageRx : BaseIO Unit := do
+  SiloEl2.Hal.memzero (← rxBufBaseRef.get) 320
+
+def readChallengeRealmNonce (chalRes : UInt64) : BaseIO (ByteArray × ByteArray) := do
+  let txPa ← txBufBaseRef.get
+  let rLen := (chalRes &&& 0xFF).toUInt32
+  let ncLen := ((chalRes >>> 8) &&& 0xFF).toUInt32
+  let r ← if rLen > 0 && rLen <= 64 then SiloEl2.Hal.readBytes txPa rLen else pure (ByteArray.emptyWithCapacity 0)
+  let n ← if ncLen > 0 && ncLen <= 64 then SiloEl2.Hal.readBytes (txPa + 64) ncLen else pure (ByteArray.emptyWithCapacity 0)
+  return (r, n)
+
+/-- Reads built SIP payload `[42..flen-1]` from `tx_buf`, optionally rewriting `"SIP/2.0/UDP "` -> `"SIP/2.0/TLS "`. -/
+def readBuiltSipPayload (flen : UInt64) (useTlsVia : Bool) : BaseIO ByteArray := do
+  if flen <= ethIpUdpLen then return ByteArray.emptyWithCapacity 0
+  let payLen := (flen - ethIpUdpLen).toNat
+  let txPa ← txBufBaseRef.get
+  let mut out ← SiloEl2.Hal.readBytes (txPa + ethIpUdpLen) payLen.toUInt32
+  if useTlsVia && out.size >= 16 then
+    for i in [0 : out.size - 12] do
+      if out.get! i == 0x53 && out.get! (i + 1) == 0x49 && out.get! (i + 2) == 0x50 &&
+         out.get! (i + 3) == 0x2F && out.get! (i + 4) == 0x32 && out.get! (i + 5) == 0x2E &&
+         out.get! (i + 6) == 0x30 && out.get! (i + 7) == 0x2F && out.get! (i + 8) == 0x55 &&
+         out.get! (i + 9) == 0x44 && out.get! (i + 10) == 0x50 && out.get! (i + 11) == 0x20 then
+        out := ((out.set! (i + 8) 0x54).set! (i + 9) 0x4C).set! (i + 10) 0x53 -- "TLS"
+  return out
+
+/-- Wraps a raw SIP payload (e.g. from TLS 1.3 stream) in a valid 42-byte IPv4/UDP header inside `rx_buf`. -/
+def stageSyntheticSipRx (srcIp dstIp : UInt32) (srcPort : UInt16) (pay : @& ByteArray) : BaseIO UInt32 := do
+  let payN := if pay.size <= 1450 then pay.size else 1450
+  let totalLen : UInt64 := ethIpUdpLen + payN.toUInt64
+  let rxPa ← rxBufBaseRef.get
+  SiloEl2.Hal.memzero rxPa ethIpUdpLen
+  SiloEl2.Hal.wr8 (rxPa + 12) 0x08
+  SiloEl2.Hal.wr8 (rxPa + 13) 0x00
+  let ipTotal := totalLen - ethHdrLen
+  SiloEl2.Hal.wr8 (rxPa + 14) 0x45
+  SiloEl2.Hal.wr8 (rxPa + 16) ((ipTotal >>> 8).toUInt8)
+  SiloEl2.Hal.wr8 (rxPa + 17) ipTotal.toUInt8
+  SiloEl2.Hal.wr8 (rxPa + 19) 1
+  SiloEl2.Hal.wr8 (rxPa + 20) 0x40
+  SiloEl2.Hal.wr8 (rxPa + 22) 64
+  SiloEl2.Hal.wr8 (rxPa + 23) 17
+  SiloEl2.Hal.wr8 (rxPa + 26) (srcIp >>> 24).toUInt8
+  SiloEl2.Hal.wr8 (rxPa + 27) (srcIp >>> 16).toUInt8
+  SiloEl2.Hal.wr8 (rxPa + 28) (srcIp >>> 8).toUInt8
+  SiloEl2.Hal.wr8 (rxPa + 29) srcIp.toUInt8
+  SiloEl2.Hal.wr8 (rxPa + 30) (dstIp >>> 24).toUInt8
+  SiloEl2.Hal.wr8 (rxPa + 31) (dstIp >>> 16).toUInt8
+  SiloEl2.Hal.wr8 (rxPa + 32) (dstIp >>> 8).toUInt8
+  SiloEl2.Hal.wr8 (rxPa + 33) dstIp.toUInt8
+  let ipCsum := ipv4HdrCsumPure ipTotal 1 0x4000 64 17 srcIp.toUInt64 dstIp.toUInt64
+  SiloEl2.Hal.wr8 (rxPa + 24) ((ipCsum >>> 8).toUInt8)
+  SiloEl2.Hal.wr8 (rxPa + 25) ipCsum.toUInt8
+  let udpLen := totalLen - 34
+  let sp := if srcPort == 0 then sipPortDefault else srcPort.toUInt64
+  SiloEl2.Hal.wr8 (rxPa + 34) (sp >>> 8).toUInt8
+  SiloEl2.Hal.wr8 (rxPa + 35) sp.toUInt8
+  SiloEl2.Hal.wr8 (rxPa + 36) 0x13
+  SiloEl2.Hal.wr8 (rxPa + 37) 0xC4
+  SiloEl2.Hal.wr8 (rxPa + 38) ((udpLen >>> 8).toUInt8)
+  SiloEl2.Hal.wr8 (rxPa + 39) udpLen.toUInt8
+  SiloEl2.Hal.writeBytes (rxPa + ethIpUdpLen) pay 0 payN.toUInt32
+  return totalLen.toUInt32
+
 def selfTestSip (scratchBase : UInt64) : BaseIO Bool := do
   let rxPa := scratchBase + 0x6200
   let txPa := scratchBase + 0x6A00
@@ -2615,8 +2706,29 @@ def selfTestSip (scratchBase : UInt64) : BaseIO Bool := do
   let rep200 ← buildSipIncomingReply 200 0x0090 0x4C12D001 0xAABB 0xCCDDEEFF 0xC0A8025E 0xC0A80201 5060 7
   let repOk := rep180 >= 80 && rep200 >= 150
 
+  -- 6. RFC 2617 401 Digest Auth challenge -> authenticated REGISTER & INVITE + SIP-over-TLS payload rewrite
+  let chalPay := (
+    "SIP/2.0 401 Unauthorized\r\n" ++
+    "Call-ID: 51100001@192.0.2.10\r\n" ++
+    "CSeq: 1 REGISTER\r\n" ++
+    "WWW-Authenticate: Digest realm=\"sip.example.org\", nonce=\"abcd1234efgh\"\r\n" ++
+    "Content-Length: 0\r\n\r\n"
+  ).toUTF8
+  let synLen ← stageSyntheticSipRx 0x34010203 0xC000020A 5061 chalPay
+  setExpectedSipPort 5061
+  let chalRes ← parseAuthChallenge synLen
+  let (rlm, nnc) ← readChallengeRealmNonce chalRes
+  let lens ← stageAuthFields "15551234567".toUTF8 "testuser".toUTF8 "sip.example.org".toUTF8 "secretpw".toUTF8 rlm nnc false true
+  let authRegLen ← buildSipRegister 0x0090 0x4C12D001 0xAABB 0xCCDDEEFF 0xC000020A 0x34010203 5061 0x51100001 2 120 lens
+  let tlsPay ← readBuiltSipPayload authRegLen true
+  let authInvLen ← buildSipInviteAuth 0x0090 0x4C12D001 0xAABB 0xCCDDEEFF 0xC000020A 0x34010203 5061 0x51100003 2 lens
+  zeroStageRx
+  setExpectedSipPort 5060
+  let authOk := (chalRes >>> 63) == 1 && rlm.size == 15 && nnc.size == 12 &&
+                authRegLen > 160 && authInvLen > 180 && tlsPay.size > 120
+
   setBufBases 0x844A0000 0x844A1000
-  let ok := ulawOk && regOk && invOk && rtpOk && incOk && repOk
+  let ok := ulawOk && regOk && invOk && rtpOk && incOk && repOk && authOk
   SiloEl2.Console.puts scratchBase "QEMU SipPhone   : "
   if ok then SiloEl2.Console.println scratchBase "PASS (uLaw/REG/INV/RTP/INC)"
   else

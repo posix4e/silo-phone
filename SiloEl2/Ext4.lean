@@ -947,12 +947,28 @@ def selfTestUfsExt4 (scratchBase : UInt64) : BaseIO Bool := do
     r10Cmd4 == 0x0E000028 && r10Cmd5 == 0x0000E685 &&
     r10Cmd6 == 0x00000001 && r10Prdt3 == Ufs.prdtDbc4096
 
+  -- Verify guarded WRITE(10) UPIU staging & read-before-write flash safety checks
+  Hal.memzero dataPa Ufs.ufsBlockSize
+  let rbwZeroOk ← Ufs.isExistingBlockSafeForNv1 dataPa
+  Hal.wr64LeMem dataPa 0x4142434445464748
+  let rbwJunkRefused := !(← Ufs.isExistingBlockSafeForNv1 dataPa)
+  Hal.wr64LeMem dataPa Ufs.siloNv1Magic
+  let rbwNv1Ok ← Ufs.isExistingBlockSafeForNv1 dataPa
+  let stagedWrite ← Ufs.stageWrite10Upiu arena dataPa 0 36868
+  let w10Dw0 ← Hal.rd32LeMem (arena.dmaBase + arena.utrlOff + 0x00)
+  let w10Cmd0 ← Hal.rd32LeMem (Ufs.arenaCmdPa arena + 0x00)
+  let w10Cmd4 ← Hal.rd32LeMem (Ufs.arenaCmdPa arena + 0x10)
+  let writeGuardOk :=
+    rbwZeroOk && rbwJunkRefused && rbwNv1Ok && stagedWrite &&
+    w10Dw0 == Ufs.utrdDw0Write10 && w10Cmd0 == 0x00002001 && (w10Cmd4 &&& 0xFF) == 0x2A &&
+    !(← Ufs.stageWrite10Upiu arena dataPa 0 1) && !(← Ufs.stageWrite10Upiu arena dataPa 1 36868)
+
   -- Verify QEMU MMIO-gated paths return cleanly
   let qemuCaps ← Ufs.probeCaps true
   let qemuDme  ← Ufs.dmeGet true 0x1568 0
   let qemuWake ← Ufs.ufsWakeAndLinkup true
   let qemuRd   ← Ufs.readBlock true arena 0 1
-  let mmioGateOk := qemuCaps == 0 && qemuDme == 0 && qemuWake == 0 && qemuRd == 0
+  let mmioGateOk := writeGuardOk && qemuCaps == 0 && qemuDme == 0 && qemuWake == 0 && qemuRd == 0
 
   -- Synthetic GPT Header + Entry table in RAM
   let gptHdrPa := scratchBase + 0x00104000

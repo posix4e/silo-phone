@@ -159,7 +159,8 @@ def selfTestVaultAndAuth (scratchBase : UInt64) : BaseIO Bool := do
   let okPinMiss := !(Vault.verifyPinWords 0x31323334 0x35363738 0x31323334 0x35363739)
   let okBufHit := Vault.verifyPinSecretBuf 0x31323334 0x35363738 0x31323334 0x35363738
   let okBufMiss := !(Vault.verifyPinSecretBuf 0x31323334 0x35363738 0x31323334 0x35363739)
-  let vaultOk := okVerHit && okVerMiss && okPinHit && okPinMiss && okBufHit && okBufMiss
+  let okNv1 := Vault.selfTestNv1
+  let vaultOk := okVerHit && okVerMiss && okPinHit && okPinMiss && okBufHit && okBufMiss && okNv1
   Console.puts scratchBase "QEMU Vault/@[secret] : "
   Console.println scratchBase (if vaultOk then "PASS (CT HMAC + SecretBuffer wipe)" else "FAIL")
   Console.puts scratchBase "QEMU WiFiDev/Kexec : "

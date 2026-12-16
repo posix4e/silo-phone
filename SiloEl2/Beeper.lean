@@ -78,6 +78,26 @@ initialize notifTitleRef      : IO.Ref String ← IO.mkRef ""
 initialize notifPreviewRef    : IO.Ref String ← IO.mkRef ""
 initialize bgChangedRef       : IO.Ref Bool   ← IO.mkRef false
 
+-- Non-blocking WAN TLS 1.3 long-poll push session (isolated 64 KiB arena at 0x84E60000)
+private def pushTlsArenaPa : UInt64 := 0x84E60000
+private def pushTlsRxPa    : UInt64 := 0x84E70000
+private def pushTlsTxPa    : UInt64 := 0x84E70800
+private def pushHttpBufPa  : UInt64 := 0x84E71000
+private def pushHttpCap    : Nat    := 4096
+
+initialize wanPushPhaseRef    : IO.Ref UInt8  ← IO.mkRef 0
+initialize wanPushDstMacHiRef : IO.Ref UInt32 ← IO.mkRef 0
+initialize wanPushDstMacLoRef : IO.Ref UInt32 ← IO.mkRef 0
+initialize wanPushDstIpRef    : IO.Ref UInt32 ← IO.mkRef 0
+initialize wanPushMyIpRef     : IO.Ref UInt32 ← IO.mkRef 0
+initialize wanPushSportRef    : IO.Ref UInt16 ← IO.mkRef 0
+initialize wanPushPortRef     : IO.Ref UInt16 ← IO.mkRef 443
+initialize wanPushMySeq0Ref   : IO.Ref UInt32 ← IO.mkRef 0
+initialize wanPushStartMsRef  : IO.Ref UInt64 ← IO.mkRef 0
+initialize wanPushNextTryRef  : IO.Ref UInt64 ← IO.mkRef 0
+initialize wanPushSeqRef      : IO.Ref UInt32 ← IO.mkRef 0
+initialize wanPushReqRef      : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
+
 private def nextEphemPort : BaseIO UInt16 := do
   let p ← ephemPortRef.get
   let nxt : UInt16 := if p >= 60000 then 52100 else p + 1
@@ -97,12 +117,19 @@ private def fmtIpv4 (ip : UInt32) : String :=
 private def writeFixedCString (pa maxWithNul : UInt64) (bs : @& ByteArray) : BaseIO UInt8 := do
   if maxWithNul == 0 then return 0
   let cap := maxWithNul.toNat - 1
-  let take := if bs.size < cap then bs.size else cap
+  let mut take := if bs.size < cap then bs.size else cap
+  while take > 0 && (WifiWpa.byteAt bs take &&& 0xC0) == 0x80 do
+    take := take - 1
+  if take > 0 && WifiWpa.byteAt bs (take - 1) >= 0xC0 then
+    let lead := WifiWpa.byteAt bs (take - 1)
+    let need := if lead >= 0xF0 then 4 else if lead >= 0xE0 then 3 else 2
+    if take - 1 + need > cap then
+      take := take - 1
   for i in [:maxWithNul.toNat] do
     let b : UInt8 ←
       if i < take then
         let ch := WifiWpa.byteAt bs i
-        pure (if ch >= 0x20 && ch <= 0x7E then ch else 0x20)
+        pure (if ch >= 0x20 && ch != 0x7F then ch else 0x20)
       else pure 0
     Hal.wr8 (pa + i.toUInt64) b
   return take.toUInt8
@@ -140,7 +167,7 @@ def jsonEscapeByteArray (bs : @& ByteArray) : ByteArray := Id.run do
       out := (out.push 0x5C).push 0x22
     else if b == 0x5C then -- '\'
       out := (out.push 0x5C).push 0x5C
-    else if b < 0x20 || b > 0x7E then
+    else if b < 0x20 || b == 0x7F then
       out := out.push 0x20
     else
       out := out.push b
@@ -226,7 +253,7 @@ private partial def arpWaitLoop
     Hal.delayMs 3
     arpWaitLoop wRef req nextHop t0 nextTx' (rem - 1)
 
-private def resolveNextHopMac (wRef : IO.Ref WifiKexec.WdevState) (dstIp : UInt32) : BaseIO (Option (UInt32 × UInt32)) := do
+def resolveNextHopMac (wRef : IO.Ref WifiKexec.WdevState) (dstIp : UInt32) : BaseIO (Option (UInt32 × UInt32)) := do
   let w ← wRef.get
   if !w.active || w.dhcpIp == 0 then return none
   let nextHop :=
@@ -248,7 +275,7 @@ private def pushBe16B (b : ByteArray) (v : UInt16) : ByteArray :=
 private def pushBe32B (b : ByteArray) (v : UInt32) : ByteArray :=
   (((b.push (v >>> 24).toUInt8).push (v >>> 16).toUInt8).push (v >>> 8).toUInt8).push v.toUInt8
 
-private def buildIpv4TcpFrame
+def buildIpv4TcpFrame
     (dstMacHi dstMacLo myMacHi myMacLo srcIp dstIp : UInt32)
     (sport dport : UInt16) (seq ack : UInt32) (flags : UInt8) (win : UInt16)
     (pay : @& ByteArray) : ByteArray := Id.run do
@@ -286,7 +313,7 @@ private def buildIpv4TcpFrame
   let tCsum := rfc1071Finish (rfc1071Sum f tStart tcpLen.toNat psum)
   writeBe16At f (tStart + 16) tCsum
 
-private structure ParsedTcp where
+structure ParsedTcp where
   flags : UInt8
   seq   : UInt32
   ack   : UInt32
@@ -294,7 +321,7 @@ private structure ParsedTcp where
   dOff  : Nat
   len   : Nat
 
-private def parseTcpSegmentMeta (eth : @& ByteArray) (wantSrcIp wantDstIp : UInt32) (wantSport wantDport : UInt16) :
+def parseTcpSegmentMeta (eth : @& ByteArray) (wantSrcIp wantDstIp : UInt32) (wantSport wantDport : UInt16) :
     Option ParsedTcp :=
   if eth.size < 54 then none
   else if SiloPlatform.read16Be eth 12 != 0x0800 then none
@@ -547,7 +574,7 @@ private def httpRequestToPhysBuf
 -- Pure-Lean UDP/53 DNS A-Record Resolver + TLS 1.3 HTTPS Transport
 -- ============================================================================
 
-private def buildIpv4UdpFrame
+def buildIpv4UdpFrame
     (dstMacHi dstMacLo myMacHi myMacLo srcIp dstIp : UInt32)
     (sport dport : UInt16) (pay : @& ByteArray) : ByteArray := Id.run do
   let udpLen : UInt16 := (8 + pay.size).toUInt16
@@ -749,6 +776,9 @@ private structure TlsRxAcc where
   sentReq : Bool := false
   done    : Bool := false
   tlsErr  : UInt32 := 0
+  deriving Nonempty
+
+initialize wanPushAccRef : IO.Ref TlsRxAcc ← IO.mkRef { mySeq := 0, srvSeq := 0 }
 
 private def sendTcpDataChunked
     (wRef : IO.Ref WifiKexec.WdevState) (dstMacHi dstMacLo myMacHi myMacLo myIp dstIp : UInt32)
@@ -1026,6 +1056,33 @@ private def hexDigitVal (b : UInt8) : Option UInt32 :=
   else if b >= 0x61 && b <= 0x66 then some (b - 0x61 + 10).toUInt32
   else none
 
+private def pushUtf8Codepoint (out : ByteArray) (cp maxOut : Nat) : ByteArray :=
+  if cp < 0x20 || cp == 0x7F then out
+  else if cp <= 0x7F then
+    if out.size + 1 <= maxOut then out.push cp.toUInt8 else out
+  else if cp <= 0x7FF then
+    if out.size + 2 <= maxOut then
+      (out.push (0xC0 ||| (cp >>> 6)).toUInt8).push (0x80 ||| (cp &&& 0x3F)).toUInt8
+    else out
+  else if cp <= 0xFFFF then
+    if out.size + 3 <= maxOut then
+      ((out.push (0xE0 ||| (cp >>> 12)).toUInt8).push (0x80 ||| ((cp >>> 6) &&& 0x3F)).toUInt8).push (0x80 ||| (cp &&& 0x3F)).toUInt8
+    else out
+  else if cp <= 0x10FFFF then
+    if out.size + 4 <= maxOut then
+      (((out.push (0xF0 ||| (cp >>> 18)).toUInt8).push (0x80 ||| ((cp >>> 12) &&& 0x3F)).toUInt8).push (0x80 ||| ((cp >>> 6) &&& 0x3F)).toUInt8).push (0x80 ||| (cp &&& 0x3F)).toUInt8
+    else out
+  else out
+
+private def readHex4At (pa : UInt64) (p : Nat) : BaseIO (Option Nat) := do
+  let h0 := hexDigitVal (← Hal.rd8 (pa + (p + 0).toUInt64))
+  let h1 := hexDigitVal (← Hal.rd8 (pa + (p + 1).toUInt64))
+  let h2 := hexDigitVal (← Hal.rd8 (pa + (p + 2).toUInt64))
+  let h3 := hexDigitVal (← Hal.rd8 (pa + (p + 3).toUInt64))
+  match h0, h1, h2, h3 with
+  | some d0, some d1, some d2, some d3 => return some ((d0.toNat <<< 12) ||| (d1.toNat <<< 8) ||| (d2.toNat <<< 4) ||| d3.toNat)
+  | _, _, _, _ => return none
+
 private def readJsonString (pa : UInt64) (pos0 endIdx maxOut : Nat) : BaseIO (ByteArray × Nat) := do
   if pos0 >= endIdx || (← Hal.rd8 (pa + pos0.toUInt64)) != 0x22 then
     return (ByteArray.emptyWithCapacity 0, pos0)
@@ -1037,42 +1094,57 @@ private def readJsonString (pa : UInt64) (pos0 endIdx maxOut : Nat) : BaseIO (By
       return (out, p + 1)
     if b == 0x5C && p + 1 < endIdx then
       let e ← Hal.rd8 (pa + (p + 1).toUInt64)
-      let mut pushByte : Option UInt8 := none
-      let mut adv : Nat := 2
-      if e == 0x22 || e == 0x5C || e == 0x2F then pushByte := some e
-      else if e == 0x6E || e == 0x74 then pushByte := some 0x20
-      else if e == 0x72 then pushByte := none
+      if e == 0x22 || e == 0x5C || e == 0x2F then
+        if out.size < maxOut then out := out.push e
+        p := p + 2
+      else if e == 0x6E || e == 0x74 then
+        if out.size < maxOut then out := out.push 0x20
+        p := p + 2
+      else if e == 0x72 then
+        p := p + 2
       else if e == 0x75 && p + 5 < endIdx then
-        adv := 6
-        let b2 ← Hal.rd8 (pa + (p + 2).toUInt64)
-        let b3 ← Hal.rd8 (pa + (p + 3).toUInt64)
-        let b4 ← Hal.rd8 (pa + (p + 4).toUInt64)
-        let b5 ← Hal.rd8 (pa + (p + 5).toUInt64)
-        let h0 := hexDigitVal b2
-        let h1 := hexDigitVal b3
-        let h2 := hexDigitVal b4
-        let h3 := hexDigitVal b5
-        match h0, h1, h2, h3 with
-        | some d0, some d1, some d2, some d3 =>
-          let cp := (d0 <<< 12) ||| (d1 <<< 8) ||| (d2 <<< 4) ||| d3
-          if cp >= 0x20 && cp <= 0x7E then pushByte := some cp.toUInt8
-          else if cp == 0x2018 || cp == 0x2019 then pushByte := some 0x27
-          else if cp == 0x201C || cp == 0x201D then pushByte := some 0x22
-          else pushByte := some 0x3F
-        | _, _, _, _ => pushByte := some 0x3F
-      else pushByte := some e
-      if let some ch := pushByte then
-        if out.size < maxOut then out := out.push ch
-      p := p + adv
+        let mut adv : Nat := 6
+        match ← readHex4At pa (p + 2) with
+        | some cp1 =>
+          if cp1 >= 0xD800 && cp1 <= 0xDBFF && p + 11 < endIdx &&
+             (← Hal.rd8 (pa + (p + 6).toUInt64)) == 0x5C && (← Hal.rd8 (pa + (p + 7).toUInt64)) == 0x75 then
+            match ← readHex4At pa (p + 8) with
+            | some cp2 =>
+              if cp2 >= 0xDC00 && cp2 <= 0xDFFF then
+                let fullCp := 0x10000 + (((cp1 - 0xD800) <<< 10) ||| (cp2 - 0xDC00))
+                out := pushUtf8Codepoint out fullCp maxOut
+                adv := 12
+              else if out.size < maxOut then out := out.push 0x3F
+            | none => if out.size < maxOut then out := out.push 0x3F
+          else
+            out := pushUtf8Codepoint out cp1 maxOut
+        | none =>
+          if out.size < maxOut then out := out.push 0x3F
+        p := p + adv
+      else
+        if out.size < maxOut then out := out.push e
+        p := p + 2
+    else if b >= 0xC2 && b <= 0xF4 then
+      let seqLen := if b >= 0xF0 then 4 else if b >= 0xE0 then 3 else 2
+      if p + seqLen <= endIdx then
+        let mut valid := true
+        for k in [1:seqLen] do
+          let cb ← Hal.rd8 (pa + (p + k).toUInt64)
+          if (cb &&& 0xC0) != 0x80 then valid := false
+        if valid then
+          if out.size + seqLen <= maxOut then
+            for k in [:seqLen] do
+              out := out.push (← Hal.rd8 (pa + (p + k).toUInt64))
+          p := p + seqLen
+        else
+          if out.size < maxOut then out := out.push 0x3F
+          p := p + 1
+      else
+        p := endIdx
     else if b >= 0x80 then
-      -- Collapse multi-byte UTF-8 sequence into one '?' placeholder
       p := p + 1
-      while p < endIdx do
-        let cont ← Hal.rd8 (pa + p.toUInt64)
-        if (cont &&& 0xC0) == 0x80 then p := p + 1 else break
-      if out.size < maxOut then out := out.push 0x3F
     else
-      if b >= 0x20 && b <= 0x7E && out.size < maxOut then
+      if b >= 0x20 && b != 0x7F && out.size < maxOut then
         out := out.push b
       p := p + 1
   return (out, p)
@@ -1624,6 +1696,99 @@ def sendReplyFromEl1Shm (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState
   syncEl1BeeperShm sharedBase
   return "BEEPER SEND: ERR http=" ++ Nat.repr st.toNat ++ "\n"
 
+private def buildBeeperStartChatReq (hostHdr : String) (accountId recip text : @& ByteArray)
+    (token : @& ByteArray) : ByteArray :=
+  let escAcc := jsonEscapeByteArray accountId
+  let escRecip := jsonEscapeByteArray recip
+  let escTxt := jsonEscapeByteArray text
+  let hasAt := Id.run do
+    let mut found := false
+    for i in [:recip.size] do
+      if WifiWpa.byteAt recip i == 0x40 then found := true
+    return found
+  let userField := if hasAt then "email" else "phoneNumber"
+  let body :=
+    pushAscii (pushBytes (pushAscii (pushBytes (pushAscii (pushBytes
+      (pushAscii (ByteArray.emptyWithCapacity (64 + escAcc.size + escRecip.size + escTxt.size))
+      "{\"accountID\":\"") escAcc) ("\",\"user\":{\"" ++ userField ++ "\":\"")) escRecip)
+      "\"},\"allowInvite\":true,\"messageText\":\"") escTxt) "\"}"
+  let r := ByteArray.emptyWithCapacity (180 + token.size + body.size + hostHdr.length)
+  let r := pushAscii r ("POST /v1/chats/start HTTP/1.0\r\nHost: " ++ hostHdr ++ "\r\nAuthorization: Bearer ")
+  let r := pushBytes r token
+  let r := pushAscii r ("\r\nContent-Type: application/json\r\nContent-Length: " ++ Nat.repr body.size ++ "\r\nConnection: close\r\n\r\n")
+  pushBytes r body
+
+private def parseFirstAccountIdMem (pa : UInt64) (len : Nat) (preferTwilio : Bool) : BaseIO ByteArray := do
+  let mut p : Nat := 0
+  let mut firstId := ByteArray.emptyWithCapacity 0
+  while p < len do
+    let b ← Hal.rd8 (pa + p.toUInt64)
+    if b == 0x22 then
+      let (k, pAfterK) ← readJsonString pa p len 32
+      let pCol ← skipWs pa pAfterK len
+      if pCol < len && (← Hal.rd8 (pa + pCol.toUInt64)) == 0x3A then
+        let pVal ← skipWs pa (pCol + 1) len
+        if asciiEqBytes k "accountID" && pVal < len && (← Hal.rd8 (pa + pVal.toUInt64)) == 0x22 then
+          let (v, pEnd) ← readJsonString pa pVal len 48
+          if v.size > 0 then
+            if asciiEqBytes v "twilio_sms" && preferTwilio then return v
+            if firstId.size == 0 then firstId := v
+          p := pEnd
+        else
+          p := pAfterK
+      else
+        p := pAfterK
+    else
+      p := p + 1
+  if firstId.size > 0 then return firstId
+  return "twilio_sms".toUTF8
+
+def startChatFromEl1Shm (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO String := do
+  if sharedBase == 0 then return "BEEPER START: ERR no_shared\n"
+  let reqPa := sharedBase + el1BeeperReqOff
+  Hal.dcacheCivac reqPa 256
+  let mLen := (← Hal.rd8 (reqPa + 1)).toNat
+  let rLen := (← Hal.rd8 (reqPa + 2)).toNat
+  let text ← if mLen > 0 && mLen <= 120 then Hal.readBytes (reqPa + 4) mLen.toUInt32 else pure (ByteArray.emptyWithCapacity 0)
+  let recip ← if rLen > 0 && rLen <= 48 then Hal.readBytes (reqPa + 132) rLen.toUInt32 else pure (ByteArray.emptyWithCapacity 0)
+  Hal.memzero reqPa 256
+  Hal.dcacheCivac reqPa 256
+  if recip.size == 0 || text.size == 0 then
+    return "BEEPER START: ERR empty_args\n"
+  let b0 ← beeperRef.get
+  let w ← wRef.get
+  if !b0.configured || !w.active || w.dhcpIp == 0 then
+    return "BEEPER START: ERR offline\n"
+  let tokCopy := copyBytes b0.token
+  let tlsMode := b0.tlsMode
+  let hostIp := b0.hostIp
+  let wanIp := b0.wanIp
+  let hostPort := b0.hostPort
+  let pubHost := copyBytes b0.pubHost
+  let spkiPin := copyBytes b0.spkiPin
+  let hostHdr := buildHostHdr tlsMode hostIp hostPort pubHost
+  let b1 ← beeperRef.get
+  beeperRef.set { b1 with state := 1, statusMsg := "Starting chat...", gen := b1.gen + 1 }
+  syncEl1BeeperShm sharedBase
+  let accReq := buildBeeperGetReq hostHdr "/v1/accounts" tokCopy
+  let (stAcc, accOff, accLen, _) ← runBeeperTransport wRef tlsMode hostIp wanIp hostPort pubHost spkiPin accReq
+  let preferTw := (WifiWpa.byteAt recip 0 == 0x2B) || (WifiWpa.byteAt recip 0 >= 0x30 && WifiWpa.byteAt recip 0 <= 0x39)
+  let acctId ←
+    if stAcc == 200 && accLen > 0 then
+      parseFirstAccountIdMem (hwRxBufPa + accOff.toUInt64) accLen preferTw
+    else
+      pure "twilio_sms".toUTF8
+  let req := buildBeeperStartChatReq hostHdr acctId recip text tokCopy
+  let (st, _, _, _) ← runBeeperTransport wRef tlsMode hostIp wanIp hostPort pubHost spkiPin req
+  if st == 200 || st == 201 || st == 202 then
+    let _ ← syncChats sharedBase wRef
+    return "BEEPER START: OK http=" ++ Nat.repr st.toNat ++ "\n"
+  let eMsg ← errStatusText st tlsMode
+  let bErr ← beeperRef.get
+  beeperRef.set { bErr with httpStatus := st, state := 3, statusMsg := eMsg, gen := bErr.gen + 1 }
+  syncEl1BeeperShm sharedBase
+  return "BEEPER START: ERR http=" ++ Nat.repr st.toNat ++ "\n"
+
 def provision
     (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState)
     (hostIp : UInt32) (hostPort : UInt16) (token : @& ByteArray) : BaseIO String := do
@@ -1740,7 +1905,219 @@ def parseSbpnPush (eth : @& ByteArray) : Option (UInt32 × UInt8 × String × St
           let preview := asciiSliceSanitized eth (pOff + 12 + tLen) pLen
           some (seq, unread, title, preview)
 
-def onRxEth (eth : @& ByteArray) : BaseIO Unit := do
+private def readJsonDecNat (pa : UInt64) (pos0 endIdx : Nat) : BaseIO (Nat × Nat) := do
+  let mut p := pos0
+  let mut n : Nat := 0
+  while p < endIdx do
+    let b ← Hal.rd8 (pa + p.toUInt64)
+    if b >= 0x30 && b <= 0x39 then
+      n := n * 10 + (b - 0x30).toNat
+      p := p + 1
+    else
+      break
+  return (n, p)
+
+private def parseWanPushEventMem (pa : UInt64) (len : Nat) : BaseIO (Option (Bool × UInt32 × UInt8 × String × String)) := do
+  let mut p : Nat := 0
+  let mut changed := false
+  let mut hasChanged := false
+  let mut seq : UInt32 := 0
+  let mut unread : UInt8 := 0
+  let mut title := ByteArray.emptyWithCapacity 0
+  let mut preview := ByteArray.emptyWithCapacity 0
+  while p < len do
+    let b ← Hal.rd8 (pa + p.toUInt64)
+    if b == 0x22 then
+      let (k, pAfterK) ← readJsonString pa p len 24
+      let pCol ← skipWs pa pAfterK len
+      if pCol < len && (← Hal.rd8 (pa + pCol.toUInt64)) == 0x3A then
+        let pVal ← skipWs pa (pCol + 1) len
+        if asciiEqBytes k "changed" && pVal < len then
+          let vb ← Hal.rd8 (pa + pVal.toUInt64)
+          hasChanged := true
+          changed := vb == 0x74 -- 't'
+          p := pVal + 1
+        else if asciiEqBytes k "seq" then
+          let (n, pEnd) ← readJsonDecNat pa pVal len
+          seq := n.toUInt32
+          p := pEnd
+        else if asciiEqBytes k "unread" then
+          let (n, pEnd) ← readJsonDecNat pa pVal len
+          unread := (if n <= 99 then n else 99).toUInt8
+          p := pEnd
+        else if asciiEqBytes k "title" then
+          let (v, pEnd) ← readJsonString pa pVal len 32
+          title := v
+          p := pEnd
+        else if asciiEqBytes k "preview" then
+          let (v, pEnd) ← readJsonString pa pVal len 48
+          preview := v
+          p := pEnd
+        else
+          p := pAfterK
+      else
+        p := pAfterK
+    else
+      p := p + 1
+  if !hasChanged then return none
+  let tStr := match String.fromUTF8? title with | some s => s | none => "New Message"
+  let pStr := match String.fromUTF8? preview with | some s => s | none => ""
+  return some (changed, seq, unread, tStr, pStr)
+
+private def closeWanPushSess (wRef : IO.Ref WifiKexec.WdevState) (sendCloseNotify : Bool) : BaseIO Unit := do
+  let ph ← wanPushPhaseRef.get
+  if ph == 2 then
+    Tls13.setBufBases pushTlsArenaPa pushTlsRxPa pushTlsTxPa
+    if sendCloseNotify && (← Tls13.tlsGetState) == Tls13.stEstablished then
+      let cnl := (← Tls13.tlsBuildCloseNotify).toNat
+      if cnl > 0 then
+        let cnBytes ← Tls13.readTxBytes cnl
+        Tls13.zeroTx cnl
+        let w ← wRef.get
+        let acc ← wanPushAccRef.get
+        let seqF ← sendTcpDataChunked wRef (← wanPushDstMacHiRef.get) (← wanPushDstMacLoRef.get)
+          w.myMacHi w.myMacLo (← wanPushMyIpRef.get) (← wanPushDstIpRef.get)
+          (← wanPushSportRef.get) (← wanPushPortRef.get) acc.mySeq acc.srvSeq cnBytes
+        let finFrm := buildIpv4TcpFrame (← wanPushDstMacHiRef.get) (← wanPushDstMacLoRef.get)
+          w.myMacHi w.myMacLo (← wanPushMyIpRef.get) (← wanPushDstIpRef.get)
+          (← wanPushSportRef.get) (← wanPushPortRef.get) seqF acc.srvSeq 0x11 32768 (ByteArray.emptyWithCapacity 0)
+        let _ ← WifiKexec.txEthFrame wRef finFrm
+    let _ ← Tls13.tlsWipe
+    Tls13.zeroRx 1536
+    Tls13.zeroTx 1536
+    Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
+  wanPushPhaseRef.set 0
+
+private def startWanPushSess (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Unit := do
+  let b0 ← beeperRef.get
+  let w0 ← wRef.get
+  if !b0.configured || !b0.tlsMode || !w0.active || w0.dhcpIp == 0 || b0.pubHost.size == 0 || b0.spkiPin.size != 32 then
+    return ()
+  let dstIp0 :=
+    if b0.hostIp != 0 then b0.hostIp
+    else if b0.wanIp != 0 then b0.wanIp
+    else 0
+  let dstIp ←
+    if dstIp0 != 0 then pure dstIp0
+    else match ← resolveDnsA wRef b0.pubHost with
+      | some ip => pure ip
+      | none => pure 0
+  if dstIp == 0 then
+    wanPushNextTryRef.set ((← Hal.timeMs) + 5000)
+    return ()
+  let some (dstMacHi, dstMacLo) ← resolveNextHopMac wRef dstIp
+    | do
+      wanPushNextTryRef.set ((← Hal.timeMs) + 3000)
+      return ()
+  let seqNow ← wanPushSeqRef.get
+  let hostHdr := buildHostHdr true dstIp b0.hostPort b0.pubHost
+  let path := "/v1/events/wait?since=" ++ Nat.repr seqNow.toNat ++ "&timeout=20"
+  let req := buildBeeperGetReq hostHdr path (copyBytes b0.token)
+  let sport ← nextEphemPort
+  let ticks ← Hal.cntpct
+  let iss : UInt32 := 0x57500000 + (ticks &&& 0xFFFF).toUInt32
+  let synFrm := buildIpv4TcpFrame dstMacHi dstMacLo w0.myMacHi w0.myMacLo w0.dhcpIp dstIp
+    sport b0.hostPort iss 0 0x02 32768 (ByteArray.emptyWithCapacity 0)
+  let _ ← WifiKexec.txEthFrame wRef synFrm
+  let now ← Hal.timeMs
+  wanPushDstMacHiRef.set dstMacHi
+  wanPushDstMacLoRef.set dstMacLo
+  wanPushDstIpRef.set dstIp
+  wanPushMyIpRef.set w0.dhcpIp
+  wanPushSportRef.set sport
+  wanPushPortRef.set b0.hostPort
+  wanPushMySeq0Ref.set (iss + 1)
+  wanPushReqRef.set req
+  wanPushStartMsRef.set now
+  wanPushPhaseRef.set 1
+
+private def handleWanPushEth (wRef : IO.Ref WifiKexec.WdevState) (eth : @& ByteArray) : BaseIO Unit := do
+  let ph ← wanPushPhaseRef.get
+  if ph == 0 then return ()
+  let dstIp ← wanPushDstIpRef.get
+  let myIp ← wanPushMyIpRef.get
+  let dstPort ← wanPushPortRef.get
+  let sport ← wanPushSportRef.get
+  let some seg := parseTcpSegmentMeta eth dstIp myIp dstPort sport | return ()
+  if ph == 1 then
+    if (seg.flags &&& 0x04) != 0 then
+      wanPushPhaseRef.set 0
+      wanPushNextTryRef.set ((← Hal.timeMs) + 3000)
+      return ()
+    let mySeq0 ← wanPushMySeq0Ref.get
+    if (seg.flags &&& 0x12) == 0x12 && seg.ack == mySeq0 then
+      let b0 ← beeperRef.get
+      let w1 ← wRef.get
+      let dstMacHi ← wanPushDstMacHiRef.get
+      let dstMacLo ← wanPushDstMacLoRef.get
+      let srvSeq0 := seg.seq + 1
+      let ackFrm := buildIpv4TcpFrame dstMacHi dstMacLo w1.myMacHi w1.myMacLo myIp dstIp
+        sport dstPort mySeq0 srvSeq0 0x10 32768 (ByteArray.emptyWithCapacity 0)
+      let _ ← WifiKexec.txEthFrame wRef ackFrm
+      Tls13.setBufBases pushTlsArenaPa pushTlsRxPa pushTlsTxPa
+      let _ ← Tls13.tlsInit 0
+      Tls13.writeRxBytes 0 b0.spkiPin
+      let sp ← Tls13.tlsSetPinRx
+      Tls13.zeroRx 64
+      if sp == 0 then
+        let _ ← Tls13.tlsWipe
+        Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
+        wanPushPhaseRef.set 0
+        wanPushNextTryRef.set ((← Hal.timeMs) + 5000)
+        return ()
+      Tls13.zeroRx 192
+      Tls13.writeRxBytes 0 b0.pubHost
+      fillTlsEntropy sport.toUInt32 (mySeq0 - 1) w1.devKey
+      let chLen := (← Tls13.tlsBuildClientHelloRx b0.pubHost.size.toUInt32).toNat
+      Tls13.zeroRx 192
+      if chLen == 0 then
+        let _ ← Tls13.tlsWipe
+        Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
+        wanPushPhaseRef.set 0
+        wanPushNextTryRef.set ((← Hal.timeMs) + 5000)
+        return ()
+      let chBytes ← Tls13.readTxBytes chLen
+      Tls13.zeroTx chLen
+      let mySeq1 ← sendTcpDataChunked wRef dstMacHi dstMacLo w1.myMacHi w1.myMacLo myIp dstIp
+        sport dstPort mySeq0 srvSeq0 chBytes
+      Hal.memzero pushHttpBufPa pushHttpCap.toUInt64
+      wanPushAccRef.set { mySeq := mySeq1, srvSeq := srvSeq0 }
+      wanPushPhaseRef.set 2
+      Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
+  else if ph == 2 then
+    Tls13.setBufBases pushTlsArenaPa pushTlsRxPa pushTlsTxPa
+    let acc0 ← wanPushAccRef.get
+    let req ← wanPushReqRef.get
+    let (_, acc') ← handleTlsRxSegment wRef (← wanPushDstMacHiRef.get) (← wanPushDstMacLoRef.get)
+      dstIp sport dstPort req pushHttpBufPa pushHttpCap acc0 seg eth
+    wanPushAccRef.set acc'
+    Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
+    if acc'.done then
+      if acc'.tlsErr == 0 && acc'.hdrEnd > 0 && acc'.rxLen > acc'.hdrEnd then
+        let bOff := acc'.hdrEnd
+        let bLen := acc'.rxLen - bOff
+        match ← parseWanPushEventMem (pushHttpBufPa + bOff.toUInt64) bLen with
+        | some (changed, evSeq, unread, title, preview) =>
+          if evSeq > (← wanPushSeqRef.get) then
+            wanPushSeqRef.set evSeq
+          if changed then
+            pushRxCntRef.set ((← pushRxCntRef.get) + 1)
+            pushPendingSyncRef.set true
+            let now ← Hal.timeMs
+            notifCntRef.set ((← notifCntRef.get) + 1)
+            notifTitleRef.set title
+            notifPreviewRef.set preview
+            notifUnreadRef.set (if unread > 0 then unread else 1)
+            notifUntilMsRef.set (now + 8000)
+            notifActiveRef.set true
+            notifDirtyRef.set true
+        | none => pure ()
+      else
+        wanPushNextTryRef.set ((← Hal.timeMs) + 3000)
+      closeWanPushSess wRef true
+
+def onRxEth (wRef : IO.Ref WifiKexec.WdevState) (eth : @& ByteArray) : BaseIO Unit := do
+  handleWanPushEth wRef eth
   match parseSbpnPush eth with
   | none => return ()
   | some (seq, unread, title, preview) =>
@@ -1760,6 +2137,9 @@ def onRxEth (eth : @& ByteArray) : BaseIO Unit := do
 def tick (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) (canSync : Bool) : BaseIO (Bool × Bool × Bool) := do
   let now ← Hal.timeMs
   let mut dirty := false
+  let ph ← wanPushPhaseRef.get
+  if ph != 0 && now >= (← wanPushStartMsRef.get) + 26000 then
+    closeWanPushSess wRef false
   if canSync then
     let b0 ← beeperRef.get
     if b0.configured && b0.token.size > 0 then
@@ -1774,6 +2154,9 @@ def tick (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) (canSync : Bo
           if bAfter.activeChatIdx != 0xFF && bAfter.activeChatIdx.toNat < bAfter.chats.length then
             let _ ← syncMessages sharedBase wRef bAfter.activeChatIdx
           dirty := true
+      else if b0.tlsMode && b0.pubHost.size > 0 && b0.spkiPin.size == 32 &&
+              (← wanPushPhaseRef.get) == 0 && now >= (← wanPushNextTryRef.get) then
+        startWanPushSess wRef
   let newNotif ← notifDirtyRef.get
   if newNotif then
     notifDirtyRef.set false
@@ -1854,10 +2237,51 @@ def selfTestBeeper (scratchBase : UInt64) : BaseIO Bool := do
   let sbpnEth := buildIpv4UdpFrame 0 0 0 0 0xC0A80201 0xC0A8025E 40000 5113 sbpnPay
   let pushOk := parseSbpnPush sbpnEth == some (7, 3, "Alice", "Ping")
 
-  let ok := encOk && escOk && dnsQOk && dnsAnsOk && chatsOk && msgsOk && pushOk
+  let utfJson := ("{\"title\":\"Caf\\u00e9\",\"text\":\"Hi \\ud83d\\ude00 \\u00e9\"}").toUTF8
+  Hal.writeBytes bufPa utfJson 0 utfJson.size.toUInt32
+  let (decT, pT) ← readJsonString bufPa 9 utfJson.size 32
+  let expCaf := "Café".toUTF8
+  let utfEsc := jsonEscapeByteArray "Café 😀".toUTF8
+  let utfOk := WifiWpa.bytesEq decT expCaf && pT > 9 && WifiWpa.bytesEq utfEsc "Café 😀".toUTF8
+
+  let wanEvJson := ("{\"changed\":true,\"seq\":42,\"unread\":3,\"title\":\"Bob\",\"preview\":\"New SMS\"}").toUTF8
+  Hal.writeBytes bufPa wanEvJson 0 wanEvJson.size.toUInt32
+  let wanEv ← parseWanPushEventMem bufPa wanEvJson.size
+  let wanPushOk := wanEv == some (true, 42, 3, "Bob", "New SMS")
+
+  let startReq := buildBeeperStartChatReq "hub.example.org" "twilio_sms".toUTF8 "+15551234567".toUTF8 "Hi".toUTF8 "tok".toUTF8
+  let startOk := startReq.size > 40
+
+  let ok := encOk && escOk && dnsQOk && dnsAnsOk && chatsOk && msgsOk && pushOk && utfOk && wanPushOk && startOk
   Console.puts scratchBase "QEMU Beeper     : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
   return ok
+
+def exportPersistCfg : BaseIO (Bool × Bool × UInt32 × UInt32 × UInt16 × ByteArray × ByteArray × ByteArray) := do
+  let b ← beeperRef.get
+  return (b.configured, b.tlsMode, b.hostIp, b.wanIp, b.hostPort, b.pubHost, b.spkiPin, b.token)
+
+def importPersistCfg (sharedBase : UInt64)
+    (configured tlsMode : Bool) (hostIp wanIp : UInt32) (hostPort : UInt16)
+    (pubHost spkiPin token : @& ByteArray) : BaseIO Unit := do
+  let b0 ← beeperRef.get
+  beeperRef.set { b0 with
+    configured := configured
+    tlsMode := tlsMode
+    hostIp := hostIp
+    wanIp := wanIp
+    hostPort := if hostPort == 0 then (if tlsMode then 443 else 23373) else hostPort
+    hostMacHi := 0
+    hostMacLo := 0
+    hostMacIp := 0
+    pubHost := pubHost
+    spkiPin := spkiPin
+    token := token
+    state := if configured then 0 else b0.state
+    gen := b0.gen + 1
+    statusMsg := if configured then (if tlsMode then "Restored WAN TLS" else "Restored LAN") else b0.statusMsg
+  }
+  syncEl1BeeperShm sharedBase
 
 end Beeper
 

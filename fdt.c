@@ -305,6 +305,9 @@ void fdt_discover(uint64_t fdt_pa, struct hw_info * out) {
     out->touch_compat[0] = '\0';
     out->amp_compat[0] = '\0';
     out->wifi_compat[0] = '\0';
+    for (size_t i = 0; i < 8; i++) out->cpu_mpidrs[i] = 0ULL;
+    out->cpu_count = 0u;
+    out->psci_use_hvc = 0u;
 
     if (fdt_pa == 0 || (fdt_pa & 3ULL) != 0) return;
 
@@ -335,6 +338,8 @@ void fdt_discover(uint64_t fdt_pa, struct hw_info * out) {
     int cur_is_pl011 = 0;
     int cur_is_aoc = 0;
     int cur_is_tas = 0;
+    int cur_is_cpu = 0;
+    int cur_is_psci = 0;
     uint64_t cur_reg_base = 0, cur_reg_size = 0;
     uint32_t cur_w = 0, cur_h = 0, cur_stride = 0;
     uint32_t plat_seen = 0u;
@@ -367,6 +372,9 @@ void fdt_discover(uint64_t fdt_pa, struct hw_info * out) {
             cur_is_pl011 = str_contains(name, "pl011");
             cur_is_aoc = str_contains(name, "aoc");
             cur_is_tas = str_contains(name, "tas25");
+            cur_is_cpu = (depth >= 2 && str_eq(names[1], "cpus") &&
+                          (str_contains(name, "cpu@") || str_eq(name, "cpu")));
+            cur_is_psci = (str_eq(name, "psci") || str_contains(name, "psci"));
             cur_reg_base = 0;
             cur_reg_size = 0;
             cur_w = 0; cur_h = 0; cur_stride = 0;
@@ -392,7 +400,7 @@ void fdt_discover(uint64_t fdt_pa, struct hw_info * out) {
                 out->uart_pl011_base = cur_reg_base;
             }
             if (depth > 0) depth--;
-            cur_is_simplefb = cur_is_splash = cur_is_decon = cur_is_dpp = cur_is_pl011 = cur_is_aoc = cur_is_tas = 0;
+            cur_is_simplefb = cur_is_splash = cur_is_decon = cur_is_dpp = cur_is_pl011 = cur_is_aoc = cur_is_tas = cur_is_cpu = cur_is_psci = 0;
         } else if (tok == FDT_PROP) {
             if (p + 8 > end) break;
             uint32_t plen = be32(p);
@@ -442,7 +450,16 @@ void fdt_discover(uint64_t fdt_pa, struct hw_info * out) {
                 out->aoc_board_id = be32(data);
             } else if (cur_is_aoc && str_eq(pname, "aoc-board-rev") && plen == 4u) {
                 out->aoc_board_rev = be32(data);
+            } else if (cur_is_psci && str_eq(pname, "method")) {
+                if (prop_list_contains(data, plen, "hvc")) out->psci_use_hvc = 1u;
+                else if (prop_list_contains(data, plen, "smc")) out->psci_use_hvc = 0u;
             } else if (str_eq(pname, "reg")) {
+                if (cur_is_cpu && out->cpu_count < 8u) {
+                    uint64_t mpidr = 0ULL;
+                    if (pac == 2 && plen >= 8u) mpidr = be64(data);
+                    else if (plen >= 4u) mpidr = (uint64_t)be32(data);
+                    out->cpu_mpidrs[out->cpu_count++] = mpidr;
+                }
                 if (cur_is_tas && plen == 4u) add_tas_addr(out, be32(data));
                 read_reg_pair(data, plen, pac, psc, &cur_reg_base, &cur_reg_size);
             } else if (str_eq(pname, "width") && plen == 4) {

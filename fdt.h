@@ -44,6 +44,9 @@ struct hw_info {
     char     touch_compat[48];
     char     amp_compat[48];
     char     wifi_compat[48];
+    uint64_t cpu_mpidrs[8];
+    uint32_t cpu_count;
+    uint32_t psci_use_hvc;
 };
 
 void fdt_discover(uint64_t fdt_pa, struct hw_info * out);

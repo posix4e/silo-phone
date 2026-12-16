@@ -32,8 +32,10 @@ CFLAGS=(
   -mstrict-align -mgeneral-regs-only -fdata-sections -ffunction-sections
 )
 
-LN_FB_DIR="${LN_FB_DIR:-$HOME/code/leannative-journey-v2/framework/native/fb}"
-SILO_APP_LEAN="${SILO_APP_LEAN:-$HOME/code/leannative-journey-v2/examples/silo-phone/SiloPhone/App.lean}"
+LN_DIR="${LN_DIR:-$HOME/code/leannative-journey-v2}"
+LN_FB_DIR="${LN_FB_DIR:-$LN_DIR/framework/native/fb}"
+LN_UK_DIR="${LN_UK_DIR:-$LN_DIR/framework/native/unikernel}"
+SILO_APP_LEAN="${SILO_APP_LEAN:-$LN_DIR/examples/silo-phone/SiloPhone/App.lean}"
 
 echo "0. Checking generated LeanNative HVC capability & SiloPhone Wire headers..."
 if [ "${SILO_REGEN_HVC:-0}" = "1" ] || [ ! -f build/LNHvcCaps.h ] || [ ! -f build/LNHvcDeniedOps.h ] \
@@ -110,21 +112,64 @@ echo "2. Building position-independent EL1 Blob VM (embedded fallback)..."
 "$CC" -c "${CFLAGS[@]}" -I build -Wall -Wextra -Werror -o build/pixel_blob_vm.o pixel_blob_vm.c
 "$LD" -static -nostdlib --gc-sections --oformat binary -T pixel_blob_vm.ld -o build/blob_vm.bin build/pixel_blob_vm.o
 
-echo "2b. Building PIE EL1 FramebufferShell + OFL fonts ramdisk (build/pixel_el1_fb.img)..."
+echo "2b. Building PIE EL1 FramebufferShell + Compiled LeanNative SiloPhone + MirageOS NetStack (build/pixel_el1_fb.img)..."
 EL1_FB_CFLAGS=(
   --target=aarch64-unknown-none-elf
   -ffreestanding -nostdinc
   -isystem "$TOOLCHAIN/include/clang"
-  -O2 -ffp-contract=off -std=c99 -fpie -fno-stack-protector
+  -O2 -ffp-contract=off -std=c99 -fpie -fvisibility=hidden -fno-stack-protector
   -mstrict-align -fdata-sections -ffunction-sections
 )
+EL1_LEAN_CFLAGS=(
+  --target=aarch64-unknown-none-elf
+  -ffreestanding -nostdinc
+  -isystem "$TOOLCHAIN/include/clang"
+  -Os -std=c99 -fpie -fvisibility=hidden -fno-stack-protector
+  -mstrict-align -mgeneral-regs-only -fdata-sections -ffunction-sections
+  -I "$LN_UK_DIR/include" -I "$LN_UK_DIR" -I build -DNDEBUG -w
+)
 "$CC" -c "${EL1_FB_CFLAGS[@]}" -o build/pixel_el1_fb_entry.o pixel_el1_fb_entry.S
-"$CC" -c "${EL1_FB_CFLAGS[@]}" -I build -I "$LN_FB_DIR" -Wall -Wextra -Werror -o build/pixel_el1_fb.o pixel_el1_fb.c
+"$CC" -c "${EL1_FB_CFLAGS[@]}" -I build -I "$LN_FB_DIR" -I "$LN_UK_DIR/include" -I "$LN_UK_DIR" -Wall -Wextra -Werror -o build/pixel_el1_fb.o pixel_el1_fb.c
 "$CC" -c "${EL1_FB_CFLAGS[@]}" -I "$LN_FB_DIR" -Wall -Wextra -Werror -o build/pixel_el1_ln_ttf.o "$LN_FB_DIR/ln_ttf.c"
 "$CC" -c "${EL1_FB_CFLAGS[@]}" -I "$LN_FB_DIR" -Wall -Wextra -Werror -o build/pixel_el1_ln_fb_core.o "$LN_FB_DIR/ln_fb_core.c"
+"$CC" -c "${EL1_FB_CFLAGS[@]}" -I "$LN_UK_DIR/include" -I "$LN_UK_DIR" -Wall -Wextra -Werror -o build/ln_unikernel_rt.o "$LN_UK_DIR/ln_unikernel_rt.c"
+"$CC" -c "${EL1_FB_CFLAGS[@]}" -I "$LN_UK_DIR/include" -I "$LN_UK_DIR" -I "$LN_FB_DIR" -Wall -Wextra -Werror -o build/ln_unikernel_wire.o "$LN_UK_DIR/ln_unikernel_wire.c"
+"$CC" -c "${EL1_FB_CFLAGS[@]}" -I "$LN_UK_DIR/include" -I "$LN_UK_DIR" -Wall -Wextra -Werror -o build/el1_net_stack.o el1_net_stack.c
+
+EL1_OBJS=(
+  build/pixel_el1_fb_entry.o
+  build/pixel_el1_fb.o
+  build/pixel_el1_ln_ttf.o
+  build/pixel_el1_ln_fb_core.o
+  build/ln_unikernel_rt.o
+  build/ln_unikernel_wire.o
+  build/el1_net_stack.o
+)
+
+for ir_pair in \
+  "el1_SiloPhone_App:$LN_DIR/examples/silo-phone/.lake/build/ir/SiloPhone/App.c" \
+  "el1_SiloPhone_Manifest:$LN_DIR/examples/silo-phone/.lake/build/ir/SiloPhone/Manifest.c" \
+  "el1_SiloPhone_Unikernel:$LN_DIR/examples/silo-phone/.lake/build/ir/SiloPhone/Unikernel.c" \
+  "el1_LN_Html:$LN_DIR/framework/lean/.lake/build/ir/LeanNative/Html.c" \
+  "el1_LN_Wire:$LN_DIR/framework/lean/.lake/build/ir/LeanNative/Wire.c" \
+  "el1_LN_Erase:$LN_DIR/framework/lean/.lake/build/ir/LeanNative/Erase.c" \
+  "el1_LN_Event:$LN_DIR/framework/lean/.lake/build/ir/LeanNative/Event.c" \
+  "el1_SiloWifiNet:build/SiloWifiNet.c" \
+  "el1_SiloTls13:build/SiloTls13.c" \
+  "el1_SiloBeeperHttp:build/SiloBeeperHttp.c" \
+  "el1_SiloBeeper:build/SiloBeeper.c" \
+  "el1_SiloSipPhone:build/SiloSipPhone.c"
+do
+  oname="${ir_pair%%:*}"
+  csrc="${ir_pair#*:}"
+  if [ "${FORCE_CLEAN:-0}" = "1" ] || [ ! -f "build/${oname}.o" ] || [ "$csrc" -nt "build/${oname}.o" ] || [ "$LN_UK_DIR/include/lean/lean.h" -nt "build/${oname}.o" ]; then
+    "$CC" -c "${EL1_LEAN_CFLAGS[@]}" -o "build/${oname}.o" "$csrc"
+  fi
+  EL1_OBJS+=("build/${oname}.o")
+done
+
 "$LD" -pie -nostdlib --no-dynamic-linker --gc-sections -T pixel_el1_fb.ld \
-  -o build/pixel_el1_fb.elf \
-  build/pixel_el1_fb_entry.o build/pixel_el1_fb.o build/pixel_el1_ln_ttf.o build/pixel_el1_ln_fb_core.o
+  -o build/pixel_el1_fb.elf "${EL1_OBJS[@]}"
 python3 - <<'PY'
 import struct, sys
 data = open("build/pixel_el1_fb.elf", "rb").read()
@@ -162,14 +207,13 @@ if undef or bad_rel:
     sys.exit(1)
 PY
 "$LD" -pie -nostdlib --no-dynamic-linker --gc-sections --oformat binary -T pixel_el1_fb.ld \
-  -o build/pixel_el1_fb.bin \
-  build/pixel_el1_fb_entry.o build/pixel_el1_fb.o build/pixel_el1_ln_ttf.o build/pixel_el1_ln_fb_core.o
+  -o build/pixel_el1_fb.bin "${EL1_OBJS[@]}"
 python3 mkbootv4.py --wrap-el1-fb build/pixel_el1_fb.bin build/pixel_el1_fb.img
 
 echo "3. Building position-independent ARM64 EL2 Silo Image..."
 "$CC" -c "${CFLAGS[@]}" -o build/pixel_boot.o pixel_boot.S
 "$CC" -c "${CFLAGS[@]}" -Wall -Wextra -Werror -o build/fdt.o fdt.c
-"$CC" -c "${CFLAGS[@]}" -I include -I build -Wall -Wextra -Werror -o build/pixel_main.o pixel_main.c
+"$CC" -c "${CFLAGS[@]}" -I include -I build -I "$LN_UK_DIR" -Wall -Wextra -Werror -o build/pixel_main.o pixel_main.c
 "$CC" -c "${CFLAGS[@]}" -o build/blob_vm_embed.o blob_vm_embed.S
 
 "$LD" -pie -nostdlib --no-dynamic-linker --gc-sections --oformat binary -T pixel.ld \
@@ -216,7 +260,7 @@ cmd = [
     "qemu-system-aarch64",
     "-M", "virt,virtualization=on,gic-version=3",
     "-cpu", "max",
-    "-smp", "1",
+    "-smp", "2",
     "-m", "256M",
     "-nographic",
     "-serial", "mon:stdio",
@@ -238,6 +282,10 @@ if proc.returncode != 0:
 need = [
     "Stage-2 L1[1]: 1 shared, 16 guest, 495 UNMAPPED",
     "EL1 FB PARITY: fb=0xc3acec6511402486 owner=0xac49e30eed757a05 nodes=32 glyphs=343 issues=0",
+    "EL1 COMPILED LEANNATIVE PARITY: MATCH",
+    "EL1 RC LEAK CHECK: PASS",
+    "EL1 L2 LOOPBACK: PASS",
+    "PSCI CORE1 LOCKDOWN: PASS",
     "Blob VM finished: 8/8 passed",
     "STATUS: ALL CHECKS PASSED!",
     "QEMU CellBG/Slab   : PASS",

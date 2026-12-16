@@ -18,6 +18,23 @@ _el1_start:
     /* Compute actual runtime load address via PC-relative ADR */
     adr x19, _el1_start
 
+    /* Warm-entry check: skip .rela.dyn & .bss wipe when already initialized at this base */
+    add  x9, x22, #0x210, lsl #12
+    sub  x9, x9, #16                /* x9 = guest_base + LN_UK_BOOT_BASE_OFF (0x20FFF0) */
+    cbz  x21, .Lcold_boot
+    ldr  x10, [x21, #512]           /* shm[64] */
+    cbz  x10, .Lcold_boot
+    ldp  x11, x12, [x9]             /* boot_base, boot_magic */
+    cmp  x11, x19
+    b.ne .Lcold_boot
+    movz x13, #0x5431
+    movk x13, #0x4E49, lsl #16
+    movk x13, #0x3149, lsl #32
+    movk x13, #0x454C, lsl #48      /* LN_UK_BOOT_INIT_MAGIC = 0x454C31494E495431 */
+    cmp  x12, x13
+    b.eq .Lcall_main
+
+.Lcold_boot:
     /* Apply R_AARCH64_RELATIVE (type 1027) relocations in .rela.dyn */
     adrp x1, _el1_rela_start
     add  x1, x1, :lo12:_el1_rela_start
@@ -48,6 +65,15 @@ _el1_start:
     str xzr, [x1], #8
     b 4b
 5:
+    /* Record cold-boot base + LN_UK_BOOT_INIT_MAGIC so Core 1 Lockdown & Standard steps keep state */
+    movz x13, #0x5431
+    movk x13, #0x4E49, lsl #16
+    movk x13, #0x3149, lsl #32
+    movk x13, #0x454C, lsl #48
+    stp  x19, x13, [x9]
+    dsb  sy
+
+.Lcall_main:
     /* Restore entry arguments and jump to C entry */
     mov x0, x20
     mov x1, x21

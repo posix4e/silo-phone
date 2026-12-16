@@ -20,6 +20,8 @@
 .global el2_debug_trigger_udf
 .global el2_kexec_trampoline
 .global el2_kexec_trampoline_end
+.global el2_psci_call
+.global el2_secondary_entry
 
 /* ============================================================================
  * Standard 64-byte ARM64 Linux Image Header (required by Pixel ABL & QEMU -kernel)
@@ -38,8 +40,9 @@ _image_start:
 
 .section .text.boot, "ax"
 _start_el2:
-    /* Mask interrupts */
+    /* Mask interrupts and tag Core 0 via tpidr_el2 */
     msr daifset, #0xf
+    msr tpidr_el2, xzr
 
     /* Save x0 = FDT physical address from bootloader (ABL / QEMU) */
     mov x20, x0
@@ -274,6 +277,30 @@ el2_psci_system_off:
     wfe
     b 1b
 
+/* uint64_t el2_psci_call(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t use_hvc) */
+el2_psci_call:
+    cbnz x4, 1f
+    smc #0
+    ret
+1:
+    hvc #0
+    ret
+
+/* Secondary CPU (Core 1) EL2 entry target passed to PSCI_CPU_ON_64 for Lockdown Mode */
+el2_secondary_entry:
+    msr  daifset, #0xf
+    mov  x0, #1
+    msr  tpidr_el2, x0
+    adrp x0, _el2_cpu1_stack_top
+    add  x0, x0, :lo12:_el2_cpu1_stack_top
+    mov  sp, x0
+    adrp x0, el2_vectors
+    add  x0, x0, :lo12:el2_vectors
+    msr  vbar_el2, x0
+    isb
+    bl   el2_secondary_main
+    b    park_core
+
 /* uint64_t el2_smc4_raw(uint64_t fid, uint64_t arg1, uint64_t arg2, uint64_t arg3) */
 el2_smc4_raw:
     mov x4, xzr
@@ -352,6 +379,10 @@ el2_probe_write32:
     ret
 
 .section .bss
+.balign 16
+_el2_cpu1_stack_bottom:
+    .space 65536
+_el2_cpu1_stack_top:
 .balign 8
 el2_probe_resume_pc:
     .quad 0

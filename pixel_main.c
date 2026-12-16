@@ -4,6 +4,7 @@
 #include "font8x8.h"
 #include "fdt.h"
 #include "LNHvcCaps.h"
+#include "ln_unikernel_abi.h"
 
 #ifndef SILO_DEBUG_CRASH_GUARD
 #define SILO_DEBUG_CRASH_GUARD 1
@@ -778,6 +779,7 @@ extern lean_obj_res silo_settings_draw_sec_dev(uint32_t stateFlags, uint32_t s2m
                                                uint32_t tripCount, uint32_t tripCode,
                                                uint32_t pressedBtn);
 extern uint8_t _image_start[];
+extern uint8_t _image_end[];
 extern uint8_t _rela_start[];
 extern uint64_t silo_secret_svl1_validate_rx(uint32_t frameLen);
 extern uint32_t silo_secret_svl1_finish_tx(uint32_t cmdType, uint32_t seq, uint32_t payloadLen);
@@ -887,6 +889,9 @@ extern uint64_t el2_call_el1(struct el2_el1_ret_ctx * ctx, uint64_t entry, uint6
                              uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
 extern void el2_return_from_el1(struct el2_el1_ret_ctx * ctx, uint64_t ret_val) __attribute__((noreturn));
 extern void el2_psci_system_off(void);
+extern uint64_t el2_psci_call(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t use_hvc);
+extern void el2_secondary_entry(void);
+void el2_secondary_main(void);
 extern uint64_t el2_smc4_raw(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3);
 extern void el2_smc8_raw(uint64_t *regs8);
 extern uint32_t el2_probe_read32(uint64_t addr);
@@ -959,7 +964,14 @@ static uint32_t g_kexec_boot_count = 0;
 #define SILO_EL1_FB_HEIGHT   2992ULL
 #define SILO_EL1_FB_BYTES    (SILO_EL1_FB_WIDTH * SILO_EL1_FB_HEIGHT * 4ULL)
 #define SILO_EL1_GUEST_SIZE  0x02000000ULL
-static struct el2_el1_ret_ctx g_el1_ret_ctx;
+static struct el2_el1_ret_ctx g_el1_ret_ctx[2];
+static uint64_t g_el2_mmu_tcr = 0ULL;
+static uint64_t g_s2_vtcr     = 0ULL;
+static inline uint32_t el2_cpu_id(void) {
+    uint64_t id = 0ULL;
+    __asm__ __volatile__("mrs %0, tpidr_el2" : "=r"(id));
+    return (uint32_t)(id & 1ULL);
+}
 static uint64_t g_el1_live_trap_esr = 0ULL;
 static uint64_t g_el1_live_trap_elr = 0ULL;
 static uint64_t g_el1_live_trap_far = 0ULL;
@@ -1105,6 +1117,7 @@ static void init_el2_mmu_caches(void) {
     if (pa_range > 5) pa_range = 5;
     /* TCR_EL2 (E2H=0): T0SZ=25 (39b VA), IRGN0=WBWA, ORGN0=WBWA, SH0=IS, TG0=4K, PS=pa_range, RES1(31,23) */
     uint64_t tcr = 0x80803519ULL | (pa_range << 16);
+    g_el2_mmu_tcr = tcr;
     el2_enable_mmu_caches((uint64_t)(uintptr_t)g_el2_mmu_l1, tcr);
 }
 
@@ -1233,7 +1246,7 @@ static void decon_trigger_update(void) {
 }
 
 static void fb_present_rows(uint32_t y0, uint32_t h) {
-    if (g_el1_ret_ctx.active != 0ULL) return;
+    if (el2_cpu_id() != 0u || g_el1_ret_ctx[0].active != 0ULL) return;
     if (!g_hw.fb_base || y0 >= g_hw.fb_height || h == 0u) return;
     if (y0 + h > g_hw.fb_height) h = g_hw.fb_height - y0;
     if (g_fb_draw_base != 0ULL && g_fb_draw_base != g_hw.fb_base) {
@@ -3905,7 +3918,7 @@ static void wifi_run_dhcp_and_ping(void) {
 }
 
 static void con_putc(char c) {
-    if (g_el1_ret_ctx.active != 0ULL) return;
+    if (el2_cpu_id() != 0u || g_el1_ret_ctx[0].active != 0ULL) return;
     if (c == '\n') uart_putc('\r');
     uart_putc(c);
     if (g_con_to_fb) fb_putc(c);
@@ -17563,6 +17576,50 @@ static int wifi_dev_try_rx_udp(const uint8_t * eth, uint32_t eth_len) {
     return 1;
 }
 
+static void el2_l2_sync_ctrl_net(void) {
+    if (g_shared_base == 0ULL) return;
+    struct ln_uk_ctrl * c = ln_uk_get_ctrl((uintptr_t)g_shared_base);
+    if (c->magic != LN_UK_CTRL_MAGIC) c->magic = LN_UK_CTRL_MAGIC;
+    c->net_mac[0] = (uint8_t)((g_wifi_my_mac_hi >> 8) & 0xFFu);
+    c->net_mac[1] = (uint8_t)(g_wifi_my_mac_hi & 0xFFu);
+    c->net_mac[2] = (uint8_t)((g_wifi_my_mac_lo >> 24) & 0xFFu);
+    c->net_mac[3] = (uint8_t)((g_wifi_my_mac_lo >> 16) & 0xFFu);
+    c->net_mac[4] = (uint8_t)((g_wifi_my_mac_lo >> 8) & 0xFFu);
+    c->net_mac[5] = (uint8_t)(g_wifi_my_mac_lo & 0xFFu);
+    c->net_link_up = (g_wifi_booted && g_wifi_dhcp_ip != 0u) ? 1u : 0u;
+    c->net_ip_be   = g_wifi_dhcp_ip;
+    c->net_gw_be   = g_wifi_gw_ip;
+    c->net_mask_be = g_wifi_dhcp_mask;
+    c->net_dns_be  = g_wifi_dns_ip;
+    ln_uk_dmb();
+}
+
+static void el2_l2_pump_once(int pump_rx) {
+    if (g_shared_base == 0ULL || g_hw.is_qemu_virt || !g_wifi_booted) return;
+    struct ln_uk_l2_ring * tx = ln_uk_get_l2_tx((uintptr_t)g_shared_base);
+    uint8_t frame[LN_UK_L2_MAX_FRAME];
+    uint16_t flen = 0u;
+    int sent = 0;
+    while (sent < 16 && ln_uk_l2_pop(tx, frame, sizeof(frame), &flen)) {
+        (void)wifi_flow_tx_eth_frame(2u, frame, flen);
+        sent++;
+    }
+    if (sent > 0) (void)wifi_flow_drain_tx_cmpl();
+    if (pump_rx) {
+        struct ln_uk_l2_ring * rx = ln_uk_get_l2_rx((uintptr_t)g_shared_base);
+        for (int i = 0; i < 8; i++) {
+            uint32_t rlen = wifi_flow_poll_rx_eth(frame, sizeof(frame));
+            if (rlen == 0u) break;
+            if (rlen >= 50u && (is_stallion_board() || g_cfg_dev_trap != 0u)) {
+                if (wifi_dev_try_rx_udp(frame, rlen)) continue;
+            }
+            if (rlen >= 42u && rlen <= LN_UK_L2_MAX_FRAME && g_el1_fb_ready) {
+                (void)ln_uk_l2_push(rx, frame, (uint16_t)rlen);
+            }
+        }
+    }
+}
+
 static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
     uint64_t cnt = 0ULL, frq = 24576000ULL;
     __asm__ volatile("mrs %0, cntpct_el0" : "=r"(cnt));
@@ -17774,6 +17831,9 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
                     (void)wifi_flow_tx_eth_frame(2u, g_net_tx_buf, 42u);
                 }
             }
+            if (g_shared_base != 0ULL && g_el1_fb_ready) {
+                (void)ln_uk_l2_push(ln_uk_get_l2_rx((uintptr_t)g_shared_base), bg_eth, (uint16_t)rlen);
+            }
             continue;
         }
         if (rlen < 50u) continue;
@@ -17799,6 +17859,9 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
                 if (max_burst < 40) max_burst = 40;
                 continue;
             }
+        }
+        if (!use_cell && g_shared_base != 0ULL && g_el1_fb_ready && rlen <= LN_UK_L2_MAX_FRAME) {
+            (void)ln_uk_l2_push(ln_uk_get_l2_rx((uintptr_t)g_shared_base), bg_eth, (uint16_t)rlen);
         }
 
         if (beeper_try_rx_wifi_udp(bg_eth, rlen, ui_need_redraw)) continue;
@@ -17987,7 +18050,7 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
                     g_sip_last_ring_hap  = cnt;
                     g_sip_last_ring_draw = cnt;
                     g_sip_auto_switch_phone = 1u;
-                    g_el1_fb_view        = 0u;
+                    if (!is_stallion_board()) g_el1_fb_view = 0u;
                     g_prev_call_btn      = 0xFFu;
                     sip_tx_incoming_reply_saved(180u, use_cell, src_mhi, src_mlo, src_ip, src_port, g_sip_inc_to_tag);
                     ui_haptic_click();
@@ -18035,6 +18098,8 @@ static void wifi_poll_bg_udp_and_sip(int * ui_need_redraw) {
             continue;
         }
     }
+    el2_l2_sync_ctrl_net();
+    el2_l2_pump_once(0);
     rx_jbuf_drain_playout(cnt, frq);
 }
 
@@ -21376,6 +21441,7 @@ static void build_stage2_from_lean_policy(void) {
     el2_dcache_clean_range((uint64_t)(uintptr_t)s2_l1, sizeof(s2_l1));
     el2_dcache_clean_range((uint64_t)(uintptr_t)s2_l2_ram, sizeof(s2_l2_ram));
     uint64_t vtcr = (1ULL << 31) | (pa_range << 16) | (3ULL << 12) | (1ULL << 10) | (1ULL << 8) | (1ULL << 6) | 25ULL;
+    g_s2_vtcr = vtcr;
     el2_install_stage2((uint64_t)(uintptr_t)s2_l1, vtcr);
 
     con_puts("[EL2/SILO] Stage-2 L1["); con_putdec(l1_idx);
@@ -21786,12 +21852,151 @@ static void el1_pack_hw_snapshot(volatile uint64_t * shm, uint32_t bat_pct,
     }
 }
 
+static void el2_reset_el1_shared_and_sentinel(void) {
+    if (g_guest_base != 0ULL) {
+        silo_zero_volatile((volatile uint8_t *)(uintptr_t)(g_guest_base + LN_UK_BOOT_BASE_OFF), 16u);
+        el2_dcache_civac_range(g_guest_base + LN_UK_BOOT_BASE_OFF, 64ULL);
+    }
+    if (g_shared_base != 0ULL) {
+        memset((void *)(uintptr_t)g_shared_base, 0, 0x28000u);
+        struct ln_uk_ctrl * ctrl = ln_uk_get_ctrl((uintptr_t)g_shared_base);
+        ctrl->magic = LN_UK_CTRL_MAGIC;
+        el2_dcache_civac_range(g_shared_base, 0x28000ULL);
+    }
+}
+
+void el2_secondary_main(void) {
+    if (g_el2_mmu_tcr != 0ULL) {
+        el2_enable_mmu_caches((uint64_t)(uintptr_t)g_el2_mmu_l1, g_el2_mmu_tcr);
+    }
+    if (g_s2_vtcr != 0ULL) {
+        el2_install_stage2((uint64_t)(uintptr_t)s2_l1, g_s2_vtcr);
+    }
+    if (g_guest_base != 0ULL && g_shared_base != 0ULL) {
+        struct ln_uk_ctrl * ctrl = ln_uk_get_ctrl((uintptr_t)g_shared_base);
+        ctrl->el1_cpu_online = 1u;
+        ln_uk_dmb();
+        ln_uk_sev();
+        (void)el2_call_el1(&g_el1_ret_ctx[1], g_guest_base, g_guest_base + 0x00300000ULL,
+                           g_secret_addr, g_shared_base,
+                           g_guest_base, g_guest_base + SILO_EL1_GUEST_SIZE);
+        ctrl->el1_cpu_online = 0u;
+        ln_uk_dmb();
+        ln_uk_sev();
+    }
+    (void)el2_psci_call(0x84000002ULL, 0ULL, 0ULL, 0ULL, (uint64_t)g_hw.psci_use_hvc);
+    for (;;) __asm__ __volatile__("wfe");
+}
+
+static uint64_t el2_find_secondary_mpidr(void) {
+    uint64_t self = 0ULL;
+    __asm__ __volatile__("mrs %0, mpidr_el1" : "=r"(self));
+    self &= 0xFF00FFFFFFULL;
+    for (uint32_t i = 0u; i < g_hw.cpu_count && i < 8u; i++) {
+        uint64_t m = g_hw.cpu_mpidrs[i] & 0xFF00FFFFFFULL;
+        if (m != self) return m;
+    }
+    return (self == 0ULL) ? 1ULL : 0ULL;
+}
+
+static int el2_set_cpu_mode(uint32_t lockdown) {
+    if (g_shared_base == 0ULL || g_guest_base == 0ULL) return 0;
+    volatile uint64_t * shm = (volatile uint64_t *)(uintptr_t)g_shared_base;
+    struct ln_uk_ctrl * ctrl = ln_uk_get_ctrl((uintptr_t)g_shared_base);
+    ctrl->magic = LN_UK_CTRL_MAGIC;
+
+    if (lockdown) {
+        if (ctrl->el1_cpu_online != 0u) return 1;
+        uint64_t mpidr = el2_find_secondary_mpidr();
+        shm[64] = 2ULL;
+        shm[72] = (!g_hw.is_qemu_virt && g_hw.fb_width && g_hw.fb_height)
+                      ? (((uint64_t)g_hw.fb_width << 16) | (uint64_t)g_hw.fb_height)
+                      : 0ULL;
+        ctrl->cpu_mode       = LN_UK_CPU_LOCKDOWN;
+        ctrl->el1_stop_req   = 0u;
+        ctrl->el1_cpu_online = 0u;
+        ln_uk_dmb();
+        uint64_t img_len = (uint64_t)(uintptr_t)_image_end - (uint64_t)(uintptr_t)_image_start;
+        el2_dcache_clean_range((uint64_t)(uintptr_t)_image_start, img_len);
+        el2_dcache_clean_range((uint64_t)(uintptr_t)s2_l1, sizeof(s2_l1));
+        el2_dcache_clean_range((uint64_t)(uintptr_t)s2_l2_ram, sizeof(s2_l2_ram));
+        el2_dcache_civac_range(g_shared_base, 0x4000ULL);
+        uint64_t prc = el2_psci_call(0xC4000003ULL, mpidr,
+                                     (uint64_t)(uintptr_t)el2_secondary_entry,
+                                     0ULL, (uint64_t)g_hw.psci_use_hvc);
+        if (prc != 0ULL) {
+            ctrl->cpu_mode = LN_UK_CPU_STANDARD;
+            shm[64] = 1ULL;
+            ln_uk_dmb();
+            return 0;
+        }
+        uint64_t frq = modem_cntfrq_hz();
+        if (frq == 0ULL) frq = 24576000ULL;
+        uint64_t deadline = modem_cntpct_now() + frq / 4ULL;
+        while (ctrl->el1_cpu_online == 0u && modem_cntpct_now() < deadline) {
+            ln_uk_dmb();
+        }
+        if (ctrl->el1_cpu_online == 0u) {
+            ctrl->el1_stop_req = 1u;
+            ctrl->cpu_mode     = LN_UK_CPU_STANDARD;
+            shm[64] = 1ULL;
+            ln_uk_dmb();
+            ln_uk_sev();
+            return 0;
+        }
+        return 1;
+    }
+
+    if (ctrl->el1_cpu_online != 0u) {
+        ctrl->el1_stop_req = 1u;
+        ln_uk_dmb();
+        ln_uk_sev();
+        uint64_t frq = modem_cntfrq_hz();
+        if (frq == 0ULL) frq = 24576000ULL;
+        uint64_t deadline = modem_cntpct_now() + frq / 4ULL;
+        while (ctrl->el1_cpu_online != 0u && modem_cntpct_now() < deadline) {
+            ln_uk_dmb();
+        }
+    }
+    ctrl->cpu_mode = LN_UK_CPU_STANDARD;
+    shm[64] = 1ULL;
+    ln_uk_dmb();
+    return 1;
+}
+
 static int el1_fb_run_cmd1_once(uint32_t ev_type, int32_t ev_x, int32_t ev_y,
                                 uint32_t bat_pct, uint32_t s2mpu_mode, uint64_t dial_state,
                                 uint64_t * out_act, uint64_t * out_arg,
                                 uint64_t * out_tab, uint64_t * out_scroll, uint64_t * out_dt_ms) {
     if (g_guest_base == 0ULL || g_shared_base == 0ULL) return -1;
     volatile uint64_t * shm = (volatile uint64_t *)(uintptr_t)g_shared_base;
+    struct ln_uk_ctrl * ctrl = ln_uk_get_ctrl((uintptr_t)g_shared_base);
+    if (ctrl->cpu_mode == LN_UK_CPU_LOCKDOWN && ctrl->el1_cpu_online != 0u) {
+        el1_pack_hw_snapshot(shm, bat_pct, s2mpu_mode, dial_state);
+        if (ev_type != 0u) {
+            struct ln_uk_ui_ring * ring = ln_uk_get_ui_ring((uintptr_t)g_shared_base);
+            uint32_t h = ring->in_head;
+            ln_uk_dmb();
+            uint32_t t = ring->in_tail;
+            if ((uint32_t)(h - t) < LN_UK_UI_RING_CAP) {
+                struct ln_uk_ui_in_ev * dst = &ring->in_ev[h % LN_UK_UI_RING_CAP];
+                dst->ev_type = ev_type;
+                dst->x       = ev_x;
+                dst->y       = ev_y;
+                dst->seq     = h + 1u;
+                ln_uk_dmb();
+                ring->in_head = h + 1u;
+                ln_uk_dmb();
+                ln_uk_sev();
+            }
+        }
+        if (out_act)    *out_act    = 0ULL;
+        if (out_arg)    *out_arg    = 0ULL;
+        if (out_tab)    *out_tab    = shm[82];
+        if (out_scroll) *out_scroll = shm[83];
+        if (out_dt_ms)  *out_dt_ms  = 0ULL;
+        return 0;
+    }
     shm[64] = 1ULL;
     shm[65] = (uint64_t)ev_type;
     shm[66] = (uint64_t)(int64_t)ev_x;
@@ -21807,7 +22012,7 @@ static int el1_fb_run_cmd1_once(uint32_t ev_type, int32_t ev_x, int32_t ev_y,
     uint64_t frq = modem_cntfrq_hz();
     if (frq == 0ULL) frq = 24576000ULL;
     uint64_t t0 = modem_cntpct_now();
-    uint64_t rc = el2_call_el1(&g_el1_ret_ctx, g_guest_base, g_guest_base + 0x00300000ULL,
+    uint64_t rc = el2_call_el1(&g_el1_ret_ctx[0], g_guest_base, g_guest_base + 0x00300000ULL,
                                g_secret_addr, g_shared_base,
                                g_guest_base, g_guest_base + SILO_EL1_GUEST_SIZE);
     uint64_t dt_ms = ((modem_cntpct_now() - t0) * 1000ULL) / frq;
@@ -21827,25 +22032,15 @@ static int el1_fb_run_cmd1_once(uint32_t ev_type, int32_t ev_x, int32_t ev_y,
     return (rc == 1ULL) ? 0 : -1;
 }
 
-static int el1_fb_interactive_step(uint32_t ev_type, int32_t ev_x, int32_t ev_y,
-                                   uint32_t bat_pct, uint32_t * s2mpu_mode,
-                                   uint64_t * modem_word, uint64_t * wifi_word,
-                                   uint32_t * active_app, uint64_t * dial_state,
-                                   int * ui_need_redraw,
-                                   uint64_t * out_tab, uint64_t * out_act,
-                                   uint64_t * out_arg, uint64_t * out_scroll,
-                                   uint64_t * out_dt_ms) {
+static void el2_apply_hw_action(uint64_t act, uint64_t arg,
+                                uint32_t * s2mpu_mode, uint64_t * modem_word, uint64_t * wifi_word,
+                                uint32_t * active_app, uint64_t * dial_state) {
     (void)modem_word;
-    (void)wifi_word;
-    uint64_t act = 0ULL, arg = 0ULL, tab = 0ULL, scroll = 0ULL, dt_ms = 0ULL;
-    int rc = el1_fb_run_cmd1_once(ev_type, ev_x, ev_y, bat_pct, s2mpu_mode ? *s2mpu_mode : 0u,
-                                  dial_state ? *dial_state : 0ULL,
-                                  &act, &arg, &tab, &scroll, &dt_ms);
-    if (rc != 0) return rc;
     switch (act) {
         case 1ULL:
             if (is_stallion_board()) g_cfg_lockdown = !g_cfg_lockdown;
             else shield_apply_lockdown(!g_cfg_lockdown);
+            (void)el2_set_cpu_mode(g_cfg_lockdown ? 1u : 0u);
             break;
         case 2ULL:
             if (is_stallion_board()) g_cfg_airplane = !g_cfg_airplane;
@@ -22064,7 +22259,27 @@ static int el1_fb_interactive_step(uint32_t ev_type, int32_t ev_x, int32_t ev_y,
             break;
         default: break;
     }
-    if (((act >= 1ULL && act <= 9ULL) || (act >= 13ULL && act <= 15ULL)) && g_el1_fb_view == 1u) {
+}
+
+static int el1_fb_interactive_step(uint32_t ev_type, int32_t ev_x, int32_t ev_y,
+                                   uint32_t bat_pct, uint32_t * s2mpu_mode,
+                                   uint64_t * modem_word, uint64_t * wifi_word,
+                                   uint32_t * active_app, uint64_t * dial_state,
+                                   int * ui_need_redraw,
+                                   uint64_t * out_tab, uint64_t * out_act,
+                                   uint64_t * out_arg, uint64_t * out_scroll,
+                                   uint64_t * out_dt_ms) {
+    uint64_t act = 0ULL, arg = 0ULL, tab = 0ULL, scroll = 0ULL, dt_ms = 0ULL;
+    int rc = el1_fb_run_cmd1_once(ev_type, ev_x, ev_y, bat_pct, s2mpu_mode ? *s2mpu_mode : 0u,
+                                  dial_state ? *dial_state : 0ULL,
+                                  &act, &arg, &tab, &scroll, &dt_ms);
+    if (rc != 0) return rc;
+    if (act != 0ULL) {
+        el2_apply_hw_action(act, arg, s2mpu_mode, modem_word, wifi_word, active_app, dial_state);
+    }
+    struct ln_uk_ctrl * ctrl = ln_uk_get_ctrl((uintptr_t)g_shared_base);
+    if (ctrl->cpu_mode != LN_UK_CPU_LOCKDOWN &&
+        ((act >= 1ULL && act <= 9ULL) || (act >= 13ULL && act <= 15ULL)) && g_el1_fb_view == 1u) {
         uint64_t dt2 = 0ULL;
         (void)el1_fb_run_cmd1_once(0u, 0, 0, bat_pct, s2mpu_mode ? *s2mpu_mode : 0u,
                                    dial_state ? *dial_state : 0ULL,
@@ -22139,6 +22354,7 @@ static void el1_fb_usb_receive_and_run(uint32_t bat_pct, uint32_t * s2mpu_mode,
         return;
     }
 
+    (void)el2_set_cpu_mode(0u);
     g_el1_fb_ready = 0u;
     g_el1_fb_view  = 0u;
     g_el1_fb_live_init = 0u;
@@ -22170,8 +22386,7 @@ static void el1_fb_usb_receive_and_run(uint32_t bat_pct, uint32_t * s2mpu_mode,
         return;
     }
 
-    memset((void *)(uintptr_t)g_shared_base, 0, 4096);
-    el2_dcache_civac_range(g_shared_base, 4096);
+    el2_reset_el1_shared_and_sentinel();
     el2_dcache_civac_range(g_guest_base, plen);
     el2_dcache_clean_range((uint64_t)(uintptr_t)&g_silo_secret_canary, 64);
     __asm__ __volatile__("dsb sy\n ic iallu\n dsb sy\n isb" ::: "memory");
@@ -22188,7 +22403,7 @@ static void el1_fb_usb_receive_and_run(uint32_t bat_pct, uint32_t * s2mpu_mode,
     g_el1_fb_last_el2_verify = 0u;
 
     uint64_t t0 = modem_cntpct_now();
-    uint64_t passed = el2_call_el1(&g_el1_ret_ctx, g_guest_base, g_guest_base + 0x00300000ULL,
+    uint64_t passed = el2_call_el1(&g_el1_ret_ctx[0], g_guest_base, g_guest_base + 0x00300000ULL,
                                    g_secret_addr, g_shared_base,
                                    g_guest_base, g_guest_base + SILO_EL1_GUEST_SIZE);
     uint64_t dt_ms = ((modem_cntpct_now() - t0) * 1000ULL) / frq;
@@ -22199,7 +22414,7 @@ static void el1_fb_usb_receive_and_run(uint32_t bat_pct, uint32_t * s2mpu_mode,
         usb_push_str(" far="); usb_push_hex64(g_el1_live_trap_far);
         usb_push_str(" ms="); usb_push_dec(dt_ms); usb_push_str("\n");
     } else if (g_el1_fb_ready == 1u) {
-        g_el1_fb_view = (g_call_state == 0u) ? 1u : 0u;
+        g_el1_fb_view = (g_call_state == 0u || is_stallion_board()) ? 1u : 0u;
         if (ui_need_redraw) *ui_need_redraw = 1;
         usb_push_str("EL1 FB LOAD: OK payload="); usb_push_dec(plen);
         usb_push_str(" passed="); usb_push_dec(passed); usb_push_str("/8");
@@ -22579,6 +22794,7 @@ static int silo_kexec_try_restore_handoff(uint64_t * out_el1_plen) {
 }
 
 static void __attribute__((noreturn)) silo_el2_kexec_now(uint32_t use_el1) {
+    (void)el2_set_cpu_mode(0u);
     uint64_t klen = (uint64_t)g_wdev_stage.kern_len;
     uint64_t el1_len = use_el1 ? (uint64_t)g_wdev_stage.el1_len : 0ULL;
     uint64_t el1_hash = use_el1 ? g_wdev_stage.el1_hash : 0ULL;
@@ -22640,14 +22856,14 @@ static int wifi_dev_commit_el1_from_staging(uint32_t bat_pct, uint32_t * s2mpu_m
         return 0;
     }
 
+    (void)el2_set_cpu_mode(0u);
     g_el1_fb_ready     = 0u;
     g_el1_fb_view      = 0u;
     g_el1_fb_live_init = 0u;
     g_el1_fb_pa        = 0ULL;
 
     memmove((void *)(uintptr_t)g_guest_base, img + 64u, (size_t)plen);
-    memset((void *)(uintptr_t)g_shared_base, 0, 4096);
-    el2_dcache_civac_range(g_shared_base, 4096);
+    el2_reset_el1_shared_and_sentinel();
     el2_dcache_civac_range(g_guest_base, plen);
     el2_dcache_clean_range((uint64_t)(uintptr_t)&g_silo_secret_canary, 64);
     __asm__ __volatile__("dsb sy\n ic iallu\n dsb sy\n isb" ::: "memory");
@@ -22659,7 +22875,7 @@ static int wifi_dev_commit_el1_from_staging(uint32_t bat_pct, uint32_t * s2mpu_m
     g_el1_live_trap_far = 0ULL;
     g_el1_fb_last_el2_verify = 0u;
     uint64_t t0 = modem_cntpct_now();
-    uint64_t passed = el2_call_el1(&g_el1_ret_ctx, g_guest_base, g_guest_base + 0x00300000ULL,
+    uint64_t passed = el2_call_el1(&g_el1_ret_ctx[0], g_guest_base, g_guest_base + 0x00300000ULL,
                                    g_secret_addr, g_shared_base,
                                    g_guest_base, g_guest_base + SILO_EL1_GUEST_SIZE);
     uint64_t dt_ms = ((modem_cntpct_now() - t0) * 1000ULL) / frq;
@@ -22676,7 +22892,7 @@ static int wifi_dev_commit_el1_from_staging(uint32_t bat_pct, uint32_t * s2mpu_m
                                       active_app, dial_state, ui_need_redraw,
                                       &l_tab, &l_act, &l_arg, &l_scr, &l_ms);
     if (lrc == 0) g_el1_fb_live_init = 1u;
-    g_el1_fb_view = (g_call_state == 0u) ? 1u : 0u;
+    g_el1_fb_view = (g_call_state == 0u || is_stallion_board()) ? 1u : 0u;
     if (ui_need_redraw) *ui_need_redraw = 1;
     el2_draw_trusted_top_band(bat_pct);
     el2_composite_el1_fb_region(g_hw.fb_height);
@@ -24459,6 +24675,7 @@ static void cell_bg_qemu_selftest(void) {
 }
 
 void el2_handle_lower_sync(struct trap_frame * tf) {
+    uint32_t cpu = el2_cpu_id();
     uint64_t esr = 0, far = 0, hpfar = 0;
     __asm__ __volatile__("mrs %0, esr_el2" : "=r"(esr));
     __asm__ __volatile__("mrs %0, far_el2" : "=r"(far));
@@ -24468,10 +24685,12 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
 
     if (ec == 0x24) {
         uint64_t ipa = ((hpfar & 0x000000FFFFFFF0ULL) << 8) | (far & 0xFFFULL);
-        traps_stage2_blocked++;
-        con_puts_col(FB_RED, "[EL2/SILO] STAGE-2 FAULT BLOCKED! IPA=");
-        con_puthex(ipa); con_puts("\n");
-        fb_flush();
+        __atomic_fetch_add(&traps_stage2_blocked, 1ULL, __ATOMIC_RELAXED);
+        if (cpu == 0u) {
+            con_puts_col(FB_RED, "[EL2/SILO] STAGE-2 FAULT BLOCKED! IPA=");
+            con_puthex(ipa); con_puts("\n");
+            fb_flush();
+        }
         tf->x[0] = 0xFA01700000000000ULL;
         tf->elr += 4;
         return;
@@ -24480,10 +24699,12 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
     if (ec == 0x17) {
         uint64_t fid = tf->x[0];
         if (!silo_filter_smc(fid)) {
-            traps_smc_blocked++;
-            con_puts_col(FB_RED, "[EL2/SILO] FORBIDDEN SMC BLOCKED! fid=");
-            con_puthex(fid); con_puts("\n");
-            fb_flush();
+            __atomic_fetch_add(&traps_smc_blocked, 1ULL, __ATOMIC_RELAXED);
+            if (cpu == 0u) {
+                con_puts_col(FB_RED, "[EL2/SILO] FORBIDDEN SMC BLOCKED! fid=");
+                con_puthex(fid); con_puts("\n");
+                fb_flush();
+            }
             tf->x[0] = 0xFFFFFFFFFFFFFFFFULL;
             tf->elr += 4;
             return;
@@ -24495,12 +24716,54 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
 
     if (ec == 0x16) {
         uint64_t op = tf->x[0];
+        if (op == LN_UK_HVC_KEYCHAIN_GET && tf->x[2] == 0x4B435244ULL) {
+            uint32_t slot = (uint32_t)tf->x[1];
+            int slot_ok = (ln_hvc_allowed(LN_UK_HVC_KEYCHAIN_GET) &&
+                           (slot == LN_UK_KC_BEEPER_TOK0 || slot == LN_UK_KC_BEEPER_HOST ||
+                            slot == LN_UK_KC_SIP_HOST || slot == LN_UK_KC_BEEPER_PUBHOST ||
+                            slot == LN_UK_KC_BEEPER_PIN || slot == LN_UK_KC_BEEPER_TOK1 ||
+                            slot == LN_UK_KC_SIP_AUTH));
+            if (!slot_ok) {
+                __atomic_fetch_add(&traps_hvc_cap_denied, 1ULL, __ATOMIC_RELAXED);
+                tf->x[0] = 0xFFFFFFFFFFFFFFFFULL;
+                return;
+            }
+            __atomic_fetch_add(&traps_hvc_cap_allowed, 1ULL, __ATOMIC_RELAXED);
+            struct ln_uk_ctrl * ctrl = ln_uk_get_ctrl((uintptr_t)g_shared_base);
+            if (!g_secret_unlocked) {
+                ctrl->keychain_len = 0u;
+                ln_uk_dmb();
+                tf->x[0] = 0ULL;
+                return;
+            }
+            uint8_t tmp[52];
+            uint32_t n = secret_read_slot_plain(slot, tmp, 48u);
+            for (uint32_t i = 0u; i < n && i < sizeof(ctrl->keychain_buf); i++) {
+                ctrl->keychain_buf[i] = tmp[i];
+            }
+            ctrl->keychain_len = n;
+            ln_uk_dmb();
+            silo_zero_volatile(tmp, sizeof(tmp));
+            tf->x[0] = (uint64_t)n;
+            return;
+        }
+        if (op == LN_UK_HVC_YIELD || op == LN_UK_HVC_NET_KICK) {
+            if (cpu == 0u) el2_l2_pump_once(op == LN_UK_HVC_NET_KICK);
+            tf->x[0] = 1ULL;
+            return;
+        }
+        if (op == LN_UK_HVC_TIME_MS) {
+            uint64_t frq = modem_cntfrq_hz();
+            if (frq == 0ULL) frq = 24576000ULL;
+            tf->x[0] = (modem_cntpct_now() * 1000ULL) / frq;
+            return;
+        }
         if (op >= 0x0100ULL && op <= 0x01FFULL) {
             if (ln_hvc_allowed((uint16_t)op)) {
-                traps_hvc_cap_allowed++;
+                __atomic_fetch_add(&traps_hvc_cap_allowed, 1ULL, __ATOMIC_RELAXED);
                 tf->x[0] = 1ULL;
             } else {
-                traps_hvc_cap_denied++;
+                __atomic_fetch_add(&traps_hvc_cap_denied, 1ULL, __ATOMIC_RELAXED);
                 tf->x[0] = 0xFFFFFFFFFFFFFFFFULL;
             }
             return;
@@ -24517,10 +24780,12 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
             }
             uint64_t req_top_y = (vp_w == 1080ULL) ? 152ULL : SILO_TRUSTED_TOP_BAND_PX;
             if (min_y_px < req_top_y) {
-                traps_fb_band_denied++;
-                con_puts_col(FB_RED, "[EL2/SILO] SPLIT-TRUST FB DENIED (EPERM): min_y=");
-                con_putdec(min_y_px); con_puts("\n");
-                fb_flush();
+                __atomic_fetch_add(&traps_fb_band_denied, 1ULL, __ATOMIC_RELAXED);
+                if (cpu == 0u) {
+                    con_puts_col(FB_RED, "[EL2/SILO] SPLIT-TRUST FB DENIED (EPERM): min_y=");
+                    con_putdec(min_y_px); con_puts("\n");
+                    fb_flush();
+                }
                 tf->x[0] = 0xFFFFFFFFFFFFFFFFULL;
                 return;
             }
@@ -24544,7 +24809,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                     return;
                 }
                 el2_dcache_civac_range(fb_pa, fb_bytes);
-                if (fast_mode == 0ULL) {
+                if (cpu == 0u && fast_mode == 0ULL) {
                     uint64_t el2_hash = el2_fnv1a64((const uint8_t *)(uintptr_t)fb_pa, (size_t)fb_bytes);
                     if (el2_hash != fb_hash) {
                         con_puts_col(FB_RED, "[EL2/SILO] EL1 FB EL2-READBACK MISMATCH el1=");
@@ -24563,7 +24828,13 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                 g_el1_fb_height     = (uint32_t)vp_h;
                 g_el1_fb_top_y      = (uint32_t)req_top_y;
                 g_el1_fb_ready      = 1u;
-                if (fast_mode == 0ULL) {
+                if (g_shared_base != 0ULL) {
+                    struct ln_uk_ctrl * ctrl = ln_uk_get_ctrl((uintptr_t)g_shared_base);
+                    ctrl->fb_dirty_seq = ctrl->fb_dirty_seq + 1u;
+                    ln_uk_dmb();
+                    ln_uk_sev();
+                }
+                if (cpu == 0u && fast_mode == 0ULL) {
                     con_puts_col(FB_GREEN, "[EL2/SILO] EL1 FB PARITY: fb="); con_puthex(fb_hash);
                     con_puts(" owner="); con_puthex(owner_hash);
                     con_puts(" nodes="); con_putdec(nodes);
@@ -24572,9 +24843,11 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                     con_puts(" el2_verify=MATCH\n");
                 }
             }
-            traps_fb_submits_accepted++;
-            con_puts_col(FB_CYAN, "[EL2/SILO] SPLIT-TRUST FB ACCEPTED: min_y=");
-            con_putdec(min_y_px); con_puts("\n");
+            __atomic_fetch_add(&traps_fb_submits_accepted, 1ULL, __ATOMIC_RELAXED);
+            if (cpu == 0u && fast_mode == 0ULL) {
+                con_puts_col(FB_CYAN, "[EL2/SILO] SPLIT-TRUST FB ACCEPTED: min_y=");
+                con_putdec(min_y_px); con_puts("\n");
+            }
             tf->x[0] = 1ULL;
             return;
         }
@@ -24588,20 +24861,20 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
             if (auto_net_done != 1ULL || magic != SILO_VOIP_PCM_MAGIC ||
                 sample_count < 1ULL || sample_count > SILO_VOIP_MAX_SAMPLES ||
                 route_mode > 1ULL || route_mode != route_shm) {
-                traps_voice_denied++;
+                __atomic_fetch_add(&traps_voice_denied, 1ULL, __ATOMIC_RELAXED);
                 tf->x[0] = 0xFFFFFFFFFFFFFFFFULL;
                 return;
             }
             (void)el2_device_write_word(416, checksum ^ 0x564F4950ULL);
-            traps_voice_accepted++;
+            __atomic_fetch_add(&traps_voice_accepted, 1ULL, __ATOMIC_RELAXED);
             tf->x[0] = 1ULL;
             return;
         }
-        traps_hvc_handled++;
-        uint64_t res = silo_handle_hvc(tf->x[0], tf->x[1], tf->x[2], tf->x[3]);
-        if (res == 0x51100000ULL) {
-            if (g_el1_ret_ctx.active != 0ULL) {
-                el2_return_from_el1(&g_el1_ret_ctx, tf->x[1]);
+        __atomic_fetch_add(&traps_hvc_handled, 1ULL, __ATOMIC_RELAXED);
+        uint64_t res = (cpu == 0u) ? silo_handle_hvc(tf->x[0], tf->x[1], tf->x[2], tf->x[3]) : 0ULL;
+        if (op == LN_UK_HVC_EXIT || res == 0x51100000ULL) {
+            if (g_el1_ret_ctx[cpu].active != 0ULL) {
+                el2_return_from_el1(&g_el1_ret_ctx[cpu], tf->x[1]);
             }
             uint64_t boot_t0_cnt = modem_cntpct_now();
             con_puts_col(FB_GREEN, "\n=== SILO EL2 SUMMARY ===\n");
@@ -25672,7 +25945,45 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
             }
             con_puts("WIFI DEV: port=5111 key="); con_puthex(g_wifi_dev_key);
             con_puts(" kexec="); con_putdec((uint64_t)g_kexec_boot_count); con_puts("\n");
-            if (g_hw.is_qemu_virt) cell_bg_qemu_selftest();
+            {
+                volatile uint64_t * shm_q = (volatile uint64_t *)(uintptr_t)g_shared_base;
+                con_puts("[EL2/SILO] EL1 COMPILED LEANNATIVE PARITY: ");
+                if (shm_q[90] == 0xc3acec6511402486ULL) con_puts("MATCH\n");
+                else { con_puts("MISMATCH got="); con_puthex(shm_q[90]); con_puts("\n"); }
+                con_puts("[EL2/SILO] EL1 RC LEAK CHECK: ");
+                con_puts((shm_q[91] == 1ULL) ? "PASS\n" : "FAIL\n");
+                con_puts("[EL2/SILO] EL1 L2 LOOPBACK: ");
+                con_puts((shm_q[92] == 1ULL) ? "PASS\n" : "FAIL\n");
+            }
+            if (g_hw.is_qemu_virt) {
+                cell_bg_qemu_selftest();
+                struct ln_uk_ctrl * ctrl_q = ln_uk_get_ctrl((uintptr_t)g_shared_base);
+
+                uint32_t seq0 = ctrl_q->fb_dirty_seq;
+                int lck_on = el2_set_cpu_mode(1u);
+                if (lck_on) {
+                    struct ln_uk_ui_ring * rq = ln_uk_get_ui_ring((uintptr_t)g_shared_base);
+                    uint32_t hq = rq->in_head;
+                    rq->in_ev[hq % LN_UK_UI_RING_CAP].ev_type = 4u;
+                    rq->in_ev[hq % LN_UK_UI_RING_CAP].x = 0;
+                    rq->in_ev[hq % LN_UK_UI_RING_CAP].y = 0;
+                    rq->in_ev[hq % LN_UK_UI_RING_CAP].seq = hq + 1u;
+                    ln_uk_dmb();
+                    rq->in_head = hq + 1u;
+                    ln_uk_dmb();
+                    ln_uk_sev();
+                    uint64_t frq_q = modem_cntfrq_hz();
+                    if (frq_q == 0ULL) frq_q = 24576000ULL;
+                    uint64_t dl_q = modem_cntpct_now() + frq_q / 2ULL;
+                    while (ctrl_q->fb_dirty_seq == seq0 && modem_cntpct_now() < dl_q) {
+                        ln_uk_dmb();
+                    }
+                }
+                int rendered_ok = (lck_on && ctrl_q->fb_dirty_seq > seq0);
+                int lck_off = el2_set_cpu_mode(0u);
+                con_puts("[EL2/SILO] PSCI CORE1 LOCKDOWN: ");
+                con_puts((rendered_ok && lck_off && ctrl_q->el1_cpu_online == 0u) ? "PASS\n" : "FAIL\n");
+            }
             g_capture_boot_log = 0;
             g_con_to_usb = 0; /* Keep USB EP1 IN clean for SNT1/SBP1 binary framing & 'P' bootlog replay */
             fb_flush();
@@ -26938,7 +27249,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                     }
 
                     /* Always test the persistent 5-app bottom dock first! */
-                    if (g_el1_fb_view == 1u && g_el1_fb_ready == 1u && g_call_state == 0u) {
+                    if (g_el1_fb_view == 1u && g_el1_fb_ready == 1u && (g_call_state == 0u || is_stallion_board())) {
                         uint32_t top_px = silo_trusted_top_px();
                         if (is_fresh_down) {
                             g_el1_touch_down_x  = (int32_t)tx;
@@ -28126,7 +28437,7 @@ void el2_handle_lower_sync(struct trap_frame * tf) {
                         }
                         continue;
                     }
-                    if (g_el1_fb_view == 1u && g_el1_fb_ready == 1u && g_call_state == 0u) {
+                    if (g_el1_fb_view == 1u && g_el1_fb_ready == 1u && (g_call_state == 0u || is_stallion_board())) {
                         if (!g_el1_touch_dragged && g_el1_touch_down_y >= 0) {
                             ui_haptic_click();
                             if (g_el1_touch_down_y < (int32_t)silo_trusted_top_px()) {
@@ -28230,6 +28541,32 @@ after_touch_dispatch:
 
                 /* 3c. Poll untethered Wi-Fi 7 background UDP/5110 Beeper, UDP/5111 Dev Control, & SIP/RTP */
                 wifi_poll_bg_udp_and_sip(&ui_need_redraw);
+                if (g_shared_base != 0ULL) {
+                    struct ln_uk_ctrl * lctrl = ln_uk_get_ctrl((uintptr_t)g_shared_base);
+                    if (lctrl->cpu_mode == LN_UK_CPU_LOCKDOWN && lctrl->el1_cpu_online != 0u) {
+                        el1_pack_hw_snapshot((volatile uint64_t *)(uintptr_t)g_shared_base,
+                                             bat_pct, s2mpu_mode, dial_state);
+                        struct ln_uk_ui_ring * r = ln_uk_get_ui_ring((uintptr_t)g_shared_base);
+                        for (;;) {
+                            uint32_t at = r->act_tail;
+                            ln_uk_dmb();
+                            uint32_t ah = r->act_head;
+                            if (ah == at) break;
+                            struct ln_uk_hw_act ha = r->acts[at % LN_UK_UI_RING_CAP];
+                            ln_uk_dmb();
+                            r->act_tail = at + 1u;
+                            ln_uk_dmb();
+                            el2_apply_hw_action((uint64_t)ha.action_id, (uint64_t)ha.action_arg,
+                                                &s2mpu_mode, &modem_word, &wifi_word,
+                                                &active_app, &dial_state);
+                        }
+                        if (lctrl->fb_dirty_seq != lctrl->fb_ack_seq) {
+                            lctrl->fb_ack_seq = lctrl->fb_dirty_seq;
+                            ln_uk_dmb();
+                            ui_need_redraw = 1;
+                        }
+                    }
+                }
                 wifi_dev_service_pending(bat_pct, &s2mpu_mode, &modem_word, &wifi_word,
                                          &active_app, &dial_state, &ui_need_redraw);
                 if (g_sip_auto_switch_phone != 0u) {
@@ -28345,7 +28682,7 @@ after_touch_dispatch:
                                                    lclk, ldate, g_lock_pressed_key);
                         fb_flush();
                         ui_need_redraw = 0;
-                    } else if (g_el1_fb_ready == 1u && g_call_state == 0u && (is_stallion_board() || active_app != 2u)) {
+                    } else if (g_el1_fb_ready == 1u && (g_call_state == 0u || is_stallion_board()) && (is_stallion_board() || active_app != 2u)) {
                         g_el1_fb_view = 1u;
                         if (!g_el1_fb_live_init) {
                             (void)el1_fb_interactive_step(0u, 0, 0, bat_pct, &s2mpu_mode, &modem_word,
@@ -28525,7 +28862,7 @@ after_touch_dispatch:
                 }
 
                     if (!g_screen_blanked && g_lock_state == 0u &&
-                        !(g_el1_fb_view == 1u && g_el1_fb_ready == 1u && g_call_state == 0u) &&
+                        !(g_el1_fb_view == 1u && g_el1_fb_ready == 1u && (g_call_state == 0u || is_stallion_board())) &&
                         active_app == 2u && g_cam_live_on && !g_cam_review_mode && !cam_shutter_down &&
                         (now - last_cam_tick) >= (freq / 20ULL)) {
                         last_cam_tick = now;
@@ -28578,11 +28915,13 @@ after_touch_dispatch:
         return;
     }
 
-    if (g_el1_ret_ctx.active != 0ULL) {
-        g_el1_live_trap_esr = esr;
-        g_el1_live_trap_elr = tf->elr;
-        g_el1_live_trap_far = far;
-        el2_return_from_el1(&g_el1_ret_ctx, 0xFFFFFFFFFFFFFFFFULL);
+    if (g_el1_ret_ctx[cpu].active != 0ULL) {
+        if (cpu == 0u) {
+            g_el1_live_trap_esr = esr;
+            g_el1_live_trap_elr = tf->elr;
+            g_el1_live_trap_far = far;
+        }
+        el2_return_from_el1(&g_el1_ret_ctx[cpu], 0xFFFFFFFFFFFFFFFFULL);
     }
     el2_panic(esr, tf->elr, far);
 }
@@ -28748,12 +29087,11 @@ void pixel_main(uint64_t fdt_pa, uint64_t runtime_base) {
         for (;;) __asm__ __volatile__("wfe");
     }
 
-    /* Clear Trusty SHM (+0x04E0_0000) and shared DeviceRegion (+0x0200_0000) */
+    /* Clear Trusty SHM (+0x04E0_0000), shared DeviceRegion (+0x0200_0000), and EL1 boot sentinel */
     memset((void *)(uintptr_t)(g_arena_base + 0x04E00000ULL), 0, 0x40000u);
     el2_dcache_clean_range(g_arena_base + 0x04E00000ULL, 0x40000ULL);
 
-    memset((void *)(uintptr_t)g_shared_base, 0, 4096);
-    el2_dcache_civac_range(g_shared_base, 4096);
+    el2_reset_el1_shared_and_sentinel();
     el2_dcache_clean_range((uint64_t)(uintptr_t)&g_silo_secret_canary, 64);
 
     con_puts("EL1 FB INITRD: start="); con_puthex(g_hw.initrd_start);

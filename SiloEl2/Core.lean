@@ -8,6 +8,12 @@ import SiloEl2.WifiKexec
 import SiloEl2.Oled
 import SiloEl2.Touch
 import SiloEl2.Usb
+import SiloEl2.Ufs
+import SiloEl2.Ext4
+import SiloEl2.WifiS2mpu
+import SiloEl2.WifiPcie
+import SiloEl2.WifiWpa
+import SiloEl2.Dhcp
 
 /-! Top-Level 3-Layer Pure Lean 4 Silo EL2 Core (`silo_el2_lean_main`, `silo_el2_lean_trap`). -/
 
@@ -117,9 +123,23 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   if m2aOk then Console.println scratchBase "PASS"
   else Console.println scratchBase "FAIL"
 
+  let ufsOk ← Ext4.selfTestUfsExt4 scratchBase
+  let pcieOk ← WifiPcie.selfTestWifiPcie scratchBase
+  let dhcpOk ← Dhcp.selfTestWpaDhcp scratchBase
+  let m2bOk := ufsOk && pcieOk && dhcpOk
+  Console.puts scratchBase "QEMU M2B ColdBoot : "
+  if m2bOk then Console.println scratchBase "PASS"
+  else Console.println scratchBase "FAIL"
+
   let handedOff ←
     if !fdt.isQemuVirt then WifiKexec.tryRestoreHandoff wRef stRef
     else pure false
+  if !fdt.isQemuVirt && !handedOff then
+    let ufsCap ← Ufs.probeCaps false
+    let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ()) (Hal.mkS2mpuWindow 0x84400000 0x00010000) (scratchBase + 0x20000) 0
+    let pcieWord ← WifiPcie.wifiProbeSafe false
+    Console.puts scratchBase "HW ColdBoot Probe : ufsCap="; Console.putHex64 scratchBase ufsCap
+    Console.puts scratchBase " pcie="; Console.putHex64 scratchBase pcieWord; Console.println scratchBase ""
   if !handedOff then
     let stagedLen ← stageEl1Initrd fdt.initrdStart fdt.initrdEnd guestBase
     if stagedLen > 0 then

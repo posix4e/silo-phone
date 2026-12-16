@@ -98,6 +98,26 @@ structure SpiTouchBus where
   intConPa   : UInt64
   intDatPa   : UInt64
 
+/-- Linear (`@*`) UFS 4.0 HCI DMA arena capability token. -/
+structure UfsDmaArena where
+  dmaBase  : UInt64
+  utrlOff  : UInt64
+  utmrlOff : UInt64
+  ucdOff   : UInt64
+  dataOff  : UInt64
+
+/-- Linear (`@*`) Tensor G4 PCIe1 / BCM4390 controller bus token. -/
+structure Pcie1Bus where
+  dbiBase  : UInt64
+  elbiBase : UInt64
+  phyBase  : UInt64
+  cfg0Base : UInt64
+
+/-- Linear (`@*`) Exynos S2MPU Stage-2 DMA protection window token. -/
+structure S2mpuWindow where
+  basePa    : UInt64
+  sizeBytes : UInt64
+
 @[inline] def mkStage2Cage (arenaBase sharedBase guestBase l1Pa l2Pa : UInt64) : @* Stage2Cage :=
   ⟨arenaBase, sharedBase, guestBase, l1Pa, l2Pa⟩
 
@@ -110,13 +130,22 @@ structure SpiTouchBus where
 @[inline] def mkSpiTouchBus (spiBase resetConPa resetDatPa intConPa intDatPa : UInt64) : @* SpiTouchBus :=
   ⟨spiBase, resetConPa, resetDatPa, intConPa, intDatPa⟩
 
+@[inline] def mkUfsDmaArena (dmaBase : UInt64) : @* UfsDmaArena :=
+  ⟨dmaBase, 0x0000, 0x0800, 0x1000, 0x2000⟩
+
+@[inline] def mkPcie1Bus (dbiBase elbiBase phyBase cfg0Base : UInt64) : @* Pcie1Bus :=
+  ⟨dbiBase, elbiBase, phyBase, cfg0Base⟩
+
+@[inline] def mkS2mpuWindow (basePa sizeBytes : UInt64) : @* S2mpuWindow :=
+  ⟨basePa, sizeBytes⟩
+
 /-- Pure-Lean EL2 SMCCC allowlist for hardware bring-up and PMU/PSCI resets. -/
 def isSmcAllowlisted (fid a1 : UInt64) : Bool :=
   if fid == 0x82000504 then
-    -- SMC_CMD_PRIV_REG: permit only Exynos PMU_ALIVE registers (e.g. SYSIP_DAT0 & USB PHY isol)
+    -- SMC_CMD_PRIV_REG: permit only Exynos PMU_ALIVE registers (SYSIP_DAT0, USB/PCIe1 PHY isol)
     a1 >= 0x15460000 && a1 < 0x15470000
   else
-    fid == 0x84000008 || fid == 0x84000009 || fid == 0xC4000012
+    fid == 0xC2001850 || fid == 0x84000008 || fid == 0x84000009 || fid == 0xC4000012
 
 def smc4Allowlisted (isQemuVirt : Bool) (fid a1 a2 a3 : UInt64) : BaseIO UInt64 := do
   if !isSmcAllowlisted fid a1 then return 0xFFFFFFFFFFFFFFFF

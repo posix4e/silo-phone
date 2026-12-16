@@ -4,6 +4,12 @@ import SiloEl2.Console
 import SiloEl2.Oled
 import SiloEl2.Touch
 import SiloEl2.Usb
+import SiloEl2.Ufs
+import SiloEl2.Ext4
+import SiloEl2.WifiS2mpu
+import SiloEl2.WifiPcie
+import SiloEl2.WifiWpa
+import SiloEl2.Dhcp
 import SiloEl2.Stage2
 import SiloEl2.Vault
 import SiloEl2.WifiKexec

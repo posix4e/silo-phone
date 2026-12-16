@@ -67,6 +67,12 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/Oled.c"
   ".lake/build/ir/SiloEl2/Touch.c"
   ".lake/build/ir/SiloEl2/Usb.c"
+  ".lake/build/ir/SiloEl2/Ufs.c"
+  ".lake/build/ir/SiloEl2/Ext4.c"
+  ".lake/build/ir/SiloEl2/WifiS2mpu.c"
+  ".lake/build/ir/SiloEl2/WifiPcie.c"
+  ".lake/build/ir/SiloEl2/WifiWpa.c"
+  ".lake/build/ir/SiloEl2/Dhcp.c"
   ".lake/build/ir/SiloEl2/Stage2.c"
   ".lake/build/ir/SiloEl2/Vault.c"
   ".lake/build/ir/SiloEl2/WifiKexec.c"
@@ -243,6 +249,10 @@ for req in [
     "QEMU Touch      : PASS",
     "QEMU Usb        : PASS",
     "QEMU Oled/Touch/Usb : PASS",
+    "QEMU Ufs/Ext4   : PASS",
+    "QEMU WifiPcie   : PASS",
+    "QEMU Wpa/Dhcp   : PASS",
+    "QEMU M2B ColdBoot : PASS",
     "STATUS: ALL CHECKS PASSED!",
 ]:
     if req not in txt:

@@ -147,6 +147,8 @@ private structure HwDashCtx where
   lockdownRef      : IO.Ref Bool
   airplaneRef      : IO.Ref Bool
   wifiEnRef        : IO.Ref Bool
+  dialBcdRef       : IO.Ref UInt64
+  dialLenRef       : IO.Ref UInt64
 
 private def fmtInt64Str (v : UInt64) : String :=
   if v >= 0x8000000000000000 then "-" ++ Nat.repr ((0 - v).toNat)
@@ -162,6 +164,8 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
   let lockOn ← ctx.lockdownRef.get
   let airOn  ← ctx.airplaneRef.get
   let wifiOn ← ctx.wifiEnRef.get
+  let dialBcd ← ctx.dialBcdRef.get
+  let dialLen ← ctx.dialLenRef.get
   let wifiReady : UInt64 := if w.active && w.dhcpIp != 0 then 1 else 0
   let flags : UInt64 :=
     (if lockOn then (1 : UInt64) else 0) |||
@@ -172,16 +176,17 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
     (wifiReady <<< 5) |||
     (bUnread.toUInt64 <<< 16)
   let pack70 : UInt64 :=
-    (modemS2.toUInt64 <<< 32) |||
-    ((if w.booted then (2 : UInt64) else 0) <<< 36) |||
-    ((2 : UInt64) <<< 44)
+    (dialLen &&& (0xFF : UInt64)) |||
+    ((if modemS2 == 2 then (1 : UInt64) else 0) <<< 32) |||
+    ((if w.booted then (1 : UInt64) else 0) <<< 36) |||
+    ((1 : UInt64) <<< 44)
   let pack71 : UInt64 := bHttpSt.toUInt64 <<< 16
   Hal.wr64 (ctx.sharedBase + 512) 1
   Hal.wr64 (ctx.sharedBase + 520) evType
   Hal.wr64 (ctx.sharedBase + 528) evX
   Hal.wr64 (ctx.sharedBase + 536) evY
   Hal.wr64 (ctx.sharedBase + 544) flags
-  Hal.wr64 (ctx.sharedBase + 552) 0
+  Hal.wr64 (ctx.sharedBase + 552) dialBcd
   Hal.wr64 (ctx.sharedBase + 560) pack70
   Hal.wr64 (ctx.sharedBase + 568) pack71
   Hal.wr64 (ctx.sharedBase + 576) ((ctx.fb.width.toUInt64 <<< 16) ||| ctx.fb.height.toUInt64)
@@ -224,6 +229,20 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
     return true
   if actId == 6 then
     let _ ← Modem.lockAndPowerOff false
+    return true
+  if actId == 8 then
+    let len ← ctx.dialLenRef.get
+    if len < 15 then
+      let bcd ← ctx.dialBcdRef.get
+      ctx.dialBcdRef.set ((bcd <<< 4) ||| (actArg &&& (0xF : UInt64)))
+      ctx.dialLenRef.set (len + 1)
+    return true
+  if actId == 9 then
+    let len ← ctx.dialLenRef.get
+    if len > 0 then
+      let bcd ← ctx.dialBcdRef.get
+      ctx.dialBcdRef.set (bcd >>> 4)
+      ctx.dialLenRef.set (len - 1)
     return true
   if actId == 1 then
     ctx.lockdownRef.set !(← ctx.lockdownRef.get)
@@ -637,6 +656,8 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let lockdownRef ← IO.mkRef true
     let airplaneRef ← IO.mkRef false
     let wifiEnRef ← IO.mkRef true
+    let dialBcdRef ← IO.mkRef (0 : UInt64)
+    let dialLenRef ← IO.mkRef (0 : UInt64)
     let dashCtx : HwDashCtx := {
       fb := fb
       boardTag := boardTag
@@ -662,6 +683,8 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       lockdownRef := lockdownRef
       airplaneRef := airplaneRef
       wifiEnRef := wifiEnRef
+      dialBcdRef := dialBcdRef
+      dialLenRef := dialLenRef
     }
     let onExtraCmd : UInt8 → BaseIO String := fun c => do
       if c == 0x4D then -- 'M'

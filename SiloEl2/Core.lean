@@ -14,6 +14,7 @@ import SiloEl2.WifiS2mpu
 import SiloEl2.WifiPcie
 import SiloEl2.WifiWpa
 import SiloEl2.Dhcp
+import SiloEl2.WifiBoot
 
 /-! Top-Level 3-Layer Pure Lean 4 Silo EL2 Core (`silo_el2_lean_main`, `silo_el2_lean_trap`). -/
 
@@ -145,7 +146,7 @@ private def fmtOptSpan (opt : Option (UInt64 × UInt64)) : String :=
   | some (l0, l1) => Console.hex64Str l0 ++ ".." ++ Console.hex64Str l1
   | none => "none"
 
-private def runLiveUfsProbe (scratchBase : UInt64) : BaseIO String := do
+private def runLiveUfsProbe (scratchBase : UInt64) (isStallion : Bool) : BaseIO String := do
   let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
     (Hal.mkS2mpuWindow 0x84400000 0x00010000) (scratchBase + 0x4400) 0
   let ufsArena := Hal.mkUfsDmaArena 0x84400000
@@ -153,12 +154,19 @@ private def runLiveUfsProbe (scratchBase : UInt64) : BaseIO String := do
   let st ← Ufs.probeStatus false
   let wake ← Ufs.ufsWakeAndLinkup false
   let gpt ← Ufs.readGpt false ufsArena
-  let vA ← Ufs.findGptPartition false ufsArena "vendor_a"
-  let vB ← Ufs.findGptPartition false ufsArena "vendor_b"
   let sup ← Ufs.findGptPartition false ufsArena "super"
+  let lpVa ← match sup with
+    | some (sup0, _) => Ufs.lpFindPartition false ufsArena sup0 "vendor_a"
+    | none => pure none
+  let fwInfo ← match lpVa with
+    | some (va0, _) => Ext4.findWifiFirmware false ufsArena 0 va0 0x84420000 isStallion
+    | none => pure ({} : Ext4.WifiFwInfo)
   return "UFS cap=" ++ Console.hex64Str cap ++ " st=" ++ Console.hex64Str st ++
     " wake=" ++ Console.hex64Str wake ++ " gpt=" ++ Console.hex64Str gpt ++
-    " va=" ++ fmtOptSpan vA ++ " vb=" ++ fmtOptSpan vB ++ " sup=" ++ fmtOptSpan sup ++ "\n"
+    " sup=" ++ fmtOptSpan sup ++ " lp_va=" ++ fmtOptSpan lpVa ++
+    " sb=" ++ (if fwInfo.superOk then "1" else "0") ++
+    " fw=" ++ fwInfo.fwName ++ "(" ++ Nat.repr fwInfo.fwSize.toNat ++ ")" ++
+    " cal=" ++ fwInfo.calName ++ "(" ++ Nat.repr fwInfo.calSize.toNat ++ ")\n"
 
 private def runLivePcieProbe (scratchBase : UInt64) : BaseIO String := do
   let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
@@ -388,9 +396,11 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
         let line ← runStagedEl1 dashCtx.scratchBase dashCtx.sharedBase dashCtx.guestBase curLen
         return "MIRAGE len=" ++ Nat.repr curLen.toNat ++ " out=" ++ line ++ "\n"
       else if c == 0x75 then -- 'u'
-        runLiveUfsProbe dashCtx.scratchBase
+        runLiveUfsProbe dashCtx.scratchBase isStallion
       else if c == 0x77 then -- 'w'
         runLivePcieProbe dashCtx.scratchBase
+      else if c == 0x57 then -- 'W'
+        WifiBoot.bootWifiFromUfs dashCtx.scratchBase isStallion
       else
         return ""
     let onEl1Loaded : UInt64 → UInt64 → BaseIO String := handleHotLoadedEl1 dashCtx

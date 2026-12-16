@@ -822,6 +822,85 @@ def findGptPartition (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
   if utf.size == 0 || utf.size > 36 then return none
   scanGptBlocksLoop false arena partEntLba numEntries entrySz utf
 
+-- AOSP liblp (`super`) dynamic partition metadata constants (`metadata_format.h`)
+def lpHeaderMagic    : UInt64 := 0x414C5030 -- "0PLA"
+def lpHeaderMajorV10 : UInt64 := 10
+def lpHeaderMinSize  : UInt64 := 128
+def lpPartEntrySize  : UInt64 := 52
+def lpExtEntrySize   : UInt64 := 24
+
+private partial def matchAsciiZLoop (memPa : UInt64) (utf : @& ByteArray) (maxBytes idx : Nat) : BaseIO Bool := do
+  if idx >= maxBytes then return idx >= utf.size
+  let b ← Hal.rd8 (memPa + idx.toUInt64)
+  if idx < utf.size then
+    let want := if h : idx < utf.size then utf[idx] else 0
+    if b != want then return false
+    matchAsciiZLoop memPa utf maxBytes (idx + 1)
+  else
+    return b == 0
+
+private partial def lpScanPartitionsLoop
+    (bufPa maxBytes hdrSize partOff partNum extOff extNum idx : UInt64)
+    (utf : @& ByteArray) : BaseIO (Option (UInt64 × UInt64)) := do
+  if idx >= partNum then return none
+  let pRel := hdrSize + partOff + idx * lpPartEntrySize
+  if pRel + lpPartEntrySize > maxBytes then return none
+  let pAbs := bufPa + pRel
+  if ← matchAsciiZLoop pAbs utf 36 0 then
+    let firstExt := (← Hal.rd32LeMem (pAbs + 40)).toUInt64
+    let numExt   := (← Hal.rd32LeMem (pAbs + 44)).toUInt64
+    if numExt == 0 || firstExt >= extNum then return none
+    let eRel := hdrSize + extOff + firstExt * lpExtEntrySize
+    if eRel + lpExtEntrySize > maxBytes then return none
+    let eAbs := bufPa + eRel
+    let numSectors ← Hal.rd64LeMem (eAbs + 0)
+    let targetType ← Hal.rd32LeMem (eAbs + 8)
+    let targetData ← Hal.rd64LeMem (eAbs + 12)
+    if targetType != 0 || numSectors == 0 then return none
+    return some (targetData, numSectors)
+  lpScanPartitionsLoop bufPa maxBytes hdrSize partOff partNum extOff extNum (idx + 1) utf
+
+def lpFindPartitionInBuf (bufPa maxBytes : UInt64) (targetAscii : String) : BaseIO (Option (UInt64 × UInt64)) := do
+  if maxBytes < ufsBlockSize then return none
+  let magic ← Hal.rd32LeMem (bufPa + 0)
+  if magic.toUInt64 != lpHeaderMagic then return none
+  let verWord ← Hal.rd32LeMem (bufPa + 4)
+  if (verWord.toUInt64 &&& 0xFFFF) != lpHeaderMajorV10 then return none
+  let hdrSize := (← Hal.rd32LeMem (bufPa + 8)).toUInt64
+  if hdrSize < lpHeaderMinSize || hdrSize > ufsBlockSize || (hdrSize &&& 3) != 0 then return none
+  let partOff := (← Hal.rd32LeMem (bufPa + 80)).toUInt64
+  let partNum := (← Hal.rd32LeMem (bufPa + 84)).toUInt64
+  let partESz := (← Hal.rd32LeMem (bufPa + 88)).toUInt64
+  let extOff  := (← Hal.rd32LeMem (bufPa + 92)).toUInt64
+  let extNum  := (← Hal.rd32LeMem (bufPa + 96)).toUInt64
+  let extESz  := (← Hal.rd32LeMem (bufPa + 100)).toUInt64
+  if partESz != lpPartEntrySize || extESz != lpExtEntrySize then return none
+  if (partOff &&& 3) != 0 || (extOff &&& 3) != 0 then return none
+  let utf := targetAscii.toUTF8
+  if utf.size == 0 || utf.size > 36 then return none
+  let limit := if partNum <= 128 then partNum else 128
+  lpScanPartitionsLoop bufPa maxBytes hdrSize partOff limit extOff extNum 0 utf
+
+/-- Reads Android `super` primary slot-0 LP metadata (`superFirstLba + 3..6`) and resolves
+    `targetAscii` (e.g. `"vendor_a"`) to 4 KiB UFS `(firstLba, lastLba)`. Gated on `!isQemuVirt`. -/
+def lpFindPartition (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (superFirstLba : UInt64) (targetAscii : String) : BaseIO (Option (UInt64 × UInt64)) := do
+  if isQemuVirt || superFirstLba == 0 then return none
+  let lpBuf := arena.dmaBase + 0x4000
+  for i in [:4] do
+    let res ← readBlock false arena 0 (superFirstLba + 3 + i.toUInt64)
+    if (res >>> 32) != 1 then
+      if i == 0 then return none
+      break
+    Hal.memmove (lpBuf + i.toUInt64 * ufsBlockSize) (arenaDataPa arena) ufsBlockSize
+  match ← lpFindPartitionInBuf lpBuf (4 * ufsBlockSize) targetAscii with
+  | none => return none
+  | some (startSec512, numSec512) =>
+    let firstLba := superFirstLba + (startSec512 >>> 3)
+    let blks := numSec512 >>> 3
+    if blks == 0 then return none
+    return some (firstLba, firstLba + blks - 1)
+
 /-! ## 10. Safe Read-Only UFS Wake / Linkup & HS Gear Shift (Gated on `!isQemuVirt`) -/
 
 private def setPcs (isQemuVirt : Bool) (laneSel : UInt32) (off : UInt64) (val : UInt32) : BaseIO Unit := do

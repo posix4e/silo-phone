@@ -170,6 +170,19 @@ def checkFwMagic (w0 w1 w2 w3 : UInt32) : UInt32 :=
   ((nameByteOff &&& 0xFFFF) <<< 32) |||
   (inodeNum &&& 0xFFFFFFFF)
 
+@[inline] def dirEntryInode (ent : UInt64) : UInt64 := ent &&& 0xFFFFFFFF
+@[inline] def dirEntryNameOff (ent : UInt64) : UInt64 := (ent >>> 32) &&& 0xFFFF
+@[inline] def dirEntryNameLen (ent : UInt64) : UInt64 := (ent >>> 48) &&& 0xFF
+@[inline] def dirEntryFileType (ent : UInt64) : UInt64 := (ent >>> 56) &&& 0x7F
+
+theorem ext4_dir_entry_pack_roundtrip :
+    let e := packDirEntryAt 1 17 0x128 42
+    dirEntryFileType e = 1 ∧
+    dirEntryNameLen e = 17 ∧
+    dirEntryNameOff e = 0x128 ∧
+    dirEntryInode e = 42 := by
+  decide
+
 theorem ext4_super_gdt_inode_offset_proofs :
     packExt4Super 0xEF53 2 8192 256 0x00C2 64 =
       (((1 : UInt64) <<< 63) ||| ((64 : UInt64) <<< 48) ||| ((256 : UInt64) <<< 32) ||| 8192) ∧
@@ -572,6 +585,189 @@ def findFirstBcmFirmware (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
       "firmware/fw_bcmdhd_4390.bin",
       "firmware/wifi/fw_bcmdhd.bin",
       "etc/firmware/fw_bcmdhd.bin" ]
+
+structure WifiFwInfo where
+  superOk  : Bool := false
+  sb       : SuperInfo := {}
+  descSz   : UInt64 := 0
+  fwIno    : UInt64 := 0
+  fwSize   : UInt64 := 0
+  fwScore  : UInt64 := 0
+  fwName   : String := ""
+  calIno   : UInt64 := 0
+  calSize  : UInt64 := 0
+  calScore : UInt64 := 0
+  calName  : String := ""
+
+@[inline] private def asciiLowerByte (b : UInt8) : UInt8 :=
+  if b >= 65 && b <= 90 then b + 32 else b
+
+private def strContainsCi (hay needle : String) : Bool :=
+  let h := hay.toUTF8
+  let n := needle.toUTF8
+  if n.size == 0 || n.size > h.size then false
+  else Id.run do
+    for i in [:h.size - n.size + 1] do
+      let mut ok := true
+      for j in [:n.size] do
+        if asciiLowerByte (h.get! (i + j)) != asciiLowerByte (n.get! j) then
+          ok := false
+          break
+      if ok then return true
+    return false
+
+private def scoreWifiEntry (name : String) (fileSz : UInt64) (isStallion : Bool) (acc : WifiFwInfo) : WifiFwInfo :=
+  let isMfg := strContainsCi name "_mfg"
+  let isApsta := strContainsCi name "apsta"
+  let endsBin := name.endsWith ".bin"
+  let hasFwBcm := strContainsCi name "fw_bcmdhd"
+  let fwScoreCand : UInt64 :=
+    if !isMfg && !isApsta && fileSz >= 131072 && fileSz <= 0x00380000 && (endsBin || hasFwBcm) then
+      let s0 : UInt64 := 1
+      let s1 :=
+        if isStallion then
+          s0 + (if strContainsCi name "4383" then 10 else 0) +
+               (if hasFwBcm then 5 else 0) +
+               (if name.length == 13 && hasFwBcm && endsBin then 6 else 0) +
+               (if strContainsCi name "_c0" then 2 else if strContainsCi name "_b0" then 1 else 0)
+        else
+          s0 + (if strContainsCi name "4390" then 10 else 0) +
+               (if strContainsCi name "_4390_b1" then 8 else 0) +
+               (if hasFwBcm then 5 else 0) +
+               (if endsBin then 2 else 0)
+      s1
+    else 0
+  let acc' := if fwScoreCand > acc.fwScore then { acc with fwScore := fwScoreCand, fwSize := fileSz, fwName := name } else acc
+  let hasCalExt := strContainsCi name ".cal"
+  let hasBcmdhd := strContainsCi name "bcmdhd"
+  let hasNvram := strContainsCi name "nvram"
+  let endsTxt := name.endsWith ".txt"
+  let calScoreCand : UInt64 :=
+    if fileSz >= 64 && fileSz <= 65536 && (hasCalExt || (hasBcmdhd && endsTxt) || hasNvram) then
+      (1 : UInt64) +
+        (if isStallion && strContainsCi name "4383" then 10 else 0) +
+        (if !isStallion && strContainsCi name "4390" then 10 else 0) +
+        (if name.length == 10 && hasBcmdhd && hasCalExt then 8 else 0) +
+        (if hasCalExt then 4 else 0) +
+        (if hasBcmdhd then 2 else 0)
+    else 0
+  if calScoreCand > acc'.calScore then { acc' with calScore := calScoreCand, calSize := fileSz, calName := name } else acc'
+
+private partial def scanDirBlockEntries
+    (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (ramImgBase partStartLba : UInt64) (sb : @& SuperInfo)
+    (dirBlkPa workBlkPa fInoBlkPa : UInt64) (isStallion : Bool)
+    (idx : UInt32) (acc : WifiFwInfo) : BaseIO WifiFwInfo := do
+  if idx >= 256 then return acc
+  let ent ← dirEntryAt dirBlkPa idx
+  if (ent >>> 63) == 0 then return acc
+  let ino := dirEntryInode ent
+  let nOff := dirEntryNameOff ent
+  let nLen := dirEntryNameLen ent
+  let ftype := dirEntryFileType ent
+  let mut nextAcc := acc
+  if (ftype == 1 || ftype == 0) && nLen > 0 then
+    match ← dirReadEntryName dirBlkPa nOff nLen with
+    | none => pure ()
+    | some name =>
+      let fInfo ← loadInode isQemuVirt arena ramImgBase partStartLba sb ino workBlkPa fInoBlkPa
+      if (fInfo >>> 63) == 0 && fInfo != 0 then
+        let fSz := fInfo &&& 0xFFFFFFFF
+        let prevFw := nextAcc.fwScore
+        let prevCal := nextAcc.calScore
+        let scored := scoreWifiEntry name fSz isStallion nextAcc
+        nextAcc := {
+          scored with
+          fwIno  := if scored.fwScore  > prevFw  then ino else nextAcc.fwIno
+          calIno := if scored.calScore > prevCal then ino else nextAcc.calIno
+        }
+  scanDirBlockEntries isQemuVirt arena ramImgBase partStartLba sb dirBlkPa workBlkPa fInoBlkPa isStallion (idx + 1) nextAcc
+
+private partial def scanDirAllBlocks
+    (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (ramImgBase partStartLba : UInt64) (sb : @& SuperInfo)
+    (dirInoBlkPa extWorkPa dirBlkPa workBlkPa fInoBlkPa : UInt64)
+    (curLblk numBlks : UInt64) (isStallion : Bool) (acc : WifiFwInfo) : BaseIO WifiFwInfo := do
+  if curLblk >= numBlks then return acc
+  let mut nextAcc := acc
+  match ← lookupExtentBlock isQemuVirt arena ramImgBase partStartLba dirInoBlkPa extWorkPa curLblk with
+  | some (pblk, false) =>
+    if ← readPartitionBlock isQemuVirt arena ramImgBase partStartLba pblk dirBlkPa then
+      nextAcc ← scanDirBlockEntries isQemuVirt arena ramImgBase partStartLba sb dirBlkPa workBlkPa fInoBlkPa isStallion 0 nextAcc
+  | _ => pure ()
+  scanDirAllBlocks isQemuVirt arena ramImgBase partStartLba sb dirInoBlkPa extWorkPa dirBlkPa workBlkPa fInoBlkPa (curLblk + 1) numBlks isStallion nextAcc
+
+private partial def tryScoredDirPaths
+    (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (ramImgBase partStartLba : UInt64) (sb : @& SuperInfo) (workAreaPa : UInt64)
+    (isStallion : Bool) (paths : List String) (acc : WifiFwInfo) : BaseIO WifiFwInfo := do
+  match paths with
+  | [] => return acc
+  | path :: rest =>
+    let mut nextAcc := acc
+    match ← resolveComponentsLoop isQemuVirt arena ramImgBase partStartLba sb workAreaPa 2 2 (splitSlashBytes path) with
+    | some (_, dirIno) =>
+      let workBlkPa   := workAreaPa + 0x0000
+      let extWorkPa   := workAreaPa + 0x1000
+      let dirBlkPa    := workAreaPa + 0x2000
+      let dirInoBlkPa := workAreaPa + 0x5000
+      let fInoBlkPa   := workAreaPa + 0x6000
+      let dInfo ← loadInode isQemuVirt arena ramImgBase partStartLba sb dirIno workBlkPa dirInoBlkPa
+      if (dInfo >>> 63) != 0 then
+        let sizeLo := dInfo &&& 0xFFFFFFFF
+        let numBlks := (sizeLo + ext4BlockSize - 1) >>> 12
+        let capped := if numBlks <= 16 then numBlks else 16
+        nextAcc ← scanDirAllBlocks isQemuVirt arena ramImgBase partStartLba sb dirInoBlkPa extWorkPa dirBlkPa workBlkPa fInoBlkPa 0 capped isStallion nextAcc
+    | none => pure ()
+    tryScoredDirPaths isQemuVirt arena ramImgBase partStartLba sb workAreaPa isStallion rest nextAcc
+
+/-- Scans standard Pixel `vendor_a` firmware directories cleanly (read-only) to find the highest-scoring
+    Broadcom Wi-Fi firmware (`.bin`) & NVRAM (`.cal`/`.txt`) inodes. `workAreaPa` needs `0x7000` (28 KiB). -/
+def findWifiFirmware (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (ramImgBase partStartLba workAreaPa : UInt64) (isStallion : Bool) : BaseIO WifiFwInfo := do
+  let workBlkPa := workAreaPa + 0x0000
+  if !(← readPartitionBlock isQemuVirt arena ramImgBase partStartLba 0 workBlkPa) then
+    return {}
+  let sb ← parseSuperInfo workBlkPa
+  if !sb.isValid then return {}
+  let baseInfo : WifiFwInfo := { superOk := true, sb := sb, descSz := sb.descSize }
+  tryScoredDirPaths isQemuVirt arena ramImgBase partStartLba sb workAreaPa isStallion
+    [ "firmware/wifi", "firmware/bcmdhd", "firmware", "etc/firmware", "etc/wifi" ] baseInfo
+
+private partial def readRangeBlocksLoop
+    (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa dstPa fileOff totalLen done : UInt64) : BaseIO UInt64 := do
+  if done >= totalLen then return done
+  let curOff := fileOff + done
+  let lblk := curOff >>> 12
+  let blkOff := curOff &&& 0xFFF
+  let avail := ext4BlockSize - blkOff
+  let rem := totalLen - done
+  let take := if avail < rem then avail else rem
+  match ← lookupExtentBlock isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa lblk with
+  | some (pblk, false) =>
+    if !(← readPartitionBlock isQemuVirt arena ramImgBase partStartLba pblk tmpBlkPa) then
+      return done
+    Hal.memmove (dstPa + done) (tmpBlkPa + blkOff) take
+  | _ =>
+    Hal.memzero (dstPa + done) take
+  readRangeBlocksLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa dstPa fileOff totalLen (done + take)
+
+def readFileRange (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (ramImgBase partStartLba : UInt64) (sb : SuperInfo)
+    (ino fileOff len dstPa workAreaPa : UInt64) : BaseIO UInt64 := do
+  if len == 0 then return 0
+  let workBlkPa  := workAreaPa + 0x0000
+  let extWorkPa  := workAreaPa + 0x1000
+  let inoBlockPa := workAreaPa + 0x3000
+  let tmpBlkPa   := workAreaPa + 0x4000
+  let info ← loadInode isQemuVirt arena ramImgBase partStartLba sb ino workBlkPa inoBlockPa
+  if info == 0 then return 0
+  let fileSize := info &&& 0xFFFFFFFF
+  if fileOff >= fileSize then return 0
+  let maxAvail := fileSize - fileOff
+  let want := if len < maxAvail then len else maxAvail
+  readRangeBlocksLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa dstPa fileOff want 0
 
 /-! ## 5. QEMU & Hardware Self-Test (`Ext4.selfTestUfsExt4`) -/
 

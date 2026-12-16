@@ -1377,6 +1377,88 @@ def bcmArmHaltReset (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) (armWrapBase hal
     let _ ← Hal.rd32 (bus.cfg0Base + pciCfgBar0Win)
     return ((1 : UInt64) <<< 32) ||| (ioRb &&& 0xFFFFFFFF)
 
+private partial def sumArmCr4BanksLoop
+    (bus : @& Hal.Pcie1Bus) (b0Base bankIdx rem acc : UInt64) : BaseIO UInt64 := do
+  if rem == 0 then return acc
+  Hal.wr32 (b0Base + bcmArmCr4BankIdx) bankIdx.toUInt32
+  let binfo := (← Hal.rd32 (b0Base + bcmArmCr4BankInfo)).toUInt64
+  sumArmCr4BanksLoop bus b0Base (bankIdx + 1) (rem - 1) (acc + armCr4BankBytes binfo)
+
+private def measureArmCr4TcmBytes (bus : @& Hal.Pcie1Bus) (b0Base : UInt64) : BaseIO UInt64 := do
+  let armFound ← bcmFindCoreBase false bus bcmCoreArmCr4.toUInt32
+  let armBase := armFound &&& 0xFFFFF000
+  let armWrap := armFound >>> 32
+  if armBase < 0x18000000 || armBase >= 0x18100000 then return 0
+  if armWrap >= 0x18100000 && armWrap < 0x18200000 then
+    Hal.wr32 (bus.cfg0Base + pciCfgBar0Win) armWrap.toUInt32
+    let _ ← Hal.rd32 (bus.cfg0Base + pciCfgBar0Win)
+    let rst := (← Hal.rd32 (b0Base + bcmAidmpResetCtrl)).toUInt64
+    if (rst &&& 1) != 0 then
+      let _ ← bcmArmHaltReset false bus armWrap.toUInt32 1
+  Hal.wr32 (bus.cfg0Base + pciCfgBar0Win) armBase.toUInt32
+  let _ ← Hal.rd32 (bus.cfg0Base + pciCfgBar0Win)
+  let corecap := (← Hal.rd32 (b0Base + bcmArmCr4CoreCap)).toUInt64
+  let nab := corecap &&& 0xF
+  let nbb := (corecap >>> 4) &&& 0xF
+  let totb := if nab + nbb <= 32 then nab + nbb else 32
+  let total ← sumArmCr4BanksLoop bus b0Base 0 totb 0
+  Hal.wr32 (bus.cfg0Base + pciCfgBar0Win) bcmSiEnumBase.toUInt32
+  let _ ← Hal.rd32 (bus.cfg0Base + pciCfgBar0Win)
+  return total
+
+private partial def sumSysMemBanksLoop
+    (b0Base bankIdx rem acc : UInt64) : BaseIO UInt64 := do
+  if rem == 0 then return acc
+  Hal.wr32 (b0Base + bcmSysMemBankIdx) bankIdx.toUInt32
+  let binfo := (← Hal.rd32 (b0Base + bcmSysMemBankInfo)).toUInt64
+  sumSysMemBanksLoop b0Base (bankIdx + 1) (rem - 1) (acc + sysmemBankBytes binfo)
+
+private def measureSysmemBytes (bus : @& Hal.Pcie1Bus) (b0Base : UInt64) : BaseIO UInt64 := do
+  let smFound ← bcmFindCoreBase false bus bcmCoreSysMem.toUInt32
+  let smBase := smFound &&& 0xFFFFF000
+  if smBase < 0x18000000 || smBase >= 0x19000000 then return 0
+  let smRev := (smFound >>> 12) &&& 0xFF
+  Hal.wr32 (bus.cfg0Base + pciCfgBar0Win) smBase.toUInt32
+  let _ ← Hal.rd32 (bus.cfg0Base + pciCfgBar0Win)
+  let coreInfo := (← Hal.rd32 (b0Base + bcmSysMemCoreInfo)).toUInt64
+  let ramb := sysmemRamBanks coreInfo smRev
+  let romb := sysmemRomBanks coreInfo smRev
+  let ramBytes ← sumSysMemBanksLoop b0Base romb ramb 0
+  Hal.wr32 (bus.cfg0Base + pciCfgBar0Win) bcmSiEnumBase.toUInt32
+  let _ ← Hal.rd32 (bus.cfg0Base + pciCfgBar0Win)
+  return ramBytes
+
+/-- Returns `(ramBase <<< 32) | ramSize` for `BCM4390`, `BCM4383`, or SysMem chips. -/
+def bcmSysmemSize (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) : BaseIO UInt64 := do
+  if isQemuVirt then return (bcm4390RamBase <<< 32) ||| bcm4390RamSize
+  let b0Base ← getActiveBar0Base bus
+  if b0Base == 0 then return 0
+  let chipId ← readBackplane32 bus b0Base (bcmSiEnumBase + bcmCcRegChipId)
+  if decodeChipId chipId == bcmChipId4390 then
+    return (bcm4390RamBase <<< 32) ||| bcm4390RamSize
+  if decodeChipId chipId == bcmChipId4383 then
+    let tcm ← measureArmCr4TcmBytes bus b0Base
+    if tcm == 0 then return 0
+    return (bcm4383RamBase <<< 32) ||| (tcm &&& 0xFFFFFFFF)
+  let measured ← measureSysmemBytes bus b0Base
+  if measured == 0 then return 0
+  return ((0x00200000 : UInt64) <<< 32) ||| (measured &&& 0xFFFFFFFF)
+
+/-- Reads `PCIe2 + 0xA74` (`dar_security_status`, bit 1 = `DAR_SEC_SBOOT_MASK`). -/
+def bcmDarSecStatus (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) : BaseIO UInt32 := do
+  if isQemuVirt then return 0
+  let b0Base ← getActiveBar0Base bus
+  if b0Base == 0 then return 0
+  let pcie2Found ← bcmFindCoreBase false bus bcmCorePcie2.toUInt32
+  let pcie2Base := pcie2Found &&& 0xFFFFF000
+  if pcie2Base < 0x18000000 || pcie2Base >= 0x18100000 then return 0
+  Hal.wr32 (bus.cfg0Base + pciCfgBar0Win) pcie2Base.toUInt32
+  let _ ← Hal.rd32 (bus.cfg0Base + pciCfgBar0Win)
+  let v ← Hal.rd32 (b0Base + bcmPcie2DarSecStat)
+  Hal.wr32 (bus.cfg0Base + pciCfgBar0Win) bcmSiEnumBase.toUInt32
+  let _ ← Hal.rd32 (bus.cfg0Base + pciCfgBar0Win)
+  return v
+
 private partial def writeZeroWordsLoop (bus : @& Hal.Pcie1Bus) (b2Base addr count : UInt64) : BaseIO Unit := do
   if count == 0 then return ()
   ramWrite32Internal bus b2Base addr 0

@@ -77,6 +77,7 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/WifiPcie.c"
   ".lake/build/ir/SiloEl2/WifiWpa.c"
   ".lake/build/ir/SiloEl2/Dhcp.c"
+  ".lake/build/ir/SiloEl2/WifiBoot.c"
   ".lake/build/ir/SiloEl2/Stage2.c"
   ".lake/build/ir/SiloEl2/Vault.c"
   ".lake/build/ir/SiloEl2/WifiKexec.c"

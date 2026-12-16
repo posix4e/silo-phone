@@ -10,6 +10,7 @@ import SiloEl2.WifiS2mpu
 import SiloEl2.WifiPcie
 import SiloEl2.WifiWpa
 import SiloEl2.Dhcp
+import SiloEl2.WifiBoot
 import SiloEl2.Stage2
 import SiloEl2.Vault
 import SiloEl2.WifiKexec

@@ -15,4 +15,6 @@ import SiloEl2.Stage2
 import SiloEl2.Vault
 import SiloEl2.WifiKexec
 import SiloEl2.Beeper
+import SiloEl2.ModemPcie
+import SiloEl2.Modem
 import SiloEl2.Core

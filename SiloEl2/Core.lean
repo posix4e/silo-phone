@@ -16,6 +16,7 @@ import SiloEl2.WifiWpa
 import SiloEl2.Dhcp
 import SiloEl2.WifiBoot
 import SiloEl2.Beeper
+import SiloEl2.Modem
 
 /-! Top-Level 3-Layer Pure Lean 4 Silo EL2 Core (`silo_el2_lean_main`, `silo_el2_lean_trap`). -/
 
@@ -157,6 +158,7 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
   Beeper.syncEl1BeeperShm ctx.sharedBase
   let w ← ctx.wRef.get
   let (bUnread, bHttpSt) ← Beeper.getSummaryFlags
+  let (cellEn, cellUp, modemS2) ← Modem.getUiStatus
   let lockOn ← ctx.lockdownRef.get
   let airOn  ← ctx.airplaneRef.get
   let wifiOn ← ctx.wifiEnRef.get
@@ -165,9 +167,14 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
     (if lockOn then (1 : UInt64) else 0) |||
     (if airOn then (2 : UInt64) else 0) |||
     (if wifiOn then (4 : UInt64) else 0) |||
+    (if cellEn then (8 : UInt64) else 0) |||
+    (if cellUp then (16 : UInt64) else 0) |||
     (wifiReady <<< 5) |||
     (bUnread.toUInt64 <<< 16)
-  let pack70 : UInt64 := (if w.booted then (2 : UInt64) else 0) <<< 36
+  let pack70 : UInt64 :=
+    (modemS2.toUInt64 <<< 32) |||
+    ((if w.booted then (2 : UInt64) else 0) <<< 36) |||
+    ((2 : UInt64) <<< 44)
   let pack71 : UInt64 := bHttpSt.toUInt64 <<< 16
   Hal.wr64 (ctx.sharedBase + 512) 1
   Hal.wr64 (ctx.sharedBase + 520) evType
@@ -208,6 +215,15 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
     return true
   if actId == 18 then
     let _ ← Beeper.sendReplyFromEl1Shm ctx.sharedBase ctx.wRef
+    return true
+  if actId == 4 then
+    let _ ← Modem.toggleCellular false ctx.scratchBase
+    return true
+  if actId == 5 then
+    let _ ← Modem.bringUpModem false ctx.scratchBase
+    return true
+  if actId == 6 then
+    let _ ← Modem.lockAndPowerOff false
     return true
   if actId == 1 then
     ctx.lockdownRef.set !(← ctx.lockdownRef.get)
@@ -518,7 +534,8 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let pcieOk ← WifiPcie.selfTestWifiPcie scratchBase
     let dhcpOk ← Dhcp.selfTestWpaDhcp scratchBase
     let beeperOk ← Beeper.selfTestBeeper scratchBase
-    let m2bOk := ufsOk && pcieOk && dhcpOk && beeperOk
+    let modemOk ← Modem.selfTestModem scratchBase
+    let m2bOk := ufsOk && pcieOk && dhcpOk && beeperOk && modemOk
     Console.puts scratchBase "QEMU M2B ColdBoot : "
     if m2bOk then Console.println scratchBase "PASS"
     else
@@ -668,6 +685,16 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
         WifiBoot.checkLinkDiag wRef
       else if c == 0x42 then -- 'B'
         let msg ← Beeper.syncChats dashCtx.sharedBase wRef
+        if ← dashCtx.el1FbViewRef.get then
+          let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
+        return msg
+      else if c == 0x63 then -- 'c'
+        let msg ← Modem.bringUpModem false dashCtx.scratchBase
+        if ← dashCtx.el1FbViewRef.get then
+          let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
+        return msg
+      else if c == 0x78 then -- 'x'
+        let msg ← Modem.lockAndPowerOff false
         if ← dashCtx.el1FbViewRef.get then
           let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
         return msg

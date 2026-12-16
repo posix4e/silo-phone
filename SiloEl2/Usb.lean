@@ -813,7 +813,7 @@ def handleConsoleCmd (isQemuVirt isStallion : Bool) (faults : UInt64) (cmd : UIn
   else if cmd == 0x3F then -- '?'
     let liveB ← Hal.heapLive
     let peakB ← Hal.heapPeak
-    return "HELP cmds=[P,?,V,M,u,w,W,S,D,B,GF,GT,GS,GJ,GB,F] board=" ++ board ++ " faults=" ++ Nat.repr faults.toNat ++
+    return "HELP cmds=[P,?,V,M,u,w,W,S,D,B,c,x,GF,GT,GS,GJ,GB,F] board=" ++ board ++ " faults=" ++ Nat.repr faults.toNat ++
       " heap=" ++ Nat.repr liveB.toNat ++ "/" ++ Nat.repr peakB.toNat ++ "\n"
   else if cmd == 0x56 then -- 'V'
     return "VAULT 3-layer-ct=ON bincheck=STRICT board=" ++ board ++ "\n"

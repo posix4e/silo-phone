@@ -21117,6 +21117,210 @@ void el2_panic(uint64_t esr, uint64_t elr, uint64_t far) {
 
 static void cell_bg_start(int log_usb);
 
+#define EL1_WIFI_SHM_OFF   1024u
+#define EL1_WIFI_SHM_MAGIC 0x57494649u
+#define EL1_WIFI_JOIN_OFF  1536u
+
+struct el1_wifi_ap_shm {
+    char     ssid[33];
+    uint8_t  slen;
+    int8_t   rssi;
+    uint8_t  ch;
+    uint8_t  rsn;
+    uint8_t  pad[3];
+};
+
+struct el1_wifi_shm {
+    uint32_t magic;
+    uint32_t dhcp_ip;
+    uint32_t scan_gen;
+    uint8_t  booted;
+    uint8_t  ap_cnt;
+    uint8_t  join_state;
+    uint8_t  cur_ssid_len;
+    char     cur_ssid[36];
+    char     status_msg[48];
+    struct el1_wifi_ap_shm aps[8];
+};
+
+struct el1_wifi_join_req {
+    uint8_t  ssid_len;
+    uint8_t  psk_len;
+    uint8_t  rsvd[2];
+    char     ssid[32];
+    char     psk[64];
+};
+
+_Static_assert(sizeof(struct el1_wifi_shm) <= (EL1_WIFI_JOIN_OFF - EL1_WIFI_SHM_OFF),
+               "el1_wifi_shm must fit in shared_region_base + [1024, 1536)");
+_Static_assert(sizeof(struct el1_wifi_join_req) <= 128u,
+               "el1_wifi_join_req must fit in shared_region_base + [1536, 1664)");
+
+static uint32_t g_wifi_ui_gen = 0u;
+static uint8_t  g_wifi_ui_state = 0u;
+static char     g_wifi_ui_status[48] = "Tap Scan Wi-Fi";
+
+static void wifi_ui_set_status(uint8_t st, const char * msg) {
+    g_wifi_ui_state = st;
+    uint32_t i = 0u;
+    if (msg) {
+        while (msg[i] != '\0' && i < 47u) {
+            g_wifi_ui_status[i] = msg[i];
+            i++;
+        }
+    }
+    g_wifi_ui_status[i] = '\0';
+}
+
+static void wifi_ui_set_found_status(uint32_t n) {
+    if (n == 0u) {
+        wifi_ui_set_status(0u, "No networks found");
+        return;
+    }
+    char buf[48];
+    uint32_t p = 0u;
+    const char * pfx = "Found ";
+    while (*pfx) buf[p++] = *pfx++;
+    if (n >= 10u) buf[p++] = (char)('0' + ((n / 10u) % 10u));
+    buf[p++] = (char)('0' + (n % 10u));
+    const char * sfx = (n == 1u) ? " network" : " networks";
+    while (*sfx && p < 47u) buf[p++] = *sfx++;
+    buf[p] = '\0';
+    wifi_ui_set_status(g_wifi_dhcp_ip ? 3u : 0u, buf);
+}
+
+static void wifi_aps_sort_by_rssi(void) {
+    uint32_t n = (g_wifi_ap_cnt <= 8u) ? g_wifi_ap_cnt : 8u;
+    for (uint32_t i = 0u; i + 1u < n; i++) {
+        uint32_t best = i;
+        for (uint32_t j = i + 1u; j < n; j++) {
+            if (g_wifi_aps[j].rssi > g_wifi_aps[best].rssi) best = j;
+        }
+        if (best != i) {
+            wifi_ap_entry_t tmp = g_wifi_aps[i];
+            g_wifi_aps[i] = g_wifi_aps[best];
+            g_wifi_aps[best] = tmp;
+        }
+    }
+}
+
+static int stallion_ensure_ufs_ready(void) {
+    if (g_ufs_gpt_ready) return 1;
+    if (g_hw.is_qemu_virt) return 0;
+    struct el2_guard_ctx uctx;
+    volatile uint64_t uv = 0ULL, us = 0ULL, uf = 0ULL, uw = 0ULL;
+    volatile int ut = 0;
+
+    (void)silo_wdt_tame();
+    g_guard_subsys = 1u; g_guard_op = 10u;
+    if (el2_guard_enter(&uctx) == 0) {
+        uv = silo_ufs_probe_caps();
+        us = silo_ufs_probe_status();
+        uf = silo_ufs_probe_fmp_state();
+        el2_guard_leave(&uctx);
+    } else {
+        ut = 1;
+        silo_fault_record((uint32_t)uctx.vec_kind, 1u, 10u,
+                          uctx.esr, uctx.elr, uctx.far, uctx.fault_lr, uctx.fault_sp, 0x13200000ULL);
+    }
+    (void)uv; (void)us; (void)uf;
+    if (ut) return 0;
+
+    (void)silo_wdt_tame();
+    ut = 0; g_guard_subsys = 1u; g_guard_op = 11u;
+    if (el2_guard_enter(&uctx) == 0) {
+        uw = silo_ufs_wake_and_linkup();
+        el2_guard_leave(&uctx);
+    } else {
+        ut = 1;
+        silo_fault_record((uint32_t)uctx.vec_kind, 1u, 11u,
+                          uctx.esr, uctx.elr, uctx.far, uctx.fault_lr, uctx.fault_sp, 0x13200000ULL);
+    }
+    (void)uw;
+    if (ut) return 0;
+
+    (void)silo_wdt_tame();
+    volatile uint64_t unop = 0ULL;
+    ut = 0; g_guard_subsys = 1u; g_guard_op = 12u;
+    if (el2_guard_enter(&uctx) == 0) {
+        for (int r = 0; r < 10; r++) {
+            unop = silo_ufs_nop_ping((uint64_t)(uintptr_t)g_ufs_dma_buf);
+            if ((unop >> 32) == 1ULL) break;
+            el2_delay_ms(5);
+        }
+        el2_guard_leave(&uctx);
+    } else {
+        ut = 1;
+        silo_fault_record((uint32_t)uctx.vec_kind, 1u, 12u,
+                          uctx.esr, uctx.elr, uctx.far, uctx.fault_lr, uctx.fault_sp, 0x13200000ULL);
+    }
+    if (ut || (unop >> 32) != 1ULL) return 0;
+
+    (void)silo_wdt_tame();
+    volatile uint64_t udi = 0ULL;
+    ut = 0; g_guard_subsys = 1u; g_guard_op = 13u;
+    if (el2_guard_enter(&uctx) == 0) {
+        udi = silo_ufs_device_init((uint64_t)(uintptr_t)g_ufs_dma_buf);
+        if ((udi >> 32) == 1ULL) {
+            if (!ufs_enable_pwm_2lane((uint64_t)(uintptr_t)g_ufs_dma_buf)) {
+                ufs_recover_link_raw((uint64_t)(uintptr_t)g_ufs_dma_buf);
+            }
+        }
+        el2_guard_leave(&uctx);
+    } else {
+        ut = 1;
+        silo_fault_record((uint32_t)uctx.vec_kind, 1u, 13u,
+                          uctx.esr, uctx.elr, uctx.far, uctx.fault_lr, uctx.fault_sp, 0x13200000ULL);
+    }
+    if (ut) return 0;
+
+    (void)silo_wdt_tame();
+    volatile uint64_t ugpt = 0ULL;
+    ut = 0; g_guard_subsys = 1u; g_guard_op = 14u;
+    if (el2_guard_enter(&uctx) == 0) {
+        ugpt = silo_ufs_read_gpt((uint64_t)(uintptr_t)g_ufs_dma_buf);
+        el2_guard_leave(&uctx);
+    } else {
+        ut = 1;
+        silo_fault_record((uint32_t)uctx.vec_kind, 1u, 14u,
+                          uctx.esr, uctx.elr, uctx.far, uctx.fault_lr, uctx.fault_sp, 0x13200000ULL);
+    }
+    if (ut || (ugpt >> 32) != 1ULL) return 0;
+
+    g_ufs_gpt_ready = 1;
+    (void)silo_wdt_tame();
+    probe_ufs_super_wifi_fw((uint64_t)(uintptr_t)g_ufs_dma_buf);
+    return 1;
+}
+
+static int stallion_ensure_wifi_ready(uint64_t * wifi_word_io) {
+    (void)silo_wdt_tame();
+    if (g_hw.is_qemu_virt) return 0;
+    if (is_stallion_board()) {
+        if (!g_ufs_gpt_ready) {
+            if (!stallion_ensure_ufs_ready()) return 0;
+        }
+        if (!g_wifi_booted) {
+            (void)silo_wdt_tame();
+            struct el2_guard_ctx fctx;
+            volatile int f_trapped = 0;
+            g_guard_subsys = 4u; g_guard_op = 2u;
+            if (el2_guard_enter(&fctx) == 0) {
+                (void)wifi_boot_from_ufs(wifi_word_io);
+                el2_guard_leave(&fctx);
+            } else {
+                f_trapped = 1;
+                silo_fault_record((uint32_t)fctx.vec_kind, 4u, 2u,
+                                  fctx.esr, fctx.elr, fctx.far, fctx.fault_lr, fctx.fault_sp, 0x13120000ULL);
+            }
+            if (f_trapped) return 0;
+        }
+    } else if (!g_wifi_booted) {
+        (void)wifi_boot_from_ufs(wifi_word_io);
+    }
+    return g_wifi_booted ? 1 : 0;
+}
+
 static void el1_pack_hw_snapshot(volatile uint64_t * shm, uint32_t bat_pct,
                                  uint32_t s2mpu_mode, uint64_t dial_state) {
     uint64_t sm_modem = (g_cell_data_up || s2mpu_mode) ? 1ULL : 0ULL;
@@ -21146,6 +21350,33 @@ static void el1_pack_hw_snapshot(volatile uint64_t * shm, uint32_t bat_pct,
     shm[71] = (uint64_t)(g_cell_ping_rtt_ms & 0xFFFFu) |
               (((uint64_t)(g_net_http_status & 0xFFFFu)) << 16) |
               (((uint64_t)g_call_rtp_pkts) << 32);
+
+    struct el1_wifi_shm * ws = (struct el1_wifi_shm *)((uint8_t *)(uintptr_t)shm + EL1_WIFI_SHM_OFF);
+    ws->magic        = EL1_WIFI_SHM_MAGIC;
+    ws->dhcp_ip      = g_wifi_dhcp_ip;
+    ws->scan_gen     = g_wifi_ui_gen;
+    ws->booted       = g_wifi_booted ? 1u : 0u;
+    uint32_t apn     = (g_wifi_ap_cnt <= 8u) ? g_wifi_ap_cnt : 8u;
+    ws->ap_cnt       = (uint8_t)apn;
+    ws->join_state   = g_wifi_dhcp_ip ? 3u : g_wifi_ui_state;
+    uint32_t csl     = (g_wifi_cur_ssid_len <= 32u) ? g_wifi_cur_ssid_len : 32u;
+    ws->cur_ssid_len = (uint8_t)csl;
+    for (uint32_t i = 0u; i < csl; i++) ws->cur_ssid[i] = g_wifi_cur_ssid[i];
+    for (uint32_t i = csl; i < sizeof(ws->cur_ssid); i++) ws->cur_ssid[i] = '\0';
+    for (uint32_t i = 0u; i < sizeof(ws->status_msg); i++) ws->status_msg[i] = g_wifi_ui_status[i];
+    ws->status_msg[sizeof(ws->status_msg) - 1u] = '\0';
+    for (uint32_t i = 0u; i < apn; i++) {
+        uint32_t sl = (g_wifi_aps[i].ssid_len <= 32u) ? (uint32_t)g_wifi_aps[i].ssid_len : 32u;
+        for (uint32_t k = 0u; k < sl; k++) ws->aps[i].ssid[k] = g_wifi_aps[i].ssid[k];
+        for (uint32_t k = sl; k < 33u; k++) ws->aps[i].ssid[k] = '\0';
+        ws->aps[i].slen = (uint8_t)sl;
+        ws->aps[i].rssi = g_wifi_aps[i].rssi;
+        ws->aps[i].ch   = g_wifi_aps[i].ch;
+        ws->aps[i].rsn  = g_wifi_aps[i].rsn;
+        ws->aps[i].pad[0] = 0u;
+        ws->aps[i].pad[1] = 0u;
+        ws->aps[i].pad[2] = 0u;
+    }
 }
 
 static int el1_fb_run_cmd1_once(uint32_t ev_type, int32_t ev_x, int32_t ev_y,
@@ -21237,6 +21468,20 @@ static int el1_fb_interactive_step(uint32_t ev_type, int32_t ev_x, int32_t ev_y,
             if (!is_stallion_board()) {
                 wifi_rejoin_saved_if_unassoc();
                 wifi_run_dhcp_and_ping();
+            } else if (g_wifi_booted && !g_hw.is_qemu_virt) {
+                struct el2_guard_ctx dctx;
+                volatile int d_trap = 0;
+                g_guard_subsys = 4u; g_guard_op = 5u;
+                if (el2_guard_enter(&dctx) == 0) {
+                    wifi_run_dhcp_and_ping();
+                    el2_guard_leave(&dctx);
+                } else {
+                    d_trap = 1;
+                    silo_fault_record((uint32_t)dctx.vec_kind, 4u, 5u,
+                                      dctx.esr, dctx.elr, dctx.far, dctx.fault_lr, dctx.fault_sp, 0x13120000ULL);
+                }
+                if (!d_trap && g_wifi_dhcp_ip != 0u) wifi_ui_set_status(3u, "Connected!");
+                g_wifi_ui_gen++;
             }
             break;
         case 8ULL:
@@ -21267,9 +21512,148 @@ static int el1_fb_interactive_step(uint32_t ev_type, int32_t ev_x, int32_t ev_y,
                 g_lock_state = 1u;
             }
             break;
+        case 13ULL: /* Phone-only Wi-Fi Scan (auto-boots UFS + BCM4383 if needed) */
+            (void)silo_wdt_tame();
+            if (!g_hw.is_qemu_virt) {
+                if (!stallion_ensure_wifi_ready(wifi_word)) {
+                    wifi_ui_set_status(4u, "Wi-Fi boot failed");
+                } else {
+                    (void)silo_wdt_tame();
+                    uint8_t sc_st = 0u;
+                    uint16_t sc_flg = 0u;
+                    volatile int s_trap = 0;
+                    if (is_stallion_board()) {
+                        struct el2_guard_ctx sctx;
+                        g_guard_subsys = 4u; g_guard_op = 3u;
+                        if (el2_guard_enter(&sctx) == 0) {
+                            (void)wifi_escan_collect(0, 0, &sc_st, &sc_flg);
+                            el2_guard_leave(&sctx);
+                        } else {
+                            s_trap = 1;
+                            silo_fault_record((uint32_t)sctx.vec_kind, 4u, 3u,
+                                              sctx.esr, sctx.elr, sctx.far, sctx.fault_lr, sctx.fault_sp, 0x13120000ULL);
+                        }
+                    } else {
+                        (void)wifi_escan_collect(0, 0, &sc_st, &sc_flg);
+                    }
+                    if (s_trap) {
+                        wifi_ui_set_status(4u, "Scan trapped");
+                    } else {
+                        wifi_aps_sort_by_rssi();
+                        wifi_ui_set_found_status(g_wifi_ap_cnt);
+                    }
+                }
+            }
+            g_wifi_ui_gen++;
+            break;
+        case 14ULL: { /* Phone-only Wi-Fi Join (copies creds, immediately zeroizes SHM + stack PSK) */
+            uint8_t j_ssid[32];
+            uint8_t j_psk[64];
+            uint32_t j_slen = 0u, j_plen = 0u;
+            memset(j_ssid, 0, sizeof(j_ssid));
+            memset(j_psk, 0, sizeof(j_psk));
+            if (g_shared_base != 0ULL) {
+                el2_dcache_civac_range(g_shared_base + (uint64_t)EL1_WIFI_JOIN_OFF, 256ULL);
+                struct el1_wifi_join_req * jr =
+                    (struct el1_wifi_join_req *)((uint8_t *)(uintptr_t)g_shared_base + EL1_WIFI_JOIN_OFF);
+                j_slen = (jr->ssid_len <= 32u) ? (uint32_t)jr->ssid_len : 0u;
+                j_plen = (jr->psk_len <= 64u) ? (uint32_t)jr->psk_len : 0u;
+                for (uint32_t i = 0u; i < j_slen; i++) j_ssid[i] = (uint8_t)jr->ssid[i];
+                for (uint32_t i = 0u; i < j_plen; i++) j_psk[i]  = (uint8_t)jr->psk[i];
+                silo_zero_volatile((volatile uint8_t *)jr, sizeof(*jr));
+                el2_dcache_civac_range(g_shared_base + (uint64_t)EL1_WIFI_JOIN_OFF, 256ULL);
+            }
+            (void)silo_wdt_tame();
+            if (!g_hw.is_qemu_virt && j_slen > 0u) {
+                if (!stallion_ensure_wifi_ready(wifi_word)) {
+                    silo_zero_volatile(j_psk, sizeof(j_psk));
+                    wifi_ui_set_status(4u, "Wi-Fi boot failed");
+                } else {
+                    (void)silo_wdt_tame();
+                    uint32_t sm = 0u, js = 0u, ls = 0u;
+                    int32_t fe = 0;
+                    volatile int j_trap = 0;
+                    if (is_stallion_board()) {
+                        struct el2_guard_ctx jctx;
+                        g_guard_subsys = 4u; g_guard_op = 4u;
+                        if (el2_guard_enter(&jctx) == 0) {
+                            (void)wifi_join_direct(j_ssid, j_slen, j_psk, j_plen, &sm, &js, &ls, &fe);
+                            el2_guard_leave(&jctx);
+                        } else {
+                            j_trap = 1;
+                            silo_fault_record((uint32_t)jctx.vec_kind, 4u, 4u,
+                                              jctx.esr, jctx.elr, jctx.far, jctx.fault_lr, jctx.fault_sp, 0x13120000ULL);
+                        }
+                    } else {
+                        (void)wifi_join_direct(j_ssid, j_slen, j_psk, j_plen, &sm, &js, &ls, &fe);
+                    }
+                    silo_zero_volatile(j_psk, sizeof(j_psk));
+                    if (j_trap) {
+                        wifi_ui_set_status(4u, "Join trapped");
+                    } else if (ls == 2u) {
+                        (void)silo_wdt_tame();
+                        volatile int d_trap = 0;
+                        if (is_stallion_board()) {
+                            struct el2_guard_ctx dctx;
+                            g_guard_subsys = 4u; g_guard_op = 5u;
+                            if (el2_guard_enter(&dctx) == 0) {
+                                wifi_run_dhcp_and_ping();
+                                el2_guard_leave(&dctx);
+                            } else {
+                                d_trap = 1;
+                                silo_fault_record((uint32_t)dctx.vec_kind, 4u, 5u,
+                                                  dctx.esr, dctx.elr, dctx.far, dctx.fault_lr, dctx.fault_sp, 0x13120000ULL);
+                            }
+                        } else {
+                            wifi_run_dhcp_and_ping();
+                        }
+                        if (!d_trap && g_wifi_dhcp_ip != 0u) {
+                            wifi_ui_set_status(3u, "Connected!");
+                            ui_haptic_ring(1ULL);
+                        } else {
+                            wifi_ui_set_status(4u, d_trap ? "DHCP trapped" : "Linked - tap DHCP");
+                        }
+                    } else {
+                        wifi_ui_set_status(4u, "Join failed - check pw");
+                    }
+                }
+            } else {
+                silo_zero_volatile(j_psk, sizeof(j_psk));
+            }
+            silo_zero_volatile(j_ssid, sizeof(j_ssid));
+            g_wifi_ui_gen++;
+            break;
+        }
+        case 15ULL: /* Phone-only DHCP Retry */
+            (void)silo_wdt_tame();
+            if (!g_hw.is_qemu_virt && g_wifi_booted) {
+                volatile int d_trap = 0;
+                if (is_stallion_board()) {
+                    struct el2_guard_ctx dctx;
+                    g_guard_subsys = 4u; g_guard_op = 5u;
+                    if (el2_guard_enter(&dctx) == 0) {
+                        wifi_run_dhcp_and_ping();
+                        el2_guard_leave(&dctx);
+                    } else {
+                        d_trap = 1;
+                        silo_fault_record((uint32_t)dctx.vec_kind, 4u, 5u,
+                                          dctx.esr, dctx.elr, dctx.far, dctx.fault_lr, dctx.fault_sp, 0x13120000ULL);
+                    }
+                } else {
+                    wifi_run_dhcp_and_ping();
+                }
+                if (!d_trap && g_wifi_dhcp_ip != 0u) {
+                    wifi_ui_set_status(3u, "Connected!");
+                    ui_haptic_ring(1ULL);
+                } else {
+                    wifi_ui_set_status(4u, d_trap ? "DHCP trapped" : "DHCP timed out");
+                }
+            }
+            g_wifi_ui_gen++;
+            break;
         default: break;
     }
-    if (act >= 1ULL && act <= 9ULL && g_el1_fb_view == 1u) {
+    if (((act >= 1ULL && act <= 9ULL) || (act >= 13ULL && act <= 15ULL)) && g_el1_fb_view == 1u) {
         uint64_t dt2 = 0ULL;
         (void)el1_fb_run_cmd1_once(0u, 0, 0, bat_pct, s2mpu_mode ? *s2mpu_mode : 0u,
                                    dial_state ? *dial_state : 0ULL,

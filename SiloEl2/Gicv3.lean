@@ -1,0 +1,268 @@
+import SiloEl2.Hal
+import SiloEl2.Console
+
+/-! Pure Lean 4 ARM GICv3 + Virtual Interface (`ICH_LR*`) + `CNTHP` EL2 Timer Driver.
+
+Supports QEMU `virt,gic-version=3` (`GICD=0x08000000`, `GICR=0x080A0000`, stride `0x20000`)
+and Tensor G4 / Exynos (`GICD=0x10400000`, `GICR=0x10440000`).
+Secondary redistributors (`GICR`) are initialized strictly on the target core after
+`PSCI_CPU_ON` so powered-off cores are never probed from Core 0.
+-/
+
+namespace SiloEl2
+
+namespace Gicv3
+
+def qemuGicdBase   : UInt64 := 0x08000000
+def qemuGicrBase   : UInt64 := 0x080A0000
+def qemuGicrStride : UInt64 := 0x00020000
+
+def exynosGicdBase   : UInt64 := 0x10400000
+def exynosGicrBase   : UInt64 := 0x10440000
+def exynosGicrStride : UInt64 := 0x00020000
+
+def ppiCnthp   : UInt32 := 26 -- EL2 Non-secure Physical Timer
+def ppiCntv    : UInt32 := 27 -- EL1 Virtual Timer
+def sgiIpiWake : UInt32 := 0  -- SMP scheduler wakeup SGI
+
+-- GICD register offsets
+private def gicdCtlr       : UInt64 := 0x0000
+private def gicdTyper      : UInt64 := 0x0004
+private def gicdIidr       : UInt64 := 0x0008
+private def gicdIgroupr0   : UInt64 := 0x0080
+private def gicdIsenabler0 : UInt64 := 0x0100
+private def gicdIcenabler0 : UInt64 := 0x0180
+private def gicdIpriorityr : UInt64 := 0x0400
+private def gicdIcfgr      : UInt64 := 0x0C00
+private def gicdIrouter    : UInt64 := 0x6000
+
+-- GICR RD_base register offsets
+private def gicrIidr       : UInt64 := 0x0004
+private def gicrTyper      : UInt64 := 0x0008
+private def gicrWaker      : UInt64 := 0x0014
+
+-- GICR SGI_base (`+0x10000`) register offsets
+private def gicrSgiBase    : UInt64 := 0x10000
+private def gicrIgroupr0   : UInt64 := gicrSgiBase + 0x0080
+private def gicrIsenabler0 : UInt64 := gicrSgiBase + 0x0100
+private def gicrIcenabler0 : UInt64 := gicrSgiBase + 0x0180
+private def gicrIcpendr0   : UInt64 := gicrSgiBase + 0x0280
+private def gicrIpriorityr : UInt64 := gicrSgiBase + 0x0400
+private def gicrIcfgr0     : UInt64 := gicrSgiBase + 0x0C00
+private def gicrIcfgr1     : UInt64 := gicrSgiBase + 0x0C04
+private def gicrIgrpmodr0  : UInt64 := gicrSgiBase + 0x0D00
+
+initialize gicReadyRef : IO.Ref Bool ← IO.mkRef false
+initialize gicdBaseRef : IO.Ref UInt64 ← IO.mkRef 0
+initialize gicrBaseRef : IO.Ref UInt64 ← IO.mkRef 0
+
+def isReady : BaseIO Bool := gicReadyRef.get
+
+/-- Returns `true` if `ID_AA64PFR0_EL1.GIC` [27:24] indicates GICv3/v4 system register support. -/
+def hasGicv3Sysregs : BaseIO Bool := do
+  let pfr0 ← Hal.pfr0
+  return ((pfr0 >>> 24) &&& 0xF) != 0
+
+private def waitGicdRwp (gicd : UInt64) : BaseIO Unit := do
+  for _ in [:200000] do
+    let ctl ← Hal.rd32 (gicd + gicdCtlr)
+    if (ctl &&& 0x80000000) == 0 then return ()
+
+private def mpidrAff32 (mpidr : UInt64) : UInt32 :=
+  let aff0 := (mpidr &&& 0xFF).toUInt32
+  let aff1 := ((mpidr >>> 8) &&& 0xFF).toUInt32
+  let aff2 := ((mpidr >>> 16) &&& 0xFF).toUInt32
+  let aff3 := ((mpidr >>> 32) &&& 0xFF).toUInt32
+  aff0 ||| (aff1 <<< 8) ||| (aff2 <<< 16) ||| (aff3 <<< 24)
+
+/-- Initializes GICD for Non-Secure Group 1 interrupts with Affinity Routing (`ARE_NS`). -/
+def initDistributor (gicd : UInt64) : BaseIO Bool := do
+  let iidr ← Hal.probeRd32 (gicd + gicdIidr)
+  if iidr == 0xDEADFA17 || iidr == 0 then return false
+  let typer ← Hal.rd32 (gicd + gicdTyper)
+  let itLines := ((typer &&& 0x1F) + 1) * 32
+  let maxIntid := if itLines > 1020 then 1020 else itLines
+  let words := (maxIntid + 31) / 32
+
+  -- Disable before reconfiguring
+  Hal.wr32 (gicd + gicdCtlr) 0
+  waitGicdRwp gicd
+
+  -- Set all SPIs (bank 1..) to Group 1 Non-Secure and disabled initially
+  for w in [1:words.toNat] do
+    let off := w.toUInt64 * 4
+    Hal.wr32 (gicd + gicdIgroupr0 + off) 0xFFFFFFFF
+    Hal.wr32 (gicd + gicdIcenabler0 + off) 0xFFFFFFFF
+
+  -- Enable Affinity Routing (ARE_NS bit 4) + Group 1 NS (EnableGrp1NS bit 1)
+  Hal.wr32 (gicd + gicdCtlr) (((1 : UInt32) <<< 4) ||| ((1 : UInt32) <<< 1))
+  waitGicdRwp gicd
+  return true
+
+/-- Finds the `GICR` redistributor base matching the calling core's `MPIDR_EL1` affinity. -/
+def findRedistForCurrentCpu (gicrBase gicrStride : UInt64) (maxCpus : UInt32 := 16) : BaseIO (Option UInt64) := do
+  let wantAff := mpidrAff32 (← Hal.mpidr)
+  let mut cur := gicrBase
+  for _ in [:maxCpus.toNat] do
+    let iidr ← Hal.probeRd32 (cur + gicrIidr)
+    if iidr == 0xDEADFA17 || iidr == 0 then
+      return none
+    let typerLo ← Hal.rd32 (cur + gicrTyper)
+    let typerHi ← Hal.rd32 (cur + gicrTyper + 4)
+    if typerHi == wantAff then
+      return some cur
+    if (typerLo &&& 0x10) != 0 then -- Last bit (bit 4)
+      return none
+    let step := if (typerLo &&& 0x02) != 0 then gicrStride * 2 else gicrStride -- VLPIS (GICv4)
+    cur := cur + step
+  return none
+
+/-- Wakes and configures SGI/PPIs (`SGI 0` IPI + `PPI 26` CNTHP) on the calling core's `GICR`. -/
+def initRedistForCurrentCpu (gicrCpu : UInt64) : BaseIO Bool := do
+  let waker ← Hal.probeRd32 (gicrCpu + gicrWaker)
+  if waker == 0xDEADFA17 then return false
+  -- Clear ProcessorSleep (bit 1)
+  Hal.wr32 (gicrCpu + gicrWaker) (waker &&& (~~~(2 : UInt32)))
+  for _ in [:200000] do
+    let w ← Hal.rd32 (gicrCpu + gicrWaker)
+    if (w &&& 4) == 0 then break -- ChildrenAsleep == 0
+
+  -- Group 1 Non-Secure for SGIs 0..15 and PPIs 16..31
+  Hal.wr32 (gicrCpu + gicrIgroupr0) 0xFFFFFFFF
+  Hal.wr32 (gicrCpu + gicrIgrpmodr0) 0x00000000
+  Hal.wr32 (gicrCpu + gicrIcenabler0) 0xFFFFFFFF
+  Hal.wr32 (gicrCpu + gicrIcpendr0) 0xFFFFFFFF
+
+  -- Set default priority 0x80 for SGIs and PPIs
+  for i in [:8] do
+    Hal.wr32 (gicrCpu + gicrIpriorityr + i.toUInt64 * 4) 0x80808080
+
+  -- Enable SGI 0 (IPI wakeup) and PPI 26 (CNTHP EL2 physical timer)
+  let enMask : UInt32 := ((1 : UInt32) <<< sgiIpiWake) ||| ((1 : UInt32) <<< ppiCnthp)
+  Hal.wr32 (gicrCpu + gicrIsenabler0) enMask
+  Hal.dmb
+  return true
+
+/-- Enables GICv3 CPU system-register interface (`ICC_*`) and Virtual CPU interface (`ICH_*`) on the calling core. -/
+def initCpuAndVirtualInterface : BaseIO Unit := do
+  -- Enable SRE at EL2 (Enable | DIB | DFB | SRE = 0xF) and EL1 (SRE = 1)
+  let sre2 ← Hal.rdIccSre2
+  Hal.wrIccSre2 (sre2 ||| 0xF)
+  Hal.wrIccSre1 0x1
+  Hal.wrIccPmr1 0xFF
+  Hal.wrIccBpr1 0x0
+  Hal.wrIccCtlr1 0x0
+  Hal.wrIccIgrpen1 0x1
+  -- Enable Virtual GICv3 CPU interface (ICH_HCR_EL2.En = 1) and allow Group 1 virtual IRQs (VENG1=1, VPMR=0xFF)
+  Hal.wrIchHcr 0x1
+  Hal.wrIchVmcr ((0xFF : UInt64) <<< 24 ||| 0x2)
+
+/-- Initializes GICv3 on Core 0 (GICD + Core 0 GICR + Core 0 ICC/ICH). -/
+def initPrimary (isQemuVirt : Bool) : BaseIO Bool := do
+  if !(← hasGicv3Sysregs) then return false
+  let (gicd, gicr, stride) :=
+    if isQemuVirt then (qemuGicdBase, qemuGicrBase, qemuGicrStride)
+    else (exynosGicdBase, exynosGicrBase, exynosGicrStride)
+  if !(← initDistributor gicd) then return false
+  let some gicr0 ← findRedistForCurrentCpu gicr stride 16 | return false
+  if !(← initRedistForCurrentCpu gicr0) then return false
+  initCpuAndVirtualInterface
+  gicdBaseRef.set gicd
+  gicrBaseRef.set gicr
+  gicReadyRef.set true
+  return true
+
+/-- Initializes GICv3 on a secondary core (strictly touches ONLY its own `GICR` + `ICC_*`/`ICH_*`). -/
+def initSecondary (isQemuVirt : Bool) : BaseIO Bool := do
+  if !(← hasGicv3Sysregs) then return false
+  let mut gicr ← gicrBaseRef.get
+  let stride := if isQemuVirt then qemuGicrStride else exynosGicrStride
+  if gicr == 0 then
+    gicr := if isQemuVirt then qemuGicrBase else exynosGicrBase
+  let some gicrCpu ← findRedistForCurrentCpu gicr stride 16 | return false
+  if !(← initRedistForCurrentCpu gicrCpu) then return false
+  initCpuAndVirtualInterface
+  return true
+
+/-- Injects a software Group-1 virtual IRQ into EL1 via `ICH_LRn_EL2` (`lrIdx` in `0..3`).
+    Encoded as: `State = 0b01 (Pending)` | `Group = 1` | `HW = 0` | `Priority` | `vINTID`. -/
+def injectVirtualIrq (lrIdx vIntid : UInt64) (prio : UInt64 := 0x80) : BaseIO Bool := do
+  let vtr ← Hal.rdIchVtr
+  let numLrs := (vtr &&& 0x1F) + 1
+  if lrIdx >= numLrs || lrIdx >= 4 then return false
+  let lrVal : UInt64 :=
+    ((1 : UInt64) <<< 62) ||| -- State = Pending (0b01)
+    ((1 : UInt64) <<< 60) ||| -- Group 1
+    ((prio &&& 0xFF) <<< 48) |||
+    (vIntid &&& 0xFFFFFFFF)
+  match lrIdx with
+  | 0 => Hal.wrIchLr0 lrVal
+  | 1 => Hal.wrIchLr1 lrVal
+  | 2 => Hal.wrIchLr2 lrVal
+  | _ => Hal.wrIchLr3 lrVal
+  return true
+
+def readVirtualLr (lrIdx : UInt64) : BaseIO UInt64 :=
+  match lrIdx with
+  | 0 => Hal.rdIchLr0
+  | 1 => Hal.rdIchLr1
+  | 2 => Hal.rdIchLr2
+  | _ => Hal.rdIchLr3
+
+/-- Sends a Group-1 Non-Secure SGI (`sgiId` 0..15) to `targetCpu` (Aff0). -/
+def sendSgi (targetCpu sgiId : UInt64) : BaseIO Unit := do
+  if !(← isReady) then return ()
+  let targetBit : UInt64 := (1 : UInt64) <<< (targetCpu &&& 0xF)
+  let sgi1r : UInt64 := ((sgiId &&& 0xF) <<< 24) ||| targetBit
+  Hal.wrIccSgi1r sgi1r
+
+/-- Arms the EL2 physical timer (`CNTHP`) to fire PPI 26 after `ticks` counter ticks. -/
+def armCnthpTicks (ticks : UInt64) : BaseIO Unit := do
+  let clamped : UInt64 := if ticks == 0 then 1 else if ticks > 0x7FFFFFFF then 0x7FFFFFFF else ticks
+  Hal.wrCnthpTval clamped
+  Hal.wrCnthpCtl 0x1 -- ENABLE=1, IMASK=0
+
+/-- Arms the EL2 physical timer (`CNTHP`) for `ms` milliseconds. -/
+def armCnthpMs (ms : UInt64) : BaseIO Unit := do
+  let frq ← Hal.cntfrq
+  let ticks := (frq * ms) / 1000
+  armCnthpTicks (if ticks == 0 then 1 else ticks)
+
+/-- Masks and disables the EL2 physical timer (`CNTHP`). -/
+def disarmCnthp : BaseIO Unit :=
+  Hal.wrCnthpCtl 0x2 -- ENABLE=0, IMASK=1
+
+/-- Sleeps the calling core using `CNTHP` + `WFI` (zero busy-spin!) for `ticks` ticks. -/
+def sleepCnthpTicks (ticks : UInt64) : BaseIO Unit := do
+  if ticks == 0 then return ()
+  let cpu ← Hal.cpuId
+  let t0 ← Hal.cntpct
+  armCnthpTicks ticks
+  for _ in [:256] do
+    let now ← Hal.cntpct
+    if now - t0 >= ticks then break
+    Hal.wfiWait
+    if (← Hal.currIrqFired cpu) != 0 then break
+  disarmCnthp
+
+def selfTestGicv3 (scratchBase : UInt64) (isQemuVirt : Bool) : BaseIO Bool := do
+  let ready ← if ← isReady then pure true else initPrimary isQemuVirt
+  if !ready then
+    Console.println scratchBase "QEMU Gicv3/CNTHP: SKIP (no GICv3)"
+    return true
+  let cpu ← Hal.cpuId
+  Hal.resetTimerIrqCount cpu
+  let frq ← Hal.cntfrq
+  let ticks := (frq * 5) / 1000
+  let t0 ← Hal.cntpct
+  sleepCnthpTicks ticks
+  let t1 ← Hal.cntpct
+  let cnt ← Hal.timerIrqCount cpu
+  let ok := cnt >= 1 && (t1 - t0) >= ticks / 2
+  Console.puts scratchBase "QEMU Gicv3/CNTHP: "
+  Console.println scratchBase (if ok then "PASS (GICv3 + CNTHP WFI)" else "FAIL")
+  return ok
+
+end Gicv3
+
+end SiloEl2

@@ -23,6 +23,11 @@ namespace Hal
 @[extern "el2_hal_mmu_l2_gb3_pa"]  opaque mmuL2Gb3Pa   : BaseIO UInt64
 @[extern "el2_hal_s2_l1_pa"]       opaque s2L1Pa       : BaseIO UInt64
 @[extern "el2_hal_s2_l2_pa"]       opaque s2L2Pa       : BaseIO UInt64
+@[extern "el2_hal_s2_l1_base_pa"]  opaque s2L1BasePa   : BaseIO UInt64
+@[extern "el2_hal_s2_l2_pool_pa"]  opaque s2L2PoolPa   : BaseIO UInt64
+@[extern "el2_hal_s2_l3_pool_pa"]  opaque s2L3PoolPa   : BaseIO UInt64
+@[extern "el2_hal_vcpu_ctx_pa"]    opaque vcpuCtxPa    : BaseIO UInt64
+@[extern "el2_hal_vcpu_ctx_stride"] opaque vcpuCtxStride : BaseIO UInt64
 @[extern "el2_hal_ret_ctx_active"] opaque retCtxActive : BaseIO UInt64
 @[extern "el2_hal_heap_live"]      opaque heapLive     : BaseIO UInt64
 @[extern "el2_hal_heap_peak"]      opaque heapPeak     : BaseIO UInt64
@@ -30,6 +35,8 @@ namespace Hal
 @[extern "el2_hal_cntpct"]     opaque cntpct    : BaseIO UInt64
 @[extern "el2_hal_cntfrq"]     opaque cntfrq    : BaseIO UInt64
 @[extern "el2_hal_mmfr0"]      opaque mmfr0     : BaseIO UInt64
+@[extern "el2_hal_pfr0"]       opaque pfr0      : BaseIO UInt64
+@[extern "el2_hal_mpidr"]      opaque mpidr     : BaseIO UInt64
 @[extern "el2_hal_current_el"] opaque currentEl : BaseIO UInt64
 @[extern "el2_hal_cpu_id"]     opaque cpuId     : BaseIO UInt64
 @[extern "el2_hal_dmb"]        opaque dmb       : BaseIO Unit
@@ -39,10 +46,75 @@ namespace Hal
 @[extern "el2_hal_dcache_clean"]   opaque dcacheClean   (pa sz : UInt64) : BaseIO Unit
 @[extern "el2_hal_dcache_civac"]   opaque dcacheCivac   (pa sz : UInt64) : BaseIO Unit
 @[extern "el2_hal_enable_mmu"]     opaque enableMmu     (l1 tcr : UInt64) : BaseIO Unit
-@[extern "el2_hal_install_stage2"] opaque installStage2 (l1 vtcr : UInt64) : BaseIO Unit
+@[extern "el2_hal_install_stage2"] opaque installStage2 (vttbr vtcr : UInt64) : BaseIO Unit
+@[extern "el2_hal_tlbi_vmid"]      opaque tlbiVmid      (vttbr : UInt64) : BaseIO Unit
 @[extern "el2_hal_enter_el1"]      opaque enterEl1      (entry sp a0 a1 a2 a3 : UInt64) : BaseIO Unit
 @[extern "el2_hal_call_el1"]       opaque callEl1       (entry sp a0 a1 a2 a3 : UInt64) : BaseIO UInt64
 @[extern "el2_hal_return_el1"]     opaque returnEl1     (retVal : UInt64) : BaseIO Unit
+@[extern "el2_hal_call_vcpu"]      opaque callVcpu      (slot : UInt64) : BaseIO UInt64
+@[extern "el2_hal_return_vcpu"]    opaque returnVcpu    (retVal : UInt64) : BaseIO Unit
+@[extern "el2_hal_hyp_lock"]       opaque hypLock       : BaseIO Unit
+@[extern "el2_hal_hyp_unlock"]     opaque hypUnlock     : BaseIO Unit
+@[extern "el2_hal_smp_set_enabled"] opaque smpSetEnabled (en : UInt64) : BaseIO Unit
+@[extern "el2_hal_smp_is_enabled"] opaque smpIsEnabled  : BaseIO UInt64
+@[extern "el2_hal_cpu_online"]     opaque cpuOnline     (cpu : UInt64) : BaseIO UInt64
+@[extern "el2_hal_secondary_entry_pa"] opaque secondaryEntryPa : BaseIO UInt64
+@[extern "el2_hal_wfi_wait"]       opaque wfiWait       : BaseIO Unit
+
+@[extern "el2_hal_rd_vttbr"]   opaque rdVttbr   : BaseIO UInt64
+@[extern "el2_hal_wr_vttbr"]   opaque wrVttbr   (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_rd_cptr"]    opaque rdCptr    : BaseIO UInt64
+@[extern "el2_hal_wr_cptr"]    opaque wrCptr    (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_rd_cpacr"]   opaque rdCpacr   : BaseIO UInt64
+@[extern "el2_hal_wr_cpacr"]   opaque wrCpacr   (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_rd_sctlr1"]  opaque rdSctlr1  : BaseIO UInt64
+@[extern "el2_hal_wr_sctlr1"]  opaque wrSctlr1  (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_rd_hcr"]     opaque rdHcr     : BaseIO UInt64
+@[extern "el2_hal_wr_hcr"]     opaque wrHcr     (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_rd_sp_el0"]  opaque rdSpEl0   : BaseIO UInt64
+@[extern "el2_hal_wr_sp_el0"]  opaque wrSpEl0   (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_rd_tpidr1"]  opaque rdTpidr1  : BaseIO UInt64
+@[extern "el2_hal_wr_tpidr1"]  opaque wrTpidr1  (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_rd_vbar1"]   opaque rdVbar1   : BaseIO UInt64
+@[extern "el2_hal_wr_vbar1"]   opaque wrVbar1   (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_rd_elr1"]    opaque rdElr1    : BaseIO UInt64
+@[extern "el2_hal_wr_elr1"]    opaque wrElr1    (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_rd_spsr1"]   opaque rdSpsr1   : BaseIO UInt64
+@[extern "el2_hal_wr_spsr1"]   opaque wrSpsr1   (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_rd_tpidr0"]  opaque rdTpidr0  : BaseIO UInt64
+@[extern "el2_hal_wr_tpidr0"]  opaque wrTpidr0  (v : UInt64) : BaseIO Unit
+
+@[extern "el2_hal_rd_icc_sre2"]    opaque rdIccSre2    : BaseIO UInt64
+@[extern "el2_hal_wr_icc_sre2"]    opaque wrIccSre2    (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_wr_icc_sre1"]    opaque wrIccSre1    (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_wr_icc_pmr1"]    opaque wrIccPmr1    (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_wr_icc_bpr1"]    opaque wrIccBpr1    (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_wr_icc_ctlr1"]   opaque wrIccCtlr1   (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_wr_icc_igrpen1"] opaque wrIccIgrpen1 (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_rd_icc_iar1"]    opaque rdIccIar1    : BaseIO UInt64
+@[extern "el2_hal_wr_icc_eoir1"]   opaque wrIccEoir1   (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_wr_icc_sgi1r"]   opaque wrIccSgi1r   (v : UInt64) : BaseIO Unit
+
+@[extern "el2_hal_wr_ich_hcr"]     opaque wrIchHcr     (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_rd_ich_vtr"]     opaque rdIchVtr     : BaseIO UInt64
+@[extern "el2_hal_rd_ich_vmcr"]    opaque rdIchVmcr    : BaseIO UInt64
+@[extern "el2_hal_wr_ich_vmcr"]    opaque wrIchVmcr    (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_rd_ich_lr0"]     opaque rdIchLr0     : BaseIO UInt64
+@[extern "el2_hal_wr_ich_lr0"]     opaque wrIchLr0     (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_rd_ich_lr1"]     opaque rdIchLr1     : BaseIO UInt64
+@[extern "el2_hal_wr_ich_lr1"]     opaque wrIchLr1     (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_rd_ich_lr2"]     opaque rdIchLr2     : BaseIO UInt64
+@[extern "el2_hal_wr_ich_lr2"]     opaque wrIchLr2     (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_rd_ich_lr3"]     opaque rdIchLr3     : BaseIO UInt64
+@[extern "el2_hal_wr_ich_lr3"]     opaque wrIchLr3     (v : UInt64) : BaseIO Unit
+
+@[extern "el2_hal_rd_cnthp_tval"]  opaque rdCnthpTval  : BaseIO UInt64
+@[extern "el2_hal_wr_cnthp_tval"]  opaque wrCnthpTval  (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_rd_cnthp_ctl"]   opaque rdCnthpCtl   : BaseIO UInt64
+@[extern "el2_hal_wr_cnthp_ctl"]   opaque wrCnthpCtl   (v : UInt64) : BaseIO Unit
+@[extern "el2_hal_timer_irq_count"] opaque timerIrqCount (cpu : UInt64) : BaseIO UInt64
+@[extern "el2_hal_reset_timer_irq_count"] opaque resetTimerIrqCount (cpu : UInt64) : BaseIO Unit
+@[extern "el2_hal_curr_irq_fired"] opaque currIrqFired (cpu : UInt64) : BaseIO UInt64
 @[extern "el2_hal_psci_off"]       opaque psciOff       : BaseIO Unit
 @[extern "el2_hal_kexec_jump"]     opaque kexecJump     (src dst len fdt cleanLen : UInt64) : BaseIO Unit
 @[extern "el2_hal_smc4"]           opaque rawSmc4       (fid a1 a2 a3 : UInt64) : BaseIO UInt64

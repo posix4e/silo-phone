@@ -18,6 +18,8 @@
 #define EL1_BEEPER_SHM_OFF   0x2000u
 #define EL1_BEEPER_SHM_MAGIC 0x42454550u /* "BEEP" */
 #define EL1_BEEPER_REQ_OFF   0x3800u
+#define EL1_FBD2_SHM_MAGIC   0x46424432ULL /* "FBD2" */
+#define EL1_HVC_FB_FLIP      0x0201ULL
 
 struct el1_wifi_ap_shm {
     char     ssid[33];
@@ -301,6 +303,26 @@ static void fb_dcache_civac(uintptr_t addr, size_t len) {
         p += 64u;
     }
     __asm__ __volatile__("dsb sy" ::: "memory");
+}
+
+static void fb_dcache_cvac(uintptr_t addr, size_t len) {
+    uintptr_t p = addr & ~(uintptr_t)63u;
+    uintptr_t end = addr + len;
+    while (p < end) {
+        __asm__ __volatile__("dc cvac, %0" :: "r"(p) : "memory");
+        p += 64u;
+    }
+    __asm__ __volatile__("dsb sy" ::: "memory");
+}
+
+static uint64_t el1_fb_flip_present(volatile uint64_t * shm, uint64_t back_idx,
+                                    uint32_t dirty_y, uint32_t dirty_h,
+                                    uint32_t stride, uintptr_t fb_back_base) {
+    size_t off = (size_t)dirty_y * (size_t)stride;
+    size_t bytes = (size_t)dirty_h * (size_t)stride;
+    fb_dcache_cvac(fb_back_base + off, bytes);
+    (void)shm;
+    return call_hvc(EL1_HVC_FB_FLIP, back_idx, ((uint64_t)dirty_y << 16) | (uint64_t)dirty_h, 0ULL);
 }
 
 static int fb_str_contains(const char * hay, const char * needle) {
@@ -1738,6 +1760,13 @@ static void run_interactive_cmd(volatile uint64_t * shm, uint64_t guest_base, ui
     ln_fb_config_t cfg;
     fill_cfg_for_vp(&cfg, vp_req);
     uint64_t vp_out = ((uint64_t)cfg.width_px << 16) | (uint64_t)cfg.height_px;
+    int dual_flip = (shm[88] == EL1_FBD2_SHM_MAGIC && shm[89] != 0ULL && shm[90] != 0ULL && shm[93] <= 1ULL);
+    uint32_t orig_safe_top = (uint32_t)cfg.safe_top_px;
+    uint32_t orig_height   = (uint32_t)cfg.height_px;
+    uint32_t stride_bytes  = (uint32_t)cfg.width_px * 4u;
+    uint64_t dual_back_idx = dual_flip ? shm[93] : 0ULL;
+    uintptr_t dual_back_pa = dual_flip ? (uintptr_t)(dual_back_idx == 0ULL ? shm[89] : shm[90]) : 0u;
+
     struct el1_arena arena;
     layout_arena(&cfg, guest_base, guest_limit, &arena);
     if (!arena.ok) {
@@ -1745,17 +1774,30 @@ static void run_interactive_cmd(volatile uint64_t * shm, uint64_t guest_base, ui
         for (;;) __asm__ __volatile__("wfe");
     }
 
+    ln_fb_config_t render_cfg = cfg;
+    struct el1_arena render_arena = arena;
+    if (dual_flip) {
+        render_cfg.safe_top_px = 0;
+        render_cfg.height_px = (int)(orig_height - orig_safe_top);
+        render_cfg.safe_bottom_px = render_cfg.height_px;
+        render_arena.fb = (uint32_t *)(dual_back_pa + (size_t)orig_safe_top * (size_t)stride_bytes);
+        render_arena.fb_bytes = (size_t)render_cfg.height_px * (size_t)stride_bytes;
+    }
+
     struct el1_ui_state * st = (struct el1_ui_state *)(uintptr_t)(guest_base + EL1_STATE_OFFSET);
     if (st->magic != EL1_UI_STATE_MAGIC || st->vp_packed != vp_req) {
         if (st->vp_packed != vp_req) {
-            memset(arena.fb, 0, arena.fb_bytes);
+            if (!dual_flip) memset(arena.fb, 0, arena.fb_bytes);
             memset(arena.owner, 0, arena.owner_bytes);
             memset(arena.glyph_cache, 0, arena.glyph_cache_bytes);
         }
-        if (init_persistent_state(st, &cfg, &arena) != 0) {
+        if (init_persistent_state(st, &render_cfg, &render_arena) != 0) {
             call_hvc(4, 0, 0, 0);
             for (;;) __asm__ __volatile__("wfe");
         }
+        st->vp_packed = vp_req;
+    } else if (dual_flip) {
+        st->ctx.fb = render_arena.fb;
     }
 
     const struct el1_wifi_shm * wshm =
@@ -1771,7 +1813,9 @@ static void run_interactive_cmd(volatile uint64_t * shm, uint64_t guest_base, ui
     int did_scroll_render = 0;
 
     if (ev_type == 1ULL) {
-        dispatch_tap(st, shm, wshm, bshm, (int)ev_x, (int)ev_y, &action_id, &action_arg, &tab_switched);
+        int tap_y = (int)ev_y;
+        if (dual_flip && tap_y >= (int)orig_safe_top) tap_y -= (int)orig_safe_top;
+        dispatch_tap(st, shm, wshm, bshm, (int)ev_x, tap_y, &action_id, &action_arg, &tab_switched);
     } else if (ev_type == 2ULL) {
         int prev_scroll = st->ctx.scroll_y_px;
         st->scroll_px = ln_fb_set_scroll(&st->ctx, (int)(int64_t)ev_x);
@@ -1847,14 +1891,14 @@ static void run_interactive_cmd(volatile uint64_t * shm, uint64_t guest_base, ui
         }
     }
 
-    uint64_t fb_hash_fast = render_ok ? fb_hash_fast_u64(st->ctx.fb, arena.fb_bytes) : 0ULL;
+    uint64_t fb_hash_fast = render_ok ? fb_hash_fast_u64(st->ctx.fb, render_arena.fb_bytes) : 0ULL;
 
     shm[40] = 1ULL; /* owner_hash_fast */
     shm[41] = render_ok ? 0ULL : 1ULL;
     shm[42] = (uint64_t)st->ctx.node_count;
     shm[43] = (uint64_t)st->ctx.glyph_count;
-    shm[44] = (uint64_t)(uintptr_t)st->ctx.fb;
-    shm[45] = (uint64_t)arena.fb_bytes;
+    shm[44] = dual_flip ? 0ULL : (uint64_t)(uintptr_t)st->ctx.fb;
+    shm[45] = dual_flip ? 0ULL : (uint64_t)arena.fb_bytes;
     shm[46] = 1ULL; /* fast interactive mode */
     shm[80] = action_id;
     shm[81] = action_arg;
@@ -1863,7 +1907,12 @@ static void run_interactive_cmd(volatile uint64_t * shm, uint64_t guest_base, ui
     __asm__ __volatile__("dmb ish" ::: "memory");
 
     if (render_ok) {
-        (void)call_hvc(5, fb_hash_fast, (uint64_t)cfg.safe_top_px, vp_out);
+        if (dual_flip) {
+            (void)el1_fb_flip_present(shm, dual_back_idx, orig_safe_top, orig_height - orig_safe_top,
+                                      stride_bytes, dual_back_pa);
+        } else {
+            (void)call_hvc(5, fb_hash_fast, (uint64_t)cfg.safe_top_px, vp_out);
+        }
     }
     call_hvc(4, render_ok ? 1ULL : 0ULL, 0, 0);
     for (;;) __asm__ __volatile__("wfe");

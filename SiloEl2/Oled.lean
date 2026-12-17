@@ -158,6 +158,45 @@ structure ActiveSurface where
 initialize activeSurfaceRef : IO.Ref (Option ActiveSurface) ← IO.mkRef none
 initialize cameraPrivacyRef : IO.Ref Bool ← IO.mkRef false
 
+structure DualScanoutState where
+  enabled     : Bool   := false
+  vmid        : UInt64 := 0
+  fbA         : UInt64 := 0
+  fbB         : UInt64 := 0
+  width       : UInt32 := 1080
+  height      : UInt32 := 2424
+  stride      : UInt32 := 4320
+  fbBytes     : UInt64 := 0
+  frontIdx    : UInt64 := 0
+  backIdx     : UInt64 := 1
+  flipCount   : UInt64 := 0
+  flipDenied  : UInt64 := 0
+  lastDirtyY  : UInt32 := 0
+  lastDirtyH  : UInt32 := 0
+  deconShadow : UInt64 := 0
+  deriving Inhabited
+
+initialize dualScanoutRef : IO.Ref DualScanoutState ← IO.mkRef {}
+
+def isDualScanoutEnabled : BaseIO Bool := do
+  return (← dualScanoutRef.get).enabled
+
+def getDualScanoutState : BaseIO DualScanoutState :=
+  dualScanoutRef.get
+
+def disableDualScanout : BaseIO Unit := do
+  let cur ← dualScanoutRef.get
+  dualScanoutRef.set { cur with enabled := false }
+
+@[inline] def alignUp4K (n : UInt64) : UInt64 :=
+  (n + 0xFFF) &&& 0xFFFFFFFFFFFFF000
+
+@[inline] def topBarFloor4K (stride : UInt32) : UInt64 :=
+  (trustedTopY.toUInt64 * stride.toUInt64) &&& 0xFFFFFFFFFFFFF000
+
+@[inline] def trustedTopOff (stride : UInt32) : UInt64 :=
+  trustedTopY.toUInt64 * stride.toUInt64
+
 private def recordSurface (fbBase : UInt64) (w h stride : UInt32) (maxBytes : UInt64) : BaseIO Unit :=
   activeSurfaceRef.set (some { fbBase := fbBase, width := w, height := h, stride := stride, maxBytes := maxBytes })
 
@@ -237,6 +276,113 @@ def deconTriggerUpdate (fbBase : UInt64) : BaseIO Unit := do
     let tc1 ← Hal.rd32 (deconBase + 0x0030)
     Hal.wr32 (deconBase + 0x0030) ((tc1 &&& (~~~(0x00000001 : UInt32))) ||| 0x00000102)
     Hal.dmb
+
+def deconSetScanoutBase (isQemuVirt : Bool) (newFrontPa : UInt64) : BaseIO Unit := do
+  if let some s ← activeSurfaceRef.get then
+    activeSurfaceRef.set (some { s with fbBase := newFrontPa })
+  if isQemuVirt || newFrontPa < 0x80000000 then return ()
+  -- Update active DPP0 channel base address shadow register if accessible
+  let dpp0 := 0x19900000
+  if (← Hal.probeRd32 (dpp0 + 0x0040)) != 0xDEADFA17 then
+    Hal.wr32 (dpp0 + 0x0040) newFrontPa.toUInt32
+    Hal.dmb
+  deconTriggerUpdate newFrontPa
+
+/-- Initializes dual zero-copy scanout surfaces (`fbA` front RO+XN, `fbB` back RW+XN for `y >= trustedTopY`).
+    EL2 owns `[0, trustedTopY)` on both buffers; `permFn vmid frontPa backPa topFloor4K alignedBytes`
+    updates Stage-2 L3 PTEs without any full-frame `memmove`. -/
+def initDualScanout (vmid fbA fbB : UInt64) (w h stride : UInt32) (sharedBase : UInt64 := 0)
+    (permFn : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → BaseIO Unit := fun _ _ _ _ _ => pure ()) : BaseIO Bool := do
+  if fbA == 0 || fbB == 0 || (fbA &&& 0xFFF) != 0 || (fbB &&& 0xFFF) != 0 then return false
+  if w == 0 || h <= trustedTopY || stride < w * 4 then return false
+  let fbBytes : UInt64 := h.toUInt64 * stride.toUInt64
+  let alignedBytes := alignUp4K fbBytes
+  let disjoint := (fbB >= fbA + alignedBytes) || (fbA >= fbB + alignedBytes)
+  if !disjoint then return false
+
+  let topOff := trustedTopOff stride
+  let topFloor := topBarFloor4K stride
+  -- Sync EL2 trusted top bar `[0, trustedTopY)` onto `fbB` so both buffers carry the identical top bar
+  Hal.memmove fbB fbA topOff
+  Hal.dcacheClean fbA topOff
+  Hal.dcacheClean fbB topOff
+
+  recordSurface fbA w h stride fbBytes
+  dualScanoutRef.set {
+    enabled := true
+    vmid := vmid
+    fbA := fbA
+    fbB := fbB
+    width := w
+    height := h
+    stride := stride
+    fbBytes := fbBytes
+    frontIdx := 0
+    backIdx := 1
+    flipCount := 0
+    flipDenied := 0
+    lastDirtyY := 0
+    lastDirtyH := 0
+    deconShadow := fbA
+  }
+  permFn vmid fbA fbB topFloor alignedBytes
+  if sharedBase != 0 then
+    Hal.wr64 (sharedBase + 704) 0x46424432 -- "FBD2"
+    Hal.wr64 (sharedBase + 712) fbA
+    Hal.wr64 (sharedBase + 720) fbB
+    Hal.wr64 (sharedBase + 728) ((w.toUInt64 <<< 16) ||| h.toUInt64)
+    Hal.wr64 (sharedBase + 736) ((trustedTopY.toUInt64 <<< 16) ||| stride.toUInt64)
+    Hal.wr64 (sharedBase + 744) 1 -- initial backIdx
+    Hal.dcacheCivac (sharedBase + 704) 64
+  return true
+
+/-- Zero-copy `HVC_FB_FLIP = 0x0201` handler:
+    `backIdx` (`0` or `1`) must equal the current back buffer; `dirtyPacked = (dirtyY << 16) | dirtyH`
+    must lie strictly in `[trustedTopY, height)`. Swaps DECON0/QEMU scanout base and flips Stage-2 L3
+    permissions (`fb[newFront]` -> RO+XN, `fb[newBack]` -> RW+XN) with zero `memmove`. -/
+def handleHvcFbFlipDual (isQemuVirt : Bool) (sharedBase backIdx dirtyPacked : UInt64)
+    (permFn : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → BaseIO Unit) : BaseIO Bool := do
+  let st ← dualScanoutRef.get
+  if !st.enabled || backIdx > 1 || backIdx != st.backIdx then
+    dualScanoutRef.set { st with flipDenied := st.flipDenied + 1 }
+    return false
+  let dirtyY := ((dirtyPacked >>> 16) &&& 0xFFFF).toUInt32
+  let dirtyH := (dirtyPacked &&& 0xFFFF).toUInt32
+  if !isSplitTrustBandAllowed dirtyY.toUInt64 || dirtyH == 0 || dirtyY + dirtyH > st.height then
+    dualScanoutRef.set { st with flipDenied := st.flipDenied + 1 }
+    return false
+
+  let frontPa := if st.frontIdx == 0 then st.fbA else st.fbB
+  let backPa  := if backIdx == 0 then st.fbA else st.fbB
+  let topFloor := topBarFloor4K st.stride
+  let topOff   := trustedTopOff st.stride
+  if topOff > topFloor then
+    -- Preserve any sub-page boundary pixels in row `trustedTopY - 1`
+    Hal.memmove (backPa + topFloor) (frontPa + topFloor) (topOff - topFloor)
+  let dirtyOff := dirtyY.toUInt64 * st.stride.toUInt64
+  let dirtyBytes := dirtyH.toUInt64 * st.stride.toUInt64
+  Hal.dcacheClean (backPa + dirtyOff) dirtyBytes
+
+  let newFrontIdx := backIdx
+  let newBackIdx  := if backIdx == 0 then 1 else 0
+  let alignedBytes := alignUp4K st.fbBytes
+
+  deconSetScanoutBase isQemuVirt backPa
+  permFn st.vmid backPa frontPa topFloor alignedBytes
+
+  dualScanoutRef.set {
+    st with
+    frontIdx := newFrontIdx
+    backIdx := newBackIdx
+    flipCount := st.flipCount + 1
+    lastDirtyY := dirtyY
+    lastDirtyH := dirtyH
+    deconShadow := backPa
+  }
+  if sharedBase != 0 then
+    Hal.wr64 (sharedBase + 744) newBackIdx
+    Hal.dcacheCivac (sharedBase + 704) 64
+  return true
 
 def flushRows (fbBase : UInt64) (stride y0 rows : UInt32) : BaseIO Unit := do
   if fbBase == 0 || rows == 0 then return ()
@@ -615,9 +761,31 @@ def selfTestOled (fb : @& Hal.FbSurface) (guestBase scratchBase : UInt64) : Base
   let pEl1After ← readPixel fb 100 200
   let clipOk := (!denied) && accepted && (pBarAfter == colBarBg) && (pEl1After == colGreen)
 
-  let ok := barOk && pinDrawn && pinWiped && clipOk
+  -- Dual scanout zero-copy HVC_FB_FLIP check (fbA=fb.fbBase, fbB=fb.fbBase+0x00C00000)
+  let fbA := fb.fbBase
+  let fbB := fb.fbBase + 0x00C00000
+  let permCallsRef : IO.Ref (UInt64 × UInt64 × UInt64) ← IO.mkRef (0, 0, 0)
+  let mockPerm : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → BaseIO Unit :=
+    fun _ frontPa backPa _ _ => do
+      let (cnt, _, _) ← permCallsRef.get
+      permCallsRef.set (cnt + 1, frontPa, backPa)
+  let dualInit ← initDualScanout 0 fbA fbB fb.width fb.height fb.stride 0 mockPerm
+  Hal.wr32 (fbB + 210 * fb.stride.toUInt64 + 120 * 4) colAmber
+  let badFlipBar ← handleHvcFbFlipDual true 0 1 (((40 : UInt64) <<< 16) ||| 32) mockPerm
+  let badFlipIdx ← handleHvcFbFlipDual true 0 0 (((210 : UInt64) <<< 16) ||| 32) mockPerm
+  let goodFlip ← handleHvcFbFlipDual true 0 1 (((210 : UInt64) <<< 16) ||| 32) mockPerm
+  let dstAfter ← getDualScanoutState
+  let (_, pFront, pBack) ← permCallsRef.get
+  let dualOk := dualInit && !badFlipBar && !badFlipIdx && goodFlip &&
+    dstAfter.frontIdx == 1 && dstAfter.backIdx == 0 && dstAfter.deconShadow == fbB &&
+    pFront == fbB && pBack == fbA &&
+    (← Hal.rd32 (fbB + 10 * fb.stride.toUInt64 + 10 * 4)) == colBarBg
+  disableDualScanout
+  recordSurface fbA fb.width fb.height fb.stride fb.maxBytes
+
+  let ok := barOk && pinDrawn && pinWiped && clipOk && dualOk
   Console.puts scratchBase "QEMU Oled       : "
-  if ok then Console.println scratchBase "PASS (bar/pin-wipe/split-trust<176)"
+  if ok then Console.println scratchBase "PASS (bar/pin-wipe/split-trust<176/zero-copy-flip)"
   else Console.println scratchBase "FAIL"
   return ok
 

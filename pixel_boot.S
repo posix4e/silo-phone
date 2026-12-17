@@ -22,9 +22,15 @@
 .global el2_kexec_trampoline_end
 .global el2_psci_call
 .global el2_secondary_entry
+.global el2_secondary_entry_pa
 .global el2_mark_lean_ready
 .global el2_crash_frame
 .global el2_idle_wait
+.global el2_hyp_lock
+.global el2_hyp_unlock
+.global el2_tlbi_vmid
+.global el2_call_vcpu
+.global el2_wfi_wait
 
 /* ============================================================================
  * Standard 64-byte ARM64 Linux Image Header (required by Pixel ABL & QEMU -kernel)
@@ -172,15 +178,78 @@ el2_dcache_civac_range:
     dsb sy
     ret
 
-/* void el2_install_stage2(uint64_t l1_phys, uint64_t vtcr) */
+/* void el2_install_stage2(uint64_t vttbr, uint64_t vtcr) */
 el2_install_stage2:
     msr vttbr_el2, x0
     msr vtcr_el2, x1
+    dsb ish
+    isb
+    tlbi vmalls12e1is
+    dsb ish
+    isb
+    ret
+
+/* void el2_tlbi_vmid(uint64_t vttbr) */
+el2_tlbi_vmid:
+    mrs x1, vttbr_el2
+    msr vttbr_el2, x0
+    isb
+    tlbi vmalls12e1is
+    dsb ish
+    isb
+    msr vttbr_el2, x1
+    isb
+    ret
+
+/* void el2_hyp_lock(void) — ARM64 ldaxr/stlxr spinlock guarding EL2 Lean heap & RC */
+el2_hyp_lock:
+    adrp x0, el2_hyp_spinlock
+    add  x0, x0, :lo12:el2_hyp_spinlock
+    mov  w2, #1
+1:
+    ldaxr w1, [x0]
+    cbnz  w1, 2f
+    stlxr w3, w2, [x0]
+    cbnz  w3, 1b
+    mrs   x1, tpidr_el2
+    adrp  x2, el2_hyp_lock_owner
+    add   x2, x2, :lo12:el2_hyp_lock_owner
+    str   x1, [x2]
+    dmb   ish
+    ret
+2:
+    wfe
+    b     1b
+
+/* void el2_hyp_unlock(void) */
+el2_hyp_unlock:
+    adrp x1, el2_hyp_lock_owner
+    add  x1, x1, :lo12:el2_hyp_lock_owner
+    mov  x2, #-1
+    str  x2, [x1]
+    dmb  ish
+    adrp x0, el2_hyp_spinlock
+    add  x0, x0, :lo12:el2_hyp_spinlock
+    stlr wzr, [x0]
+    dsb  ish
+    sev
+    ret
+
+/* void el2_wfi_wait(void) — unmask IRQ around WFI, then re-mask */
+el2_wfi_wait:
     dsb sy
     isb
-    tlbi vmalls12e1
-    dsb sy
+    msr daifclr, #2
     isb
+    wfi
+    msr daifset, #2
+    isb
+    ret
+
+/* uint64_t el2_secondary_entry_pa(void) */
+el2_secondary_entry_pa:
+    adrp x0, el2_secondary_entry
+    add  x0, x0, :lo12:el2_secondary_entry
     ret
 
 /* void el2_enter_el1(uint64_t entry, uint64_t sp_el1, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) */
@@ -198,8 +267,8 @@ el2_enter_el1:
     ldr x6, =0x30d01804
     msr sctlr_el1, x6
 
-    /* HCR_EL2: RW (31) | TSC (19, trap SMC) | DC (12, default cacheable) | SWIO (1) | VM (0, Stage-2 on) */
-    ldr x6, =0x80081003
+    /* HCR_EL2: RW (31) | TSC (19, trap SMC) | DC (12, default cacheable) | IMO (4) | FMO (3) | SWIO (1) | VM (0) */
+    ldr x6, =0x8008101B
     msr hcr_el2, x6
 
     msr sp_el1, x1
@@ -209,10 +278,15 @@ el2_enter_el1:
     msr spsr_el2, x6
 
     /* Pass runtime arguments to position-independent EL1 guest in x0..x3 */
-    mov x0, x2
-    mov x1, x3
-    mov x2, x4
-    mov x3, x5
+    mov x19, x2
+    mov x20, x3
+    mov x21, x4
+    mov x22, x5
+    bl  el2_hyp_unlock_if_smp
+    mov x0, x19
+    mov x1, x20
+    mov x2, x21
+    mov x3, x22
     isb
     eret
 
@@ -242,7 +316,7 @@ el2_call_el1:
     ldr x7, =0x30d01804
     msr sctlr_el1, x7
 
-    ldr x7, =0x80081003
+    ldr x7, =0x8008101B
     msr hcr_el2, x7
 
     msr sp_el1, x2
@@ -251,11 +325,92 @@ el2_call_el1:
     mov x7, #0x3c5          /* EL1h, DAIF masked */
     msr spsr_el2, x7
 
-    mov x0, x3
-    mov x1, x4
-    mov x2, x5
-    mov x3, x6
+    mov x19, x3
+    mov x20, x4
+    mov x21, x5
+    mov x22, x6
+    bl  el2_hyp_unlock_if_smp
+    mov x0, x19
+    mov x1, x20
+    mov x2, x21
+    mov x3, x22
     isb
+    eret
+
+/* uint64_t el2_call_vcpu(struct el2_el1_ret_ctx *ret_ctx, struct el2_vcpu_ctx *vcpu) */
+el2_call_vcpu:
+    stp x19, x20, [x0, #0]
+    stp x21, x22, [x0, #16]
+    stp x23, x24, [x0, #32]
+    stp x25, x26, [x0, #48]
+    stp x27, x28, [x0, #64]
+    stp x29, x30, [x0, #80]
+    mov x7, sp
+    str x7, [x0, #96]
+    mov x7, #1
+    str x7, [x0, #104]
+    dsb sy
+
+    mov x19, x1
+    bl  el2_hyp_unlock_if_smp
+
+    mov x2, #3
+    msr cnthctl_el2, x2
+    msr cntvoff_el2, xzr
+
+    ldr x2, [x19, #0x108]   /* sp_el1 */
+    msr sp_el1, x2
+    ldr x2, [x19, #0x110]   /* cptr_el2 */
+    msr cptr_el2, x2
+    ldr x2, [x19, #0x118]   /* vttbr_el2 */
+    msr vttbr_el2, x2
+    ldr x2, [x19, #0x128]   /* cpacr_el1 */
+    msr cpacr_el1, x2
+    ldr x2, [x19, #0x130]   /* sctlr_el1 */
+    msr sctlr_el1, x2
+    ldr x2, [x19, #0x138]   /* hcr_el2 */
+    msr hcr_el2, x2
+    ldr x2, [x19, #0x140]   /* sp_el0 */
+    msr sp_el0, x2
+    ldr x2, [x19, #0x148]   /* tpidr_el1 */
+    msr tpidr_el1, x2
+    ldr x2, [x19, #0x180]   /* vbar_el1 */
+    msr vbar_el1, x2
+    ldr x2, [x19, #0x188]   /* elr_el1 */
+    msr elr_el1, x2
+    ldr x2, [x19, #0x190]   /* spsr_el1 */
+    msr spsr_el1, x2
+    ldr x2, [x19, #0x1A8]   /* tpidr_el0 */
+    msr tpidr_el0, x2
+    ldr x2, [x19, #0x1B8]   /* ich_vmcr */
+    cbz x2, 1f
+    msr S3_4_C12_C11_7, x2  /* ICH_VMCR_EL2 */
+    ldr x2, [x19, #0x1B0]   /* ich_lr0 */
+    msr S3_4_C12_C12_0, x2  /* ICH_LR0_EL2 */
+1:
+    ldr x2, [x19, #0x0F8]   /* elr_el2 */
+    msr elr_el2, x2
+    ldr x2, [x19, #0x100]   /* spsr_el2 */
+    msr spsr_el2, x2
+    isb
+
+    ldp x0,  x1,  [x19, #0x000]
+    ldp x2,  x3,  [x19, #0x010]
+    ldp x4,  x5,  [x19, #0x020]
+    ldp x6,  x7,  [x19, #0x030]
+    ldp x8,  x9,  [x19, #0x040]
+    ldp x10, x11, [x19, #0x050]
+    ldp x12, x13, [x19, #0x060]
+    ldp x14, x15, [x19, #0x070]
+    ldp x16, x17, [x19, #0x080]
+    ldr x18,      [x19, #0x090]
+    ldp x20, x21, [x19, #0x0A0]
+    ldp x22, x23, [x19, #0x0B0]
+    ldp x24, x25, [x19, #0x0C0]
+    ldp x26, x27, [x19, #0x0D0]
+    ldp x28, x29, [x19, #0x0E0]
+    ldr x30,      [x19, #0x0F0]
+    ldr x19,      [x19, #0x098]
     eret
 
 /* void el2_return_from_el1(struct el2_el1_ret_ctx *ctx, uint64_t ret_val) */
@@ -301,6 +456,7 @@ el2_secondary_entry:
     add  x0, x0, :lo12:el2_vectors
     msr  vbar_el2, x0
     isb
+    mov  x0, #1
     bl   el2_secondary_main
     b    park_core
 
@@ -395,6 +551,13 @@ el2_in_panic:
     .quad 0
 el2_lean_ready:
     .quad 0
+.balign 64
+el2_hyp_spinlock:
+    .word 0
+    .word 0
+.balign 64
+el2_hyp_lock_owner:
+    .quad 0xFFFFFFFFFFFFFFFF
 .balign 16
 el2_panic_stack_bottom:
     .space 16384
@@ -551,7 +714,7 @@ el2_vectors:
     .balign 0x80
     b el2_curr_sync
     .balign 0x80
-    b el2_unexpected_irq
+    b el2_curr_irq_entry
     .balign 0x80
     b el2_unexpected_fiq
     .balign 0x80
@@ -560,7 +723,7 @@ el2_vectors:
     .balign 0x80
     b el2_curr_sync
     .balign 0x80
-    b el2_unexpected_irq
+    b el2_curr_irq_entry
     .balign 0x80
     b el2_unexpected_fiq
     .balign 0x80
@@ -569,7 +732,7 @@ el2_vectors:
     .balign 0x80
     b el2_lower_sync_entry
     .balign 0x80
-    b el2_unexpected
+    b el2_lower_irq_entry
     .balign 0x80
     b el2_unexpected
     .balign 0x80
@@ -830,8 +993,44 @@ el2_emergency_fastboot:
     smc  #0
     b    park_core
 
+el2_curr_irq_entry:
+    sub sp, sp, #192
+    stp x0,  x1,  [sp, #0]
+    stp x2,  x3,  [sp, #16]
+    stp x4,  x5,  [sp, #32]
+    stp x6,  x7,  [sp, #48]
+    stp x8,  x9,  [sp, #64]
+    stp x10, x11, [sp, #80]
+    stp x12, x13, [sp, #96]
+    stp x14, x15, [sp, #112]
+    stp x16, x17, [sp, #128]
+    str x18,      [sp, #144]
+    stp x29, x30, [sp, #152]
+    mrs x0, elr_el2
+    mrs x1, spsr_el2
+    stp x0, x1,   [sp, #168]
+
+    bl el2_handle_curr_irq
+
+    ldp x0, x1,   [sp, #168]
+    msr elr_el2, x0
+    msr spsr_el2, x1
+    ldp x0,  x1,  [sp, #0]
+    ldp x2,  x3,  [sp, #16]
+    ldp x4,  x5,  [sp, #32]
+    ldp x6,  x7,  [sp, #48]
+    ldp x8,  x9,  [sp, #64]
+    ldp x10, x11, [sp, #80]
+    ldp x12, x13, [sp, #96]
+    ldp x14, x15, [sp, #112]
+    ldp x16, x17, [sp, #128]
+    ldr x18,      [sp, #144]
+    ldp x29, x30, [sp, #152]
+    add sp, sp, #192
+    eret
+
 el2_lower_sync_entry:
-    sub sp, sp, #272
+    sub sp, sp, #288
     stp x0,  x1,  [sp, #0]
     stp x2,  x3,  [sp, #16]
     stp x4,  x5,  [sp, #32]
@@ -852,10 +1051,14 @@ el2_lower_sync_entry:
     mrs x0, elr_el2
     mrs x1, spsr_el2
     stp x0, x1, [sp, #248]
+    mrs x2, sp_el1
+    str x2,     [sp, #264]
 
     mov x0, sp
     bl el2_handle_lower_sync
 
+    ldr x2,     [sp, #264]
+    msr sp_el1, x2
     ldp x0, x1, [sp, #248]
     msr elr_el2, x0
     msr spsr_el2, x1
@@ -876,7 +1079,60 @@ el2_lower_sync_entry:
     ldp x26, x27, [sp, #208]
     ldp x28, x29, [sp, #224]
     ldr x30,      [sp, #240]
-    add sp, sp, #272
+    add sp, sp, #288
+    eret
+
+el2_lower_irq_entry:
+    sub sp, sp, #288
+    stp x0,  x1,  [sp, #0]
+    stp x2,  x3,  [sp, #16]
+    stp x4,  x5,  [sp, #32]
+    stp x6,  x7,  [sp, #48]
+    stp x8,  x9,  [sp, #64]
+    stp x10, x11, [sp, #80]
+    stp x12, x13, [sp, #96]
+    stp x14, x15, [sp, #112]
+    stp x16, x17, [sp, #128]
+    stp x18, x19, [sp, #144]
+    stp x20, x21, [sp, #160]
+    stp x22, x23, [sp, #176]
+    stp x24, x25, [sp, #192]
+    stp x26, x27, [sp, #208]
+    stp x28, x29, [sp, #224]
+    str x30,      [sp, #240]
+
+    mrs x0, elr_el2
+    mrs x1, spsr_el2
+    stp x0, x1, [sp, #248]
+    mrs x2, sp_el1
+    str x2,     [sp, #264]
+
+    mov x0, sp
+    bl el2_handle_lower_irq
+
+    ldr x2,     [sp, #264]
+    msr sp_el1, x2
+    ldp x0, x1, [sp, #248]
+    msr elr_el2, x0
+    msr spsr_el2, x1
+
+    ldp x0,  x1,  [sp, #0]
+    ldp x2,  x3,  [sp, #16]
+    ldp x4,  x5,  [sp, #32]
+    ldp x6,  x7,  [sp, #48]
+    ldp x8,  x9,  [sp, #64]
+    ldp x10, x11, [sp, #80]
+    ldp x12, x13, [sp, #96]
+    ldp x14, x15, [sp, #112]
+    ldp x16, x17, [sp, #128]
+    ldp x18, x19, [sp, #144]
+    ldp x20, x21, [sp, #160]
+    ldp x22, x23, [sp, #176]
+    ldp x24, x25, [sp, #192]
+    ldp x26, x27, [sp, #208]
+    ldp x28, x29, [sp, #224]
+    ldr x30,      [sp, #240]
+    add sp, sp, #288
     eret
 
 .section .text.el2_embed, "ax"

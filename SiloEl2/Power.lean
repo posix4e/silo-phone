@@ -1,5 +1,6 @@
 import SiloEl2.Hal
 import SiloEl2.Console
+import SiloEl2.Gicv3
 
 /-! Pure Lean 4 Tensor G4 (`stallion` & `komodo`) GPIO Buttons, OLED Sleep/Wake,
     PSCI `SYSTEM_OFF`, and `MAX77779` Fuel Gauge / Charger / TCPC VBUS Driver. -/
@@ -174,14 +175,29 @@ def psciSystemOff (isQemuVirt : Bool) : BaseIO Unit := do
   if isQemuVirt then return ()
   let _ ← Hal.smc4Allowlisted false psciSystemOffFid 0 0 0
 
-/-- Enters low-power CPU idle via `CNTHCTL_EL2.EVNTEN + WFE` for `ms` milliseconds while sleeping
-    (zero GICD/GICR MMIO accesses). -/
+/-- Enters low-power CPU idle using `CNTHP + WFI` when GICv3 is active, falling back
+    to `CNTHCTL_EL2.EVNTEN + WFE` for `ms` milliseconds (zero busy-spin). -/
 def idleSleepMs (_isQemuVirt : Bool) (ms : UInt64) : BaseIO Unit := do
   if ms == 0 then return ()
   let frq ← Hal.cntfrq
   let ticks := (frq * ms) / 1000
   if ticks > 0 then
-    Hal.idleWait ticks
+    if ← Gicv3.isReady then
+      Gicv3.sleepCnthpTicks ticks
+    else
+      Hal.idleWait ticks
+
+/-- Interrupt-driven `CNTHP` timer sleep (ensures GICv3 is initialized first on primary core). -/
+def waitTimerMs (isQemuVirt : Bool) (ms : UInt64) : BaseIO Unit := do
+  if ms == 0 then return ()
+  let ready ← if ← Gicv3.isReady then pure true else Gicv3.initPrimary isQemuVirt
+  let frq ← Hal.cntfrq
+  let ticks := (frq * ms) / 1000
+  if ticks > 0 then
+    if ready then
+      Gicv3.sleepCnthpTicks ticks
+    else
+      Hal.idleWait ticks
 
 /-! ## MAX77779 Telemetry Scaling (Exact Integer Math, Zero Floats) -/
 

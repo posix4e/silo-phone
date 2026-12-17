@@ -3,6 +3,8 @@
 USB-C & Wi-Fi commands (`--wifi <ip>` / `--wifi-env <path>` / `SILO_WIFI_IP` + `SILO_WIFI_KEY`):
   log                Print full boot + probe log (`P` over USB, `LOG_READ` over Wi-Fi).
   send <str>         Send raw ASCII command char(s) over USB-C and print response.
+  screenshot [--scale 1|2|4] <out.png>  Capture live OLED framebuffer over USB (`GR`) as PNG.
+  symbolize <elf> [crash_log_or_stdin]  Resolve `+0x...` crash offsets against ELF `.symtab`.
   faults [--log F]   Dump Crash Guard fault registry (optional JSONL log).
   fault-test         Send '!' over USB-C and verify live recoverable EL2 Crash Guard trap.
   reboot-fb          Send 'F' over USB-C and wait until fastboot detects the device.
@@ -13,10 +15,12 @@ USB-C & Wi-Fi commands (`--wifi <ip>` / `--wifi-env <path>` / `SILO_WIFI_IP` + `
   kexec [Image] [el1_fb.img]  Upload ARM64 EL2 kernel (+ optional EL1 FB) over Wi-Fi and warm kexec!
   tap-el1 <x> <y>    Send live tap ("GT" over USB, `SDV1` over Wi-Fi) to interactive EL1 SiloPhone UI.
   scroll-el1 <dy>    Send live scroll ("GS" over USB, `SDV1` over Wi-Fi) to interactive EL1 SiloPhone UI.
-  --self-test        Offline unit test for SILOEL1F, FNV-1a64, 512 B chunking, GT/GS, and SDV1 HMAC-MD5.
+  --board <stallion|komodo>  Select USB PID (`stallion`=0x5111, `komodo`=0x5110).
+  --pid <hex>        Override USB PID explicitly (e.g. `0x5111`).
+  --self-test        Offline unit test for SILOEL1F, FNV-1a64, 512 B, GT/GS, SDV1, GR/PNG, and symbolize.
   deploy             If running Silo EL2, send 'F' -> wait for fastboot -> RAM-boot image -> wait for USB -> boot log.
 """
-import ctypes, hashlib, hmac, json, os, socket, struct, subprocess, sys, time
+import bisect, ctypes, hashlib, hmac, json, os, re, socket, struct, subprocess, sys, time, zlib
 
 EL1_FB_MAGIC = 0x46314C454F4C4953
 EL1_FB_HDR_SIZE = 64
@@ -48,7 +52,11 @@ WDEV_CMD_KEXEC = 0x13
 QEMU_WDEV_AUTH_VECTOR = 0x0CA53BBF92F5BF30
 
 VID = 0x18D1
+BOARD_PIDS = {"komodo": 0x5110, "stallion": 0x5111}
 PID = int(os.environ.get("SILO_USB_PID", "0x5110"), 0)
+SILOFB_MAGIC = b"SILOFB01"
+SILOFB_HDR_FMT = "<8sHHBBHI"
+SILOFB_HDR_SIZE = struct.calcsize(SILOFB_HDR_FMT)
 SERIAL = os.environ.get("ANDROID_SERIAL", "").strip()
 DEFAULT_IMG = os.path.normpath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "build", "silo-pixel-boot.img")
@@ -207,6 +215,173 @@ def pack_scroll_el1(dy: int) -> bytes:
     if not (-32768 <= dy <= 32767):
         raise ValueError(f"scroll-el1 dy out of range: {dy}")
     return b"GS" + struct.pack("<h", dy)
+
+
+def resolve_usb_pid(board=None, pid_str=None) -> int:
+    if pid_str is not None:
+        s = pid_str.strip()
+        if s.lower().startswith("0x"):
+            return int(s, 16)
+        if s in ("5110", "5111"):
+            return int(s, 16)
+        return int(s, 0)
+    if board is not None:
+        b = board.strip().lower()
+        if b not in BOARD_PIDS:
+            raise ValueError(f"Unknown board '{board}' (expected stallion or komodo)")
+        return BOARD_PIDS[b]
+    return int(os.environ.get("SILO_USB_PID", "0x5110"), 0)
+
+
+def pack_screenshot_cmd(scale: int = 2) -> bytes:
+    if scale not in (1, 2, 4):
+        raise ValueError(f"screenshot scale must be 1, 2, or 4 (got {scale})")
+    return b"GR" + bytes([scale])
+
+
+def parse_silofb01_frame(blob: bytes):
+    if len(blob) < SILOFB_HDR_SIZE:
+        raise ValueError(f"SILOFB01 response too short ({len(blob)} B)")
+    magic, w, h, scale, fmt, reserved, byte_len = struct.unpack_from(SILOFB_HDR_FMT, blob, 0)
+    if magic != SILOFB_MAGIC:
+        raise ValueError(f"Bad SILOFB01 magic: {magic!r}")
+    if fmt != 1:
+        raise ValueError(f"Unsupported SILOFB01 fmt={fmt} (expected 1=RGB24)")
+    if scale not in (1, 2, 4):
+        raise ValueError(f"Unsupported SILOFB01 scale={scale}")
+    if w == 0 or h == 0:
+        raise ValueError(f"Empty framebuffer dimensions: {w}x{h}")
+    expected = w * h * 3
+    if byte_len != expected:
+        raise ValueError(f"SILOFB01 byteLen mismatch: got={byte_len} exp={expected}")
+    if len(blob) < SILOFB_HDR_SIZE + byte_len:
+        raise ValueError(f"Truncated SILOFB01 payload: got={len(blob) - SILOFB_HDR_SIZE} exp={byte_len}")
+    return w, h, scale, blob[SILOFB_HDR_SIZE:SILOFB_HDR_SIZE + byte_len]
+
+
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+
+def encode_png_rgb24(w: int, h: int, rgb: bytes) -> bytes:
+    if w <= 0 or h <= 0:
+        raise ValueError(f"Invalid PNG dimensions: {w}x{h}")
+    row_bytes = w * 3
+    if len(rgb) != row_bytes * h:
+        raise ValueError(f"RGB24 buffer size {len(rgb)} != {w}*{h}*3 ({row_bytes * h})")
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    scanlines = b"".join(b"\x00" + rgb[y * row_bytes:(y + 1) * row_bytes] for y in range(h))
+    idat = zlib.compress(scanlines, level=6)
+    return b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
+
+
+def capture_screenshot(h, scale: int = 2, timeout_s: float = 20.0):
+    drain_buf = (ctypes.c_ubyte * 512)()
+    for _ in range(32):
+        got = ctypes.c_int(0)
+        if lib.libusb_bulk_transfer(h, 0x81, drain_buf, 512, ctypes.byref(got), 25) != 0 or got.value == 0:
+            break
+    cmd = pack_screenshot_cmd(scale)
+    tx = (ctypes.c_ubyte * len(cmd)).from_buffer_copy(cmd)
+    sent = ctypes.c_int(0)
+    rc = lib.libusb_bulk_transfer(h, 0x01, tx, len(cmd), ctypes.byref(sent), 1000)
+    if rc != 0 or sent.value != len(cmd):
+        raise RuntimeError(f"USB GR send failed rc={rc} sent={sent.value}/{len(cmd)}")
+    rx_buf = (ctypes.c_ubyte * 4096)()
+    out = bytearray()
+    expected_total = None
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout_s:
+        got = ctypes.c_int(0)
+        r = lib.libusb_bulk_transfer(h, 0x81, rx_buf, 4096, ctypes.byref(got), 300)
+        if r == 0 and got.value > 0:
+            out.extend(bytes(rx_buf[:got.value]))
+            if expected_total is None and len(out) >= SILOFB_HDR_SIZE:
+                magic, w, hh, sc, fmt, _, byte_len = struct.unpack_from(SILOFB_HDR_FMT, out, 0)
+                if magic != SILOFB_MAGIC:
+                    raise RuntimeError(f"Unexpected GR magic: {bytes(out[:8])!r}")
+                if w == 0 or hh == 0:
+                    raise RuntimeError(f"Device reported empty OLED surface ({w}x{hh})")
+                expected_total = SILOFB_HDR_SIZE + byte_len
+            if expected_total is not None and len(out) >= expected_total:
+                break
+        elif expected_total is not None and len(out) >= expected_total:
+            break
+    if expected_total is None or len(out) < expected_total:
+        raise TimeoutError(f"Timed out reading SILOFB01 frame (got {len(out)}/{expected_total} bytes)")
+    return parse_silofb01_frame(bytes(out))
+
+
+def load_elf_symbols(elf_path: str):
+    data = open(elf_path, "rb").read()
+    if data[:4] == b"\x7fELF" and len(data) >= 64 and data[4] == 2 and data[5] == 1:
+        e_shoff, = struct.unpack_from("<Q", data, 40)
+        e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
+        secs = [struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * e_shentsize) for i in range(e_shnum)]
+        best_by_addr = {}
+        for s in secs:
+            if s[1] == 2:  # SHT_SYMTAB
+                strtab = secs[s[6]][4]
+                for o in range(s[4], s[4] + s[5], s[9]):
+                    st_name, st_info, _, st_shndx, st_val, st_sz = struct.unpack_from("<IBBHQQ", data, o)
+                    if st_shndx == 0 or st_name == 0 or st_shndx >= len(secs):
+                        continue
+                    if (secs[st_shndx][2] & 0x4) == 0:  # SHF_EXECINSTR
+                        continue
+                    st_type = st_info & 0xF
+                    if st_type not in (0, 2):
+                        continue
+                    end = data.find(b"\x00", strtab + st_name)
+                    if end < 0:
+                        continue
+                    nm = data[strtab + st_name:end].decode("utf-8", "replace")
+                    if not nm or nm.startswith("$") or nm.startswith(".L"):
+                        continue
+                    prio = (
+                        1 if (st_type == 2 and not nm.startswith("OUTLINED_FUNCTION_")) else 0,
+                        1 if not nm.startswith("OUTLINED_FUNCTION_") else 0,
+                        1 if st_type == 2 else 0,
+                        1 if st_sz > 0 else 0,
+                    )
+                    prev = best_by_addr.get(st_val)
+                    if prev is None or prio > prev[0]:
+                        best_by_addr[st_val] = (prio, st_val, st_sz, nm)
+        if best_by_addr:
+            items = sorted((v[1], v[2], v[3]) for v in best_by_addr.values())
+            return [it[0] for it in items], items
+    for tool in ("llvm-nm", "nm"):
+        try:
+            out = subprocess.check_output([tool, "-n", elf_path], text=True, stderr=subprocess.DEVNULL)
+            items = []
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 3 and parts[1].lower() in ("t", "w"):
+                    items.append((int(parts[0], 16), 0, parts[2]))
+            if items:
+                items.sort(key=lambda x: x[0])
+                return [it[0] for it in items], items
+        except (OSError, subprocess.CalledProcessError):
+            continue
+    raise RuntimeError(f"Could not extract symbols from ELF: {elf_path}")
+
+
+def resolve_symbol(addrs, metas, offset: int) -> str:
+    idx = bisect.bisect_right(addrs, offset) - 1
+    if idx < 0:
+        return f"<unknown>+0x{offset:x}"
+    sym_addr, _, sym_name = metas[idx]
+    return f"{sym_name}+0x{offset - sym_addr:x}"
+
+
+_HEX_OFF_RE = re.compile(r"\+0x([0-9a-fA-F]+)(?!\s*\[)")
+
+
+def symbolize_text(addrs, metas, text: str) -> str:
+    def _repl(m):
+        off = int(m.group(1), 16)
+        return f"+0x{m.group(1)} [{resolve_symbol(addrs, metas, off)}]"
+    return _HEX_OFF_RE.sub(_repl, text)
 
 
 def wdev_auth64(key_u64: int, hdr20: bytes, payload: bytes) -> int:
@@ -490,7 +665,73 @@ def run_self_test() -> int:
     struct.pack_into("<I", fake_kern, 0x38, ARM64_IMAGE_MAGIC)
     kl, _ = parse_and_verify_kernel_image(bytes(fake_kern))
     assert kl == 128
-    print("ALL silo_ctl.py --self-test checks PASSED! (SILOEL1F, FNV-1a64, 512B, GT/GS, SDV1 HMAC-MD5, kexec hdr)")
+
+    # Board/PID resolution
+    assert resolve_usb_pid("stallion", None) == 0x5111
+    assert resolve_usb_pid("komodo", None) == 0x5110
+    assert resolve_usb_pid(None, "0x5111") == 0x5111
+    assert resolve_usb_pid(None, "5111") == 0x5111
+
+    # GR command + SILOFB01 frame + pure-stdlib PNG encoder
+    assert pack_screenshot_cmd(1) == b"GR\x01"
+    assert pack_screenshot_cmd(2) == b"GR\x02"
+    assert pack_screenshot_cmd(4) == b"GR\x04"
+    rgb_sample = bytes([0x22, 0xD3, 0xEE, 0xEF, 0x44, 0x44, 0x22, 0xC5, 0x5E, 0xF8, 0xFA, 0xFC])
+    fb_pkt = struct.pack(SILOFB_HDR_FMT, SILOFB_MAGIC, 2, 2, 2, 1, 0, len(rgb_sample)) + rgb_sample
+    sw, sh, ssc, srgb = parse_silofb01_frame(fb_pkt)
+    assert (sw, sh, ssc, srgb) == (2, 2, 2, rgb_sample)
+    png_bytes = encode_png_rgb24(sw, sh, srgb)
+    assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+    pos = 8
+    chunks_seen = {}
+    while pos < len(png_bytes):
+        clen, ctag = struct.unpack_from(">I4s", png_bytes, pos)
+        cdata = png_bytes[pos + 8:pos + 8 + clen]
+        ccrc, = struct.unpack_from(">I", png_bytes, pos + 8 + clen)
+        assert ccrc == (zlib.crc32(ctag + cdata) & 0xFFFFFFFF), f"Bad PNG CRC for {ctag}"
+        chunks_seen[ctag] = cdata
+        pos += 12 + clen
+    assert set(chunks_seen.keys()) == {b"IHDR", b"IDAT", b"IEND"}
+    assert struct.unpack(">IIBBBBB", chunks_seen[b"IHDR"]) == (2, 2, 8, 2, 0, 0, 0)
+    raw_scan = zlib.decompress(chunks_seen[b"IDAT"])
+    assert raw_scan == b"\x00" + rgb_sample[:6] + b"\x00" + rgb_sample[6:]
+
+    # Symbolize test on synthetic ELF64 LE binary
+    sym_str = b"\x00el2_debug_trigger_udf\x00silo_el2_lean_main\x00"
+    symtab_ent = (
+        struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0) +
+        struct.pack("<IBBHQQ", 1, 0x12, 0, 1, 0x04A0, 8) +
+        struct.pack("<IBBHQQ", 23, 0x12, 0, 1, 0x1000, 128)
+    )
+    shstr = b"\x00.text\x00.symtab\x00.strtab\x00.shstrtab\x00"
+    off_sym = 64
+    off_str = off_sym + len(symtab_ent)
+    off_shstr = off_str + len(sym_str)
+    off_sh = off_shstr + len(shstr)
+    elf_hdr = struct.pack("<16sHHIQQQIHHHHHH",
+                          b"\x7fELF\x02\x01\x01" + b"\x00" * 9, 3, 183, 1,
+                          0, 0, off_sh, 0, 64, 0, 0, 64, 5, 4)
+    shdrs = (
+        struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) +
+        struct.pack("<IIQQQQIIQQ", 1, 1, 0x6, 0, 0, 0x2000, 0, 0, 4, 0) +
+        struct.pack("<IIQQQQIIQQ", 7, 2, 0, 0, off_sym, len(symtab_ent), 3, 1, 8, 24) +
+        struct.pack("<IIQQQQIIQQ", 15, 3, 0, 0, off_str, len(sym_str), 0, 0, 1, 0) +
+        struct.pack("<IIQQQQIIQQ", 23, 3, 0, 0, off_shstr, len(shstr), 0, 0, 1, 0)
+    )
+    syn_elf = elf_hdr + symtab_ent + sym_str + shstr + shdrs
+    import tempfile
+    with tempfile.NamedTemporaryFile(suffix=".elf", delete=False) as tf:
+        tf.write(syn_elf)
+        tmp_elf = tf.name
+    try:
+        addrs, metas = load_elf_symbols(tmp_elf)
+        sym_out = symbolize_text(addrs, metas, "ELR: 0x800804a0 (+0x4a0)\n#00 0x80081024 (+0x1024)\n")
+        assert "el2_debug_trigger_udf+0x0" in sym_out
+        assert "silo_el2_lean_main+0x24" in sym_out
+    finally:
+        os.unlink(tmp_elf)
+
+    print("ALL silo_ctl.py --self-test checks PASSED! (SILOEL1F, FNV-1a64, 512B, GT/GS, SDV1, GR/PNG, symbolize)")
     return 0
 
 
@@ -542,6 +783,7 @@ def load_el1_fb(h, img_path: str) -> int:
 
 
 def main():
+    global PID
     argv = sys.argv[1:]
     wifi_ip = os.environ.get("SILO_WIFI_IP", "").strip()
     wifi_port = int(os.environ.get("SILO_WIFI_PORT", str(SDV1_DEFAULT_PORT)), 0)
@@ -553,11 +795,19 @@ def main():
     cli_wifi_port = None
     cli_wifi_key = None
     cli_wifi_iface = None
+    cli_board = None
+    cli_pid = None
     i = 0
     while i < len(argv):
         tok = argv[i]
         if tok == "--self-test":
             return run_self_test()
+        elif tok == "--board" and i + 1 < len(argv):
+            cli_board = argv[i + 1]
+            i += 2
+        elif tok == "--pid" and i + 1 < len(argv):
+            cli_pid = argv[i + 1]
+            i += 2
         elif tok == "--wifi" and i + 1 < len(argv):
             cli_wifi_ip = argv[i + 1]
             i += 2
@@ -578,6 +828,8 @@ def main():
             return 1
         else:
             break
+
+    PID = resolve_usb_pid(cli_board, cli_pid)
 
     if wifi_env_path:
         ev = parse_wifi_env_file(wifi_env_path)
@@ -601,6 +853,19 @@ def main():
     args = pos[1:]
     if cmd == "--self-test":
         return run_self_test()
+    if cmd == "symbolize":
+        if len(args) < 1:
+            print("Usage: silo_ctl.py symbolize <elf> [crash_log_or_stdin]", file=sys.stderr)
+            return 1
+        elf_path = args[0]
+        if len(args) >= 2 and args[1] != "-":
+            with open(args[1], "r", encoding="utf-8", errors="replace") as fh:
+                raw_log = fh.read()
+        else:
+            raw_log = sys.stdin.read()
+        addrs, metas = load_elf_symbols(elf_path)
+        sys.stdout.write(symbolize_text(addrs, metas, raw_log))
+        return 0
 
     if wifi_ip:
         if not wifi_key_s:
@@ -646,6 +911,47 @@ def main():
                 sys.stdout.write(txt if txt.endswith("\n") else txt + "\n")
             lib.libusb_release_interface(h, 0)
             lib.libusb_close(h)
+            return 0
+        elif cmd == "screenshot":
+            scale = 2
+            out_path = None
+            j = 0
+            sub_board = None
+            sub_pid = None
+            while j < len(args):
+                if args[j] == "--scale" and j + 1 < len(args):
+                    scale = int(args[j + 1], 0)
+                    j += 2
+                elif args[j] == "--board" and j + 1 < len(args):
+                    sub_board = args[j + 1]
+                    j += 2
+                elif args[j] == "--pid" and j + 1 < len(args):
+                    sub_pid = args[j + 1]
+                    j += 2
+                elif args[j].startswith("--"):
+                    print(f"Unknown screenshot option: {args[j]}", file=sys.stderr)
+                    return 1
+                else:
+                    out_path = args[j]
+                    j += 1
+            if sub_board is not None or sub_pid is not None:
+                PID = resolve_usb_pid(sub_board or cli_board, sub_pid or cli_pid)
+            if not out_path or scale not in (1, 2, 4):
+                print("Usage: silo_ctl.py screenshot [--scale 1|2|4] <out.png>", file=sys.stderr)
+                return 1
+            h, _ = open_silo(ctx, 10.0)
+            if not h:
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
+                return 1
+            try:
+                w, hh, sc, rgb = capture_screenshot(h, scale=scale)
+            finally:
+                lib.libusb_release_interface(h, 0)
+                lib.libusb_close(h)
+            png_bytes = encode_png_rgb24(w, hh, rgb)
+            with open(out_path, "wb") as fh:
+                fh.write(png_bytes)
+            print(f"Saved screenshot {out_path} ({w}x{hh}, scale={sc}, raw={len(rgb)} B -> png={len(png_bytes)} B)")
             return 0
         elif cmd == "gpt":
             h, _ = open_silo(ctx, 5.0)

@@ -31,6 +31,7 @@ import SiloEl2.CameraDebayer
 import SiloEl2.Camera
 import SiloEl2.NvConfig
 import SiloEl2.WinnowHost
+import SiloEl2.CrashDump
 
 /-! Top-Level 3-Layer Pure Lean 4 Silo EL2 Core (`silo_el2_lean_main`, `silo_el2_lean_trap`). -/
 
@@ -679,7 +680,7 @@ private partial def runHwInteractiveLoop
     (taps pollTick : UInt64) : BaseIO Unit := do
   let stNow ← ctx.stRef.get
   Usb.pollConsoleOnce usbArena false ctx.isStallion ctx.scratchBase stNow.faultTotal ctx.guestBase
-    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd
+    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd CrashDump.triggerFatalPanic
   let wNow ← ctx.wRef.get
   if wNow.active && wNow.booted then
     WifiKexec.pollWifiDevOnce ctx.wRef ctx.stRef (fun eth => do
@@ -828,6 +829,7 @@ private partial def runHwInteractiveLoop
 def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   let earlyQemu := fdtPa < 0x80000000
   Stage2.initEl2MmuCaches earlyQemu
+  let _ ← Hal.markLeanReady
   if !earlyQemu then wdtTame
   let _ ← Hal.enableDit
   let t0 ← Hal.timeMs
@@ -876,6 +878,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   let isStallion := fdt.isStallion || (!fdt.isQemuVirt && fb.width == 1080 && fb.height == 2424)
   wRef.set { (← wRef.get) with isStallion := isStallion }
   let boardTag := if fdt.isQemuVirt then "QEMU-VIRT" else if isStallion then "STALLION" else "KOMODO"
+  CrashDump.setBootContext fdt.isQemuVirt isStallion boardTag scratchBase runtimeBase t0
   Console.puts scratchBase "OLED FB           : base="; Console.putHex64 scratchBase fb.fbBase
   Console.puts scratchBase " "; Console.putDec scratchBase fb.width.toUInt64
   Console.puts scratchBase "x"; Console.putDec scratchBase fb.height.toUInt64
@@ -901,8 +904,9 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let touchOk ← Touch.selfTestTouch sharedBase scratchBase
     let usbOk ← Usb.selfTestUsb true isStallion scratchBase
     let pwrOk ← Power.selfTestPower scratchBase
+    let crashOk ← CrashDump.selfTestCrashDump scratchBase runtimeBase
     Oled.drawTrustedTopBar fb boardTag false false 0
-    let m2aOk := pinGateOk && oledOk && touchOk && usbOk && pwrOk
+    let m2aOk := pinGateOk && oledOk && touchOk && usbOk && pwrOk && crashOk
     Console.puts scratchBase "QEMU Oled/Touch/Usb : "
     if m2aOk then Console.println scratchBase "PASS"
     else Console.println scratchBase "FAIL"
@@ -1277,6 +1281,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   let hwTick : BaseIO Unit := do
     let stNow ← stRef.get
     Usb.pollConsoleOnce usbArena false isStallion scratchBase stNow.faultTotal guestBase postExtra
+      (onFatalPanic := CrashDump.triggerFatalPanic)
     if touchOnline then
       let ev ←
         if isStallion then Touch.focalPoll false touchBus touchCrcMode

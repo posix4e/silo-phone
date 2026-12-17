@@ -22,6 +22,8 @@
 .global el2_kexec_trampoline_end
 .global el2_psci_call
 .global el2_secondary_entry
+.global el2_mark_lean_ready
+.global el2_crash_frame
 
 /* ============================================================================
  * Standard 64-byte ARM64 Linux Image Header (required by Pixel ABL & QEMU -kernel)
@@ -388,7 +390,27 @@ el2_probe_resume_pc:
     .quad 0
 el2_active_guard_ptr:
     .quad 0
+el2_in_panic:
+    .quad 0
+el2_lean_ready:
+    .quad 0
+.balign 16
+el2_panic_stack_bottom:
+    .space 16384
+el2_panic_stack_top:
+.balign 16
+el2_crash_frame:
+    .space 640
 .section .text.boot, "ax"
+
+/* uint64_t el2_mark_lean_ready(void) */
+el2_mark_lean_ready:
+    adrp x0, el2_lean_ready
+    add  x0, x0, :lo12:el2_lean_ready
+    mov  x1, #1
+    str  x1, [x0]
+    dsb  sy
+    ret
 
 /* int el2_guard_enter(struct el2_guard_ctx *ctx) -> returns 0 on arm, 1 on trapped return! */
 el2_guard_enter:
@@ -614,14 +636,173 @@ el2_unexpected_fiq:
 el2_unexpected:
     mov x11, #0
 el2_unexpected_vec:
-    mrs x0, esr_el2
-    mrs x1, elr_el2
-    mrs x2, far_el2
-    mov x3, x30
-    mov x4, sp
-    mov x5, x11
-    bl el2_panic_ext
-    b park_core
+    msr  daifset, #0xf
+    isb
+    adrp x9, el2_in_panic
+    add  x9, x9, :lo12:el2_in_panic
+    ldr  x10, [x9]
+    add  x10, x10, #1
+    str  x10, [x9]
+    dsb  sy
+    cmp  x10, #1
+    b.ne el2_emergency_fastboot
+
+    adrp x9, el2_crash_frame
+    add  x9, x9, :lo12:el2_crash_frame
+    stp  x0,  x1,  [x9, #0x000]
+    stp  x2,  x3,  [x9, #0x010]
+    stp  x4,  x5,  [x9, #0x020]
+    stp  x6,  x7,  [x9, #0x030]
+    stp  x8,  x9,  [x9, #0x040]
+    stp  x10, x11, [x9, #0x050]
+    stp  x12, x13, [x9, #0x060]
+    stp  x14, x15, [x9, #0x070]
+    stp  x16, x17, [x9, #0x080]
+    stp  x18, x19, [x9, #0x090]
+    stp  x20, x21, [x9, #0x0A0]
+    stp  x22, x23, [x9, #0x0B0]
+    stp  x24, x25, [x9, #0x0C0]
+    stp  x26, x27, [x9, #0x0D0]
+    stp  x28, x29, [x9, #0x0E0]
+    str  x30,      [x9, #0x0F0]
+    mov  x10, sp
+    str  x10,      [x9, #0x0F8]
+
+    mrs  x12, esr_el2
+    str  x12, [x9, #0x100]
+    mrs  x12, elr_el2
+    str  x12, [x9, #0x108]
+    mrs  x12, far_el2
+    str  x12, [x9, #0x110]
+    mrs  x12, spsr_el2
+    str  x12, [x9, #0x118]
+    mrs  x12, hpfar_el2
+    str  x12, [x9, #0x120]
+    mrs  x12, sctlr_el2
+    str  x12, [x9, #0x128]
+    mrs  x12, tcr_el2
+    str  x12, [x9, #0x130]
+    mrs  x12, hcr_el2
+    str  x12, [x9, #0x138]
+    mrs  x12, vttbr_el2
+    str  x12, [x9, #0x140]
+    mrs  x12, mpidr_el1
+    str  x12, [x9, #0x148]
+    mrs  x12, cntpct_el0
+    str  x12, [x9, #0x150]
+    str  x11, [x9, #0x158]
+
+    adrp x12, _image_start
+    add  x12, x12, :lo12:_image_start
+    str  x12, [x9, #0x160]
+
+    movz x15, #0x8000, lsl #16
+    cmp  x12, x15
+    b.lo 1f
+    mov  x13, x15
+    movz x14, #0xE800, lsl #16
+    b    2f
+1:
+    movz x13, #0x4000, lsl #16
+    movz x14, #0x6000, lsl #16
+2:
+    /* Capture up to 16 stack qwords [sp + 0..120] within RAM bounds */
+    mov  x15, xzr
+    tst  x10, #7
+    b.ne 4f
+    sub  x16, x14, #8
+3:
+    cmp  x15, #16
+    b.hs 4f
+    cmp  x10, x13
+    b.lo 4f
+    cmp  x10, x16
+    b.hi 4f
+    ldr  x17, [x10], #8
+    add  x18, x9, #0x178
+    str  x17, [x18, x15, lsl #3]
+    add  x15, x15, #1
+    b    3b
+4:
+    str  x15, [x9, #0x168]
+
+    /* Capture up to 16 x29 frame-pointer backtrace return addresses within RAM bounds */
+    mov  x15, xzr
+    mov  x10, x29
+    sub  x16, x14, #16
+5:
+    cmp  x15, #16
+    b.hs 6f
+    tst  x10, #7
+    b.ne 6f
+    cmp  x10, x13
+    b.lo 6f
+    cmp  x10, x16
+    b.hi 6f
+    ldp  x17, x18, [x10]
+    cbz  x18, 6f
+    add  x12, x9, #0x1F8
+    str  x18, [x12, x15, lsl #3]
+    add  x15, x15, #1
+    cmp  x17, x10
+    b.ls 6f
+    mov  x10, x17
+    b    5b
+6:
+    str  x15, [x9, #0x170]
+
+    /* Switch to dedicated 16 KiB panic stack */
+    adrp x10, el2_panic_stack_top
+    add  x10, x10, :lo12:el2_panic_stack_top
+    mov  sp, x10
+    mov  x29, xzr
+
+    adrp x10, el2_lean_ready
+    add  x10, x10, :lo12:el2_lean_ready
+    ldr  x10, [x10]
+    cbz  x10, 7f
+
+    mov  x0, x9
+    bl   silo_el2_panic_handler
+    b    el2_emergency_fastboot
+7:
+    ldr  x0, [x9, #0x100]
+    ldr  x1, [x9, #0x108]
+    ldr  x2, [x9, #0x110]
+    ldr  x3, [x9, #0x0F0]
+    ldr  x4, [x9, #0x0F8]
+    ldr  x5, [x9, #0x158]
+    bl   el2_panic_ext
+
+el2_emergency_fastboot:
+    adrp x10, _image_start
+    add  x10, x10, :lo12:_image_start
+    movz x11, #0x8000, lsl #16
+    cmp  x10, x11
+    b.lo el2_psci_system_off
+
+    movz x0, #0x0504
+    movk x0, #0x8200, lsl #16
+    movz x1, #0x0810
+    movk x1, #0x1546, lsl #16
+    mov  x2, #1
+    mov  x3, #0xFC
+    smc  #0
+
+    movz x0, #0x0009
+    movk x0, #0x8400, lsl #16
+    mov  x1, xzr
+    mov  x2, xzr
+    mov  x3, xzr
+    smc  #0
+
+    movz x0, #0x0012
+    movk x0, #0xC400, lsl #16
+    mov  x1, xzr
+    mov  x2, xzr
+    mov  x3, xzr
+    smc  #0
+    b    park_core
 
 el2_lower_sync_entry:
     sub sp, sp, #272

@@ -1,6 +1,7 @@
 import SiloEl2.Hal
 import SiloEl2.Console
 import SiloEl2.Power
+import SiloEl2.Oled
 
 /-! Pure Lean 4 Tensor G4 Synopsys DWC3 USB-C Gadget Console Driver (`usb@11210000`).
 
@@ -95,6 +96,7 @@ initialize replugCountRef    : IO.Ref UInt32 ← IO.mkRef 0
 initialize txAbortCountRef   : IO.Ref UInt32 ← IO.mkRef 0
 initialize bulkInArmMsRef    : IO.Ref UInt64 ← IO.mkRef 0
 initialize devEvtDisconnRef  : IO.Ref UInt32 ← IO.mkRef 0
+initialize usbInitializedRef : IO.Ref Bool   ← IO.mkRef false
 def depEvtXferNotReady : UInt64 := 3
 def depEvtStatCtrlStat : UInt64 := 2
 
@@ -748,8 +750,15 @@ def usbInit (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool) : BaseIO
   Hal.wr32 usbconUtmiCtrl (utmi1 ||| 0x00000003)
   let dctl2 ← usbRead32 regDctl
   usbWrite32 regDctl ((dctl2 &&& 0x7FF7FE1F) ||| dctlRunStopBit)
+  usbInitializedRef.set true
   let dsts ← usbRead32 regDsts
   return (gsnpsid.toUInt64 <<< (32 : UInt64)) ||| (dsts.toUInt64 &&& (0x3FFFFFFF : UInt64)) ||| (rstOk <<< (31 : UInt64))
+
+def isUsbInitialized : BaseIO Bool :=
+  usbInitializedRef.get
+
+def isUsbConfigured (arena : @& Hal.UsbDmaArena) : BaseIO Bool := do
+  return (← stRead arena stConfigured) != 0
 
 def stepVbusHotReplug (prevVbus curVbus : Bool) : UInt8 :=
   if prevVbus && !curVbus then 1
@@ -900,6 +909,127 @@ private partial def usbTxPhysLoop (arena : @& Hal.UsbDmaArena) (isQemuVirt : Boo
   let _ ← waitBulkInIdle arena 1500
   usbTxPhysLoop arena isQemuVirt pa len (off + chunk)
 
+private partial def waitBulkInIdleFast (arena : @& Hal.UsbDmaArena) (deadlineMs : UInt64) : BaseIO Bool := do
+  if (← stRead arena stBulkInBusy) == 0 then
+    bulkInArmMsRef.set 0
+    return true
+  for _ in [:256] do
+    let _ ← pollEventsLoop arena 16 0
+    if (← stRead arena stBulkInBusy) == 0 then
+      bulkInArmMsRef.set 0
+      return true
+  if (← Hal.timeMs) >= deadlineMs then
+    abortStuckBulkIn arena false
+    return false
+  Hal.delayMs 1
+  waitBulkInIdleFast arena deadlineMs
+
+def normalizeScreenshotScale (raw : UInt8) : UInt8 :=
+  if raw == 1 || raw == 0x31 then 1
+  else if raw == 4 || raw == 0x34 then 4
+  else 2
+
+def buildScreenshotHeader (w h : UInt16) (scale : UInt8) : ByteArray := Id.run do
+  let s := normalizeScreenshotScale scale
+  let byteLen : UInt32 := w.toUInt32 * h.toUInt32 * 3
+  let mut hdr := ByteArray.emptyWithCapacity 20
+  -- "SILOFB01"
+  hdr := hdr.push 0x53
+  hdr := hdr.push 0x49
+  hdr := hdr.push 0x4C
+  hdr := hdr.push 0x4F
+  hdr := hdr.push 0x46
+  hdr := hdr.push 0x42
+  hdr := hdr.push 0x30
+  hdr := hdr.push 0x31
+  -- <HHBBHI: w, h, scale, fmt=1(RGB24), reserved=0, byteLen
+  hdr := hdr.push w.toUInt8
+  hdr := hdr.push (w >>> 8).toUInt8
+  hdr := hdr.push h.toUInt8
+  hdr := hdr.push (h >>> 8).toUInt8
+  hdr := hdr.push s
+  hdr := hdr.push 1
+  hdr := hdr.push 0
+  hdr := hdr.push 0
+  hdr := hdr.push byteLen.toUInt8
+  hdr := hdr.push (byteLen >>> 8).toUInt8
+  hdr := hdr.push (byteLen >>> 16).toUInt8
+  hdr := hdr.push (byteLen >>> 24).toUInt8
+  return hdr
+
+private def flushBulkInPkt (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool) (pktLen : UInt64) : BaseIO Bool := do
+  if pktLen == 0 then return true
+  if isQemuVirt then return true
+  dmaSync arena dmaBulkInBufOff 512
+  writeTrb arena dmaBulkInTrbOff dmaBulkInBufOff pktLen trbCtrlNormal
+  let rsc ← startEpXfer arena 3 dmaBulkInTrbOff
+  stWrite arena stBulkInRscIdx rsc
+  stWrite arena stBulkInBusy 1
+  bulkInArmMsRef.set (← Hal.timeMs)
+  let deadline := (← Hal.timeMs) + 2500
+  waitBulkInIdleFast arena deadline
+
+/-- Streams a framed `SILOFB01` RGB24 screenshot of the live OLED framebuffer over USB Bulk IN
+    in 512-byte packets with zero large heap allocations (safe inside the panic loop too). -/
+def usbStreamScreenshot (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
+    (fbBase : UInt64) (fbW fbH fbStride : UInt32) (scaleRaw : UInt8) : BaseIO Unit := do
+  if !isQemuVirt then
+    if (← stRead arena stConfigured) == 0 then return ()
+    if !(← waitBulkInIdleFast arena ((← Hal.timeMs) + 2500)) then return ()
+  let s := normalizeScreenshotScale scaleRaw
+  let s32 := s.toUInt32
+  let validFb := fbBase != 0 && fbW > 0 && fbH > 0 && fbStride >= fbW * 4
+  let outW : UInt16 := if validFb then (fbW / s32).toUInt16 else 0
+  let outH : UInt16 := if validFb then (fbH / s32).toUInt16 else 0
+  let hdr := buildScreenshotHeader outW outH s
+  let bufBase := arena.dmaBase + dmaBulkInBufOff
+  let mut pos : UInt64 := 0
+  for hIdx : i in [:hdr.size] do
+    Hal.wr8 (bufBase + pos) hdr[i]
+    pos := pos + 1
+  if !validFb || outW == 0 || outH == 0 then
+    let _ ← flushBulkInPkt arena isQemuVirt pos
+    return ()
+  let s64 := s.toUInt64
+  let stride64 := fbStride.toUInt64
+  let mut ok := true
+  for oy in [:outH.toNat] do
+    if !ok then break
+    let rowPa := fbBase + (oy.toUInt64 * s64) * stride64
+    for ox in [:outW.toNat] do
+      let px ← Hal.rd32 (rowPa + (ox.toUInt64 * s64) * 4)
+      let r := ((px >>> 16) &&& 0xFF).toUInt8
+      let g := ((px >>> 8) &&& 0xFF).toUInt8
+      let b := (px &&& 0xFF).toUInt8
+      if pos + 3 <= 512 then
+        Hal.wr8 (bufBase + pos) r
+        Hal.wr8 (bufBase + pos + 1) g
+        Hal.wr8 (bufBase + pos + 2) b
+        pos := pos + 3
+        if pos == 512 then
+          if !(← flushBulkInPkt arena isQemuVirt 512) then
+            ok := false
+            break
+          pos := 0
+      else
+        Hal.wr8 (bufBase + pos) r
+        pos := pos + 1
+        if pos == 512 then
+          if !(← flushBulkInPkt arena isQemuVirt 512) then ok := false; break
+          pos := 0
+        Hal.wr8 (bufBase + pos) g
+        pos := pos + 1
+        if pos == 512 then
+          if !(← flushBulkInPkt arena isQemuVirt 512) then ok := false; break
+          pos := 0
+        Hal.wr8 (bufBase + pos) b
+        pos := pos + 1
+        if pos == 512 then
+          if !(← flushBulkInPkt arena isQemuVirt 512) then ok := false; break
+          pos := 0
+  if ok && pos > 0 then
+    let _ ← flushBulkInPkt arena isQemuVirt pos
+
 def usbTxPhysMem (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool) (pa len : UInt64) : BaseIO Unit :=
   usbTxPhysLoop arena isQemuVirt pa len 0
 
@@ -913,7 +1043,7 @@ def handleConsoleCmd (isQemuVirt isStallion : Bool) (faults : UInt64) (cmd : UIn
     let rep ← replugCountRef.get
     let abt ← txAbortCountRef.get
     let dis ← devEvtDisconnRef.get
-    return "HELP cmds=[P,?,V,M,u,w,W,S,D,B,b,c,x,r,R,k,a,g,N,K,p,O,GF,GT,GS,GJ,GB,GP,GV,F] board=" ++ board ++
+    return "HELP cmds=[P,?,V,M,u,w,W,S,D,B,b,c,x,r,R,k,a,g,N,K,p,O,X,GR,GD,GF,GT,GS,GJ,GB,GP,GV,F] board=" ++ board ++
       " faults=" ++ Nat.repr faults.toNat ++
       " usb(replug=" ++ Nat.repr rep.toNat ++ ",disconn=" ++ Nat.repr dis.toNat ++ ",txAbort=" ++ Nat.repr abt.toNat ++ ")" ++
       " heap=" ++ Nat.repr liveB.toNat ++ "/" ++ Nat.repr peakB.toNat ++ "\n"
@@ -935,6 +1065,20 @@ private partial def usbRxByteTimeout (arena : @& Hal.UsbDmaArena) (isQemuVirt : 
     if (← Hal.timeMs) - t0 >= timeoutMs then return none
     Hal.delayMs 1
     usbRxByteTimeout arena isQemuVirt t0 timeoutMs
+
+def usbRxByteTimeoutPublic (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
+    (t0 timeoutMs : UInt64) : BaseIO (Option UInt8) :=
+  usbRxByteTimeout arena isQemuVirt t0 timeoutMs
+
+def pollEventsAndVbus (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool) : BaseIO Unit := do
+  if !isQemuVirt then
+    let _ ← pollEventsLoop arena 16 0
+    checkVbusHotReplug arena false
+    if (← stRead arena stBulkInBusy) != 0 then
+      let armMs ← bulkInArmMsRef.get
+      let now ← Hal.timeMs
+      if armMs != 0 && now >= armMs + 1500 then
+        abortStuckBulkIn arena false
 
 private partial def usbRxExactToMemLoop (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
     (dstPa rem timeoutMs tLast : UInt64) : BaseIO Bool := do
@@ -1117,7 +1261,8 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
     (onBeeperPubCfg : UInt32 → UInt16 → ByteArray → ByteArray → ByteArray → BaseIO String := fun _ _ _ _ _ => pure "")
     (onCamCap : UInt8 → BaseIO (String × Option (UInt64 × UInt64)) := fun _ => pure ("", none))
     (onSipWanCfg : SipWanCfg → BaseIO String := fun _ => pure "")
-    (onAudioCmd : UInt8 → BaseIO (String × ByteArray) := fun _ => pure ("", ByteArray.emptyWithCapacity 0)) : BaseIO Unit := do
+    (onAudioCmd : UInt8 → BaseIO (String × ByteArray) := fun _ => pure ("", ByteArray.emptyWithCapacity 0))
+    (onFatalPanic : BaseIO Unit := pure ()) : BaseIO Unit := do
   if !isQemuVirt then
     let _ ← pollEventsLoop arena 16 0
     checkVbusHotReplug arena false
@@ -1218,7 +1363,27 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
           if blob.size > 0 then usbTxChunked arena isQemuVirt blob
         | none =>
           usbTxChunked arena isQemuVirt "AUDIO DUMP: ERR sub timeout\n".toUTF8
+      | some 0x52 => -- 'GR' + optional 1-byte scale in {1, 2, 4} (default 2)
+        let t1 ← Hal.timeMs
+        let rawScale := match ← usbRxByteTimeout arena isQemuVirt t1 20 with
+          | some s => s
+          | none => 2
+        let scale := normalizeScreenshotScale rawScale
+        match ← Oled.activeSurfaceRef.get with
+        | some surf => usbStreamScreenshot arena isQemuVirt surf.fbBase surf.width surf.height surf.stride scale
+        | none => usbStreamScreenshot arena isQemuVirt 0 0 0 0 scale
+      | some 0x44 => -- 'GD' \x01 = deliberate fatal panic trigger
+        let t1 ← Hal.timeMs
+        match ← usbRxByteTimeout arena isQemuVirt t1 200 with
+        | some 0x01 =>
+          usbTxChunked arena isQemuVirt "PANIC_TRIGGER: GD\\x01\n".toUTF8
+          onFatalPanic
+        | _ =>
+          usbTxChunked arena isQemuVirt "PANIC_TRIGGER: ERR arg\n".toUTF8
       | _ => pure ()
+    else if c == 0x58 then -- 'X': deliberate fatal panic trigger
+      usbTxChunked arena isQemuVirt "PANIC_TRIGGER: X\n".toUTF8
+      onFatalPanic
     else
       let reply ← handleConsoleCmd isQemuVirt isStallion faults c
       if reply != "" then
@@ -1276,12 +1441,40 @@ def selfTestUsb (isQemuVirt isStallion : Bool) (scratchBase : UInt64) : BaseIO B
     stepVbusHotReplug false true == 2 &&
     stepVbusHotReplug true true == 0
 
+  -- Verify GR framebuffer screenshot header + BGRA->RGB24 downsample (16x8 scale=2 -> 8x4 RGB24)
+  let grFbPa := scratchBase + 0x6400
+  for py in [:8] do
+    for px in [:16] do
+      let col : UInt32 := if px == 0 && py == 0 then 0xFF22D3EE
+                          else if px == 2 && py == 0 then 0xFFEF4444
+                          else 0xFF112233
+      Hal.wr32 (grFbPa + (py.toUInt64 * 64) + (px.toUInt64 * 4)) col
+  usbStreamScreenshot arena true grFbPa 16 8 64 2
+  let grMagic0 ← dmaRead32 arena dmaBulkInBufOff
+  let grMagic1 ← dmaRead32 arena (dmaBulkInBufOff + 4)
+  let grWh ← dmaRead32 arena (dmaBulkInBufOff + 8)
+  let grMeta ← dmaRead32 arena (dmaBulkInBufOff + 12)
+  let grLen ← dmaRead32 arena (dmaBulkInBufOff + 16)
+  let grPx0R ← Hal.rd8 (arena.dmaBase + dmaBulkInBufOff + 20)
+  let grPx0G ← Hal.rd8 (arena.dmaBase + dmaBulkInBufOff + 21)
+  let grPx0B ← Hal.rd8 (arena.dmaBase + dmaBulkInBufOff + 22)
+  let grPx1R ← Hal.rd8 (arena.dmaBase + dmaBulkInBufOff + 23)
+  let grPx1G ← Hal.rd8 (arena.dmaBase + dmaBulkInBufOff + 24)
+  let grPx1B ← Hal.rd8 (arena.dmaBase + dmaBulkInBufOff + 25)
+  let grOk :=
+    grMagic0 == 0x4F4C4953 && grMagic1 == 0x31304246 && -- "SILOFB01"
+    grWh == 0x00040008 && -- w=8, h=4
+    grMeta == 0x00000102 && -- scale=2, fmt=1, reserved=0
+    grLen == 96 &&
+    grPx0R == 0x22 && grPx0G == 0xD3 && grPx0B == 0xEE &&
+    grPx1R == 0xEF && grPx1G == 0x44 && grPx1B == 0x44
+
   let ok := (initWord >>> 32) == 0x5533330A && decOk &&
             txMagic == 0x474E4F50 && -- "PONG" LE
             rHelp.startsWith "HELP " && rVault.startsWith "VAULT " && rFast == "FASTBOOT_REBOOT\n" &&
-            rxExactOk && rxTail == 0xAABBCCDD && abortOk && vbusOk
+            rxExactOk && rxTail == 0xAABBCCDD && abortOk && vbusOk && grOk
   Console.puts scratchBase "QEMU Usb        : "
-  if ok then Console.println scratchBase "PASS (DWC3/EP0/P-?-V-F)"
+  if ok then Console.println scratchBase "PASS (DWC3/EP0/P-?-V-F/GR)"
   else Console.println scratchBase "FAIL"
   return ok
 

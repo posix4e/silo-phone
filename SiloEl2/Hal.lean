@@ -56,6 +56,8 @@ namespace Hal
 @[extern "el2_hal_embed_el1_end"]      opaque embedEl1End      : BaseIO UInt64
 @[extern "el2_hal_embed_winnow_start"] opaque embedWinnowStart : BaseIO UInt64
 @[extern "el2_hal_embed_winnow_end"]   opaque embedWinnowEnd   : BaseIO UInt64
+@[extern "el2_mark_lean_ready"]        opaque markLeanReady    : BaseIO UInt64
+@[extern "el2_debug_trigger_udf"]      opaque triggerFatalUdf  : BaseIO Unit
 
 /-- Linear (`@*`) Stage-2 isolation cage descriptor. -/
 structure Stage2Cage where

@@ -103,6 +103,7 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/Camera.c"
   ".lake/build/ir/SiloEl2/NvConfig.c"
   ".lake/build/ir/SiloEl2/WinnowHost.c"
+  ".lake/build/ir/SiloEl2/CrashDump.c"
   ".lake/build/ir/SiloEl2/Core.c"
 )
 
@@ -281,6 +282,7 @@ for req in [
     "QEMU Oled       : PASS",
     "QEMU Touch      : PASS",
     "QEMU Usb        : PASS",
+    "QEMU CrashDump  : PASS",
     "QEMU Oled/Touch/Usb : PASS",
     "QEMU Ufs/Ext4   : PASS",
     "QEMU WifiPcie   : PASS",

@@ -971,6 +971,8 @@ static void build_settings_screen(struct jbuf * j, const struct el1_ui_state * s
     jb_toggle(j, "Lockdown (Shield)", lockdown);
     jb_ch(j, ',');
     jb_button(j, "Winnow", "primary", 1);
+    jb_ch(j, ',');
+    jb_button(j, "MailVault", "primary", 1);
     jb_raw(j, "],\"footer\":\"Hardware-enforced Silo Shield & EL1 apps\",\"header\":\"Security\",\"t\":\"section\"},");
 
     /* Section 2: Radios */
@@ -1345,7 +1347,9 @@ static void build_vault_screen(struct jbuf * j, uint64_t flags, uint64_t pack70,
         jb_raw(j, "\"},");
     }
     jb_button(j, "Winnow", "primary", 1);
-    jb_raw(j, "],\"footer\":\"Camera snapshots stay in EL2 RAM (0x84A00000); Winnow runs in isolated EL1\",\"header\":\"Device Apps\",\"t\":\"section\"},");
+    jb_ch(j, ',');
+    jb_button(j, "MailVault", "primary", 1);
+    jb_raw(j, "],\"footer\":\"Camera snapshots stay in EL2 RAM (0x84A00000); Winnow & MailVault run in isolated EL1\",\"header\":\"Device Apps\",\"t\":\"section\"},");
 
     jb_raw(j, "{\"c\":[");
     jb_button(j, "Lock Device", "destructive", 1);
@@ -1551,6 +1555,7 @@ static void dispatch_tap(struct el1_ui_state * st, volatile uint64_t * shm,
         else if (str_eq_el1(lbl, "Lock Modem"))         { *out_action_id = 6ULL; }
         else if (str_eq_el1(lbl, "Fetch Web"))          { *out_action_id = 7ULL; }
         else if (str_eq_el1(lbl, "Winnow"))             { *out_action_id = 26ULL; }
+        else if (str_eq_el1(lbl, "MailVault"))          { *out_action_id = 28ULL; }
     } else if (st->selected_tab == 0u) {
         if (lbl[0] >= '0' && lbl[0] <= '9' && lbl[1] == '\0') {
             *out_action_id = 8ULL;
@@ -1713,6 +1718,7 @@ static void dispatch_tap(struct el1_ui_state * st, volatile uint64_t * shm,
     } else if (st->selected_tab == 2u) {
         if (str_eq_el1(lbl, "Open Live Camera")) { *out_action_id = 11ULL; *out_action_arg = 2ULL; }
         else if (str_eq_el1(lbl, "Winnow")) { *out_action_id = 26ULL; }
+        else if (str_eq_el1(lbl, "MailVault")) { *out_action_id = 28ULL; }
         else if (str_eq_el1(lbl, "Lock Device")) { *out_action_id = 12ULL; }
     }
 }

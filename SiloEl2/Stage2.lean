@@ -11,7 +11,7 @@ namespace Stage2
 
 def arenaGuestOff       : UInt64 := 0x04000000
 def arenaSharedOff      : UInt64 := 0x02000000
-def guestSize           : UInt64 := 0x02000000 -- 32 MiB
+def guestSize           : UInt64 := 0x04000000 -- 64 MiB
 def sharedSize          : UInt64 := 0x00200000 -- 2 MiB
 def bootSentinelBaseOff : UInt64 := 0x0020FFF0
 
@@ -75,7 +75,7 @@ def initEl2MmuCaches (isQemuVirt : Bool) : BaseIO Unit := do
 
 private def policyForBlock (relBlock : UInt64) : UInt64 :=
   if relBlock == 16 then 1
-  else if relBlock >= 32 && relBlock < 48 then 2
+  else if relBlock >= 32 && relBlock < 64 then 2
   else 0
 
 private def installStage2Core (scratchBase arenaBase s2L1 s2L2 : UInt64) : BaseIO (UInt64 × UInt64 × UInt64) := do

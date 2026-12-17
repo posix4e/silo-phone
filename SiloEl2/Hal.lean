@@ -56,6 +56,8 @@ namespace Hal
 @[extern "el2_hal_embed_el1_end"]      opaque embedEl1End      : BaseIO UInt64
 @[extern "el2_hal_embed_winnow_start"] opaque embedWinnowStart : BaseIO UInt64
 @[extern "el2_hal_embed_winnow_end"]   opaque embedWinnowEnd   : BaseIO UInt64
+@[extern "el2_hal_embed_mailvault_start"] opaque embedMailVaultStart : BaseIO UInt64
+@[extern "el2_hal_embed_mailvault_end"]   opaque embedMailVaultEnd   : BaseIO UInt64
 @[extern "el2_mark_lean_ready"]        opaque markLeanReady    : BaseIO UInt64
 @[extern "el2_debug_trigger_udf"]      opaque triggerFatalUdf  : BaseIO Unit
 @[extern "el2_hal_idle_wait"]          opaque idleWait         (ticks : UInt64) : BaseIO Unit

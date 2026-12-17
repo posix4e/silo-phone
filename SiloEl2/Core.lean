@@ -71,7 +71,10 @@ private def checkMagicAt (initrdS initrdE off guestBase : UInt64) : BaseIO Stage
   let manOff := (← Hal.rd32 (hdr + 32)).toUInt64
   let manLen := (← Hal.rd32 (hdr + 36)).toUInt64
   let initrdLen := initrdE - initrdS
-  let maxLen := if tag == CapBroker.winnowTagMagic then CapBroker.winnowEl1Max else WifiKexec.kexecEl1Max
+  let maxLen :=
+    if tag == CapBroker.mailvaultTagMagic then CapBroker.mvEl1Max
+    else if tag == CapBroker.winnowTagMagic then CapBroker.winnowEl1Max
+    else WifiKexec.kexecEl1Max
   let manBoundsOk := manLen == 0 || (manOff <= plen && manLen >= 32 && manLen <= 16384 && manOff + manLen <= plen)
   if plen == 0 || plen > maxLen || off + 64 + plen > initrdLen || !manBoundsOk then return {}
   let got ← Hal.fnv1a64Mem (hdr + 64) plen.toNat
@@ -184,6 +187,7 @@ private structure HwDashCtx where
   wRef             : IO.Ref WifiKexec.WdevState
   stagedLenRef     : IO.Ref UInt64
   winnowActiveRef  : IO.Ref Bool
+  mvActiveRef      : IO.Ref Bool
   el1FbReadyRef    : IO.Ref Bool
   el1FbViewRef     : IO.Ref Bool
   lastTouchDownRef : IO.Ref Bool
@@ -255,7 +259,11 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
   Hal.wr64 (ctx.sharedBase + 576) ((ctx.fb.width.toUInt64 <<< 16) ||| ctx.fb.height.toUInt64)
   Hal.dcacheCivac ctx.sharedBase 1024
   let isWinnow ← ctx.winnowActiveRef.get
-  let spOff := if isWinnow then CapBroker.winnowEl1SpOff else CapBroker.silophoneEl1SpOff
+  let isMv ← ctx.mvActiveRef.get
+  let spOff :=
+    if isMv then CapBroker.mvEl1SpOff
+    else if isWinnow then CapBroker.winnowEl1SpOff
+    else CapBroker.silophoneEl1SpOff
   let t0 ← Hal.timeMs
   let rc ← Hal.callEl1 ctx.guestBase (ctx.guestBase + spOff) (ctx.scratchBase + 0x7F00)
     ctx.sharedBase ctx.guestBase (ctx.guestBase + Stage2.guestSize)
@@ -272,6 +280,7 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
 
 private def switchToWinnow (ctx : HwDashCtx) : BaseIO Bool := do
   ctx.winnowActiveRef.set false
+  ctx.mvActiveRef.set false
   CapBroker.wipeTransientShm ctx.sharedBase
   Hal.memzero ctx.guestBase Stage2.guestSize
   Hal.dcacheCivac ctx.guestBase Stage2.guestSize
@@ -293,8 +302,32 @@ private def switchToWinnow (ctx : HwDashCtx) : BaseIO Bool := do
   Console.println ctx.scratchBase ("[EL2/SILO] Switched guest -> Winnow Signet EL1 (" ++ Nat.repr wLen.toNat ++ " B)")
   return true
 
+private def switchToMailVault (ctx : HwDashCtx) : BaseIO Bool := do
+  ctx.winnowActiveRef.set false
+  ctx.mvActiveRef.set false
+  CapBroker.wipeTransientShm ctx.sharedBase
+  Hal.memzero ctx.guestBase Stage2.guestSize
+  Hal.dcacheCivac ctx.guestBase Stage2.guestSize
+  let mLen ← stageEl1Initrd (← Hal.embedMailVaultStart) (← Hal.embedMailVaultEnd) ctx.guestBase
+  if mLen == 0 then
+    let sLen ← stageEl1Initrd ctx.fdtInitrdS ctx.fdtInitrdE ctx.guestBase
+    let sLen' ← if sLen > 0 then pure sLen else stageEl1Initrd (← Hal.embedEl1Start) (← Hal.embedEl1End) ctx.guestBase
+    if sLen' > 0 then
+      ctx.stagedLenRef.set sLen'
+      let _ ← runStagedEl1WithSp ctx.scratchBase ctx.sharedBase ctx.guestBase CapBroker.silophoneEl1SpOff sLen'
+    return false
+  ctx.stagedLenRef.set mLen
+  ctx.mvActiveRef.set true
+  Hal.wr64 (ctx.sharedBase + 512) 0
+  Hal.wr64 (ctx.sharedBase + 576) ((ctx.fb.width.toUInt64 <<< 16) ||| ctx.fb.height.toUInt64)
+  Hal.dcacheCivac ctx.sharedBase 1024
+  let _ ← runStagedEl1WithSp ctx.scratchBase ctx.sharedBase ctx.guestBase CapBroker.mvEl1SpOff mLen
+  Console.println ctx.scratchBase ("[EL2/SILO] Switched guest -> MailVault v3 EL1 (" ++ Nat.repr mLen.toNat ++ " B)")
+  return true
+
 private def switchBackToSilo (ctx : HwDashCtx) : BaseIO Bool := do
   ctx.winnowActiveRef.set false
+  ctx.mvActiveRef.set false
   CapBroker.wipeTransientShm ctx.sharedBase
   Hal.memzero ctx.guestBase Stage2.guestSize
   Hal.dcacheCivac ctx.guestBase Stage2.guestSize
@@ -314,6 +347,8 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
     return (← switchToWinnow ctx)
   if actId == 27 then
     return (← switchBackToSilo ctx)
+  if actId == 28 then
+    return (← switchToMailVault ctx)
   if actId == 13 then
     let _ ← WifiBoot.scanWifiForUi ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef
     return true
@@ -401,8 +436,13 @@ private def handleHotLoadedEl1 (ctx : HwDashCtx) (plen ehash : UInt64) : BaseIO 
   if !(← CapBroker.installManifestIfPresent ctx.guestBase manOff manLen) then
     return "USB EL1: ERR bad_manifest"
   let isWinnow := hdrTag == CapBroker.winnowTagMagic
+  let isMv := hdrTag == CapBroker.mailvaultTagMagic
   ctx.winnowActiveRef.set isWinnow
-  let spOff := if isWinnow then CapBroker.winnowEl1SpOff else CapBroker.silophoneEl1SpOff
+  ctx.mvActiveRef.set isMv
+  let spOff :=
+    if isMv then CapBroker.mvEl1SpOff
+    else if isWinnow then CapBroker.winnowEl1SpOff
+    else CapBroker.silophoneEl1SpOff
   Hal.wr64 (ctx.sharedBase + 512) 0
   Hal.wr64 (ctx.sharedBase + 576) ((ctx.fb.width.toUInt64 <<< 16) ||| ctx.fb.height.toUInt64)
   Hal.dcacheCivac ctx.sharedBase 1024
@@ -953,10 +993,11 @@ private partial def runHwInteractiveLoop
     (onCamCap : UInt8 → BaseIO (String × Option (UInt64 × UInt64)))
     (onSipWanCfg : Usb.SipWanCfg → BaseIO String)
     (onAudioCmd : UInt8 → BaseIO (String × ByteArray))
+    (onMailVaultCfg : ByteArray → BaseIO String)
     (taps pollTick : UInt64) : BaseIO Unit := do
   let stNow ← ctx.stRef.get
   Usb.pollConsoleOnce usbArena false ctx.isStallion ctx.scratchBase stNow.faultTotal ctx.guestBase
-    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd CrashDump.triggerFatalPanic
+    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd CrashDump.triggerFatalPanic onMailVaultCfg
   let wNow ← ctx.wRef.get
   CapBroker.pumpAudioIfActive
   if wNow.active && wNow.booted then
@@ -1118,7 +1159,7 @@ private partial def runHwInteractiveLoop
   else
     Hal.delayMs (if wNow.active then 1 else 2)
   runHwInteractiveLoop ctx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
-    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd nextTaps (pollTick + 1)
+    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onMailVaultCfg nextTaps (pollTick + 1)
 
 @[export silo_el2_lean_main]
 def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
@@ -1235,8 +1276,10 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
 
     let staged ← stageEl1InitrdInfo fdt.initrdStart fdt.initrdEnd guestBase
     if staged.plen > 0 then
-      let qemuWinnow := staged.tag == CapBroker.winnowTagMagic
-      let qemuSpOff := if qemuWinnow then CapBroker.winnowEl1SpOff else CapBroker.silophoneEl1SpOff
+      let qemuSpOff :=
+        if staged.tag == CapBroker.mailvaultTagMagic then CapBroker.mvEl1SpOff
+        else if staged.tag == CapBroker.winnowTagMagic then CapBroker.winnowEl1SpOff
+        else CapBroker.silophoneEl1SpOff
       Console.puts scratchBase "EL1 INITRD -> STAGED payload="; Console.putDec scratchBase staged.plen; Console.println scratchBase " B"
       Console.println scratchBase "[EL2/SILO] Dropping into caged EL1 MirageOS Unikernel...\n"
       Hal.icIallu
@@ -1332,6 +1375,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let el1FbReadyRef ← IO.mkRef bootEl1FbOk
     let el1FbViewRef ← IO.mkRef bootEl1FbOk
     let winnowActiveRef ← IO.mkRef false
+    let mvActiveRef ← IO.mkRef false
     let lastTouchDownRef ← IO.mkRef false
     let touchDownXRef ← IO.mkRef (0 : UInt32)
     let touchDownYRef ← IO.mkRef (0 : UInt32)
@@ -1360,6 +1404,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       wRef := wRef
       stagedLenRef := stagedLenRef
       winnowActiveRef := winnowActiveRef
+      mvActiveRef := mvActiveRef
       el1FbReadyRef := el1FbReadyRef
       el1FbViewRef := el1FbViewRef
       lastTouchDownRef := lastTouchDownRef
@@ -1399,12 +1444,13 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let onSipWanCfg : Usb.SipWanCfg → BaseIO String := handleSipWanCfg dashCtx
     let onWifiJoin : UInt64 → ByteArray → ByteArray → BaseIO String := handleWifiJoin dashCtx
     let onAudioCmd : UInt8 → BaseIO (String × ByteArray) := runLiveAudioDump dashCtx.scratchBase isStallion
+    let onMailVaultCfg : ByteArray → BaseIO String := CapBroker.provisionMailVaultSmvc
     let usbInitWord ←
       if usbProbe != 0xDEADFA17 then Usb.usbInit usbArena false isStallion
       else pure 0xDEADFA17
     Console.puts scratchBase "HW Usb DWC3       : "; Console.putHex64 scratchBase usbInitWord; Console.println scratchBase ""
     runHwInteractiveLoop dashCtx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
-      onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd 0 0
+      onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onMailVaultCfg 0 0
     return ()
 
   let w ← wRef.get

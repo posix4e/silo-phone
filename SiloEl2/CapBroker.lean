@@ -70,11 +70,15 @@ private def slotOffCapId : UInt64 := 8
 private def slotOffJson  : UInt64 := 64
 
 def winnowTagMagic    : UInt64 := 0x3130574F4E4E4957 -- "WINNOW01" LE
+def mailvaultTagMagic : UInt64 := 0x3130544C5541564D -- "MVAULT01" LE
 def winnowEl1SpOff    : UInt64 := 0x00500000
+def mvEl1SpOff        : UInt64 := 0x01800000
 def silophoneEl1SpOff : UInt64 := 0x00300000
 def winnowEl1Max      : UInt64 := 0x00380000
+def mvEl1Max          : UInt64 := 0x00C00000
 
 def el2PolicyAppId    : String := "__el2_policy__"
+def mailvaultAppId    : String := "nu.wuli.mailvault"
 
 def defaultMempoolHost : String := "mempool.space"
 
@@ -471,6 +475,136 @@ private def getAppCfAccessCreds (appId : String) : BaseIO (Option (String × Str
     | _, _ => return none
   | _, _ => return none
 
+def setClockTimezone (tzId : String) (neg : Bool) (offsetSecMag : UInt64) : BaseIO Unit := do
+  let st ← brokerRef.get
+  brokerRef.set {
+    st with
+    clockAnchor := {
+      st.clockAnchor with
+      tzId := if tzId.isEmpty then "UTC" else tzId
+      tzNeg := neg && offsetSecMag > 0
+      tzMag := offsetSecMag
+    }
+  }
+
+/-! ### MailVault v3 `SMVC` Provisioning into Unified `CapBroker` Policy + `VaultStore` -/
+
+private def smvcMagic   : UInt32 := 0x43564D53 -- "SMVC" LE
+private def smvcVersion : UInt16 := 1
+
+private def takeSmvcBytesU16 (b : @& ByteArray) (off maxLen : Nat) : Option (ByteArray × Nat) :=
+  if off + 2 > b.size then none
+  else
+    let n := (SiloPlatform.read16Le b off).toNat
+    if n > maxLen || off + 2 + n > b.size then none
+    else some (bytesSlice b (off + 2) (off + 2 + n), off + 2 + n)
+
+private def parseOriginHostPort? (origin : String) : Option (String × String × UInt16) := do
+  let ub := origin.toUTF8
+  let (scheme, defPort, restOff) ←
+    if hasPrefixStr origin "https://" then some ("https", (443 : UInt16), 8)
+    else if hasPrefixStr origin "http://" then some ("http", (80 : UInt16), 7)
+    else none
+  if restOff >= ub.size then none
+  let restB := bytesSlice ub restOff ub.size
+  let authB := match findByteFrom restB 0x2F 0 with
+    | some sl => bytesSlice restB 0 sl
+    | none => restB
+  if authB.size == 0 then none
+  match findByteFrom authB 0x3A 0 with
+  | some col =>
+    let h := strSlice authB 0 col
+    let pNat ← parseNatBytes? (bytesSlice authB (col + 1) authB.size)
+    if h.isEmpty || pNat == 0 || pNat > 65535 then none
+    some (scheme, h, pNat.toUInt16)
+  | none =>
+    let h ← String.fromUTF8? authB
+    if h.isEmpty then none
+    some (scheme, h, defPort)
+
+private structure SmvcCfg where
+  originB  : ByteArray
+  spkiPin  : ByteArray
+  cfIdB    : ByteArray
+  cfSecB   : ByteArray
+  devIdB   : ByteArray
+  devSecB  : ByteArray
+  devKeyB  : ByteArray
+  devNameB : ByteArray
+  httpIp   : UInt32
+  httpPort : UInt16
+  zoneOff  : UInt32
+
+private def decodeSmvcCfg (blob : @& ByteArray) : Option SmvcCfg := do
+  if blob.size < 16 || SiloPlatform.read32Le blob 0 != smvcMagic || SiloPlatform.read16Le blob 4 != smvcVersion then
+    none
+  let httpPort := SiloPlatform.read16Le blob 6
+  let httpIp   := SiloPlatform.read32Le blob 8
+  let zoneOff  := SiloPlatform.read32Le blob 12
+  let (originB, o1)  ← takeSmvcBytesU16 blob 16 128
+  let (spkiPin, o2)  ← takeSmvcBytesU16 blob o1 32
+  let (cfIdB, o3)    ← takeSmvcBytesU16 blob o2 128
+  let (cfSecB, o4)   ← takeSmvcBytesU16 blob o3 128
+  let (devIdB, o5)   ← takeSmvcBytesU16 blob o4 64
+  let (devSecB, o6)  ← takeSmvcBytesU16 blob o5 32
+  let (devKeyB, o7)  ← takeSmvcBytesU16 blob o6 32
+  let (devNameB, _)  ← takeSmvcBytesU16 blob o7 64
+  some { originB, spkiPin, cfIdB, cfSecB, devIdB, devSecB, devKeyB, devNameB, httpIp, httpPort, zoneOff }
+
+private def putOrDelKeychain (sr : IO.Ref VaultStore.Store) (app key : String) (val : @& ByteArray) : BaseIO Unit := do
+  if val.size > 0 then
+    let _ ← VaultStore.putKeychain sr app app key (bytesSlice val 0 val.size)
+  else
+    let _ ← VaultStore.deleteKeychain sr app app key
+
+private def encodeU32Le4 (v : UInt32) : ByteArray :=
+  ByteArray.mk #[v.toUInt8, (v >>> 8).toUInt8, (v >>> 16).toUInt8, (v >>> 24).toUInt8]
+
+/-- Provisions `nu.wuli.mailvault` from an `SMVC` binary payload (`'GM'` USB command) directly
+    into EL2 `CapBroker` origin/SPKI policy, EL2-only `CF-Access` `VaultStore` secrets,
+    timezone anchor, and `nu.wuli.mailvault`-namespaced `VaultStore` keychain entries. -/
+def provisionMailVaultSmvc (blob : ByteArray) : BaseIO String := do
+  match decodeSmvcCfg blob with
+  | none => return "MV CFG: ERR bad SMVC payload\n"
+  | some cfg =>
+    let st ← brokerRef.get
+    match st.storeRef? with
+    | none => return "MV CFG: ERR no_vaultstore\n"
+    | some sr =>
+      let app : String := "nu.wuli.mailvault"
+      putOrDelKeychain sr app "mv_origin" cfg.originB
+      putOrDelKeychain sr app "mv_device_id" cfg.devIdB
+      putOrDelKeychain sr app "mv_device_secret" cfg.devSecB
+      putOrDelKeychain sr app "mv_device_key" cfg.devKeyB
+      putOrDelKeychain sr app "mv_device_name" cfg.devNameB
+      putOrDelKeychain sr app "mv_zone_sec" (encodeU32Le4 cfg.zoneOff)
+      let tzNeg := (cfg.zoneOff &&& 0x80000000) != 0
+      let tzMag : UInt64 := if tzNeg then ((0 : UInt32) - cfg.zoneOff).toUInt64 else cfg.zoneOff.toUInt64
+      setClockTimezone "UTC" tzNeg tzMag
+      let originStr := String.fromUTF8? cfg.originB |>.getD ""
+      let cfId := String.fromUTF8? cfg.cfIdB |>.getD ""
+      let cfSec := String.fromUTF8? cfg.cfSecB |>.getD ""
+      let hasCf := !cfId.isEmpty && !cfSec.isEmpty
+      let hasPin := cfg.spkiPin.size == 32
+      if hasCf then
+        let _ ← setAppCfAccessCreds app cfId cfSec
+      match parseOriginHostPort? originStr with
+      | some (scheme, host, port) =>
+        let effScheme := if cfg.httpIp != 0 && !hasPin then "http" else scheme
+        let effPort := if cfg.httpIp != 0 && cfg.httpPort != 0 then cfg.httpPort else port
+        setAppOriginPolicy app {
+          scheme := effScheme
+          host := host
+          port := effPort
+          spkiPinSha256 := cfg.spkiPin
+          injectCfAccess := hasCf
+          overrideIp := cfg.httpIp
+        } true
+      | none => pure ()
+      return "MV CFG: OK app=" ++ app ++ " origin=" ++ originStr ++
+        " pin=" ++ (if hasPin then "1" else "0") ++
+        " cf=" ++ (if hasCf then "1" else "0") ++ "\n"
+
 /-! ## 4. Hardware Hook Builders (`AudioHwHooks` & `CameraHwHooks`) -/
 
 def mkAudioHwHooks (isQemuVirt isStallion : Bool) : AudioRing.AudioHwHooks :=
@@ -682,6 +816,10 @@ def initContext (sharedBase guestBase scratchBase : UInt64) (isQemuVirt isStalli
       let r ← VaultStore.init be
       if isQemuVirt then
         let _ ← VaultStore.unlock r 0x11223344 0x55667788 0x0102030405060708 0x1112131415161718
+      else
+        let t ← Hal.cntpct
+        let _ ← VaultStore.unlock r (t ^^^ 0x53494C4F) ((t >>> 32) ^^^ 0x454C3231)
+          (t ^^^ 0x9E3779B97F4A7C15) (t ^^^ 0xBF58476D1CE4E5B9)
       pure r
   let audioStg := if scratchBase != 0 then scratchBase + 0x7400 else 0
   brokerRef.set {
@@ -1235,7 +1373,7 @@ private def handleHttpCap (appId cap : String) (args : JVal) : BaseIO JVal := do
           pure none
         else
           let reqBytes := serializeHttpRequest method uEff.path uEff.host finalHeaders bodyBytes
-          if reqBytes.size == 0 || reqBytes.size > 1400 then
+          if reqBytes.size == 0 || reqBytes.size > 65536 then
             pure none
           else
             let hostBytes := uEff.host.toUTF8
@@ -1272,11 +1410,14 @@ private def handleHttpCap (appId cap : String) (args : JVal) : BaseIO JVal := do
       if asciiLowerStr hk == "date" then
         let _ ← anchorWallClockFromHttpDate hv
     let hdrObj := JVal.obj (respHeaders.map fun (k, v) => (k, JVal.str v))
-    return .obj [
+    let respObj := JVal.obj [
       ("status", .num false httpSt.toUInt64),
       ("body", .str (bytesToHex respBody)),
       ("headers", hdrObj)
     ]
+    if (renderBytes respObj).size + 64 > jsonSlotMax.toNat then
+      return .obj [("error", .str "tooLarge")]
+    return respObj
 
 /-! ### Bluetooth (`SiloEl2.Bluetooth`) -/
 
@@ -1757,6 +1898,25 @@ private def mkTestPin32 (b : UInt8) : ByteArray := Id.run do
     out := out.push b
   return out
 
+private def mkTestSmvcBlob : ByteArray := Id.run do
+  let mut b := ByteArray.emptyWithCapacity 256
+  b := pushU32Le b smvcMagic
+  b := pushU16Le b smvcVersion
+  b := pushU16Le b 0
+  b := pushU32Le b 0
+  b := pushU32Le b 0xFFFFC7C0 -- -14400 sec
+  let pushU16B (dst : ByteArray) (src : @& ByteArray) : ByteArray :=
+    pushBytes (pushU16Le dst src.size.toUInt16) src
+  b := pushU16B b "https://mail.example.invalid".toUTF8
+  b := pushU16B b (mkTestPin32 0x77)
+  b := pushU16B b "smvc_cid".toUTF8
+  b := pushU16B b "smvc_csec".toUTF8
+  b := pushU16B b "dev0123456789abcdef".toUTF8
+  b := pushU16B b (mkTestPin32 0x11)
+  b := pushU16B b (ByteArray.emptyWithCapacity 0)
+  b := pushU16B b "Silo Phone".toUTF8
+  return b
+
 private def testHttpClockAndPolicy (sharedBase : UInt64) : BaseIO Bool := do
   let mut ok := true
   let rngR ← callRing sharedBase 18 "random.bytes" (.obj [("count", .num false 32)])
@@ -1811,12 +1971,39 @@ private def testHttpClockAndPolicy (sharedBase : UInt64) : BaseIO Bool := do
     | none => false
   let tzR ← callRing sharedBase 23 "clock.timezone" (.obj [])
   let tzOk := tzR.bind (·.fieldStr? "id") == some "UTC"
+  -- Verify cross-app isolation: Winnow (`com.btcswift.app`) vs MailVault (`nu.wuli.mailvault`)
+  let winManifest := encodeManifest "com.btcswift.app" ["key.*", "keychain.*", "http.*", "random.bytes", "clock.now", "timezone", "fb.flip"]
+  let _ ← installManifestBytes winManifest
+  let winKcSet ← callRing sharedBase 36 "keychain.set" (.obj [("service", .str "com.btcswift.app"), ("key", .str "signet_mnemonic"), ("value", .str "winnow_secret_seed")])
+  let winKeyCr ← callRing sharedBase 37 "key.create" (.obj [("key", .str "winnow_hw_k")])
+  let _ ← installManifestBytes mvManifest
+  let mvReadWinKc ← callRing sharedBase 38 "keychain.get" (.obj [("service", .str "com.btcswift.app"), ("key", .str "signet_mnemonic")])
+  let mvReadWinKey ← callRing sharedBase 39 "key.public" (.obj [("key", .str "winnow_hw_k")])
+  let mvDenyCam ← callRing sharedBase 40 "camera.list" (.obj [])
+  let mvDenyAud ← callRing sharedBase 41 "audio.open" (.obj [("direction", .str "duplex")])
+  let mvDenyBle ← callRing sharedBase 42 "ble.state" (.obj [])
+  let mvIsoOk :=
+    (winKcSet.bind (·.fieldBool? "ok") == some true) &&
+    (winKeyCr.bind (·.fieldBool? "ok") == some true) &&
+    (mvReadWinKc.bind (·.fieldSigned? "status") == some (true, 25300)) &&
+    (mvReadWinKey.bind (·.fieldStr? "error") == some "notFound") &&
+    (mvDenyCam.bind (·.fieldStr? "kind") == some "denied") &&
+    (mvDenyAud.bind (·.fieldStr? "kind") == some "denied") &&
+    (mvDenyBle.bind (·.fieldStr? "kind") == some "denied")
+  -- Verify SMVC provisioning through CapBroker (origin + SPKI + CF-Access + VaultStore + timezone)
+  let smvcMsg ← provisionMailVaultSmvc mkTestSmvcBlob
+  let mvSmvcOrigin ← callRing sharedBase 43 "keychain.get" (.obj [("service", .str mailvaultAppId), ("key", .str "mv_origin")])
+  let mvSmvcTz ← callRing sharedBase 44 "clock.timezone" (.obj [])
+  let smvcOk :=
+    hasPrefixStr smvcMsg "MV CFG: OK" &&
+    (mvSmvcOrigin.bind (·.fieldStr? "value") == some "https://mail.example.invalid") &&
+    (mvSmvcTz.bind (·.fieldSigned? "offset") == some (true, 14400))
   let stClearMock ← brokerRef.get
   brokerRef.set { stClearMock with mockHttpFn? := none }
   ok := ok && rngOk && clkPreOk && dateVecOk && cfSet &&
     (httpBadOrigin.bind (·.fieldStr? "error") == some "origin-denied") &&
     (httpGoodOrigin.bind (·.fieldUInt64? "status") == some 200) &&
-    cfInjectedOk && clkAnchoredOk && tzOk
+    cfInjectedOk && clkAnchoredOk && tzOk && mvIsoOk && smvcOk
   return ok
 
 private def testMediaBleAndFlip (sharedBase guestBase : UInt64) (mGood : @& ByteArray) : BaseIO Bool := do
@@ -1877,7 +2064,7 @@ private def testMediaBleAndFlip (sharedBase guestBase : UInt64) (mGood : @& Byte
   Hal.dcacheCivac (sharedBase + 432) 32
   let flipGood ← handleHvcFbFlip guestBase sharedBase 0x00500000 1
   let flipUnaligned ← handleHvcFbFlip guestBase sharedBase 0x00500004 2
-  let flipOob ← handleHvcFbFlip guestBase sharedBase 0x01F00000 3
+  let flipOob ← handleHvcFbFlip guestBase sharedBase 0x03F00000 3
   Hal.wr64 (sharedBase + 432) 0x464C4950
   Hal.wr64 (sharedBase + 440) ((40 : UInt64) <<< 32)
   Hal.wr64 (sharedBase + 448) (((100 : UInt64) <<< 32) ||| 100)

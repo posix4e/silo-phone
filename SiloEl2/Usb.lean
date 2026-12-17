@@ -1123,7 +1123,10 @@ private def receiveEl1OverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
   let plen ← Hal.rd64LeMem (hdrPa + 8)
   let ehash ← Hal.rd64LeMem (hdrPa + 16)
   let tag ← Hal.rd64LeMem (hdrPa + 24)
-  let maxLen : UInt64 := if tag == 0x3130574F4E4E4957 then 0x00380000 else 0x00200000
+  let maxLen : UInt64 :=
+    if tag == 0x3130544C5541564D then 0x00C00000
+    else if tag == 0x3130574F4E4E4957 then 0x00380000
+    else 0x00200000
   if plen == 0 || plen > maxLen then return none
   if !(← usbRxExactToMem arena isQemuVirt guestBase plen 15000) then return none
   let got ← Hal.fnv1a64Mem guestBase plen.toNat
@@ -1248,6 +1251,24 @@ private def receiveSipWanCfgOverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : B
   Hal.dmb
   return some { mode := mode, gwIp := gwIp, gwPort := gwPort, host := host, dom := dom, user := user, pass := pass, pin := pin }
 
+private def receiveMailVaultCfgOverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
+    (scratchBase : UInt64) : BaseIO (Option ByteArray) := do
+  let bufPa := scratchBase + 0x5A00
+  if !(← usbRxExactToMem arena isQemuVirt bufPa 2 1500) then
+    Hal.memzero bufPa 16
+    return none
+  let plen := (← Hal.rd16LeMem bufPa).toUInt64
+  if plen < 16 || plen > 1500 then
+    Hal.memzero bufPa 16
+    return none
+  if !(← usbRxExactToMem arena isQemuVirt (bufPa + 16) plen 2500) then
+    Hal.memzero bufPa (16 + plen)
+    return none
+  let blob ← Hal.readBytes (bufPa + 16) plen.toUInt32
+  Hal.memzero bufPa (16 + plen)
+  Hal.dmb
+  return some blob
+
 def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
     (scratchBase faults : UInt64)
     (guestBase : UInt64 := 0)
@@ -1262,7 +1283,8 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
     (onCamCap : UInt8 → BaseIO (String × Option (UInt64 × UInt64)) := fun _ => pure ("", none))
     (onSipWanCfg : SipWanCfg → BaseIO String := fun _ => pure "")
     (onAudioCmd : UInt8 → BaseIO (String × ByteArray) := fun _ => pure ("", ByteArray.emptyWithCapacity 0))
-    (onFatalPanic : BaseIO Unit := pure ()) : BaseIO Unit := do
+    (onFatalPanic : BaseIO Unit := pure ())
+    (onMailVaultCfg : ByteArray → BaseIO String := fun _ => pure "") : BaseIO Unit := do
   if !isQemuVirt then
     let _ ← pollEventsLoop arena 16 0
     checkVbusHotReplug arena false
@@ -1372,6 +1394,13 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
         match ← Oled.activeSurfaceRef.get with
         | some surf => usbStreamScreenshot arena isQemuVirt surf.fbBase surf.width surf.height surf.stride scale
         | none => usbStreamScreenshot arena isQemuVirt 0 0 0 0 scale
+      | some 0x4D => -- 'GM': MailVault v3 SMVC provisioning into CapBroker policy + VaultStore
+        match ← receiveMailVaultCfgOverUsb arena isQemuVirt scratchBase with
+        | some blob =>
+          let msg ← onMailVaultCfg blob
+          if msg != "" then usbTxChunked arena isQemuVirt msg.toUTF8
+        | none =>
+          usbTxChunked arena isQemuVirt "MV CFG: ERR stream/len\n".toUTF8
       | some 0x44 => -- 'GD' \x01 = deliberate fatal panic trigger
         let t1 ← Hal.timeMs
         match ← usbRxByteTimeout arena isQemuVirt t1 200 with

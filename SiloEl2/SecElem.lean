@@ -159,11 +159,15 @@ def isAllowedReadOnlyGsaCmd (cmd : UInt64) : Bool :=
 
 @[export silo_gsa_probe_safe]
 def gsaProbeSafe : BaseIO UInt64 := do
-  let con ← hwRead32 gpioGpa6Con
-  let dat ← hwRead32 gpioGpa6Dat
-  let intmr0 ← hwRead32 (gsaMboxBase + gsaRegIntmr0)
-  let intsr0 ← hwRead32 (gsaMboxBase + gsaRegIntsr0)
-  let sr0 ← hwRead32 (gsaMboxBase + gsaRegSrBase)
+  let con ← Hal.probeRd32 gpioGpa6Con
+  if con == 0xDEADFA17 then return 0xDEADFA17
+  let dat ← Hal.probeRd32 gpioGpa6Dat
+  let intmr0 ← Hal.probeRd32 (gsaMboxBase + gsaRegIntmr0)
+  if intmr0 == 0xDEADFA17 then return 0xDEADFA17
+  let intsr0 ← Hal.probeRd32 (gsaMboxBase + gsaRegIntsr0)
+  let sr0 ← Hal.probeRd32 (gsaMboxBase + gsaRegSrBase)
+  if dat == 0xDEADFA17 || intsr0 == 0xDEADFA17 || sr0 == 0xDEADFA17 then
+    return 0xDEADFA17
   let ctdlLvl  : UInt64 := (dat.toUInt64 >>> pinCtdlApIrq) &&& 1
   let ctdlFunc : UInt64 := (con.toUInt64 >>> (pinCtdlApIrq <<< 2)) &&& 0xF
   return okBit63 |||
@@ -175,7 +179,8 @@ def gsaProbeSafe : BaseIO UInt64 := do
 
 private partial def gsaPollRsp (fuel : UInt32) : BaseIO UInt64 := do
   if fuel == 0 then return 0
-  let sr ← hwRead32 (gsaMboxBase + gsaRegIntsr0)
+  let sr ← Hal.probeRd32 (gsaMboxBase + gsaRegIntsr0)
+  if sr == 0xDEADFA17 then return 0
   if (sr.toUInt64 &&& 1) != 0 then return 1
   gsaPollRsp (fuel - 1)
 
@@ -183,20 +188,21 @@ private partial def gsaPollRsp (fuel : UInt32) : BaseIO UInt64 := do
 def gsaCmd0 (cmd : UInt64) : BaseIO UInt64 := do
   if !isAllowedReadOnlyGsaCmd cmd then
     return 0xE0000000
-  let mr0 ← hwRead32 (gsaMboxBase + gsaRegIntmr0)
-  hwWrite32 (gsaMboxBase + gsaRegIntmr0) (mr0.toUInt64 ||| 1).toUInt32
-  hwWrite32 (gsaMboxBase + gsaRegIntcr0) 1
-  hwWrite32 (gsaMboxBase + gsaRegSrBase) cmd.toUInt32
-  hwWrite32 (gsaMboxBase + gsaRegSrBase + 4) 0
-  hwWrite32 (gsaMboxBase + gsaRegIntgr1) 1
+  let mr0 ← Hal.probeRd32 (gsaMboxBase + gsaRegIntmr0)
+  if mr0 == 0xDEADFA17 then return 0xE3000000
+  let _ ← Hal.probeWr32 (gsaMboxBase + gsaRegIntmr0) (mr0.toUInt64 ||| 1).toUInt32
+  let _ ← Hal.probeWr32 (gsaMboxBase + gsaRegIntcr0) 1
+  let _ ← Hal.probeWr32 (gsaMboxBase + gsaRegSrBase) cmd.toUInt32
+  let _ ← Hal.probeWr32 (gsaMboxBase + gsaRegSrBase + 4) 0
+  let _ ← Hal.probeWr32 (gsaMboxBase + gsaRegIntgr1) 1
   let got ← gsaPollRsp 200000
   if got == 0 then
     return 0xE1000000
-  let rspCmd  ← hwRead32 (gsaMboxBase + gsaRegSrBase)
-  let rspErr  ← hwRead32 (gsaMboxBase + gsaRegSrBase + 4)
-  let rspArgc ← hwRead32 (gsaMboxBase + gsaRegSrBase + 8)
-  let sr3     ← hwRead32 (gsaMboxBase + gsaRegSrBase + 12)
-  hwWrite32 (gsaMboxBase + gsaRegIntcr0) 1
+  let rspCmd  ← Hal.probeRd32 (gsaMboxBase + gsaRegSrBase)
+  let rspErr  ← Hal.probeRd32 (gsaMboxBase + gsaRegSrBase + 4)
+  let rspArgc ← Hal.probeRd32 (gsaMboxBase + gsaRegSrBase + 8)
+  let sr3     ← Hal.probeRd32 (gsaMboxBase + gsaRegSrBase + 12)
+  let _ ← Hal.probeWr32 (gsaMboxBase + gsaRegIntcr0) 1
   if rspCmd.toUInt64 == (cmd ||| gsaRspBit) && rspErr.toUInt64 == 0 then
     return okBit63 |||
            ((rspArgc.toUInt64 &&& 0xFF) <<< 40) |||
@@ -215,10 +221,14 @@ def gsaSrRead (idx : UInt64) : BaseIO UInt64 := do
 /-! ## 4. Non-Destructive `ST54L` eSE ISO 7816-4 T=1' over `spi_15@0x10CE0000` -/
 
 private def checkEseReadyReadOnly : BaseIO UInt64 := do
-  let a0 ← hwRead32 gpioGpa0Dat
-  let h1 ← hwRead32 gpioGph1Dat
-  let gIp ← hwRead32 cmuPeric1GatUsi15Ip
-  let gPk ← hwRead32 cmuPeric1GatUsi15Pclk
+  let a0 ← Hal.probeRd32 gpioGpa0Dat
+  if a0 == 0xDEADFA17 then return 0xE2DEAD01
+  let h1 ← Hal.probeRd32 gpioGph1Dat
+  if h1 == 0xDEADFA17 then return 0xE2DEAD02
+  let gIp ← Hal.probeRd32 cmuPeric1GatUsi15Ip
+  if gIp == 0xDEADFA17 then return 0xE2DEAD03
+  let gPk ← Hal.probeRd32 cmuPeric1GatUsi15Pclk
+  if gPk == 0xDEADFA17 then return 0xE2DEAD04
   let eseEn  : UInt64 := (a0.toUInt64 >>> pinEseChipEn) &&& 1
   let eseRst : UInt64 := (h1.toUInt64 >>> pinEseReset) &&& 1
   let clkBit : UInt64 := (1 : UInt64) <<< 21
@@ -608,7 +618,9 @@ def eseMixEntropy (trng48 salt64 : UInt64) : UInt64 :=
     Returns `none` on QEMU or if `spi_15` / `ST54L` is unavailable. -/
 def readTrng48Safe (isQemuVirt : Bool) : BaseIO (Option UInt64) := do
   if isQemuVirt then return none
+  if (← checkEseReadyReadOnly) != 0 then return none
   if (← Hal.probeRd32 spi15Base) == 0xDEADFA17 then return none
+  if (← Hal.probeRd32 gpioGpp22Con) == 0xDEADFA17 then return none
   let r ← eseT1GetChallenge
   if (r >>> 48) == 0x9000 then
     return some (r &&& 0xFFFFFFFFFFFF)
@@ -616,6 +628,36 @@ def readTrng48Safe (isQemuVirt : Bool) : BaseIO (Option UInt64) := do
   if (rSess >>> 48) == 0x9000 then
     return some (rSess &&& 0xFFFFFFFFFFFF)
   return none
+
+/-- SError-safe read-only live probe of GSA/Titan M2 (`0x16490000`) and `ST54L` eSE
+    (`GET CHALLENGE` TRNG over `spi_15@0x10CE0000`). Never toggles `ese_chip_enable` or `esereset`. -/
+def probeAndReadChallenge (isQemuVirt : Bool) : BaseIO String := do
+  if isQemuVirt then
+    return "UNSUP(qemu)"
+  let gsaP ← gsaProbeSafe
+  let gsaStr ←
+    if (gsaP >>> 63) == 1 then
+      let chip ← gsaCmd0 gsaCmdGetChipId
+      if (chip >>> 63) == 1 then
+        pure ("OK(probe=" ++ Console.hex64Str gsaP ++ ",chip=" ++ Console.hex64Str (chip &&& 0xFFFFFFFF) ++ ")")
+      else
+        pure ("OK(probe=" ++ Console.hex64Str gsaP ++ ",chipErr=" ++ Console.hex64Str chip ++ ")")
+    else
+      pure ("ERR(mmio=" ++ Console.hex64Str gsaP ++ ")")
+  let readyErr ← checkEseReadyReadOnly
+  let eseStr ←
+    if readyErr != 0 then
+      pure ("UNSUP(ready=" ++ Console.hex64Str readyErr ++ ")")
+    else if (← Hal.probeRd32 spi15Base) == 0xDEADFA17 || (← Hal.probeRd32 gpioGpp22Con) == 0xDEADFA17 then
+      pure "ERR(spi15_fault)"
+    else
+      let r1 ← eseT1GetChallenge
+      let res ← if (r1 >>> 48) == 0x9000 then pure r1 else eseT1SessionProbe
+      if (res >>> 48) == 0x9000 then
+        pure ("OK(sw=0x9000,trng48=" ++ Console.hex64Str (res &&& 0xFFFFFFFFFFFF) ++ ")")
+      else
+        pure ("ERR(rsp=" ++ Console.hex64Str res ++ ")")
+  return "gsa=" ++ gsaStr ++ " ese=" ++ eseStr
 
 private def pushU64Le (b : ByteArray) (v : UInt64) : ByteArray :=
   let b := b.push v.toUInt8
@@ -713,8 +755,10 @@ theorem mix_entropy_bijective_proofs :
 def selfTestSecElem (scratchBase : UInt64) : BaseIO Bool := do
   let (hw1, s1) ← seedBlake3Drbg true 0x1122334455667788
   let (_, s2) ← seedBlake3Drbg true 0x1122334455667789
+  let pQemu ← probeAndReadChallenge true
   let ok :=
     !hw1 && s1.size == 32 && s2.size == 32 && s1 != s2 &&
+    pQemu == "UNSUP(qemu)" &&
     isAllowedReadOnlyGsaCmd gsaCmdGetChipId &&
     !isAllowedReadOnlyGsaCmd 60 &&
     crcGetChallengeLe6 == 0x9A0F &&

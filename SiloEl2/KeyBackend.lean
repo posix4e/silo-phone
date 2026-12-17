@@ -1327,6 +1327,128 @@ def delete (cfg : BackendConfig) (appId keyId : String) : BaseIO (Except KeyErr 
     | .ok b => return .ok b
     | .error e => return .error (mapStoreErr e)
 
+private def backedTagStr : Backed → String
+  | .secureEnclave => "secureEnclave"
+  | .strongbox     => "strongbox"
+  | .keymint       => "keymint"
+  | .el2Vault      => "el2Vault"
+  | .software      => "software"
+
+private def keyErrTagStr : KeyErr → String
+  | .locked        => "locked"
+  | .notFound      => "notFound"
+  | .alreadyExists => "alreadyExists"
+  | .invalidInput  => "invalidInput"
+  | .unsupported   => "unsupported"
+  | .backendError  => "backendError"
+  | .cryptoError   => "cryptoError"
+
+/-- Safe read-only Trusty KeyMint (`com.android.trusty.keymaster`) version probe plus
+    ephemeral `KeyBackend` create/public/agree/sign/delete smoke check under synthetic
+    `appId = "__diag_probe__"` (cleaned up immediately via `delete`). -/
+def probeKeymint (isQemuVirt : Bool)
+    (shmPa : UInt64 := TrustyTipc.shmDefaultPa)
+    (shmSz : UInt64 := TrustyTipc.shmDefaultSz) : BaseIO String := do
+  let (kmReady, kmStr) ←
+    if isQemuVirt then
+      pure (false, "UNSUP(qemu)")
+    else do
+      let apiVer ← TrustyTipc.trustyGetApiVersion
+      if TrustyTipc.isSmErr apiVer || apiVer > 16 || apiVer < TrustyTipc.trustyApiVerMemObj then
+        pure (false, "UNSUP(api=" ++ Console.hex64Str apiVer ++ ")")
+      else do
+        let req2 := buildKmMsg kmCmdGetVersion2 (pushU32Le (ByteArray.emptyWithCapacity 4) 4)
+        let (meta2, rsps2) ← TrustyTipc.trustyCallPortSeq false keymintPortName shmPa shmSz [req2] 256
+        if (meta2 >>> 63) == 1 then
+          match rsps2 with
+          | [rsp0] =>
+            match parseKmRsp kmCmdGetVersion2 rsp0 with
+            | some body =>
+              if body.size >= 12 then
+                let mMsg := SiloPlatform.read32Le body 0
+                let kmV  := SiloPlatform.read32Le body 4
+                let kmD  := SiloPlatform.read32Le body 8
+                pure (true, "OK(api=" ++ Nat.repr apiVer.toNat ++ ",v2=" ++
+                  Nat.repr mMsg.toNat ++ "/" ++ Nat.repr kmV.toNat ++ "/" ++ Nat.repr kmD.toNat ++ ")")
+              else
+                pure (false, "ERR(api=" ++ Nat.repr apiVer.toNat ++ ",v2_short=" ++ Nat.repr body.size ++ ")")
+            | none =>
+              let req1 := buildKmMsg kmCmdGetVersion (ByteArray.emptyWithCapacity 0)
+              let (meta1, rsps1) ← TrustyTipc.trustyCallPortSeq false keymintPortName shmPa shmSz [req1] 256
+              match rsps1 with
+              | [rsp1] =>
+                if (meta1 >>> 63) == 1 then
+                  match parseKmRsp kmCmdGetVersion rsp1 with
+                  | some b1 =>
+                    if b1.size >= 3 then
+                      pure (true, "OK(api=" ++ Nat.repr apiVer.toNat ++ ",v1=" ++
+                        Nat.repr (b1.get! 0).toNat ++ "." ++ Nat.repr (b1.get! 1).toNat ++ "." ++
+                        Nat.repr (b1.get! 2).toNat ++ ")")
+                    else
+                      pure (false, "ERR(api=" ++ Nat.repr apiVer.toNat ++ ",v1_short)")
+                  | none => pure (false, "ERR(api=" ++ Nat.repr apiVer.toNat ++ ",km_err)")
+                else
+                  pure (false, "ERR(api=" ++ Nat.repr apiVer.toNat ++ ",v1_tipc=" ++ Console.hex64Str meta1 ++ ")")
+              | _ => pure (false, "ERR(api=" ++ Nat.repr apiVer.toNat ++ ",v1_none)")
+          | _ => pure (false, "ERR(api=" ++ Nat.repr apiVer.toNat ++ ",v2_empty)")
+        else
+          pure (false, "ERR(api=" ++ Nat.repr apiVer.toNat ++ ",tipc=" ++ Console.hex64Str meta2 ++ ")")
+
+  let (be, _) ← VaultStore.mkRamBackend
+  let stRef ← VaultStore.init be
+  let unlocked ← VaultStore.unlock stRef 0x50524F42 0x45444941 0x1020304050607080 0x90A0B0C0D0E0F001
+  if !unlocked then
+    return "km=" ++ kmStr ++ " smoke=ERR(vault_unlock)"
+  let ctrRef ← IO.mkRef 1
+  let cfg : BackendConfig := {
+    isQemuVirt := isQemuVirt
+    useTrusty := kmReady
+    trustyShmPa := shmPa
+    trustyShmSz := shmSz
+    drbgCtrRef := ctrRef
+    storeRef := stRef
+  }
+  let diagApp := "__diag_probe__"
+  let k1 := "diag_k1"
+  let k2 := "diag_k2"
+  let c1 ← create cfg diagApp k1 .unlocked .preferred
+  let c2 ← create cfg diagApp k2 .unlocked .preferred
+  let smokeStr ←
+    match c1, c2 with
+    | .ok info1, .ok info2 => do
+      let pubOk := match ← publicKey cfg diagApp k1 with
+        | .ok p => p == info1.pub65 && p.size == 65
+        | .error _ => false
+      let agreeOk ← do
+        let dh1 ← agree cfg diagApp k1 info2.pub65
+        let dh2 ← agree cfg diagApp k2 info1.pub65
+        match dh1, dh2 with
+        | .ok a, .ok b => pure (a.size == 32 && a == b)
+        | _, _ => pure false
+      let msg := "silo_diag_probe".toUTF8
+      let signOk := match ← sign cfg diagApp k1 (.message msg) with
+        | .ok s64 => s64.size == 64 && p256VerifyDigest info1.pub65 (sha256 msg) s64
+        | .error _ => false
+      let d1 ← delete cfg diagApp k1
+      let d2 ← delete cfg diagApp k2
+      let gone1 := match ← publicKey cfg diagApp k1 with | .error .notFound => true | _ => false
+      let delOk := (match d1 with | .ok true => true | _ => false) &&
+                   (match d2 with | .ok true => true | _ => false) && gone1
+      let allOk := pubOk && agreeOk && signOk && delOk
+      pure ((if allOk then "OK" else "ERR") ++
+        "(backed=" ++ backedTagStr info1.backed ++
+        ",pub=" ++ (if pubOk then "1" else "0") ++
+        ",agree=" ++ (if agreeOk then "1" else "0") ++
+        ",sign=" ++ (if signOk then "1" else "0") ++
+        ",del=" ++ (if delOk then "1" else "0") ++ ")")
+    | .error e, _ => do
+      let _ ← delete cfg diagApp k2
+      pure ("ERR(create1=" ++ keyErrTagStr e ++ ")")
+    | .ok _, .error e => do
+      let _ ← delete cfg diagApp k1
+      pure ("ERR(create2=" ++ keyErrTagStr e ++ ")")
+  return "km=" ++ kmStr ++ " smoke=" ++ smokeStr
+
 /-! ## 6. Known-Answer NIST P-256 ECDH + RFC 6979 ECDSA-SHA256 & KeyBackend Self-Tests -/
 
 private def hexByte (c1 c2 : UInt8) : UInt8 :=
@@ -1409,7 +1531,9 @@ def selfTestKeyBackend (scratchBase : UInt64) : BaseIO Bool := do
       pure (info1.backed == .el2Vault && info2.backed == .el2Vault && isoReject && sigOk && dhSym && infoCheck && delCheck && goneCheck)
     | _, _ => pure false
 
-  let allOk := unlocked && ecdhOk && ecdsaOk && backendOk
+  let probeQemu ← probeKeymint true
+  let probeOk := probeQemu == "km=UNSUP(qemu) smoke=OK(backed=el2Vault,pub=1,agree=1,sign=1,del=1)"
+  let allOk := unlocked && ecdhOk && ecdsaOk && backendOk && probeOk
   if scratchBase != 0 then
     Console.puts scratchBase "QEMU KeyBackend : "
     Console.println scratchBase (if allOk then "PASS (P-256 KATs + RFC6979 + VaultStore isolation)" else "FAIL")

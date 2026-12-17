@@ -21,8 +21,11 @@ import SiloEl2.Beeper
 import SiloEl2.Modem
 import SiloEl2.SipPhone
 import SiloEl2.TrustyTipc
+import SiloEl2.SecElem
+import SiloEl2.KeyBackend
 import SiloEl2.Aoc
 import SiloEl2.Audio
+import SiloEl2.Bluetooth
 import SiloEl2.VoiceCall
 import SiloEl2.CameraHw
 import SiloEl2.CameraSensor
@@ -506,7 +509,7 @@ private def fmtOptSpan (opt : Option (UInt64 × UInt64)) : String :=
 
 private def runLiveUfsProbe (_scratchBase : UInt64) (isStallion : Bool) : BaseIO String := do
   let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
-    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 2
+    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
   let ufsArena := Hal.mkUfsDmaArena 0x84400000
   let cap ← Ufs.probeCaps false
   let st ← Ufs.probeStatus false
@@ -620,7 +623,7 @@ private def runLiveAudioAocProbe (scratchBase : UInt64) (_isStallion : Bool) : B
     " cid=" ++ Console.hex64Str cid00.toUInt64 ++ "/" ++ Console.hex64Str cid10.toUInt64 ++
     " rsv=" ++ Console.hex64Str rsv0.toUInt64 ++ "/" ++ Console.hex64Str ipc0.toUInt64 ++ "\n"
   let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
-    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 2
+    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
   let ufsArena := Hal.mkUfsDmaArena 0x84400000
   let _ ← Ufs.ufsWakeAndLinkup false
   let _ ← Ufs.nopPing false ufsArena
@@ -696,14 +699,27 @@ private def runLiveAudioDump (scratchBase : UInt64) (isStallion : Bool) (sub : U
 
 private def runLivePcieProbe (_scratchBase : UInt64) : BaseIO String := do
   let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
-    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 2
+    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
   let bus := WifiPcie.mkStallionPcie1Bus ()
   let pwr ← WifiPcie.pcie1Powerup false bus
   let bars ← if (pwr >>> 32) != 0 then WifiPcie.pcie1EnumBars false bus else pure 0
   let bp ← if (bars >>> 32) != 0 then WifiPcie.bcmProbeBackplane false bus else pure 0
   let erom ← if (bp >>> 32) != 0 then WifiPcie.bcmProbeErom false bus else pure 0
+  let s2p ← WifiS2mpu.probeHsi2S2mpu false
   return "PCIE1 pwr=" ++ Console.hex64Str pwr ++ " bars=" ++ Console.hex64Str bars ++
-    " bp=" ++ Console.hex64Str bp ++ " erom=" ++ Console.hex64Str erom ++ "\n"
+    " bp=" ++ Console.hex64Str bp ++ " erom=" ++ Console.hex64Str erom ++
+    " s2hsi2=" ++ WifiS2mpu.formatProbeSummary s2p ++ "\n"
+
+private def runLiveHwDiagProbe : BaseIO String := do
+  let s2p ← WifiS2mpu.probeHsi2S2mpu false
+  let kmLine ← KeyBackend.probeKeymint false
+  let seLine ← SecElem.probeAndReadChallenge false
+  let btSt ← Bluetooth.bleState false
+  let btP ← Bluetooth.probeSafe
+  return "S2MPU_HSI2: " ++ WifiS2mpu.formatProbeSummary s2p ++ "\n" ++
+    "TRUSTY_KEYMINT: " ++ kmLine ++ "\n" ++
+    "TITAN_M2_SECELEM: " ++ seLine ++ "\n" ++
+    "BLUETOOTH: state=" ++ btSt.toName ++ " probe=" ++ Console.hex64Str btP ++ "\n"
 
 private def handlePowerSleepToggle (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     (touchCrcMode : UInt64) (touchOnline : Bool) : BaseIO String := do
@@ -799,7 +815,7 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
     Camera.usbDiagAndCaptureStats ctx.isStallion ctx.scratchBase (← ctx.stRef.get).faultTotal
   else if c == 0x67 then -- 'g': read-only GPT dump
     let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
-      (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 2
+      (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
     let ufsArena := Hal.mkUfsDmaArena 0x84400000
     let _ ← Ufs.ufsWakeAndLinkup false
     let _ ← Ufs.nopPing false ufsArena
@@ -812,6 +828,8 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
       (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
   else if c == 0x70 then -- 'p': read-only power/fuel-gauge/GPIO telemetry
     Power.statusString false
+  else if c == 0x54 then -- 'T': safe read-only live hardware bring-up probe (S2MPU/KeyMint/SecElem/BT)
+    runLiveHwDiagProbe
   else if c == 0x7A then -- 'z': toggle OLED/WFE screen sleep/wake cleanly
     handlePowerSleepToggle ctx touchBus touchCrcMode touchOnline
   else if c == 0x4F then -- 'O': clean PSCI SYSTEM_OFF
@@ -898,6 +916,7 @@ private def handlePostHandoffExtra (scratchBase sharedBase : UInt64) (isStallion
   else if c == 0x77 then runLivePcieProbe scratchBase
   else if c == 0x53 then WifiBoot.scanWifiDiag scratchBase sharedBase isStallion wRef
   else if c == 0x44 then WifiBoot.checkLinkDiag wRef
+  else if c == 0x54 then runLiveHwDiagProbe
   else return ""
 
 private def handlePostHandoffTick (fb : Hal.FbSurface) (isStallion touchOnline : Bool)
@@ -1269,7 +1288,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let cmuHsi2Probe ← Hal.probeRd32 0x13100000
     let pcieWord ←
       if s2Probe != 0xDEADFA17 && cmuHsi2Probe != 0xDEADFA17 then do
-        let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ()) (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 2
+        let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ()) (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
         WifiPcie.wifiProbeSafe false
       else pure 0xDEADFA17
     Console.puts scratchBase "HW ColdBoot Probe : ufsCap="; Console.putHex64 scratchBase ufsCap

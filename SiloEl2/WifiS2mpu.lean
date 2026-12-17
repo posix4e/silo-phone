@@ -401,13 +401,14 @@ def probeHsi2S2mpu (isQemuVirt : Bool) : BaseIO UInt64 := do
            ((8 : UInt64) <<< 24) |||
            ((0x09 : UInt64) <<< 16) |||
            ((0x09 : UInt64) <<< 8)
-  let ver    ← Hal.rd32 (s2mpuHsi2Base + s2RegVersion)
-  let nctx   ← Hal.rd32 (s2mpuHsi2Base + s2RegNumContext)
-  let protEn ← Hal.rd32 (s2mpuHsi2Base + s2RegProtEnSet)
-  let fstat  ← Hal.rd32 (s2mpuHsi2Base + s2RegFaultStatus)
-  let st     ← Hal.rd32 (s2mpuHsi2Base + s2RegStatus)
-  let l1v0   ← Hal.rd32 (s2mpuHsi2Base + regL1Attr vidUfsDefault 2)
-  let l1v1   ← Hal.rd32 (s2mpuHsi2Base + regL1Attr vidPcie1Wifi 2)
+  let ver    ← Hal.probeRd32 (s2mpuHsi2Base + s2RegVersion)
+  if ver == 0xDEADFA17 then return 0xDEADFA17
+  let nctx   ← Hal.probeRd32 (s2mpuHsi2Base + s2RegNumContext)
+  let protEn ← Hal.probeRd32 (s2mpuHsi2Base + s2RegProtEnSet)
+  let fstat  ← Hal.probeRd32 (s2mpuHsi2Base + s2RegFaultStatus)
+  let st     ← Hal.probeRd32 (s2mpuHsi2Base + s2RegStatus)
+  let l1v0   ← Hal.probeRd32 (s2mpuHsi2Base + regL1Attr vidUfsDefault 2)
+  let l1v1   ← Hal.probeRd32 (s2mpuHsi2Base + regL1Attr vidPcie1Wifi 2)
   return (((ver.toUInt64 >>> 16) &&& 0xFFFF) <<< 48) |||
          ((protEn.toUInt64 &&& 0xFF) <<< 40) |||
          ((fstat.toUInt64 &&& 0xFF) <<< 32) |||
@@ -510,6 +511,31 @@ def cageHsi2Owned (isQemuVirt : Bool) (wifiWin : @* Hal.S2mpuWindow)
     (ufsBase ufsSize smptPa : UInt64) (enable : UInt32) : BaseIO UInt64 := do
   let ufsWin := Hal.mkS2mpuWindow ufsBase ufsSize
   cageHsi2 isQemuVirt wifiWin ufsWin smptPa enable
+
+private def hexFixedStr (v : UInt64) (nibbles : Nat) : String := Id.run do
+  let digits := "0123456789abcdef".toUTF8
+  let mut chars : List Char := []
+  for i in [:nibbles] do
+    let nib := ((v >>> ((nibbles - 1 - i).toUInt64 * 4)) &&& 0xF).toNat
+    chars := Char.ofNat (digits.get! nib).toNat :: chars
+  return "0x" ++ String.ofList chars.reverse
+
+/-- Formats packed `probeHsi2S2mpu` word as a crisp hex summary showing
+    `VER`, `PROT_EN`, `FAULT_STATUS`, and GB2 `L1ATTR` for VID 1 / VID 0. -/
+def formatProbeSummary (probeWord : UInt64) : String :=
+  if probeWord == 0xDEADFA17 then
+    "ERR(mmio_fault)"
+  else
+    let ver    := (probeWord >>> 48) &&& 0xFFFF
+    let protEn := (probeWord >>> 40) &&& 0xFF
+    let fstat  := (probeWord >>> 32) &&& 0xFF
+    let l1v1   := (probeWord >>> 16) &&& 0xFF
+    let l1v0   := (probeWord >>> 8)  &&& 0xFF
+    Console.hex64Str probeWord ++ "(ver=" ++ hexFixedStr ver 4 ++
+      ",protEn=" ++ hexFixedStr protEn 2 ++
+      ",fault=" ++ hexFixedStr fstat 2 ++
+      ",l1v1=" ++ hexFixedStr l1v1 2 ++
+      ",l1v0=" ++ hexFixedStr l1v0 2 ++ ")"
 
 def logS2mpuStatus (scratchBase probeWord : UInt64) : BaseIO Unit := do
   Console.puts scratchBase "S2MPU_HSI2: ver="

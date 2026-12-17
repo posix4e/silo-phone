@@ -962,7 +962,7 @@ def bootAocFromUfs (_scratchBase : UInt64) (isStallion : Bool) : BaseIO String :
   if pdSt == faultSentinel || (pdSt &&& 1) == 0 then
     return "AOC BOOT: ERR pd_aoc=" ++ Console.hex64Str pdSt.toUInt64 ++ "\n"
   let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
-    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 2
+    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
   let ufsArena := Hal.mkUfsDmaArena 0x84400000
   let extWorkPa : UInt64 := 0x84420000
   let stage256kPa : UInt64 := 0x84440000

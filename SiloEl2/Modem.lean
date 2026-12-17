@@ -753,7 +753,7 @@ private def stageExt4SliceToDma
 private def findModemAPartitionLba (scratchBase : UInt64) : BaseIO UInt64 := do
   if scratchBase != 0 then
     let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
-      (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 2
+      (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
   let ufsArena := Hal.mkUfsDmaArena 0x84400000
   let _ ← Ufs.ufsWakeAndLinkup false
   let _ ← Ufs.nopPing false ufsArena

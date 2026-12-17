@@ -1043,7 +1043,7 @@ def handleConsoleCmd (isQemuVirt isStallion : Bool) (faults : UInt64) (cmd : UIn
     let rep ← replugCountRef.get
     let abt ← txAbortCountRef.get
     let dis ← devEvtDisconnRef.get
-    return "HELP cmds=[P,?,V,M,u,w,W,S,D,B,b,c,x,r,R,k,a,g,N,K,p,O,X,GR,GD,GF,GT,GS,GJ,GB,GP,GV,F] board=" ++ board ++
+    return "HELP cmds=[P,?,V,M,u,w,W,S,D,B,b,c,x,r,R,k,a,g,N,K,p,T,O,X,GR,GD,GF,GT,GS,GJ,GB,GP,GV,F] board=" ++ board ++
       " faults=" ++ Nat.repr faults.toNat ++
       " usb(replug=" ++ Nat.repr rep.toNat ++ ",disconn=" ++ Nat.repr dis.toNat ++ ",txAbort=" ++ Nat.repr abt.toNat ++ ")" ++
       " heap=" ++ Nat.repr liveB.toNat ++ "/" ++ Nat.repr peakB.toNat ++ "\n"

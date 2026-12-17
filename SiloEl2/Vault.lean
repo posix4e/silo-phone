@@ -575,11 +575,17 @@ private def nvDeriveSubKey (key : UInt64) (domain : @pub UInt64) :
    o2.toUInt32, (o2 >>> 32).toUInt32, o3.toUInt32, (o3 >>> 32).toUInt32)
 
 @[inline, secret]
+private def eqMask64 (a : @pub UInt64) (b : @pub UInt64) : UInt64 :=
+  let d : @pub UInt64 := a ^^^ b
+  let nz : @pub UInt64 := (d ||| ((0 : UInt64) - d)) >>> (63 : UInt64)
+  (0 : UInt64) - ((1 : UInt64) - nz)
+
+@[inline, secret]
 private def selectWord4 (wordIdx : @pub UInt64) (o0 o1 o2 o3 : UInt64) : UInt64 :=
-  let m0 : UInt64 := if wordIdx == 0 then 0xFFFFFFFFFFFFFFFF else 0
-  let m1 : UInt64 := if wordIdx == 1 then 0xFFFFFFFFFFFFFFFF else 0
-  let m2 : UInt64 := if wordIdx == 2 then 0xFFFFFFFFFFFFFFFF else 0
-  let m3 : UInt64 := if wordIdx == 3 then 0xFFFFFFFFFFFFFFFF else 0
+  let m0 := eqMask64 wordIdx 0
+  let m1 := eqMask64 wordIdx 1
+  let m2 := eqMask64 wordIdx 2
+  let m3 := eqMask64 wordIdx 3
   (o0 &&& m0) ||| (o1 &&& m1) ||| (o2 &&& m2) ||| (o3 &&& m3)
 
 /-- Derives a single 64-bit BLAKE3-XOF keystream word XORed with `p` and wipes key state. -/
@@ -727,6 +733,233 @@ def selfTestNv1 : Bool :=
       | some _ => false
       | none => true
     ok1 && badKey && badMac
+
+/-! ## 256-Bit Keyed BLAKE3-KDF & `SILO_NV1` v2 AEAD (`Key256`, `@[secret scrub]`) -/
+
+@[secret]
+structure Key256 where
+  k0 : UInt64
+  k1 : UInt64
+  k2 : UInt64
+  k3 : UInt64
+
+def nv2Version : UInt32 := 2
+
+private def nv2DomKdf1 : UInt64 := 0x3146444B5F32564E -- "NV2_KDF1"
+private def nv2DomKdf2 : UInt64 := 0x3246444B5F32564E -- "NV2_KDF2"
+private def nv2DomApp  : UInt64 := 0x5050415F32564E53 -- "SNV2_APP"
+private def nv2DomEnc  : UInt64 := 0x434E455F32564E53 -- "SNV2_ENC"
+private def nv2DomMac  : UInt64 := 0x43414D5F32564E53 -- "SNV2_MAC"
+
+@[inline, secret]
+private def nv256DeriveSubKey (k : @& Key256) (domain : @pub UInt64) :
+    UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 :=
+  let m0 := domain.toUInt32
+  let m1 := (domain >>> 32).toUInt32
+  let (o0, o1, o2, o3) :=
+    b3CompressKeyed4Words
+      k.k0.toUInt32 (k.k0 >>> 32).toUInt32
+      k.k1.toUInt32 (k.k1 >>> 32).toUInt32
+      k.k2.toUInt32 (k.k2 >>> 32).toUInt32
+      k.k3.toUInt32 (k.k3 >>> 32).toUInt32
+      m0 m1 0x32564E53 0 0 0 0 0 0 12 27
+  (o0.toUInt32, (o0 >>> 32).toUInt32, o1.toUInt32, (o1 >>> 32).toUInt32,
+   o2.toUInt32, (o2 >>> 32).toUInt32, o3.toUInt32, (o3 >>> 32).toUInt32)
+
+/-- Derives one 64-bit word (`wordIdx` in `0..3`) of the stage-1 256-bit key from Vault PIN + LUN0 GPT DiskGUID. -/
+@[export silo_vault_kdf_pin_guid_word, noinline, secret scrub]
+def nv256KdfPinGuidWordKernel (pin0 pin1 : UInt64) (guid0 guid1 wordIdx : @pub UInt64) : UInt64 :=
+  let (o0, o1, o2, o3) :=
+    b3CompressKeyed4Words
+      nvSalt0.toUInt32 (nvSalt0 >>> 32).toUInt32
+      nvSalt1.toUInt32 (nvSalt1 >>> 32).toUInt32
+      nvSalt2.toUInt32 (nvSalt2 >>> 32).toUInt32
+      nvSalt3.toUInt32 (nvSalt3 >>> 32).toUInt32
+      pin0.toUInt32 (pin0 >>> 32).toUInt32
+      pin1.toUInt32 (pin1 >>> 32).toUInt32
+      guid0.toUInt32 (guid0 >>> 32).toUInt32
+      guid1.toUInt32 (guid1 >>> 32).toUInt32
+      0 32 27
+  declassify% "nv2 kdf1 w" (selectWord4 wordIdx o0 o1 o2 o3)
+
+/-- Mixes a 256-bit chaining key `cv` with a 256-bit second key/context `mix` and public domain separator. -/
+@[noinline, secret scrub]
+def nv256KdfMixWordKernel (cv mix : @& Key256) (domain wordIdx : @pub UInt64) : UInt64 :=
+  let (o0, o1, o2, o3) :=
+    b3CompressKeyed4Words
+      cv.k0.toUInt32 (cv.k0 >>> 32).toUInt32
+      cv.k1.toUInt32 (cv.k1 >>> 32).toUInt32
+      cv.k2.toUInt32 (cv.k2 >>> 32).toUInt32
+      cv.k3.toUInt32 (cv.k3 >>> 32).toUInt32
+      mix.k0.toUInt32 (mix.k0 >>> 32).toUInt32
+      mix.k1.toUInt32 (mix.k1 >>> 32).toUInt32
+      mix.k2.toUInt32 (mix.k2 >>> 32).toUInt32
+      mix.k3.toUInt32 (mix.k3 >>> 32).toUInt32
+      domain.toUInt32 32 27
+  declassify% "nv2 kdf2 w" (selectWord4 wordIdx o0 o1 o2 o3)
+
+/-- Derives a single 64-bit BLAKE3-XOF keystream word XORed with `p` using 256-bit `Key256`. -/
+@[noinline, secret scrub]
+def nv256XofXorWordKernel (k : @& Key256) (nonce ctr wordIdx p : @pub UInt64) : UInt64 :=
+  let (k0, k1, k2, k3, k4, k5, k6, k7) := nv256DeriveSubKey k nv2DomEnc
+  let (o0, o1, o2, o3) :=
+    b3CompressKeyed4Words k0 k1 k2 k3 k4 k5 k6 k7
+      nonce.toUInt32 (nonce >>> 32).toUInt32 0x4E563258 0 0 0 0 0 ctr.toUInt32 12 27
+  let w := selectWord4 wordIdx o0 o1 o2 o3
+  declassify% "nv2 xof w" (w ^^^ p)
+
+/-- Computes one 64-bit word (`wordIdx` in `0..3`) of the 256-bit BLAKE3-MAC tag over `h` using `Key256`. -/
+@[noinline, secret scrub]
+def nv256MacSignWordKernel (k : @& Key256) (h : @& Words4) (wordIdx : @pub UInt64) : UInt64 :=
+  let (k0, k1, k2, k3, k4, k5, k6, k7) := nv256DeriveSubKey k nv2DomMac
+  let (o0, o1, o2, o3) :=
+    b3CompressKeyed4Words k0 k1 k2 k3 k4 k5 k6 k7
+      h.w0.toUInt32 (h.w0 >>> 32).toUInt32
+      h.w1.toUInt32 (h.w1 >>> 32).toUInt32
+      h.w2.toUInt32 (h.w2 >>> 32).toUInt32
+      h.w3.toUInt32 (h.w3 >>> 32).toUInt32
+      0 32 27
+  declassify% "nv2 mac w" (selectWord4 wordIdx o0 o1 o2 o3)
+
+/-- Constant-time 256-bit BLAKE3-MAC verification inside `@[secret scrub]` using `Key256`. Returns `1` iff valid. -/
+@[noinline, secret scrub]
+def nv256MacVerifyKernel (k : @& Key256) (h t : @& Words4) : UInt64 :=
+  let (k0, k1, k2, k3, k4, k5, k6, k7) := nv256DeriveSubKey k nv2DomMac
+  let (o0, o1, o2, o3) :=
+    b3CompressKeyed4Words k0 k1 k2 k3 k4 k5 k6 k7
+      h.w0.toUInt32 (h.w0 >>> 32).toUInt32
+      h.w1.toUInt32 (h.w1 >>> 32).toUInt32
+      h.w2.toUInt32 (h.w2 >>> 32).toUInt32
+      h.w3.toUInt32 (h.w3 >>> 32).toUInt32
+      0 32 27
+  let diff := (o0 ^^^ t.w0) ||| (o1 ^^^ t.w1) ||| (o2 ^^^ t.w2) ||| (o3 ^^^ t.w3)
+  declassify% "nv2 mac ct verify" (CT.isZero64 diff)
+
+/-- Derives the 4 64-bit words of the 256-bit `SILO_NV1` master key via BLAKE3-KDF. -/
+def deriveMasterKey256Words (pin0 pin1 guid0 guid1 : UInt64) (hasKek : Bool) (kek : @& Key256) :
+    UInt64 × UInt64 × UInt64 × UInt64 :=
+  let s0 := nv256KdfPinGuidWordKernel pin0 pin1 guid0 guid1 0
+  let s1 := nv256KdfPinGuidWordKernel pin0 pin1 guid0 guid1 1
+  let s2 := nv256KdfPinGuidWordKernel pin0 pin1 guid0 guid1 2
+  let s3 := nv256KdfPinGuidWordKernel pin0 pin1 guid0 guid1 3
+  let cv : @* Key256 := ⟨s0, s1, s2, s3⟩
+  let dom : UInt64 := if hasKek then nv2DomKdf2 else nv2DomKdf1
+  let k0 := nv256KdfMixWordKernel cv kek dom 0
+  let k1 := nv256KdfMixWordKernel cv kek dom 1
+  let k2 := nv256KdfMixWordKernel cv kek dom 2
+  let k3 := nv256KdfMixWordKernel cv kek dom 3
+  (k0, k1, k2, k3)
+
+/-- Derives a 256-bit `SILO_NV1` master key via BLAKE3-KDF from Vault PIN + LUN0 GPT DiskGUID + Trusty KEK. -/
+def deriveMasterKey256WithKek (pin0 pin1 guid0 guid1 : UInt64) (hasKek : Bool) (kek : @& Key256) : @* Key256 :=
+  let (k0, k1, k2, k3) := deriveMasterKey256Words pin0 pin1 guid0 guid1 hasKek kek
+  ⟨k0, k1, k2, k3⟩
+
+/-- Derives a 256-bit `SILO_NV1` master key via BLAKE3-KDF from Vault PIN + LUN0 GPT DiskGUID (without Trusty KEK). -/
+def deriveMasterKey256 (pin0 pin1 guid0 guid1 : UInt64) : @* Key256 :=
+  let zeroKek : @* Key256 := ⟨0, 0, 0, 0⟩
+  deriveMasterKey256WithKek pin0 pin1 guid0 guid1 false zeroKek
+
+/-- Derives a per-`appId` isolated 256-bit `SILO_NV1` slab key from `master` and `appIdHash`. -/
+def deriveSubKey256 (master : @& Key256) (ctx : @& Words4) (domain : UInt64 := nv2DomApp) : @* Key256 :=
+  let ctxKey : @* Key256 := ⟨ctx.w0, ctx.w1, ctx.w2, ctx.w3⟩
+  let k0 := nv256KdfMixWordKernel master ctxKey domain 0
+  let k1 := nv256KdfMixWordKernel master ctxKey domain 1
+  let k2 := nv256KdfMixWordKernel master ctxKey domain 2
+  let k3 := nv256KdfMixWordKernel master ctxKey domain 3
+  ⟨k0, k1, k2, k3⟩
+
+/-- Seals `plaintext` (`<= 4032` B) into a 4096-byte `SILO_NV1` v2 block with a 256-bit key `Key256`. -/
+def sealNv1Block256 (key : @& Key256) (nonce : UInt64) (seq : UInt32) (pt : @& ByteArray) : Option ByteArray := Id.run do
+  if pt.size > nv1MaxPtBytes then return none
+  let mut blk := mkZeroByteArray nv1BlockBytes
+  blk := setU64LeAt blk 0 nv1Magic
+  blk := setU32LeAt blk 8 nv2Version
+  blk := setU32LeAt blk 12 seq
+  blk := setU64LeAt blk 16 nonce
+  blk := setU32LeAt blk 24 pt.size.toUInt32
+  let numChunks := (pt.size + 31) / 32
+  for ci in [:numChunks] do
+    let off := ci * 32
+    let p0 := b3WordFromBytes pt (off + 0)  pt.size
+    let p1 := b3WordFromBytes pt (off + 8)  pt.size
+    let p2 := b3WordFromBytes pt (off + 16) pt.size
+    let p3 := b3WordFromBytes pt (off + 24) pt.size
+    let c0 := nv256XofXorWordKernel key nonce ci.toUInt64 0 p0
+    let c1 := nv256XofXorWordKernel key nonce ci.toUInt64 1 p1
+    let c2 := nv256XofXorWordKernel key nonce ci.toUInt64 2 p2
+    let c3 := nv256XofXorWordKernel key nonce ci.toUInt64 3 p3
+    let dst := nv1HdrBytes + off
+    blk := setU64LeAt blk (dst + 0)  c0
+    blk := setU64LeAt blk (dst + 8)  c1
+    blk := setU64LeAt blk (dst + 16) c2
+    blk := setU64LeAt blk (dst + 24) c3
+  let hc := crc32cSlice blk 0 28 ^^^ crc32cSlice blk nv1HdrBytes (nv1BlockBytes - nv1HdrBytes - 32)
+  blk := setU32LeAt blk 28 hc
+  let dig := b3HashPublicBytes blk nv1TagOff
+  let t0 := nv256MacSignWordKernel key dig 0
+  let t1 := nv256MacSignWordKernel key dig 1
+  let t2 := nv256MacSignWordKernel key dig 2
+  let t3 := nv256MacSignWordKernel key dig 3
+  blk := setU64LeAt blk (nv1TagOff + 0)  t0
+  blk := setU64LeAt blk (nv1TagOff + 8)  t1
+  blk := setU64LeAt blk (nv1TagOff + 16) t2
+  blk := setU64LeAt blk (nv1TagOff + 24) t3
+  return some blk
+
+/-- Verifies `SILO_NV1` v2 magic, version, CRC32C, and constant-time 256-bit BLAKE3-MAC, then decrypts. -/
+def openNv1Block256 (key : @& Key256) (blk : @& ByteArray) : Option (UInt32 × ByteArray) := Id.run do
+  if blk.size != nv1BlockBytes then return none
+  if SiloPlatform.read64Le blk 0 != nv1Magic then return none
+  if SiloPlatform.read32Le blk 8 != nv2Version then return none
+  let seq := SiloPlatform.read32Le blk 12
+  let nonce := SiloPlatform.read64Le blk 16
+  let ptLen := (SiloPlatform.read32Le blk 24).toNat
+  if ptLen > nv1MaxPtBytes then return none
+  let gotCrc := SiloPlatform.read32Le blk 28
+  let expCrc := crc32cSlice blk 0 28 ^^^ crc32cSlice blk nv1HdrBytes (nv1BlockBytes - nv1HdrBytes - 32)
+  if gotCrc != expCrc then return none
+  let dig := b3HashPublicBytes blk nv1TagOff
+  let t0 := SiloPlatform.read64Le blk (nv1TagOff + 0)
+  let t1 := SiloPlatform.read64Le blk (nv1TagOff + 8)
+  let t2 := SiloPlatform.read64Le blk (nv1TagOff + 16)
+  let t3 := SiloPlatform.read64Le blk (nv1TagOff + 24)
+  let tag : Words4 := ⟨t0, t1, t2, t3⟩
+  if nv256MacVerifyKernel key dig tag != 1 then return none
+  let numChunks := (ptLen + 31) / 32
+  let mut out := ByteArray.emptyWithCapacity ptLen
+  for ci in [:numChunks] do
+    let src := nv1HdrBytes + ci * 32
+    let c0 := SiloPlatform.read64Le blk (src + 0)
+    let c1 := SiloPlatform.read64Le blk (src + 8)
+    let c2 := SiloPlatform.read64Le blk (src + 16)
+    let c3 := SiloPlatform.read64Le blk (src + 24)
+    let w0 := nv256XofXorWordKernel key nonce ci.toUInt64 0 c0
+    let w1 := nv256XofXorWordKernel key nonce ci.toUInt64 1 c1
+    let w2 := nv256XofXorWordKernel key nonce ci.toUInt64 2 c2
+    let w3 := nv256XofXorWordKernel key nonce ci.toUInt64 3 c3
+    for wi in [:4] do
+      let w := match wi with | 0 => w0 | 1 => w1 | 2 => w2 | _ => w3
+      for bi in [:8] do
+        if out.size < ptLen then
+          out := out.push ((w >>> (bi * 8).toUInt64).toUInt8)
+  return some (seq, out)
+
+def selfTestNv1_256 : Bool :=
+  let mKey := deriveMasterKey256 0x12345678 0x9ABCDEF0 0x0102030405060708 0x1112131415161718
+  let appCtx := b3HashPublicBytes "com.silo.testapp".toUTF8 16
+  let appKey := deriveSubKey256 mKey appCtx
+  let otherCtx := b3HashPublicBytes "com.silo.other".toUTF8 14
+  let otherKey := deriveSubKey256 mKey otherCtx
+  let pt := "SILO_NV1_V2_256BIT_TEST_2026".toUTF8
+  match sealNv1Block256 appKey 0x1122334455667788 19 pt with
+  | none => false
+  | some blk =>
+    let ok1 := match openNv1Block256 appKey blk with | some (seq, got) => seq == 19 && got == pt | none => false
+    let badApp := match openNv1Block256 otherKey blk with | some _ => false | none => true
+    let tampered := blk.set! 40 ((blk.get! 40) ^^^ 1)
+    let badMac := match openNv1Block256 appKey tampered with | some _ => false | none => true
+    ok1 && badApp && badMac
 
 end Vault
 

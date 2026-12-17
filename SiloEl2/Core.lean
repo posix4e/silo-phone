@@ -482,9 +482,9 @@ private def fmtOptSpan (opt : Option (UInt64 × UInt64)) : String :=
   | some (l0, l1) => Console.hex64Str l0 ++ ".." ++ Console.hex64Str l1
   | none => "none"
 
-private def runLiveUfsProbe (scratchBase : UInt64) (isStallion : Bool) : BaseIO String := do
+private def runLiveUfsProbe (_scratchBase : UInt64) (isStallion : Bool) : BaseIO String := do
   let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
-    (Hal.mkS2mpuWindow 0x84400000 0x00080000) (scratchBase + 0x4400) 0
+    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 2
   let ufsArena := Hal.mkUfsDmaArena 0x84400000
   let cap ← Ufs.probeCaps false
   let st ← Ufs.probeStatus false
@@ -598,7 +598,7 @@ private def runLiveAudioAocProbe (scratchBase : UInt64) (_isStallion : Bool) : B
     " cid=" ++ Console.hex64Str cid00.toUInt64 ++ "/" ++ Console.hex64Str cid10.toUInt64 ++
     " rsv=" ++ Console.hex64Str rsv0.toUInt64 ++ "/" ++ Console.hex64Str ipc0.toUInt64 ++ "\n"
   let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
-    (Hal.mkS2mpuWindow 0x84400000 0x00010000) (scratchBase + 0x4400) 0
+    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 2
   let ufsArena := Hal.mkUfsDmaArena 0x84400000
   let _ ← Ufs.ufsWakeAndLinkup false
   let _ ← Ufs.nopPing false ufsArena
@@ -672,9 +672,9 @@ private def runLiveAudioDump (scratchBase : UInt64) (isStallion : Bool) (sub : U
   else
     return ("AUDIO_CMD ERR unknown_sub\n", ByteArray.emptyWithCapacity 0)
 
-private def runLivePcieProbe (scratchBase : UInt64) : BaseIO String := do
+private def runLivePcieProbe (_scratchBase : UInt64) : BaseIO String := do
   let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
-    (Hal.mkS2mpuWindow 0x84400000 0x00010000) (scratchBase + 0x4400) 0
+    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 2
   let bus := WifiPcie.mkStallionPcie1Bus ()
   let pwr ← WifiPcie.pcie1Powerup false bus
   let bars ← if (pwr >>> 32) != 0 then WifiPcie.pcie1EnumBars false bus else pure 0
@@ -777,7 +777,7 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
     Camera.usbDiagAndCaptureStats ctx.isStallion ctx.scratchBase (← ctx.stRef.get).faultTotal
   else if c == 0x67 then -- 'g': read-only GPT dump
     let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
-      (Hal.mkS2mpuWindow 0x84400000 0x00010000) (ctx.scratchBase + 0x4400) 0
+      (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 2
     let ufsArena := Hal.mkUfsDmaArena 0x84400000
     let _ ← Ufs.ufsWakeAndLinkup false
     let _ ← Ufs.nopPing false ufsArena
@@ -1245,7 +1245,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let cmuHsi2Probe ← Hal.probeRd32 0x13100000
     let pcieWord ←
       if s2Probe != 0xDEADFA17 && cmuHsi2Probe != 0xDEADFA17 then do
-        let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ()) (Hal.mkS2mpuWindow 0x84400000 0x00010000) (scratchBase + 0x4400) 0
+        let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ()) (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 2
         WifiPcie.wifiProbeSafe false
       else pure 0xDEADFA17
     Console.puts scratchBase "HW ColdBoot Probe : ufsCap="; Console.putHex64 scratchBase ufsCap

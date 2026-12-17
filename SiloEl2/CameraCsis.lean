@@ -227,8 +227,13 @@ def wifiDmaStart        : UInt64 := 0x84000000 -- Wi-Fi 7 BCM4390 DMA (2 MiB)
 def wifiDmaEnd          : UInt64 := 0x84200000
 def modemDmaStart       : UInt64 := 0x84200000 -- 5G Modem Exynos 5400 DMA (2 MiB)
 def modemDmaEnd         : UInt64 := 0x84400000
-def camDefaultDmaBase   : UInt64 := 0x84600000 -- Camera RAW10 DMA buffer (4 MiB: 0x84600000..0x84A00000)
-def camDefaultDmaSize   : UInt64 := 0x00400000
+def camDefaultDmaBase   : UInt64 := 0x84600000 -- Camera RAW10 ping-pong DMA window (8 MiB: 0x84600000..0x84E00000)
+def camDefaultDmaSize   : UInt64 := 0x00800000
+def camBufSlotSize      : UInt64 := 0x00400000 -- 4 MiB per ping-pong slot
+def camBuf0Base         : UInt64 := 0x84600000 -- Ping buffer 0 [0x84600000, 0x84A00000)
+def camBuf1Base         : UInt64 := 0x84A00000 -- Pong buffer 1 [0x84A00000, 0x84E00000)
+def trustyDmaStart      : UInt64 := 0x84E00000 -- Trusty TIPC / TLS13 / Beeper / VoiceCall arena
+def trustyDmaEnd        : UInt64 := 0x85000000
 def siloOledFbStart     : UInt64 := 0xFA000000 -- OLED splash framebuffer (32 MiB)
 def siloOledFbEnd       : UInt64 := 0xFC000000
 def camCageAlign2M      : UInt64 := 0x00200000
@@ -483,11 +488,12 @@ def isValidCamDmaCage (dmaBase dmaSize : UInt64) : Bool :=
   let gbStart       := dmaBase >>> 30
   let gbEnd         := (dmaBase + dmaSize - 1) >>> 30
   let sameDramGb    := gbStart == gbEnd && (gbStart == 2 || gbStart == 3 || (gbStart >= 34 && gbStart < 64))
-  let disjointEl2   := (dmaBase + dmaSize <= siloEl2RamStart) || (dmaBase >= siloEl2RamEnd)
-  let disjointWifi  := (dmaBase + dmaSize <= wifiDmaStart) || (dmaBase >= wifiDmaEnd)
-  let disjointModem := (dmaBase + dmaSize <= modemDmaStart) || (dmaBase >= modemDmaEnd)
-  let disjointFb    := (dmaBase + dmaSize <= siloOledFbStart) || (dmaBase >= siloOledFbEnd)
-  alignedBase && alignedSize && noWrap && sameDramGb && disjointEl2 && disjointWifi && disjointModem && disjointFb
+  let disjointEl2    := (dmaBase + dmaSize <= siloEl2RamStart) || (dmaBase >= siloEl2RamEnd)
+  let disjointWifi   := (dmaBase + dmaSize <= wifiDmaStart) || (dmaBase >= wifiDmaEnd)
+  let disjointModem  := (dmaBase + dmaSize <= modemDmaStart) || (dmaBase >= modemDmaEnd)
+  let disjointFb     := (dmaBase + dmaSize <= siloOledFbStart) || (dmaBase >= siloOledFbEnd)
+  let disjointTrusty := (dmaBase + dmaSize <= trustyDmaStart) || (dmaBase >= trustyDmaEnd)
+  alignedBase && alignedSize && noWrap && sameDramGb && disjointEl2 && disjointWifi && disjointModem && disjointFb && disjointTrusty
 
 /-- Least-privilege S2MPU v9 page permission for `BLK_ISPFE` WDMA:
     `MPT_PROT_RW (3)` ONLY inside `[dmaBase, dmaBase + dmaSize)` when valid; `0` everywhere else! -/
@@ -540,7 +546,7 @@ theorem cam_dma_cage_never_exposes_el2_ram
   · simp only [hv, Bool.true_and]
     unfold isValidCamDmaCage at hv
     simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hv
-    have hdisj := hv.1.1.1.2
+    have hdisj := hv.1.1.1.1.2
     rcases hdisj with hle | hge
     · have hnot : ¬ (pa < dmaBase + dmaSize) := fun hlt =>
         Nat.not_lt.mpr (Nat.le_trans hle h1) hlt
@@ -565,26 +571,31 @@ theorem ispfe_pmu_csis_dphy_offsets_verified :
   decide
 
 theorem cam_dma_84600000_disjoint_and_smpt_exact :
-    -- 0x84600000 (4 MiB) is valid and strictly disjoint from EL2, Wi-Fi, Modem, and OLED FB!
+    -- 0x84600000 (8 MiB ping-pong window) is valid and strictly disjoint from EL2, Wi-Fi, Modem, Trusty, and OLED FB!
     isValidCamDmaCage camDefaultDmaBase camDefaultDmaSize = true ∧
+    isValidCamDmaCage camBuf0Base camBufSlotSize = true ∧
+    isValidCamDmaCage camBuf1Base camBufSlotSize = true ∧
     isValidCamDmaCage siloEl2RamStart 0x00200000 = false ∧
     isValidCamDmaCage wifiDmaStart 0x00200000 = false ∧
     isValidCamDmaCage modemDmaStart 0x00200000 = false ∧
+    isValidCamDmaCage trustyDmaStart 0x00200000 = false ∧
     isValidCamDmaCage 0xFAC00000 0x00200000 = false ∧
-    -- Two-level hardware S2MPU v9 walk proves ONLY [0x84600000, 0x84A00000) gets RW (3)
+    -- Two-level hardware S2MPU v9 walk proves ONLY [0x84600000, 0x84E00000) gets RW (3)
     evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x80080000 = 0 ∧ -- EL2 kernel
     evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x84000000 = 0 ∧ -- Wi-Fi DMA
     evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x84200000 = 0 ∧ -- Modem DMA
     evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x845F0000 = 0 ∧ -- page before cam DMA
-    evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x84600000 = 3 ∧ -- Cam DMA start: RW
-    evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x849FFFFF = 3 ∧ -- Cam DMA end: RW
-    evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x84A00000 = 0 ∧ -- page after cam DMA
+    evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x84600000 = 3 ∧ -- Cam buf0 start: RW
+    evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x849FFFFF = 3 ∧ -- Cam buf0 end: RW
+    evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x84A00000 = 3 ∧ -- Cam buf1 start: RW
+    evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x84DFFFFF = 3 ∧ -- Cam buf1 end: RW
+    evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x84E00000 = 0 ∧ -- Trusty SHM: NO_ACCESS
     evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0xFAC00000 = 0 ∧ -- OLED FB
-    -- Exact 64K SMPT words for 0x84600000 (GB 2, offset 0x04600000 -> words 140..147)
+    -- Exact 64K SMPT words for 0x84600000..0x84E00000 (GB 2, offset 0x04600000 -> words 140..155)
     buildCamDmaSmptWord 2 139 camDefaultDmaBase camDefaultDmaSize = 0x11111111 ∧
     buildCamDmaSmptWord 2 140 camDefaultDmaBase camDefaultDmaSize = 0xDDDDDDDD ∧
-    buildCamDmaSmptWord 2 147 camDefaultDmaBase camDefaultDmaSize = 0xDDDDDDDD ∧
-    buildCamDmaSmptWord 2 148 camDefaultDmaBase camDefaultDmaSize = 0x11111111 := by
+    buildCamDmaSmptWord 2 155 camDefaultDmaBase camDefaultDmaSize = 0xDDDDDDDD ∧
+    buildCamDmaSmptWord 2 156 camDefaultDmaBase camDefaultDmaSize = 0x11111111 := by
   decide
 
 theorem raw10_stride_and_csis_register_encoding_exact :
@@ -630,7 +641,7 @@ theorem csis_v8_dcphy_and_wdma_loch_verified :
     (csisCoreLochBase 6 + csisCoreOffHdrStride)   = 0x1C321EC4 ∧
     isSafeIspfeWriteAddr (csisCoreLochBase 6 + csisCoreOffBayerMemFmt) = true ∧
     isSafeIspfeWriteAddr (csisCoreLochBase 6 + csisCoreOffHdrBase0 + 124) = true ∧
-    wdmaCsrMaxAddrLo camDefaultDmaBase camDefaultDmaSize = 0x849FFFE0 ∧
+    wdmaCsrMaxAddrLo camDefaultDmaBase camDefaultDmaSize = 0x84DFFFE0 ∧
     isS2mpuIspfeRegArmed 0xFEDCBA98 0x00000009 0 = true ∧
     isS2mpuIspfeRegArmed 0 0 0xFF = true ∧
     isS2mpuIspfeRegArmed 0 0 0 = false := by
@@ -1281,7 +1292,7 @@ def camCsisS2mpuCage (dmaBasePhys dmaSizeBytes smptPa : UInt64) (allow : UInt32)
 def camCsisInit (sensorSel width height : UInt32) (dstPhys : UInt64) : BaseIO UInt64 := do
   let on ← isIspfePoweredOn
   if !on then return 0xE0
-  if !isValidCamDmaCage dstPhys camDefaultDmaSize then return 0xE1
+  if !isValidCamDmaCage dstPhys camBufSlotSize then return 0xE1
 
   let sel      := sensorSel.toUInt64
   let csisIdx  := decodeSensorSelPort sel
@@ -1495,7 +1506,7 @@ def camCsisReadReg (addr : UInt64) : BaseIO UInt32 := do
 def camCsisWdmaArm (csisIdx width height : UInt32) (dstPhys : UInt64) : BaseIO UInt64 := do
   let on ← isIspfePoweredOn
   if !on then return 0xE0
-  if !isValidCamDmaCage dstPhys camDefaultDmaSize then return 0xE1
+  if !isValidCamDmaCage dstPhys camBufSlotSize then return 0xE1
   let idx := csisIdx.toUInt64
   if idx > 8 then return 0xE2
 
@@ -1628,6 +1639,64 @@ def camCsisWdmaStatus (csisIdx : UInt32) : BaseIO UInt64 := do
   let f5 : UInt64 := if (eb &&& (0x01 : UInt64)) != 0 then 32 else 0  -- EBUF_FULL
   let f6 : UInt64 := if (le &&& (0x3FFF : UInt64)) != 0 then 64 else 0 -- WDMA/IMG_ERR
   let f7 : UInt64 := if (sf &&& (0xFF : UInt64)) != 0 then 128 else 0  -- S2MPU_FAULT
+  let flags : UInt64 := f0 ||| f1 ||| f2 ||| f3 ||| f4 ||| f5 ||| f6 ||| f7
+  return (flags <<< 56) |||
+         ((fcnt.toUInt64 &&& (0xFF : UInt64)) <<< 48) |||
+         ((le &&& (0xFFFF : UInt64)) <<< 32) |||
+         ((sf &&& (0xFF : UInt64)) <<< 24) |||
+         ((lp &&& (0xFF : UInt64)) <<< 16) |||
+         (cmnSrc.toUInt64 &&& (0xFFFF : UInt64))
+
+/-- Polls `LOCH` WDMA status and, if `DMA_DONE` (`0x10`) or `FRAME_DONE` (`0x20`) fired,
+    flips the active `LOCH` DMA target to `nextDstPhys` (`buf0` <-> `buf1`) before re-arming
+    `wdma_config_enable`. Returns the same packed status word as `camCsisWdmaStatus`. -/
+def camCsisWdmaFlipPoll (csisIdx : UInt32) (nextDstPhys : UInt64) : BaseIO UInt64 := do
+  let on ← isIspfePoweredOn
+  if !on then return 0
+  let idx := csisIdx.toUInt64
+  if idx > 8 then return 0
+  let loch : UInt64 := if idx <= 6 then idx else 0
+  let lochBase := csisCoreLochBase loch
+  let cmnSrc   ← hwRead32 csisCoreCmnIntSrc
+  let ebufSrc  ← hwRead32 csisCoreEbufIntSrc
+  let lochProc ← hwRead32 (lochBase + csisCoreOffProcSrc)
+  let lochErr  ← hwRead32 (lochBase + csisCoreOffErrSrc)
+  let fcnt     ← hwRead32 (csisLinkBase idx + csisRegFrmCntCh0)
+  let s2Flt0   ← hwRead32 (s2mpuIspfeS0Base + s2RegFaultStatus)
+  let s2Flt1   ← hwRead32 (s2mpuIspfeS1Base + s2RegFaultStatus)
+  let s2Flt2   ← hwRead32 (s2mpuIspfeS2Base + s2RegFaultStatus)
+  let s2Flt    := s2Flt0 ||| s2Flt1 ||| s2Flt2
+  if lochProc != 0 then hwWrite32 (lochBase + csisCoreOffProcSrc) lochProc
+  if lochErr  != 0 then hwWrite32 (lochBase + csisCoreOffErrSrc)  lochErr
+
+  let lp := lochProc.toUInt64
+  let doneFired := (lp &&& (0x30 : UInt64)) != 0
+  let cfgEn  ← hwRead32 (lochBase + csisCoreOffWdmaCfgEn)
+  let lochEn ← hwRead32 csisCoreLochEn
+  let lochBit : UInt32 := ((1 : UInt64) <<< loch).toUInt32
+  if doneFired && s2Flt == 0 && isValidCamDmaCage nextDstPhys camBufSlotSize then
+    let bayerLo : UInt32 := (nextDstPhys &&& 0xFFFFFFE0).toUInt32
+    let sqLo    : UInt32 := ((nextDstPhys + csisCoreSqOffset) &&& 0xFFFFFFE0).toUInt32
+    let hdrLo   : UInt32 := ((nextDstPhys + csisCoreHdrOffset) &&& 0xFFFFFFE0).toUInt32
+    let paHi    : UInt32 := (nextDstPhys >>> 32).toUInt32
+    hwWrite32 (lochBase + csisCoreOffSqBaseLo) sqLo
+    hwWrite32 (lochBase + csisCoreOffSqBaseHi) paHi
+    stageLochBasesLoop lochBase 0 bayerLo hdrLo paHi
+  if (cfgEn == 0 || doneFired) && (lochEn &&& lochBit) != 0 && s2Flt == 0 then
+    hwWrite32 (lochBase + csisCoreOffWdmaCfgMiss) 0x00000001
+    hwWrite32 (lochBase + csisCoreOffWdmaCfgEn)   0x00000001
+
+  let le := lochErr.toUInt64
+  let eb := ebufSrc.toUInt64
+  let sf := s2Flt.toUInt64
+  let f0 : UInt64 := 1
+  let f1 : UInt64 := if (lp &&& (0x01 : UInt64)) != 0 then 2 else 0
+  let f2 : UInt64 := if (lp &&& (0x02 : UInt64)) != 0 then 4 else 0
+  let f3 : UInt64 := if (lp &&& (0x10 : UInt64)) != 0 then 8 else 0
+  let f4 : UInt64 := if (lp &&& (0x20 : UInt64)) != 0 then 16 else 0
+  let f5 : UInt64 := if (eb &&& (0x01 : UInt64)) != 0 then 32 else 0
+  let f6 : UInt64 := if (le &&& (0x3FFF : UInt64)) != 0 then 64 else 0
+  let f7 : UInt64 := if (sf &&& (0xFF : UInt64)) != 0 then 128 else 0
   let flags : UInt64 := f0 ||| f1 ||| f2 ||| f3 ||| f4 ||| f5 ||| f6 ||| f7
   return (flags <<< 56) |||
          ((fcnt.toUInt64 &&& (0xFF : UInt64)) <<< 48) |||
@@ -1954,9 +2023,11 @@ def selfTestCameraCsis (scratchBase : UInt64) : BaseIO Bool := do
     isValidCamDmaCage camDefaultDmaBase camDefaultDmaSize &&
     !isValidCamDmaCage 0x84000000 0x00400000 &&
     !isValidCamDmaCage 0x84200000 0x00400000 &&
+    !isValidCamDmaCage trustyDmaStart 0x00200000 &&
     evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x84600000 == 3 &&
+    evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x84DFFFFF == 3 &&
     evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x845FFFFF == 0 &&
-    evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x84A00000 == 0 &&
+    evalCamDmaProt camDefaultDmaBase camDefaultDmaSize 0x84E00000 == 0 &&
     w0 == 0xDDDDDDDD && w1 == 0x11111111
   SiloEl2.Console.puts scratchBase "QEMU CamCsis    : "
   if ok then SiloEl2.Console.println scratchBase "PASS (S2MPU-0x84600000/CSIS-v8)"

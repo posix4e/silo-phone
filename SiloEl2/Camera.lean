@@ -14,8 +14,10 @@ namespace SiloEl2
 namespace Camera
 
 def camSmptPa     : UInt64 := 0x844C0000 -- 8 KiB SMPT table for S2MPU_ISPFE (8 KiB-aligned)
-def camDmaBase    : UInt64 := 0x84600000 -- 4 MiB hardware-caged RAW10 DMA arena (0x84600000..0x849FFFFF)
-def camDumpRgbPa  : UInt64 := 0x84A00000 -- 256 KiB RGB24 snapshot staging (0x84A00000..0x84A3FFFF)
+def camDmaBase    : UInt64 := CameraCsis.camBuf0Base -- Ping buffer 0: 0x84600000..0x849FFFFF
+def camBuf1Base   : UInt64 := CameraCsis.camBuf1Base -- Pong buffer 1: 0x84A00000..0x84DFFFFF
+def camDmaWinSize : UInt64 := CameraCsis.camDefaultDmaSize -- 8 MiB S2MPU_ISPFE window (0x84600000..0x84E00000)
+def camDumpRgbPa  : UInt64 := 0x84500000 -- 256 KiB RGB24 snapshot staging (0x84500000..0x8453FFFF, disjoint from ISPFE/Trusty)
 def camRaw10Bytes : UInt64 := 2592000    -- 1920 * 1080 * 5 / 4
 
 initialize viewOpenRef    : IO.Ref Bool   ← IO.mkRef false
@@ -35,6 +37,21 @@ initialize fpsT0MsRef     : IO.Ref UInt64 ← IO.mkRef 0
 initialize pspanRef       : IO.Ref UInt32 ← IO.mkRef 128
 initialize lastNzRef      : IO.Ref Bool   ← IO.mkRef false
 initialize lastDiagRef    : IO.Ref String ← IO.mkRef "CAM IDLE"
+initialize writeBufIdxRef : IO.Ref UInt32 ← IO.mkRef 0
+initialize readyBufIdxRef : IO.Ref UInt32 ← IO.mkRef 0
+
+@[inline] private def bufPaFor (idx : UInt32) : UInt64 :=
+  if (idx &&& 1) == 0 then camDmaBase else camBuf1Base
+
+private def pollAndFlipWdma (port : UInt32) : BaseIO UInt64 := do
+  let curWrite ← writeBufIdxRef.get
+  let nextWrite : UInt32 := curWrite ^^^ 1
+  let wd ← CameraCsis.camCsisWdmaFlipPoll port (bufPaFor nextWrite)
+  let dmaDone := ((wd >>> 56) &&& 0x18) != 0 -- LOCH_DMA_DONE (0x08) | LOCH_FRAME_DONE (0x10)
+  if dmaDone then
+    readyBufIdxRef.set curWrite
+    writeBufIdxRef.set nextWrite
+  return wd
 
 def isViewfinderOpen : BaseIO Bool := viewOpenRef.get
 
@@ -66,10 +83,10 @@ private def armS2mpu : BaseIO UInt64 := do
   if ← s2mpuArmedRef.get then return 0x200000002
   let gb := camDmaBase >>> 30
   for w in [:2048] do
-    let word := CameraCsis.buildCamDmaSmptWord gb w.toUInt64 camDmaBase 0x00400000
+    let word := CameraCsis.buildCamDmaSmptWord gb w.toUInt64 camDmaBase camDmaWinSize
     Hal.wr32 (camSmptPa + w.toUInt64 * 4) word
   Hal.dcacheClean camSmptPa 8192
-  let res ← CameraCsis.camCsisS2mpuCage camDmaBase 0x00400000 camSmptPa 1
+  let res ← CameraCsis.camCsisS2mpuCage camDmaBase camDmaWinSize camSmptPa 1
   if (res >>> 32) == 2 then
     s2mpuArmedRef.set true
   return res
@@ -77,14 +94,16 @@ private def armS2mpu : BaseIO UInt64 := do
 private def clearDmaFrame : BaseIO Unit := do
   Hal.memzero camDmaBase camRaw10Bytes
   Hal.dcacheCivac camDmaBase camRaw10Bytes
+  Hal.memzero camBuf1Base camRaw10Bytes
+  Hal.dcacheCivac camBuf1Base camRaw10Bytes
 
 private partial def waitForFirstFrame (port : UInt32) (fuel : UInt32) : BaseIO (UInt64 × UInt64) := do
   if fuel == 0 then
     let pf ← CameraCsis.camCsisPollFrame port
-    let wd ← CameraCsis.camCsisWdmaStatus port
+    let wd ← pollAndFlipWdma port
     return (pf, wd)
   let pf ← CameraCsis.camCsisPollFrame port
-  let wd ← CameraCsis.camCsisWdmaStatus port
+  let wd ← pollAndFlipWdma port
   let fcnt := ((pf >>> 8) &&& 0xFF)
   let dmaDone := (wd >>> 59) &&& 1
   if fcnt > 0 || dmaDone != 0 then
@@ -118,6 +137,8 @@ def startPipeline (isStallion : Bool) (sel patFlags : UInt32) : BaseIO String :=
   let ponR ← CameraCsis.camCsisPowerOn
   let s2R  ← armS2mpu
   clearDmaFrame
+  writeBufIdxRef.set 0
+  readyBufIdxRef.set 0
   let csisMode : UInt32 := if isStallion then 0x80 + (port &&& 0xF) else csisModeSel port patFlags
   let csisR ← CameraCsis.camCsisInit csisMode 1920 1080 camDmaBase
   let wdmaR ← CameraCsis.camCsisWdmaArm port 1920 1080 camDmaBase
@@ -170,7 +191,8 @@ def stopPipeline : BaseIO Unit := do
 -- Compute coarse histogram p98 span + raw 10-bit stats (`min, max, mean*100, std*100, nz, tot`)
 private def analyzeRaw10Stats (scratchBase : UInt64) :
     BaseIO (Bool × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32 × UInt32) := do
-  Hal.dcacheCivac camDmaBase camRaw10Bytes
+  let rawPa := bufPaFor (← readyBufIdxRef.get)
+  Hal.dcacheCivac rawPa camRaw10Bytes
   let histPa := scratchBase + 0x7000
   Hal.memzero histPa 256 -- 64 * 4 B bins
   let mut mn : UInt32 := 1023
@@ -178,20 +200,14 @@ private def analyzeRaw10Stats (scratchBase : UInt64) :
   let mut sum : UInt64 := 0
   let mut nz : UInt32 := 0
   let mut tot : UInt32 := 0
-  -- Sample 57 x 76 = 4,332 raw pixels across 1920x1080
+  -- Sample 57 x 76 = 4,332 raw pixels across 1920x1080 using aligned UInt64 loads
   for rIdx in [:57] do
     let sy : UInt64 := ((rIdx.toUInt64 * 1080) / 57) &&& (~~~(1 : UInt64))
-    let rowPa := camDmaBase + sy * 2400
+    let rowPa := rawPa + sy * 2400
     for cIdx in [:76] do
       let sx : UInt64 := cIdx.toUInt64 * 24 + 48
       let boff := (sx >>> 2) * 5
-      let b0 := (← Hal.rd8 (rowPa + boff)).toUInt32
-      let b1 := (← Hal.rd8 (rowPa + boff + 1)).toUInt32
-      let b2 := (← Hal.rd8 (rowPa + boff + 2)).toUInt32
-      let b3 := (← Hal.rd8 (rowPa + boff + 3)).toUInt32
-      let b4 := (← Hal.rd8 (rowPa + boff + 4)).toUInt32
-      let w0 := b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24)
-      let u0 := CameraDebayer.raw10Unpack4 w0.toUInt64 b4.toUInt64
+      let u0 ← CameraDebayer.raw10ReadQuartet64 (rowPa + boff)
       let v0 := (u0 &&& 0x3FF).toUInt32
       tot := tot + 1
       if v0 != 0 then
@@ -210,13 +226,12 @@ private def analyzeRaw10Stats (scratchBase : UInt64) :
   let mut absSum : UInt64 := 0
   for rIdx in [:57] do
     let sy : UInt64 := ((rIdx.toUInt64 * 1080) / 57) &&& (~~~(1 : UInt64))
-    let rowPa := camDmaBase + sy * 2400
+    let rowPa := rawPa + sy * 2400
     for cIdx in [:76] do
       let sx : UInt64 := cIdx.toUInt64 * 24 + 48
       let boff := (sx >>> 2) * 5
-      let b0 := (← Hal.rd8 (rowPa + boff)).toUInt32
-      let b4 := (← Hal.rd8 (rowPa + boff + 4)).toUInt32
-      let v0 := (b0 <<< 2) ||| (b4 &&& 3)
+      let u0 ← CameraDebayer.raw10ReadQuartet64 (rowPa + boff)
+      let v0 := (u0 &&& 0x3FF).toUInt32
       let diff := if v0 >= mean then v0 - mean else mean - v0
       absSum := absSum + diff.toUInt64
   let std100 : UInt32 := (((absSum * 125) / tot.toUInt64)).toUInt32 -- ~1.25 * MAD ≈ sigma * 100
@@ -243,85 +258,12 @@ private def vpRect (fb : @& Hal.FbSurface) : (UInt32 × UInt32 × UInt32 × UInt
   let vpY : UInt32 := Oled.trustedTopY + 180
   (vpX, vpY, vpW, vpH)
 
--- Renders 1080p RAW10 into OLED rectangle (`4x` 1216x912 or `3x` 912x684) AND optionally packs 304x228 RGB24 into camDumpRgbPa
+-- Renders 1080p RAW10 from ready ping-pong buffer via unified `CameraDebayer.debayerRaw10Viewport`
 private def debayer1080pFrame
     (fb : @& Hal.FbSurface) (dstX dstY : UInt32) (isFront colorbar dumpRgb : Bool) (pspan : UInt32) :
     BaseIO Unit := do
-  let fbStridePx : UInt64 := fb.stride.toUInt64 >>> 2
-  let scale4 : Bool := fb.width >= 1216 + 64
-  let scaleU : UInt64 := if scale4 then 4 else 3
-  let rotMirror : Bool := isFront
-  let outW : Nat := 304
-  let outH : Nat := 228
-  let mut rgbOff : UInt64 := 0
-  for rIdx in [:outH] do
-    let byU : UInt64 := rIdx.toUInt64
-    let dy : UInt64 := dstY.toUInt64 + byU * scaleU
-    let r0Pa := fb.fbBase + ((dy + 0) * fbStridePx + dstX.toUInt64) * 4
-    let r1Pa := fb.fbBase + ((dy + 1) * fbStridePx + dstX.toUInt64) * 4
-    let r2Pa := fb.fbBase + ((dy + 2) * fbStridePx + dstX.toUInt64) * 4
-    let r3Pa := fb.fbBase + ((dy + 3) * fbStridePx + dstX.toUInt64) * 4
-    for bx in [:outW] do
-      let bxU : UInt64 := bx.toUInt64
-      let sy0 : UInt64 :=
-        if rotMirror then (((303 - bxU) * 1078) / 303) &&& (~~~(1 : UInt64))
-        else ((bxU * 1078) / 303) &&& (~~~(1 : UInt64))
-      let sy : UInt64 := if sy0 == 620 || sy0 == 622 then 618 else sy0
-      let sx : UInt64 := (((227 - byU) * 1916) / 227) &&& (~~~(1 : UInt64))
-      let row0 := camDmaBase + sy * 2400
-      let row1 := row0 + 2400
-      let boff := (sx >>> 2) * 5
-      let k := (sx >>> 1) &&& 1
-      let a0 := (← Hal.rd8 (row0 + boff)).toUInt64
-      let a1 := (← Hal.rd8 (row0 + boff + 1)).toUInt64
-      let a2 := (← Hal.rd8 (row0 + boff + 2)).toUInt64
-      let a3 := (← Hal.rd8 (row0 + boff + 3)).toUInt64
-      let a4 := (← Hal.rd8 (row0 + boff + 4)).toUInt64
-      let b0 := (← Hal.rd8 (row1 + boff)).toUInt64
-      let b1 := (← Hal.rd8 (row1 + boff + 1)).toUInt64
-      let b2 := (← Hal.rd8 (row1 + boff + 2)).toUInt64
-      let b3 := (← Hal.rd8 (row1 + boff + 3)).toUInt64
-      let b4 := (← Hal.rd8 (row1 + boff + 4)).toUInt64
-      let w0 := a0 ||| (a1 <<< 8) ||| (a2 <<< 16) ||| (a3 <<< 24)
-      let w1 := b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24)
-      let u0 := CameraDebayer.raw10Unpack4 w0 a4
-      let u1 := CameraDebayer.raw10Unpack4 w1 b4
-      let sh := k * 32
-      let p00 := (u0 >>> sh) &&& 0x3FF
-      let p01 := (u0 >>> (sh + 16)) &&& 0x3FF
-      let p10 := (u1 >>> sh) &&& 0x3FF
-      let p11 := (u1 >>> (sh + 16)) &&& 0x3FF
-      let ped : UInt64 := if colorbar then 0 else 64
-      let q00 := if p00 > ped then p00 - ped else 0
-      let q01 := if p01 > ped then p01 - ped else 0
-      let q10 := if p10 > ped then p10 - ped else 0
-      let q11 := if p11 > ped then p11 - ped else 0
-      let span64 := pspan.toUInt64
-      let r0 := (q00 * 2 * 255) / span64
-      let g0 := (((q01 + q10) >>> 1) * 255) / span64
-      let b0c := (((q11 * 3) >>> 1) * 255) / span64
-      let r := if r0 > 255 then 255 else r0
-      let g := if g0 > 255 then 255 else g0
-      let b := if b0c > 255 then 255 else b0c
-      let argb : UInt64 := (0xFF000000 : UInt64) ||| (r <<< 16) ||| (g <<< 8) ||| b
-      if scale4 then
-        let argb64 : UInt64 := (argb <<< 32) ||| argb
-        let xOff := bxU * 16
-        Hal.wr64 (r0Pa + xOff) argb64; Hal.wr64 (r0Pa + xOff + 8) argb64
-        Hal.wr64 (r1Pa + xOff) argb64; Hal.wr64 (r1Pa + xOff + 8) argb64
-        Hal.wr64 (r2Pa + xOff) argb64; Hal.wr64 (r2Pa + xOff + 8) argb64
-        Hal.wr64 (r3Pa + xOff) argb64; Hal.wr64 (r3Pa + xOff + 8) argb64
-      else
-        let argb32 : UInt32 := argb.toUInt32
-        let xOff := bxU * 12
-        Hal.wr32 (r0Pa + xOff) argb32; Hal.wr32 (r0Pa + xOff + 4) argb32; Hal.wr32 (r0Pa + xOff + 8) argb32
-        Hal.wr32 (r1Pa + xOff) argb32; Hal.wr32 (r1Pa + xOff + 4) argb32; Hal.wr32 (r1Pa + xOff + 8) argb32
-        Hal.wr32 (r2Pa + xOff) argb32; Hal.wr32 (r2Pa + xOff + 4) argb32; Hal.wr32 (r2Pa + xOff + 8) argb32
-      if dumpRgb then
-        Hal.wr8 (camDumpRgbPa + rgbOff) r.toUInt8
-        Hal.wr8 (camDumpRgbPa + rgbOff + 1) g.toUInt8
-        Hal.wr8 (camDumpRgbPa + rgbOff + 2) b.toUInt8
-        rgbOff := rgbOff + 3
+  let rawPa := bufPaFor (← readyBufIdxRef.get)
+  CameraDebayer.debayerRaw10Viewport rawPa fb dstX dstY isFront colorbar dumpRgb camDumpRgbPa pspan
 
 private def drawButtonBox (fb : @& Hal.FbSurface) (x y w h : UInt32) (title : String) (fill border fg : UInt32) : BaseIO Unit := do
   Oled.fillRect fb x y w h border
@@ -379,7 +321,7 @@ def tickViewfinder (fb : @& Hal.FbSurface) (_isStallion : Bool) (scratchBase : U
   if !(← viewOpenRef.get) || !(← liveOnRef.get) then return ()
   let port ← csisPortRef.get
   let _ ← CameraCsis.camCsisPollFrame port
-  let _ ← CameraCsis.camCsisWdmaStatus port
+  let _ ← pollAndFlipWdma port
   let sel ← sensorSelRef.get
   let pat ← patFlagsRef.get
   let (hasVar, _, _, _, _, _, _, pspan) ← analyzeRaw10Stats scratchBase
@@ -617,7 +559,7 @@ def usbCaptureRgb24Frame (fb : @& Hal.FbSurface) (isStallion : Bool) (scratchBas
     let _ ← startPipeline isStallion sel pat
   let port ← csisPortRef.get
   let _ ← CameraCsis.camCsisPollFrame port
-  let _ ← CameraCsis.camCsisWdmaStatus port
+  let _ ← pollAndFlipWdma port
   let (hasVar, mn, mx, mean100, std100, nz, tot, pspan) ← analyzeRaw10Stats scratchBase
   let (vpX, vpY, _, vpH) := vpRect fb
   debayer1080pFrame fb vpX vpY (sel == 1) ((pat &&& 2) != 0) true pspan

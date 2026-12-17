@@ -49,6 +49,11 @@ def ufsMaxSize         : UInt64 := 0x00200000 -- 2 MiB max UFS DMA window
 def wifiDefaultDmaBase : UInt64 := 0x84000000
 def wifiDefaultDmaSize : UInt64 := 0x00200000
 
+def defaultUfsDmaBase  : UInt64 := 0x84400000
+def defaultUfsDmaSize  : UInt64 := 0x00080000 -- 512 KiB UFS DMA window [0x84400000, 0x84480000)
+def defaultWifiSmptPa  : UInt64 := 0x844D0000 -- 8 KiB SMPT table for HSI2 VID 1 (Wi-Fi)
+def defaultUfsSmptPa   : UInt64 := 0x844D2000 -- 8 KiB SMPT table for HSI2 VID 0 (UFS)
+
 def smptWordsCount   : Nat    := 2048       -- 2048 * 4 B = 8 KiB per 1 GiB slot (64 KiB pages)
 def smptTableBytes   : UInt64 := 0x2000     -- 8 KiB
 
@@ -57,6 +62,9 @@ def smptTableBytes   : UInt64 := 0x2000     -- 8 KiB
 
 @[inline] def mkDefaultWifiWindow (_ : Unit := ()) : @* Hal.S2mpuWindow :=
   Hal.mkS2mpuWindow wifiDefaultDmaBase wifiDefaultDmaSize
+
+@[inline] def mkDefaultUfsWindow (_ : Unit := ()) : @* Hal.S2mpuWindow :=
+  Hal.mkS2mpuWindow defaultUfsDmaBase defaultUfsDmaSize
 
 /-! ## 2. Pure S2MPU v9 HSI2 Address, Validation & SMPT Allowlist Builders -/
 
@@ -177,6 +185,30 @@ def buildUnionSmptWord (gb wordIdx wifiBase wifiSize ufsBase ufsSize : UInt64) :
   (n0 ||| (n1 <<< 4) ||| (n2 <<< 8) ||| (n3 <<< 12) |||
    (n4 <<< 16) ||| (n5 <<< 20) ||| (n6 <<< 24) ||| (n7 <<< 28)).toUInt32
 
+/-- Builds one 32-bit 64 KiB-granularity S2MPU v9 SMPT word for Per-VID Split mode:
+    - `vid == vidPcie1Wifi` (1): RW ONLY inside `[wifiBase, +wifiSize)`.
+    - `vid == vidUfsDefault` (0): RW ONLY inside `[ufsBase, +ufsSize)`. -/
+def buildSplitSmptWord (vid gb wordIdx wifiBase wifiSize ufsBase ufsSize : UInt64) : UInt32 :=
+  let pSize : UInt64 := 0x10000
+  let w0 : UInt64 := ((gb &&& 0x3F) <<< 30) + (wordIdx <<< 19)
+  let w1 : UInt64 := w0 + pSize
+  let w2 : UInt64 := w1 + pSize
+  let w3 : UInt64 := w2 + pSize
+  let w4 : UInt64 := w3 + pSize
+  let w5 : UInt64 := w4 + pSize
+  let w6 : UInt64 := w5 + pSize
+  let w7 : UInt64 := w6 + pSize
+  let n0 : UInt64 := ((hsi2SplitPageProt vid wifiBase wifiSize ufsBase ufsSize w0) <<< 2) ||| 1
+  let n1 : UInt64 := ((hsi2SplitPageProt vid wifiBase wifiSize ufsBase ufsSize w1) <<< 2) ||| 1
+  let n2 : UInt64 := ((hsi2SplitPageProt vid wifiBase wifiSize ufsBase ufsSize w2) <<< 2) ||| 1
+  let n3 : UInt64 := ((hsi2SplitPageProt vid wifiBase wifiSize ufsBase ufsSize w3) <<< 2) ||| 1
+  let n4 : UInt64 := ((hsi2SplitPageProt vid wifiBase wifiSize ufsBase ufsSize w4) <<< 2) ||| 1
+  let n5 : UInt64 := ((hsi2SplitPageProt vid wifiBase wifiSize ufsBase ufsSize w5) <<< 2) ||| 1
+  let n6 : UInt64 := ((hsi2SplitPageProt vid wifiBase wifiSize ufsBase ufsSize w6) <<< 2) ||| 1
+  let n7 : UInt64 := ((hsi2SplitPageProt vid wifiBase wifiSize ufsBase ufsSize w7) <<< 2) ||| 1
+  (n0 ||| (n1 <<< 4) ||| (n2 <<< 8) ||| (n3 <<< 12) |||
+   (n4 <<< 16) ||| (n5 <<< 20) ||| (n6 <<< 24) ||| (n7 <<< 28)).toUInt32
+
 /-- Pure two-level S2MPU v9 hardware lookup model for Shared-VID Union mode. -/
 def evalHsi2UnionProt (wifiBase wifiSize ufsBase ufsSize pa : UInt64) : UInt64 :=
   if !isValidHsi2UnionCage wifiBase wifiSize ufsBase ufsSize then 0
@@ -293,7 +325,13 @@ theorem wifi_ufs_cage_isolation_and_smpt_exact :
     evalHsi2UnionProt 0x90200000 0x00200000 0x90400000 0x00010000 0x90410000 = 0 ∧
     hsi2SplitPageProt vidPcie1Wifi 0x90200000 0x00200000 0x90400000 0x00010000 0x90200000 = 3 ∧
     hsi2SplitPageProt vidPcie1Wifi 0x90200000 0x00200000 0x90400000 0x00010000 0x90400000 = 0 ∧
-    hsi2SplitPageProt vidUfsDefault 0x90200000 0x00200000 0x90400000 0x00010000 0x90400000 = 3 := by
+    hsi2SplitPageProt vidUfsDefault 0x90200000 0x00200000 0x90400000 0x00010000 0x90400000 = 3 ∧
+    -- Split-VID SMPT words strictly isolate VID 1 (Wi-Fi 0x84000000..0x84200000) and VID 0 (UFS 0x84400000..0x84480000)
+    buildSplitSmptWord vidPcie1Wifi 2 128 wifiDefaultDmaBase wifiDefaultDmaSize defaultUfsDmaBase defaultUfsDmaSize = 0xDDDDDDDD ∧
+    buildSplitSmptWord vidPcie1Wifi 2 136 wifiDefaultDmaBase wifiDefaultDmaSize defaultUfsDmaBase defaultUfsDmaSize = 0x11111111 ∧
+    buildSplitSmptWord vidUfsDefault 2 128 wifiDefaultDmaBase wifiDefaultDmaSize defaultUfsDmaBase defaultUfsDmaSize = 0x11111111 ∧
+    buildSplitSmptWord vidUfsDefault 2 136 wifiDefaultDmaBase wifiDefaultDmaSize defaultUfsDmaBase defaultUfsDmaSize = 0xDDDDDDDD ∧
+    buildSplitSmptWord vidUfsDefault 2 137 wifiDefaultDmaBase wifiDefaultDmaSize defaultUfsDmaBase defaultUfsDmaSize = 0x11111111 := by
   decide
 
 /-! ## 4. Hardware `s2mpu_s0_hsi2@0x131F0000` Probe & Live Sandbox Enforcement (`!isQemuVirt`) -/
@@ -378,29 +416,46 @@ def probeHsi2S2mpu (isQemuVirt : Bool) : BaseIO UInt64 := do
          ((l1v0.toUInt64 &&& 0xFF) <<< 8) |||
          (st.toUInt64 &&& 0xFF)
 
-/-- Arms `s2mpu_s0_hsi2@0x131F0000` using a pre-populated 8 KiB SMPT table at `smptPa`:
-    - `enable == 0`: restores safe bypass (`PROT_EN_CLR = 0xFF`, returns `1 << 32`).
-    - `enable == 1`: Shared-VID Union cage across all 8 VIDs (returns `(2 << 32) | gb`).
-    - `enable == 2`: Per-VID Split cage (`VID 1` = Wi-Fi, `VID 0` = UFS, `VID 2..7` = DENY ALL,
-      returns `(3 << 32) | gb`).
-    Rejects ANY window overlapping EL2/Vault RAM or OLED FB with `0xE1` BEFORE touching SMPT/MMIO.
-    All MMIO is strictly gated on `!isQemuVirt`. -/
-def cageHsi2WithSmpt (isQemuVirt : Bool) (wifiWin ufsWin : @& Hal.S2mpuWindow)
-    (smptPa : UInt64) (enable : UInt32) : BaseIO UInt64 := do
+/-- Populates separate 8 KiB SMPT tables for Per-VID Split mode:
+    `smptWifiPa` (`VID 1` = Wi-Fi only) and `smptUfsPa` (`VID 0` = UFS only when `ufsWin.sizeBytes > 0`).
+    Enforces disjointness from EL2/Vault RAM and OLED FB before writing any SMPT word. -/
+def populateSplitSmpt (smptWifiPa smptUfsPa : UInt64) (wifiWin ufsWin : @& Hal.S2mpuWindow) : BaseIO Bool := do
+  if !isValidWifiS2mpuWin wifiWin || !isValidUfsS2mpuWin ufsWin then return false
+  if smptWifiPa == 0 || (smptWifiPa &&& 0x1FFF) != 0 then return false
+  let wifiGb := wifiWin.basePa >>> 30
+  for i in [:smptWordsCount] do
+    let word := buildSplitSmptWord vidPcie1Wifi wifiGb i.toUInt64 wifiWin.basePa wifiWin.sizeBytes ufsWin.basePa ufsWin.sizeBytes
+    Hal.wr32 (smptWifiPa + i.toUInt64 * 4) word
+  Hal.dcacheCivac smptWifiPa smptTableBytes
+  if ufsWin.sizeBytes > 0 then
+    if smptUfsPa == 0 || (smptUfsPa &&& 0x1FFF) != 0 || smptUfsPa == smptWifiPa then return false
+    let ufsGb := ufsWin.basePa >>> 30
+    for i in [:smptWordsCount] do
+      let word := buildSplitSmptWord vidUfsDefault ufsGb i.toUInt64 wifiWin.basePa wifiWin.sizeBytes ufsWin.basePa ufsWin.sizeBytes
+      Hal.wr32 (smptUfsPa + i.toUInt64 * 4) word
+    Hal.dcacheCivac smptUfsPa smptTableBytes
+  return true
+
+/-- Arms `s2mpu_s0_hsi2@0x131F0000` using separate Wi-Fi (`smptWifiPa`) and UFS (`smptUfsPa`) 8 KiB SMPT tables. -/
+def cageHsi2WithSplitSmpt (isQemuVirt : Bool) (wifiWin ufsWin : @& Hal.S2mpuWindow)
+    (smptWifiPa smptUfsPa : UInt64) (enable : UInt32) : BaseIO UInt64 := do
   if enable == 0 then
     if !isQemuVirt then
       Hal.wr32 (s2mpuHsi2Base + s2RegProtEnClr) 0xFF
     return ((1 : UInt64) <<< 32)
 
-  if !isValidHsi2UnionWins wifiWin ufsWin then
+  if !isValidWifiS2mpuWin wifiWin || !isValidUfsS2mpuWin ufsWin then
     return 0xE1
-  if smptPa == 0 || (smptPa &&& 0x1FFF) != 0 then
+  if smptWifiPa == 0 || (smptWifiPa &&& 0x1FFF) != 0 then
+    return 0xE2
+  if enable == 2 && ufsWin.sizeBytes > 0 && (smptUfsPa == 0 || (smptUfsPa &&& 0x1FFF) != 0 || smptUfsPa == smptWifiPa) then
     return 0xE2
 
-  let gb := wifiWin.basePa >>> 30
+  let wifiGb := wifiWin.basePa >>> 30
+  let ufsGb  := ufsWin.basePa >>> 30
   let modeTag : UInt64 := if enable == 2 then 3 else 2
   if isQemuVirt then
-    return (modeTag <<< 32) ||| gb
+    return (modeTag <<< 32) ||| wifiGb
 
   let ver ← Hal.rd32 (s2mpuHsi2Base + s2RegVersion)
   if (ver &&& 0xFFFF0000) != 0x90000000 then return 1
@@ -410,22 +465,40 @@ def cageHsi2WithSmpt (isQemuVirt : Bool) (wifiWin ufsWin : @& Hal.S2mpuWindow)
 
   Hal.wr32 (s2mpuHsi2Base + s2RegCtxCfgVid) cfg
   if enable == 2 then
-    writeAllVidsSplit 0 gb smptPa gb smptPa (ufsWin.sizeBytes > 0)
+    writeAllVidsSplit 0 wifiGb smptWifiPa ufsGb smptUfsPa (ufsWin.sizeBytes > 0)
   else
-    writeAllVidsUnion 0 gb smptPa
+    writeAllVidsUnion 0 wifiGb smptWifiPa
 
   Hal.wr32 (s2mpuHsi2Base + s2RegAllInv) 1
   let ok ← pollIdle 200000
   if !ok then return 3
   enableS2mpuV9 0xFF
-  return (modeTag <<< 32) ||| gb
+  return (modeTag <<< 32) ||| wifiGb
 
-/-- Populates the SMPT table at `smptPa` (when `enable != 0`) and arms `s2mpu_s0_hsi2`.
+/-- Arms `s2mpu_s0_hsi2@0x131F0000` using a pre-populated 8 KiB SMPT table at `smptPa`
+    (for `enable == 2`, `smptPa` holds the Wi-Fi SMPT and `smptPa + 0x2000` holds the UFS SMPT). -/
+def cageHsi2WithSmpt (isQemuVirt : Bool) (wifiWin ufsWin : @& Hal.S2mpuWindow)
+    (smptPa : UInt64) (enable : UInt32) : BaseIO UInt64 := do
+  if enable == 2 then
+    cageHsi2WithSplitSmpt isQemuVirt wifiWin ufsWin smptPa (smptPa + smptTableBytes) 2
+  else
+    if enable != 0 && !isValidHsi2UnionWins wifiWin ufsWin then return 0xE1
+    cageHsi2WithSplitSmpt isQemuVirt wifiWin ufsWin smptPa smptPa enable
+
+/-- Populates the SMPT table(s) at `smptPa` (using 8 KiB for `enable == 1`, or 16 KiB `[smptPa, smptPa + 0x2000)`
+    for `enable == 2` split-VID) and arms `s2mpu_s0_hsi2`.
     Enforces EL2/Vault RAM & OLED FB disjointness before writing any SMPT word. -/
 def cageHsi2 (isQemuVirt : Bool) (wifiWin ufsWin : @& Hal.S2mpuWindow)
     (smptPa : UInt64) (enable : UInt32) : BaseIO UInt64 := do
   if enable == 0 then
     return ← cageHsi2WithSmpt isQemuVirt wifiWin ufsWin 0 0
+  if enable == 2 then
+    if !isValidWifiS2mpuWin wifiWin || !isValidUfsS2mpuWin ufsWin then
+      return 0xE1
+    let smptUfs := smptPa + smptTableBytes
+    if !(← populateSplitSmpt smptPa smptUfs wifiWin ufsWin) then
+      return 0xE2
+    return ← cageHsi2WithSplitSmpt isQemuVirt wifiWin ufsWin smptPa smptUfs 2
   if !isValidHsi2UnionWins wifiWin ufsWin then
     return 0xE1
   if !(← populateUnionSmpt smptPa wifiWin ufsWin) then

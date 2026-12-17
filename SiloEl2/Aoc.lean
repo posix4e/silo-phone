@@ -718,6 +718,53 @@ def sendAudioCtrl (ctrlPhys : UInt64) (svcIdx len : UInt32) : BaseIO UInt64 := d
 
 /-! ## PCM16 Ring Read/Write + 8 kHz <-> 48 kHz Resampling Bridges -/
 
+@[inline] private def pcmSampleMag (s16 : UInt64) : UInt64 :=
+  let s := s16 &&& 0xFFFF
+  if (s &&& 0x8000) != 0 then ((0x10000 - s) &&& 0xFFFF) else s
+
+@[inline] private def peak4FromU64 (w64 peak0 : UInt64) : UInt64 :=
+  let p0 := pcmSampleMag w64
+  let p1 := pcmSampleMag (w64 >>> 16)
+  let p2 := pcmSampleMag (w64 >>> 32)
+  let p3 := pcmSampleMag (w64 >>> 48)
+  let m01 := if p0 > p1 then p0 else p1
+  let m23 := if p2 > p3 then p2 else p3
+  let m := if m01 > m23 then m01 else m23
+  if m > peak0 then m else peak0
+
+private partial def copyAlignedRingSlice (dst src off len peak : UInt64) : BaseIO UInt64 := do
+  if off >= len then return peak
+  let rem := len - off
+  if rem >= 8 && ((dst + off) &&& 7) == 0 && ((src + off) &&& 7) == 0 then
+    let w64 ← Hal.rd64 (src + off)
+    Hal.wr64 (dst + off) w64
+    copyAlignedRingSlice dst src (off + 8) len (peak4FromU64 w64 peak)
+  else if rem >= 8 && ((dst + off) &&& 7) == 0 && ((src + off) &&& 1) == 0 then
+    let s0 ← Hal.rd16 (src + off + 0)
+    let s1 ← Hal.rd16 (src + off + 2)
+    let s2 ← Hal.rd16 (src + off + 4)
+    let s3 ← Hal.rd16 (src + off + 6)
+    let w64 := s0.toUInt64 ||| (s1.toUInt64 <<< 16) ||| (s2.toUInt64 <<< 32) ||| (s3.toUInt64 <<< 48)
+    Hal.wr64 (dst + off) w64
+    copyAlignedRingSlice dst src (off + 8) len (peak4FromU64 w64 peak)
+  else if rem >= 2 && ((dst + off) &&& 1) == 0 && ((src + off) &&& 1) == 0 then
+    let s ← Hal.rd16 (src + off)
+    Hal.wr16 (dst + off) s
+    let mag := pcmSampleMag s.toUInt64
+    let pk := if mag > peak then mag else peak
+    copyAlignedRingSlice dst src (off + 2) len pk
+  else
+    let lo ← Hal.rd8 (src + off)
+    Hal.wr8 (dst + off) lo
+    if off + 1 < len then
+      let hi ← Hal.rd8 (src + off + 1)
+      Hal.wr8 (dst + off + 1) hi
+      let mag := pcmSampleMag (lo.toUInt64 ||| (hi.toUInt64 <<< 8))
+      let pk := if mag > peak then mag else peak
+      copyAlignedRingSlice dst src (off + 2) len pk
+    else
+      return peak
+
 def writeVoipRxFromTxBuf (ctrlPhys : UInt64) (svcIdx numSamples : UInt32) : BaseIO UInt64 := do
   let nSamples := numSamples.toUInt64
   if nSamples == 0 || nSamples > 256 || !isValidAocDramRange ctrlPhys 0x40 then return 0
@@ -743,24 +790,24 @@ def writeVoipRxFromTxBuf (ctrlPhys : UInt64) (svcIdx numSamples : UInt32) : Base
   let ringSz := rSz.toUInt64
   if ringSz < nBytes || (ringSz &&& 1) != 0 || wo.toUInt64 >= ringSz || !isValidAocDramRange ringBase ringSz then return 0
   if aocRingAvailToWrite ringSz bw.toUInt64 br.toUInt64 < nBytes then return 0
-  let mut curWo := wo.toUInt64
-  let mut peak : UInt64 := 0
-  for i in [:nSamples.toNat] do
-    let lo ← txRead8 ((i.toUInt64) <<< 1)
-    let hi ← txRead8 (((i.toUInt64) <<< 1) + 1)
-    let _ ← probeWrite8Aligned (ringBase + curWo) lo
-    let nextWo := aocRingWrapAdd curWo 1 ringSz
-    let _ ← probeWrite8Aligned (ringBase + nextWo) hi
-    curWo := aocRingWrapAdd curWo 2 ringSz
-    let s := lo ||| (hi <<< 8)
-    let mag := if (s &&& 0x8000) != 0 then ((0x10000 - s) &&& 0xFFFF) else s
-    if mag > peak then peak := mag
-  Hal.dcacheCivac ringBase ringSz
+  let txBase ← SipPhone.txBufBaseRef.get
+  let woU := wo.toUInt64
+  let firstBytes := if woU + nBytes <= ringSz then nBytes else ringSz - woU
+  let secondBytes := nBytes - firstBytes
+  let peak0 ← copyAlignedRingSlice (ringBase + woU) txBase 0 firstBytes 0
+  let peak ←
+    if secondBytes > 0 then
+      copyAlignedRingSlice ringBase (txBase + firstBytes) 0 secondBytes peak0
+    else pure peak0
+  let curWo := aocRingWrapAdd woU nBytes ringSz
+  Hal.dcacheClean (ringBase + woU) firstBytes
+  if secondBytes > 0 then
+    Hal.dcacheClean ringBase secondBytes
   Hal.dmb
   let newBw := (bw.toUInt64 + nBytes) &&& 0xFFFFFFFF
-  let _ ← probeWrite32 (dirPa + aocSvcOffBytesWr) newBw.toUInt32
-  let _ ← probeWrite32 (dirPa + aocSvcOffWrOff) curWo.toUInt32
-  Hal.dcacheCivac dirPa aocSvcDirStride
+  Hal.wr32 (dirPa + aocSvcOffBytesWr) newBw.toUInt32
+  Hal.wr32 (dirPa + aocSvcOffWrOff) curWo.toUInt32
+  Hal.dcacheClean dirPa aocSvcDirStride
   Hal.dmb
   let vu := (pcmPeakToVu peak.toUInt32).toUInt64
   return okBit ||| (vu <<< 48) ||| (peak <<< 32) ||| nSamples
@@ -801,27 +848,27 @@ def readVoipTxToRxBuf (ctrlPhys : UInt64) (svcIdx maxSamples : UInt32) : BaseIO 
   let takeSamples := if availSamples > mSamples then mSamples else availSamples
   if takeSamples == 0 then
     if diff > ringSz then
-      let _ ← probeWrite32 (dirPa + aocSvcOffBytesRd) curBr.toUInt32
-      let _ ← probeWrite32 (dirPa + aocSvcOffRdOff) curRo.toUInt32
-      Hal.dcacheCivac dirPa aocSvcDirStride
+      Hal.wr32 (dirPa + aocSvcOffBytesRd) curBr.toUInt32
+      Hal.wr32 (dirPa + aocSvcOffRdOff) curRo.toUInt32
+      Hal.dcacheClean dirPa aocSvcDirStride
     return okBit
-  Hal.dcacheCivac ringBase ringSz
-  let mut rOffCur := curRo
-  let mut peak : UInt64 := 0
-  for i in [:takeSamples.toNat] do
-    let lo ← probeRead8Aligned (ringBase + rOffCur)
-    let hi ← probeRead8Aligned (ringBase + aocRingWrapAdd rOffCur 1 ringSz)
-    rOffCur := aocRingWrapAdd rOffCur 2 ringSz
-    rxWrite8 ((i.toUInt64) <<< 1) lo
-    rxWrite8 (((i.toUInt64) <<< 1) + 1) hi
-    let s := lo ||| (hi <<< 8)
-    let mag := if (s &&& 0x8000) != 0 then ((0x10000 - s) &&& 0xFFFF) else s
-    if mag > peak then peak := mag
   let takeBytes := takeSamples <<< 1
+  let firstBytes := if curRo + takeBytes <= ringSz then takeBytes else ringSz - curRo
+  let secondBytes := takeBytes - firstBytes
+  Hal.dcacheCivac (ringBase + curRo) firstBytes
+  if secondBytes > 0 then
+    Hal.dcacheCivac ringBase secondBytes
+  let rxBase ← SipPhone.rxBufBaseRef.get
+  let peak0 ← copyAlignedRingSlice rxBase (ringBase + curRo) 0 firstBytes 0
+  let peak ←
+    if secondBytes > 0 then
+      copyAlignedRingSlice (rxBase + firstBytes) ringBase 0 secondBytes peak0
+    else pure peak0
+  let rOffCur := aocRingWrapAdd curRo takeBytes ringSz
   let newBr := (curBr + takeBytes) &&& 0xFFFFFFFF
-  let _ ← probeWrite32 (dirPa + aocSvcOffBytesRd) newBr.toUInt32
-  let _ ← probeWrite32 (dirPa + aocSvcOffRdOff) rOffCur.toUInt32
-  Hal.dcacheCivac dirPa aocSvcDirStride
+  Hal.wr32 (dirPa + aocSvcOffBytesRd) newBr.toUInt32
+  Hal.wr32 (dirPa + aocSvcOffRdOff) rOffCur.toUInt32
+  Hal.dcacheClean dirPa aocSvcDirStride
   Hal.dmb
   let vu := (pcmPeakToVu peak.toUInt32).toUInt64
   return okBit ||| (vu <<< 48) ||| (peak <<< 32) ||| takeSamples
@@ -906,7 +953,7 @@ private def sendInCtrl (len : UInt32) : BaseIO UInt64 := do
     22-TLV for `stallion` (`0x61302`) or `komodo` (`0x40802`), loads via GSA (`cmd 90`),
     starts via Trusty `hwmgr.aoc` (`GSA_AOC_START`), waits for `0xA0C00A0C`, and resolves
     all named AoC audio services. -/
-def bootAocFromUfs (scratchBase : UInt64) (isStallion : Bool) : BaseIO String := do
+def bootAocFromUfs (_scratchBase : UInt64) (isStallion : Bool) : BaseIO String := do
   let st0 ← aocStateRef.get
   if st0.ready && st0.bootSummary != "" then
     return st0.bootSummary
@@ -915,7 +962,7 @@ def bootAocFromUfs (scratchBase : UInt64) (isStallion : Bool) : BaseIO String :=
   if pdSt == faultSentinel || (pdSt &&& 1) == 0 then
     return "AOC BOOT: ERR pd_aoc=" ++ Console.hex64Str pdSt.toUInt64 ++ "\n"
   let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
-    (Hal.mkS2mpuWindow 0x84400000 0x00080000) (scratchBase + 0x4400) 0
+    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 2
   let ufsArena := Hal.mkUfsDmaArena 0x84400000
   let extWorkPa : UInt64 := 0x84420000
   let stage256kPa : UInt64 := 0x84440000
@@ -944,12 +991,21 @@ def bootAocFromUfs (scratchBase : UInt64) (isStallion : Bool) : BaseIO String :=
     | none => pure none
   let some (va0, _) := lpVa | return "AOC BOOT: ERR no_vendor_a\n"
   let tUfs ← Hal.timeMs
-  let some (imgSz, hRead, bRead) ← Ext4.readPathPairFast false ufsArena 0 va0
-      extWorkPa stage256kPa hdrPa 0x1000 aocReserveBase aocReserveSize "firmware/aoc.bin"
+  let some (_, aocIno) ← Ext4.resolvePathInode false ufsArena 0 va0 "firmware/aoc.bin" extWorkPa
     | return "AOC BOOT: ERR no_aoc_bin\n"
-  if imgSz < aocMinFwSize || imgSz > aocReserveSize || hRead < 0x1000 then
+  if !(← Ext4.readPartitionBlock false ufsArena 0 va0 0 extWorkPa) then
+    return "AOC BOOT: ERR no_aoc_bin\n"
+  let sb ← Ext4.parseSuperInfo extWorkPa
+  if !sb.isValid then return "AOC BOOT: ERR no_aoc_bin\n"
+  let some imgSz ← Ext4.prepareInodeFast false ufsArena 0 va0 sb aocIno extWorkPa
+    | return "AOC BOOT: ERR no_aoc_bin\n"
+  if imgSz < aocMinFwSize || imgSz > aocReserveSize then
+    return "AOC BOOT: ERR bad_hdr=" ++ Nat.repr imgSz.toNat ++ "/0\n"
+  let hRead ← Ext4.readLoadedInodeSliceFast false ufsArena 0 va0 extWorkPa stage256kPa hdrPa 0 0x1000
+  if hRead < 0x1000 then
     return "AOC BOOT: ERR bad_hdr=" ++ Nat.repr imgSz.toNat ++ "/" ++ Nat.repr hRead.toNat ++ "\n"
   let bodySz := imgSz - 0x1000
+  let bRead ← Ext4.readLoadedInodeSliceFast false ufsArena 0 va0 extWorkPa stage256kPa aocReserveBase 0x1000 bodySz
   if bRead < bodySz then
     return "AOC BOOT: ERR short_body=" ++ Nat.repr bRead.toNat ++ "/" ++ Nat.repr bodySz.toNat ++ "\n"
   let tRead ← Hal.timeMs

@@ -2,6 +2,7 @@ import SiloPlatform.Types
 import SiloEl2.Hal
 import SiloEl2.Console
 import SiloEl2.Stage2
+import SiloEl2.Drbg
 import SiloEl2.WifiKexec
 import SiloEl2.Beeper
 
@@ -42,7 +43,6 @@ def defaultMempoolSpkiPin : ByteArray := ByteArray.mk #[
 ]
 
 initialize winnowActiveRef : IO.Ref Bool ← IO.mkRef false
-initialize rngStateRef     : IO.Ref UInt64 ← IO.mkRef 0x9E3779B97F4A7C15
 initialize kvStoreRef      : IO.Ref (List (String × ByteArray)) ← IO.mkRef []
 initialize kvDirtyRef      : IO.Ref Bool ← IO.mkRef false
 initialize dnsCacheRef     : IO.Ref (String × UInt32 × UInt64) ← IO.mkRef ("", 0, 0)
@@ -58,12 +58,6 @@ private def copyBytes (ba : @& ByteArray) : ByteArray := Id.run do
   for i in [:ba.size] do
     out := out.push (ba.get! i)
   return out
-
-private def splitmix64Step (x0 : UInt64) : UInt64 × UInt64 :=
-  let s := x0 + 0x9E3779B97F4A7C15
-  let z1 := (s ^^^ (s >>> 30)) * 0xBF58476D1CE4E5B9
-  let z2 := (z1 ^^^ (z1 >>> 27)) * 0x94D049BB133111EB
-  (s, z2 ^^^ (z2 >>> 31))
 
 private def kvLookup (k : String) : List (String × ByteArray) → Option ByteArray
   | [] => none
@@ -88,21 +82,7 @@ def handleHvcRng (sharedBase count : UInt64) : BaseIO UInt64 := do
   let n := if count > 64 then 64 else count.toNat
   if n == 0 then return 0
   let buf := sharedBase + winnowRngShmOff
-  let t0 ← Hal.cntpct
-  let tMs ← Hal.timeMs
-  let mut st := (← rngStateRef.get) ^^^ t0 ^^^ (tMs <<< 17)
-  let mut written := 0
-  while written < n do
-    let c ← Hal.cntpct
-    st := st ^^^ (c * 0xD6E8FEB86659FD93)
-    let (ns, w) := splitmix64Step st
-    st := ns
-    for j in [:8] do
-      if written < n then
-        let b := ((w >>> (j.toUInt64 * 8)) &&& 0xFF).toUInt8
-        Hal.wr8 (buf + written.toUInt64) b
-        written := written + 1
-  rngStateRef.set st
+  Drbg.fillPhys buf n.toUInt64 sharedBase count
   Hal.dcacheCivac buf 64
   return n.toUInt64
 

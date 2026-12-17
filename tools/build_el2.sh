@@ -86,6 +86,7 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/WifiBoot.c"
   ".lake/build/ir/SiloEl2/Stage2.c"
   ".lake/build/ir/SiloEl2/Vault.c"
+  ".lake/build/ir/SiloEl2/Drbg.c"
   ".lake/build/ir/SiloEl2/WifiKexec.c"
   ".lake/build/ir/SiloEl2/Tls13.c"
   ".lake/build/ir/SiloEl2/ModemPcie.c"

@@ -4,6 +4,7 @@ import SiloEl2.Console
 import SiloEl2.WifiWpa
 import SiloEl2.WifiKexec
 import SiloEl2.Tls13
+import SiloEl2.Drbg
 import SiloEl2.Modem
 import SiloEl2.Beeper
 import SiloEl2.SipPhone
@@ -91,6 +92,110 @@ initialize rtpTsRef             : IO.Ref UInt32 ← IO.mkRef 0
 initialize lastRtpTxMsRef       : IO.Ref UInt64 ← IO.mkRef 0
 initialize lastRingMsRef        : IO.Ref UInt64 ← IO.mkRef 0
 initialize lastElapsedTickMsRef : IO.Ref UInt64 ← IO.mkRef 0
+
+-- Adaptive 2-4 frame (40-80 ms) RTP downlink jitter buffer
+def jitterCapFrames : Nat := 4
+def jitterMinTarget : Nat := 2
+def jitterMaxTarget : Nat := 4
+
+structure JitterSlot where
+  valid    : Bool      := false
+  seq      : UInt16    := 0
+  nSamples : UInt32    := 0
+  pcm      : ByteArray := ByteArray.emptyWithCapacity 0
+  deriving Inhabited
+
+structure JitterSlots4 where
+  s0 : JitterSlot := {}
+  s1 : JitterSlot := {}
+  s2 : JitterSlot := {}
+  s3 : JitterSlot := {}
+  deriving Inhabited
+
+structure RtpJitterState where
+  started     : Bool   := false
+  primed      : Bool   := false
+  nextPlaySeq : UInt16 := 0
+  targetDepth : Nat    := jitterMinTarget
+  buffered    : Nat    := 0
+  dropped     : UInt32 := 0
+  underruns   : UInt32 := 0
+  slots       : JitterSlots4 := {}
+  deriving Inhabited
+
+initialize rtpJitterRef : IO.Ref RtpJitterState ← IO.mkRef {}
+
+/-- Drift-free 20 ms RTP TX anchor: advances `lastTx += 20` on each tick while clamping
+    stalls `> 80 ms` to `now` to prevent large catch-up bursts. -/
+def advanceRtpTxAnchor (lastTx now : UInt64) : Bool × UInt64 :=
+  if lastTx == 0 then (true, now)
+  else if now < lastTx + 20 then (false, lastTx)
+  else if now - lastTx > 80 then (true, now)
+  else (true, lastTx + 20)
+
+private def getSlot (slots : JitterSlots4) (idx : Nat) : JitterSlot :=
+  match idx &&& 3 with
+  | 0 => slots.s0
+  | 1 => slots.s1
+  | 2 => slots.s2
+  | _ => slots.s3
+
+private def setSlot (slots : JitterSlots4) (idx : Nat) (v : JitterSlot) : JitterSlots4 :=
+  match idx &&& 3 with
+  | 0 => { slots with s0 := v }
+  | 1 => { slots with s1 := v }
+  | 2 => { slots with s2 := v }
+  | _ => { slots with s3 := v }
+
+private def countValidSlots (slots : JitterSlots4) : Nat :=
+  (if slots.s0.valid then 1 else 0) +
+  (if slots.s1.valid then 1 else 0) +
+  (if slots.s2.valid then 1 else 0) +
+  (if slots.s3.valid then 1 else 0)
+
+def jitterPushPure (jb : RtpJitterState) (seq : UInt16) (nSamples : UInt32) (pcm : ByteArray) : RtpJitterState :=
+  if nSamples == 0 || pcm.size == 0 then jb
+  else
+    let slotIdx := seq.toNat &&& 3
+    let ent : JitterSlot := { valid := true, seq := seq, nSamples := nSamples, pcm := pcm }
+    if !jb.started then
+      let slots := setSlot {} slotIdx ent
+      { started := true, primed := false, nextPlaySeq := seq, targetDepth := jitterMinTarget,
+        buffered := 1, dropped := jb.dropped, underruns := jb.underruns, slots := slots }
+    else
+      let diff := (seq - jb.nextPlaySeq).toNat -- wrapping mod 65536
+      if diff >= 0x8000 then
+        -- Late or duplicate frame behind playout head: drop and adapt target up toward 4 frames (80 ms)
+        let tgt := if jb.targetDepth < jitterMaxTarget then jb.targetDepth + 1 else jitterMaxTarget
+        { jb with targetDepth := tgt, dropped := jb.dropped + 1 }
+      else if diff >= jitterCapFrames then
+        -- Large forward jump (> 80 ms): resynchronize buffer to new sequence
+        let slots := setSlot {} slotIdx ent
+        { jb with primed := false, nextPlaySeq := seq, buffered := 1, slots := slots }
+      else
+        let prev := getSlot jb.slots slotIdx
+        let slots := setSlot jb.slots slotIdx ent
+        let cnt := if prev.valid && prev.seq == seq then jb.buffered else countValidSlots slots
+        let primed' := jb.primed || cnt >= jb.targetDepth
+        { jb with primed := primed', buffered := cnt, slots := slots }
+
+def jitterPopPure (jb : RtpJitterState) : Option JitterSlot × RtpJitterState :=
+  if !jb.started || !jb.primed then (none, jb)
+  else
+    let slotIdx := jb.nextPlaySeq.toNat &&& 3
+    let cur := getSlot jb.slots slotIdx
+    let nextSeq : UInt16 := jb.nextPlaySeq + 1
+    if cur.valid && cur.seq == jb.nextPlaySeq then
+      let slots := setSlot jb.slots slotIdx {}
+      let cnt := countValidSlots slots
+      (some cur, { jb with nextPlaySeq := nextSeq, buffered := cnt, slots := slots })
+    else
+      let tgt := if jb.targetDepth < jitterMaxTarget then jb.targetDepth + 1 else jitterMaxTarget
+      let primed' := jb.buffered > 0
+      (none, { jb with nextPlaySeq := nextSeq, primed := primed', targetDepth := tgt, underruns := jb.underruns + 1 })
+
+private def resetJitterBuffer : BaseIO Unit :=
+  rtpJitterRef.set {}
 
 -- UI / Audio flags
 initialize uiDirtyRef           : IO.Ref Bool   ← IO.mkRef false
@@ -546,6 +651,7 @@ def answerIncomingCall (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) :
   rtpRxPktsRef.set 0
   rtpTxPktsRef.set 0
   lastRtpTxMsRef.set 0
+  resetJitterBuffer
   lastElapsedTickMsRef.set now
   uiDirtyRef.set true
   enterCallAudio isStallion
@@ -558,6 +664,8 @@ private def resetCallToIdle (isStallion : Bool) : BaseIO Unit := do
   callStateRef.set 0
   incActiveRef.set false
   callElapsedRef.set 0
+  lastRtpTxMsRef.set 0
+  resetJitterBuffer
   uiDirtyRef.set true
 
 def hangupOrDecline (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO Bool := do
@@ -676,6 +784,7 @@ private def handleSipPacketInRxBuf (wRef : IO.Ref WifiKexec.WdevState) (isStalli
           rtpRxPktsRef.set 0
           rtpTxPktsRef.set 0
           lastRtpTxMsRef.set 0
+          resetJitterBuffer
           lastElapsedTickMsRef.set now
           enterCallAudio isStallion
           pulseClick isStallion
@@ -891,10 +1000,9 @@ private def handleSipTlsEth (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bo
         Tls13.zeroRx 64
       Tls13.zeroRx 192
       Tls13.writeRxBytes 0 sipHost
-      let ticks ← Hal.cntpct
       let rxPa := sipTlsRxPa
-      for wi in [:8] do
-        Hal.wr64 (rxPa + (128 + wi * 8).toUInt64) (ticks ^^^ (wi.toUInt64 * 0x9E3779B97F4A7C15) ^^^ w.devKey)
+      Drbg.reseed w.devKey rxPa 0x564F4943 0x45544C53
+      Drbg.fillPhys (rxPa + 128) 64 w.devKey rxPa
       let chLen := (← Tls13.tlsBuildClientHelloRx sipHost.size.toUInt32).toNat
       Tls13.zeroRx 192
       if chLen == 0 then
@@ -963,8 +1071,13 @@ def onRxEth (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (eth : @& By
       let rxOk ←
         if voipUp then
           let nDec ← SipPhone.decodeRtpPcmBuf eth.size.toUInt32
-          if nDec > 0 then
-            let _ ← Aoc.writeVoipDownlinkFrame nDec
+          if nDec > 0 && eth.size >= udpOff + 12 then
+            let seq16 : UInt16 := (((eth.get! (udpOff + 10)).toUInt16 <<< 8) ||| (eth.get! (udpOff + 11)).toUInt16)
+            let txBase ← SipPhone.txBufBaseRef.get
+            let nBytes := if nDec > 256 then (512 : UInt32) else nDec * 2
+            let pcm ← Hal.readBytes txBase nBytes
+            let jb0 ← rtpJitterRef.get
+            rtpJitterRef.set (jitterPushPure jb0 seq16 nDec pcm)
             pure true
           else pure false
         else
@@ -996,7 +1109,8 @@ def tick (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO (Bool 
       | some (dMacHi, dMacLo) =>
         let sport ← nextSipTlsPort
         let dport := let p := (← gwPortRef.get); if p == 0 then 5061 else p
-        let iss : UInt32 := 0x53540000 + ((← Hal.cntpct) &&& 0xFFFF).toUInt32
+        let wNow ← wRef.get
+        let iss ← Drbg.nextUInt32 0x53495054 wNow.devKey
         let synFrm := Beeper.buildIpv4TcpFrame dMacHi dMacLo myMacHi myMacLo myIp gwIp
           sport dport iss 0 0x02 32768 (ByteArray.emptyWithCapacity 0)
         let _ ← Modem.netTxEth wRef synFrm
@@ -1039,8 +1153,17 @@ def tick (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO (Bool 
         pulseRing isStallion
     else if cs == 3 then
       let lastTx ← lastRtpTxMsRef.get
-      if lastTx == 0 || now - lastTx >= 20 then
-        lastRtpTxMsRef.set now
+      let (due20, nextAnchor) := advanceRtpTxAnchor lastTx now
+      if due20 then
+        lastRtpTxMsRef.set nextAnchor
+        -- Drain 1 frame (20 ms) from adaptive 2-4 frame (40-80 ms) RTP downlink jitter buffer
+        if ← Aoc.isVoipReady then
+          let (slotOpt, jb1) := jitterPopPure (← rtpJitterRef.get)
+          rtpJitterRef.set jb1
+          if let some sl := slotOpt then
+            let txBase ← SipPhone.txBufBaseRef.get
+            Hal.writeBytes txBase sl.pcm 0 sl.pcm.size.toUInt32
+            let _ ← Aoc.writeVoipDownlinkFrame sl.nSamples
         let seq ← rtpSeqRef.get
         let ts ← rtpTsRef.get
         let pIp ← peerIpRef.get
@@ -1123,6 +1246,48 @@ def importPersistCfg (sipMode : UInt8) (gwIp : UInt32) (gwPort : UInt16)
   sipUserRef.set sipUser
   sipPassRef.set sipPass
   sipSpkiPinRef.set sipSpkiPin
+
+theorem voicecall_anchor_and_jitter_verified :
+    let (d0, a0) := advanceRtpTxAnchor 0 1000
+    let (d1, a1) := advanceRtpTxAnchor a0 1015
+    let (d2, a2) := advanceRtpTxAnchor a1 1023
+    let (d3, a3) := advanceRtpTxAnchor a2 1040
+    let (d4, a4) := advanceRtpTxAnchor a3 1200
+    d0 = true ∧ a0 = 1000 ∧ d1 = false ∧ a1 = 1000 ∧
+    d2 = true ∧ a2 = 1020 ∧ d3 = true ∧ a3 = 1040 ∧
+    d4 = true ∧ a4 = 1200 := by
+  decide
+
+def selfTestVoiceCall (scratchBase : UInt64) : BaseIO Bool := do
+  -- 1. Verify drift-free 20 ms timer anchor + burst guard (> 80 ms)
+  let (d0, a0) := advanceRtpTxAnchor 0 1000
+  let (d1, a1) := advanceRtpTxAnchor a0 1015
+  let (d2, a2) := advanceRtpTxAnchor a1 1023 -- 3 ms jitter: anchor advances to 1020, NOT 1023!
+  let (d3, a3) := advanceRtpTxAnchor a2 1040 -- next 20 ms tick fires right at 1040
+  let (d4, a4) := advanceRtpTxAnchor a3 1200 -- > 80 ms stall: re-anchors to 1200
+  let timerOk := d0 && a0 == 1000 && !d1 && a1 == 1000 && d2 && a2 == 1020 && d3 && a3 == 1040 && d4 && a4 == 1200
+
+  -- 2. Verify 2-4 frame (40-80 ms) adaptive jitter buffer ordering & pre-buffer gating
+  let f1 := ByteArray.mk #[1, 1]
+  let f2 := ByteArray.mk #[2, 2]
+  let f3 := ByteArray.mk #[3, 3]
+  let jb0 : RtpJitterState := {}
+  let jb1 := jitterPushPure jb0 100 1 f1
+  let (p1, jb1b) := jitterPopPure jb1 -- 1 frame < targetDepth (2): not primed yet!
+  let jb2 := jitterPushPure jb1b 102 1 f3 -- out-of-order seq 102 arrives before 101
+  let jb3 := jitterPushPure jb2 101 1 f2 -- seq 101 arrives; primed & ordered!
+  let (p2, jb4) := jitterPopPure jb3
+  let (p3, jb5) := jitterPopPure jb4
+  let (p4, _)   := jitterPopPure jb5
+  let jbOk :=
+    p1.isNone && jb3.primed &&
+    (match p2, p3, p4 with
+     | some s0, some s1, some s2 => s0.seq == 100 && s1.seq == 101 && s2.seq == 102
+     | _, _, _ => false)
+  let ok := timerOk && jbOk
+  Console.puts scratchBase "QEMU VoiceCall  : "
+  Console.println scratchBase (if ok then "PASS (20ms-anchor/40-80ms-jitter)" else "FAIL")
+  return ok
 
 end VoiceCall
 

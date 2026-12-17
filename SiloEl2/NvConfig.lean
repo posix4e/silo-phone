@@ -234,12 +234,12 @@ private def pickNewestValid (key : UInt64)
   | none, some r1 => some r1
   | none, none => none
 
-private def initUfsArena (scratchBase : UInt64) : BaseIO (Option Hal.UfsDmaArena) := do
+private def initUfsArena (_scratchBase : UInt64) : BaseIO (Option Hal.UfsDmaArena) := do
   if (← Hal.probeRd32 0x13200000) == 0xDEADFA17 then
     lastErrRef.set "no_ufs_mmio"
     return none
   let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
-    (Hal.mkS2mpuWindow 0x84400000 0x00010000) (scratchBase + 0x4400) 0
+    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 2
   let ufsArena := Hal.mkUfsDmaArena 0x84400000
   let wake ← Ufs.ufsWakeAndLinkup false
   if (wake >>> 32) != 1 then

@@ -73,6 +73,10 @@ private structure CtrlRingState where
   deriving Inhabited
 
 initialize ctrlRef : IO.Ref CtrlRingState ← IO.mkRef {}
+initialize promiscFallbackRef : IO.Ref Bool ← IO.mkRef false
+
+def setPromiscFallback (en : Bool) : BaseIO Unit :=
+  promiscFallbackRef.set en
 initialize savedDevKeyRef   : IO.Ref UInt64    ← IO.mkRef 0
 initialize savedSsidRef     : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
 initialize savedPskRef      : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
@@ -837,13 +841,13 @@ private def formatApSummaryList (aps : @& Array ScannedAp) : String := Id.run do
 
 /-! ## 3. Cold-Boot Wi-Fi Firmware + MsgBuf Entry Point (`'W'`) -/
 
-def bootWifiFromUfs (scratchBase : UInt64) (isStallion : Bool)
+def bootWifiFromUfs (_scratchBase : UInt64) (isStallion : Bool)
     (wRef : IO.Ref WifiKexec.WdevState) : BaseIO String := do
   let c0 ← ctrlRef.get
   if c0.booted && c0.bootSummary != "" then
     return c0.bootSummary
   let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
-    (Hal.mkS2mpuWindow 0x84400000 0x00010000) (scratchBase + 0x4400) 0
+    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 2
   let ufsArena := Hal.mkUfsDmaArena 0x84400000
   let wake ← Ufs.ufsWakeAndLinkup false
   let _ ← Ufs.nopPing false ufsArena
@@ -1274,7 +1278,8 @@ def joinWifiAndDhcp
   let _ ← setIovarStr32 w "arp_ol" 0 300
   let _ ← setIovarStr32 w "allmulti" 1 300
   let _ ← setIovarStr32 w "eap_restrict" 0 300
-  let _ ← setIoctl32 w 10 1 300 -- WLC_SET_PROMISC = 1
+  let promiscVal : UInt32 := if ← promiscFallbackRef.get then 1 else 0
+  let _ ← setIoctl32 w 10 promiscVal 300 -- WLC_SET_PROMISC (default 0; configurable fallback)
 
   let (flOk, flSt) ← createTxFlowring2 wRef bhi blo c1.macHi c1.macLo
   if !flOk then

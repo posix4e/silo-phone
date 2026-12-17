@@ -14,6 +14,7 @@ import SiloEl2.Dhcp
 import SiloEl2.WifiBoot
 import SiloEl2.Stage2
 import SiloEl2.Vault
+import SiloEl2.Drbg
 import SiloEl2.WifiKexec
 import SiloEl2.Tls13
 import SiloEl2.ModemPcie

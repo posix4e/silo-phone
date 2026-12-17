@@ -65,7 +65,7 @@ def live640W        : UInt64 := 1216
 def live640H        : UInt64 := 912
 def hudBotY         : UInt64 := 1688
 def hudBotH         : UInt64 := 224  -- `y = 1688..1912`
-def camDmaArenaSize : UInt64 := 0x00400000 -- 4 MiB CAM_DMA_BASE @ 0x84600000
+def camDmaArenaSize : UInt64 := 0x00800000 -- 8 MiB ping-pong CAM_DMA_BASE @ 0x84600000..0x84E00000
 
 -- HUD Mode Flags (`modeFlags` argument of `silo_cam_render_hud`)
 def modeFlagFront   : UInt64 := 0x01 -- bit 0: Front IMX858 else Rear S5KGNK
@@ -706,14 +706,120 @@ def camRenderLivePreview
   return 1
 
 
+/-- Reads a 5-byte MIPI CSI-2 `RAW10` quartet at `addr` using 1 or 2 aligned `UInt64` word loads
+    (`Hal.rd64`), eliminating bytewise `Hal.rd8` reads, and unpacks 4 × 10-bit lanes. -/
+@[inline] def raw10ReadQuartet64 (addr : UInt64) : BaseIO UInt64 := do
+  let off := addr &&& 7
+  let aligned := addr &&& (~~~(7 : UInt64))
+  let sh := off <<< 3
+  let wLo ← Hal.rd64 aligned
+  let chunk : UInt64 ←
+    if off <= 3 then
+      pure (wLo >>> sh)
+    else do
+      let wHi ← Hal.rd64 (aligned + 8)
+      pure ((wLo >>> sh) ||| (wHi <<< (64 - sh)))
+  return raw10Unpack4 (chunk &&& 0xFFFFFFFF) ((chunk >>> 32) &&& 0xFF)
+
+/-- Unified 2×2 `RAW10` Bayer demosaic + pedestal subtraction + `pspan` contrast stretch -> `0xFFRRGGBB`. -/
+@[inline] def raw10PairPspanToArgb (u0 u1 k pspan64 : UInt64) (colorbar : Bool) : UInt64 :=
+  let sh := (k &&& 1) <<< 5
+  let p00 := (u0 >>> sh) &&& 0x3FF
+  let p01 := (u0 >>> (sh + 16)) &&& 0x3FF
+  let p10 := (u1 >>> sh) &&& 0x3FF
+  let p11 := (u1 >>> (sh + 16)) &&& 0x3FF
+  let ped : UInt64 := if colorbar then 0 else 64
+  let q00 := if p00 > ped then p00 - ped else 0
+  let q01 := if p01 > ped then p01 - ped else 0
+  let q10 := if p10 > ped then p10 - ped else 0
+  let q11 := if p11 > ped then p11 - ped else 0
+  let span := if pspan64 == 0 then 1 else pspan64
+  let r0 := (q00 * 2 * 255) / span
+  let g0 := (((q01 + q10) >>> 1) * 255) / span
+  let b0c := (((q11 * 3) >>> 1) * 255) / span
+  let r := clampU8 r0
+  let g := clampU8 g0
+  let b := clampU8 b0c
+  (0xFF000000 : UInt64) ||| (r <<< 16) ||| (g <<< 8) ||| b
+
+/-- Unified 1080p `RAW10` -> OLED viewfinder (`4×` 1216×912 or `3×` 912×684) + optional `304×228` RGB24 dump.
+    Uses cached `UInt64` word unpacks (`raw10ReadQuartet64`, 0 `Hal.rd8` calls/frame). -/
+def debayerRaw10Viewport
+    (srcRawPa : UInt64) (fb : @& Hal.FbSurface) (dstX dstY : UInt32)
+    (isFront colorbar dumpRgb : Bool) (dumpRgbPa : UInt64) (pspan : UInt32) : BaseIO Unit := do
+  let fbStridePx : UInt64 := fb.stride.toUInt64 >>> 2
+  let scale4 : Bool := fb.width >= 1216 + 64
+  let scaleU : UInt64 := if scale4 then 4 else 3
+  let span64 : UInt64 := if pspan == 0 then 1 else pspan.toUInt64
+  let outW : Nat := 304
+  let outH : Nat := 228
+  let mut rgbOff : UInt64 := 0
+  for rIdx in [:outH] do
+    let byU : UInt64 := rIdx.toUInt64
+    let dy : UInt64 := dstY.toUInt64 + byU * scaleU
+    let r0Pa := fb.fbBase + ((dy + 0) * fbStridePx + dstX.toUInt64) * 4
+    let r1Pa := fb.fbBase + ((dy + 1) * fbStridePx + dstX.toUInt64) * 4
+    let r2Pa := fb.fbBase + ((dy + 2) * fbStridePx + dstX.toUInt64) * 4
+    let r3Pa := fb.fbBase + ((dy + 3) * fbStridePx + dstX.toUInt64) * 4
+    let sx : UInt64 := (((227 - byU) * 1916) / 227) &&& (~~~(1 : UInt64))
+    let boff := (sx >>> 2) * 5
+    let k := (sx >>> 1) &&& 1
+    let mut cachedSy : UInt64 := 0xFFFFFFFFFFFFFFFF
+    let mut cachedU0 : UInt64 := 0
+    let mut cachedU1 : UInt64 := 0
+    for bx in [:outW] do
+      let bxU : UInt64 := bx.toUInt64
+      let sy0 : UInt64 :=
+        if isFront then (((303 - bxU) * 1078) / 303) &&& (~~~(1 : UInt64))
+        else ((bxU * 1078) / 303) &&& (~~~(1 : UInt64))
+      let sy : UInt64 := if sy0 == 620 || sy0 == 622 then 618 else sy0
+      let (u0, u1) ←
+        if sy == cachedSy then
+          pure (cachedU0, cachedU1)
+        else
+          let row0 := srcRawPa + sy * 2400
+          let row1 := row0 + 2400
+          let nu0 ← raw10ReadQuartet64 (row0 + boff)
+          let nu1 ← raw10ReadQuartet64 (row1 + boff)
+          cachedSy := sy
+          cachedU0 := nu0
+          cachedU1 := nu1
+          pure (nu0, nu1)
+      let argb := raw10PairPspanToArgb u0 u1 k span64 colorbar
+      if scale4 then
+        let argb64 : UInt64 := (argb <<< 32) ||| argb
+        let xOff := bxU * 16
+        Hal.wr64 (r0Pa + xOff) argb64; Hal.wr64 (r0Pa + xOff + 8) argb64
+        Hal.wr64 (r1Pa + xOff) argb64; Hal.wr64 (r1Pa + xOff + 8) argb64
+        Hal.wr64 (r2Pa + xOff) argb64; Hal.wr64 (r2Pa + xOff + 8) argb64
+        Hal.wr64 (r3Pa + xOff) argb64; Hal.wr64 (r3Pa + xOff + 8) argb64
+      else
+        let argb32 : UInt32 := argb.toUInt32
+        let xOff := bxU * 12
+        Hal.wr32 (r0Pa + xOff) argb32; Hal.wr32 (r0Pa + xOff + 4) argb32; Hal.wr32 (r0Pa + xOff + 8) argb32
+        Hal.wr32 (r1Pa + xOff) argb32; Hal.wr32 (r1Pa + xOff + 4) argb32; Hal.wr32 (r1Pa + xOff + 8) argb32
+        Hal.wr32 (r2Pa + xOff) argb32; Hal.wr32 (r2Pa + xOff + 4) argb32; Hal.wr32 (r2Pa + xOff + 8) argb32
+      if dumpRgb then
+        Hal.wr8 (dumpRgbPa + rgbOff)     ((argb >>> 16) &&& 0xFF).toUInt8
+        Hal.wr8 (dumpRgbPa + rgbOff + 1) ((argb >>> 8) &&& 0xFF).toUInt8
+        Hal.wr8 (dumpRgbPa + rgbOff + 2) (argb &&& 0xFF).toUInt8
+        rgbOff := rgbOff + 3
+
 def selfTestCameraDebayer (scratchBase : UInt64) : BaseIO Bool := do
   let packed := raw10Pack4 100 200 300 400
   let up := raw10Unpack4 (packed &&& 0xFFFFFFFF) (packed >>> 32)
+  let rawTestPa := scratchBase + 0x7D00
+  Hal.memzero rawTestPa 16
+  Hal.wr64 rawTestPa ((0x12 : UInt64) <<< 40 ||| packed)
+  let upRead0 ← raw10ReadQuartet64 rawTestPa
+  let argbSpan := raw10PairPspanToArgb up up 0 255 true
   let ok :=
     (up &&& 0x3FF) == 100 &&
     ((up >>> 16) &&& 0x3FF) == 200 &&
     ((up >>> 32) &&& 0x3FF) == 300 &&
     ((up >>> 48) &&& 0x3FF) == 400 &&
+    upRead0 == up &&
+    (argbSpan >>> 24) == 0xFF &&
     bayer2x2ToArgb 1023 0 0 0 cfaRggb 0 == 0xFFFF0000 &&
     bayer2x2ToArgb 0 1023 1023 0 cfaRggb 0 == 0xFF00FF00 &&
     detectNonzeroFrame 0 0 0 0 0 0 0 0 == 0 &&

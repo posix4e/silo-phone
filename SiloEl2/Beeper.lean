@@ -4,6 +4,7 @@ import SiloEl2.Console
 import SiloEl2.WifiWpa
 import SiloEl2.WifiKexec
 import SiloEl2.Tls13
+import SiloEl2.Drbg
 import SiloEl2.Modem
 
 /-! Pure Lean 4 Beeper Client API v5 (`LAN TCP HTTP/1.0 + Cloudflare WAN/DNS TLS 1.3 HTTPS +
@@ -552,8 +553,7 @@ def httpRequestToPhysBufOnce
   | some (dstMacHi, dstMacLo) =>
     let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return (0, 0, 0)
     let sport ← nextEphemPort
-    let ticks ← Hal.cntpct
-    let iss : UInt32 := 0x42450000 + (ticks &&& 0xFFFF).toUInt32
+    let iss ← Drbg.nextUInt32 0x42450000 sport.toUInt64
     let mySeq0 : UInt32 := iss + 1
     let empty := ByteArray.emptyWithCapacity 0
     let synFrm := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
@@ -760,8 +760,7 @@ def resolveDnsA (wRef : IO.Ref WifiKexec.WdevState) (host : @& ByteArray) : Base
     else 0x01010101
   let some (dstMacHi, dstMacLo) ← resolveNextHopMac wRef dnsIp
     | return none
-  let ticks ← Hal.cntpct
-  let txId : UInt16 := (0x5300 + (ticks &&& 0xFF)).toUInt16
+  let txId : UInt16 := ((← Drbg.nextUInt32 0x444E5351 dnsIp.toUInt64) &&& 0xFFFF).toUInt16
   let some q := buildDnsQueryA txId host
     | return none
   let sport ← nextEphemPort
@@ -818,16 +817,10 @@ private def flushTlsPendingTx
   return seq
 
 private def fillTlsEntropy (sport iss : UInt32) (devKey : UInt64) : BaseIO Unit := do
-  let ticks ← Hal.cntpct
-  let mut s : UInt64 := ticks ^^^ devKey ^^^ (sport.toUInt64 <<< 32) ^^^ iss.toUInt64 ^^^ 0x9E3779B97F4A7C15
   let rxPa ← Tls13.tlsRxPaRef.get
-  for wi in [:8] do
-    s := s + 0x9E3779B97F4A7C15
-    let mut z := (s ^^^ (s >>> 30)) * 0xBF58476D1CE4E5B9
-    z := (z ^^^ (z >>> 27)) * 0x94D049BB133111EB
-    z := z ^^^ (z >>> 31)
-    let off := rxPa + (128 + wi * 8).toUInt64
-    Hal.wr64 off z
+  let dom : UInt64 := (sport.toUInt64 <<< 32) ||| iss.toUInt64
+  Drbg.reseed devKey dom rxPa 0x42454550
+  Drbg.fillPhys (rxPa + 128) 64 devKey dom
 
 private def handleTlsRxSegment
     (wRef : IO.Ref WifiKexec.WdevState) (dstMacHi dstMacLo dstIp : UInt32)
@@ -960,8 +953,7 @@ def httpsRequestToPhysBufOnce
       | do tlsErrRef.set 91; return (0, 0, 0)
     let w0 ← wRef.get
     let sport ← nextEphemPort
-    let ticks ← Hal.cntpct
-    let iss : UInt32 := 0x544C0000 + (ticks &&& 0xFFFF).toUInt32
+    let iss ← Drbg.nextUInt32 0x544C0000 w0.devKey
     let mySeq0 : UInt32 := iss + 1
     let empty := ByteArray.emptyWithCapacity 0
     let synFrm := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
@@ -2011,8 +2003,7 @@ private def startWanPushSess (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Unit :
   let path := "/v1/events/wait?since=" ++ Nat.repr seqNow.toNat ++ "&timeout=20"
   let req := buildBeeperGetReq hostHdr path (copyBytes b0.token)
   let sport ← nextEphemPort
-  let ticks ← Hal.cntpct
-  let iss : UInt32 := 0x57500000 + (ticks &&& 0xFFFF).toUInt32
+  let iss ← Drbg.nextUInt32 0x57500000 b0.hostPort.toUInt64
   let synFrm := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
     sport b0.hostPort iss 0 0x02 32768 (ByteArray.emptyWithCapacity 0)
   let _ ← Modem.netTxEth wRef synFrm
@@ -2250,7 +2241,8 @@ def selfTestBeeper (scratchBase : UInt64) : BaseIO Bool := do
   let startReq := buildBeeperStartChatReq "hub.example.org" "twilio_sms".toUTF8 "+15551234567".toUTF8 "Hi".toUTF8 "tok".toUTF8
   let startOk := startReq.size > 40
 
-  let ok := encOk && escOk && dnsQOk && dnsAnsOk && chatsOk && msgsOk && pushOk && utfOk && wanPushOk && startOk
+  let drbgOk ← Drbg.selfTestDrbg scratchBase
+  let ok := encOk && escOk && dnsQOk && dnsAnsOk && chatsOk && msgsOk && pushOk && utfOk && wanPushOk && startOk && drbgOk
   Console.puts scratchBase "QEMU Beeper     : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
   return ok

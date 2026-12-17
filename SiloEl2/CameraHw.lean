@@ -1019,6 +1019,35 @@ def probeSensorsStallion : BaseIO UInt64 := do
     if (rSlg &&& okBit) != 0 || (rFront &&& okBit) != 0 || (rUw &&& okBit) != 0 then okBit else 0
   return anyOk ||| (slgId16 <<< 40) ||| (frontId16 <<< 20) ||| uwId16
 
+def probeSensorsStallionAll : BaseIO UInt64 := do
+  ensureCameraBusReady hsi2c5Base
+  ensureCameraBusReady hsi2c3Base
+  ensureCameraBusReady hsi2c2Base
+  setRearReset 0
+  setFrontReset 0
+  setRearUwReset 0
+  delayMs 2
+  setRearReset 1
+  setFrontReset 1
+  setRearUwReset 1
+  delayMs 2
+  enableCisMclk cmuTopCis3Mux cmuTopCis3Div cmuTopCis3Gat cmuTopCis3Qch gpioGpp9Con
+  enableCisMclk cmuTopCis1Mux cmuTopCis1Div cmuTopCis1Gat cmuTopCis1Qch gpioGpp5Con
+  enableCisMclk cmuTopCis0Mux cmuTopCis0Div cmuTopCis0Gat cmuTopCis0Qch gpioGpp3Con
+  delayMs 12
+  let rSlg   ← i2cReadReg16 hsi2c4Base addrSlg51002 slgRegPatnIdB0 2
+  let rMain  ← readSensorModelId hsi2c5Base addrRearBarghest 0
+  let rFront ← readSensorModelId hsi2c3Base addrFrontTaotie 1
+  let rUw    ← readSensorModelId hsi2c2Base addrRearUwTaotie 1
+  let slgId16   := if (rSlg   &&& okBit) != 0 then rSlg   &&& 0xFFFF else 0
+  let mainId16  := if (rMain  &&& okBit) != 0 then rMain  &&& 0xFFFF else 0
+  let frontId16 := if (rFront &&& okBit) != 0 then rFront &&& 0xFFFF else 0
+  let uwId16    := if (rUw    &&& okBit) != 0 then rUw    &&& 0xFFFF else 0
+  let anyOk : UInt64 :=
+    if (rSlg &&& okBit) != 0 || (rMain &&& okBit) != 0 ||
+       (rFront &&& okBit) != 0 || (rUw &&& okBit) != 0 then okBit else 0
+  return anyOk ||| (slgId16 <<< 44) ||| (mainId16 <<< 32) ||| (frontId16 <<< 16) ||| uwId16
+
 def probeStallionSensors : BaseIO String := do
   let pmicR ← acpmEnableRailsStallion
   let scan4 ← i2cScanBus hsi2c4Base

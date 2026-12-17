@@ -24,6 +24,7 @@
 .global el2_secondary_entry
 .global el2_mark_lean_ready
 .global el2_crash_frame
+.global el2_idle_wait
 
 /* ============================================================================
  * Standard 64-byte ARM64 Linux Image Header (required by Pixel ABL & QEMU -kernel)
@@ -515,6 +516,31 @@ el2_kexec_trampoline:
     mov  x3, xzr
     br   x7
 el2_kexec_trampoline_end:
+
+/* void el2_idle_wait(uint64_t ticks)
+ * Sleeps in low-power CNTHCTL_EL2.EVNTEN event-stream WFE until CNTPCT_EL0 advances by ticks
+ * (zero GICD/GICR MMIO so powered-off secondary core redistributors cannot stall the bus). */
+el2_idle_wait:
+    mrs  x6, cntpct_el0
+    mrs  x3, cnthctl_el2
+    bic  x4, x3, #(1 << 17)         /* EVNTIS=0: use CNTPCT_EL0[EVNTI] directly */
+    bic  x4, x4, #(1 << 3)          /* EVNTDIR=0: 0->1 edge */
+    bic  x4, x4, #(0xF << 4)        /* clear EVNTI[7:4] */
+    orr  x4, x4, #(1 << 2)          /* EVNTEN=1 */
+    orr  x4, x4, #(0xE << 4)        /* EVNTI=14 (~1.3ms period at 24.576MHz) */
+    msr  cnthctl_el2, x4
+    isb
+3:
+    mrs  x5, cntpct_el0
+    sub  x5, x5, x6
+    cmp  x5, x0
+    b.hs 4f
+    wfe
+    b    3b
+4:
+    msr  cnthctl_el2, x3
+    isb
+    ret
 
 /* ============================================================================
  * EL2 Exception Vector Table (2 KiB aligned)

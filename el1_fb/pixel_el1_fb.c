@@ -1220,7 +1220,7 @@ static void build_beeper_screen(struct jbuf * j, const struct el1_ui_state * st,
     jb_raw(j, "],\"t\":\"list\"}],\"depth\":0,\"largeTitle\":true,\"refreshable\":false,\"t\":\"screen\",\"title\":\"Beeper\"}");
 }
 
-static void build_vault_screen(struct jbuf * j, uint64_t flags, uint64_t pack70, int has_camera) {
+static void build_vault_screen(struct jbuf * j, uint64_t flags, uint64_t pack70, uint64_t pack71, int has_camera) {
     int lockdown       = (int)((flags >> 0) & 1ULL);
     int aoc_ready      = (int)((flags >> 6) & 1ULL);
     uint32_t bat_pct   = (uint32_t)((flags >> 24) & 0xFFULL);
@@ -1229,6 +1229,8 @@ static void build_vault_screen(struct jbuf * j, uint64_t flags, uint64_t pack70,
     uint32_t s2_wifi   = (uint32_t)((pack70 >> 36) & 0xFULL);
     uint32_t s2_cam    = (uint32_t)((pack70 >> 40) & 0xFULL);
     uint32_t s2_usb    = (uint32_t)((pack70 >> 44) & 0xFULL);
+    uint32_t cam_shots = (uint32_t)(pack71 & 0xFFFULL);
+    uint32_t cam_sel   = (uint32_t)((pack71 >> 12) & 0xFULL);
 
     jb_raw(j, "{\"back\":false,\"c\":[{\"c\":[");
     jb_raw(j, "{\"c\":[");
@@ -1249,9 +1251,20 @@ static void build_vault_screen(struct jbuf * j, uint64_t flags, uint64_t pack70,
     if (has_camera) {
         jb_button(j, "Open Live Camera", "secondary", 1);
         jb_ch(j, ',');
+        jb_raw(j, "{\"label\":\"Last Snap\",\"t\":\"labeled\",\"value\":\"");
+        if (cam_shots == 0u) {
+            jb_raw(j, "None yet");
+        } else {
+            jb_ch(j, '#');
+            jb_u64(j, cam_shots);
+            if (cam_sel == 1u) jb_raw(j, " Front (304x228 RGB24)");
+            else if (cam_sel == 2u) jb_raw(j, " Rear UW (304x228 RGB24)");
+            else jb_raw(j, " Rear Main (304x228 RGB24)");
+        }
+        jb_raw(j, "\"},");
     }
     jb_button(j, "Winnow", "primary", 1);
-    jb_raw(j, "],\"footer\":\"Launch isolated EL1 apps (Winnow Signet Wallet)\",\"header\":\"Device Apps\",\"t\":\"section\"},");
+    jb_raw(j, "],\"footer\":\"Camera snapshots stay in EL2 RAM (0x84A00000); Winnow runs in isolated EL1\",\"header\":\"Device Apps\",\"t\":\"section\"},");
 
     jb_raw(j, "{\"c\":[");
     jb_button(j, "Lock Device", "destructive", 1);
@@ -1279,7 +1292,7 @@ static int build_live_wire_json(struct el1_ui_state * st,
         build_beeper_screen(&j, st, bshm, flags, pack71);
     } else if (st->selected_tab == 2u) {
         int has_camera = 1;
-        build_vault_screen(&j, flags, pack70, has_camera);
+        build_vault_screen(&j, flags, pack70, pack71, has_camera);
     } else {
         st->selected_tab = 3u;
         build_settings_screen(&j, st, wshm, flags, pack70, pack71);

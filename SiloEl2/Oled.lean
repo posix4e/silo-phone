@@ -15,6 +15,7 @@ namespace Oled
 
 def trustedTopY : UInt32 := 152
 
+def colTrueBlack : UInt32 := 0xFF000000
 def colBlack : UInt32 := 0xFF0B0E14
 def colBarBg : UInt32 := 0xFF0F172A
 def colCardBg: UInt32 := 0xFF1E293B
@@ -323,10 +324,14 @@ def drawTrustedTopBar (fb : @& Hal.FbSurface) (boardTag : String) (wifiUp usbUp 
   drawString fb 32 88 2 (netTag ++ usbTag ++ batTag ++ "FAULTS:" ++ Nat.repr faults.toNat) colCyan colBarBg
   flushRows fb.fbBase fb.stride 0 trustedTopY
 
-/-- Blanks the entire OLED framebuffer to pure black for screen sleep / clean power-off. -/
+/-- Blanks the entire OLED framebuffer to true black for screen sleep / clean power-off. -/
 def blankScreen (fb : @& Hal.FbSurface) : BaseIO Unit := do
-  fillRect fb 0 0 fb.width fb.height colBlack
+  fillRect fb 0 0 fb.width fb.height colTrueBlack
   flushRows fb.fbBase fb.stride 0 fb.height
+
+/-- Blanks OLED pixels to true black (`0xFF000000`) for low-power AMOLED screen sleep. -/
+def sleepScreen (fb : @& Hal.FbSurface) : BaseIO Unit :=
+  blankScreen fb
 
 /-- Draws the immutable EL2-trusted Beeper incoming message banner strictly inside `y in [0, trustedTopY)`. -/
 def drawBeeperNotifBar (fb : @& Hal.FbSurface) (_boardTag title preview : String) (unread : UInt8) : BaseIO Unit := do

@@ -28,6 +28,7 @@ extern void     el2_smc8_raw(uint64_t * regs);
 extern void     el2_psci_system_off(void) __attribute__((noreturn));
 extern void     el2_kexec_trampoline(void);
 extern void     el2_kexec_trampoline_end(void);
+extern void     el2_idle_wait(uint64_t ticks);
 
 /* Pure-Lean EL2 entrypoints (compiled from SiloEl2.Core via Lake) */
 extern lean_object * initialize_silo_SiloEl2_Core(uint8_t builtin);
@@ -191,6 +192,7 @@ LEAN_EXPORT uint64_t el2_hal_cpu_id(void) {
     __asm__ __volatile__("mrs %0, tpidr_el2" : "=r"(v));
     return v;
 }
+LEAN_EXPORT lean_object * el2_hal_idle_wait(uint64_t t) { el2_idle_wait(t); return lean_box(0); }
 
 LEAN_EXPORT lean_object * el2_hal_dmb(void) {
     __asm__ __volatile__("dmb ish" ::: "memory");
@@ -202,29 +204,11 @@ LEAN_EXPORT lean_object * el2_hal_ic_iallu(void) {
     return lean_box(0);
 }
 
-LEAN_EXPORT uint64_t el2_hal_enable_dit(void) {
-    return el2_enable_dit();
-}
-
-LEAN_EXPORT lean_object * el2_hal_dcache_clean(uint64_t pa, uint64_t sz) {
-    el2_dcache_clean_range(pa, sz);
-    return lean_box(0);
-}
-
-LEAN_EXPORT lean_object * el2_hal_dcache_civac(uint64_t pa, uint64_t sz) {
-    el2_dcache_civac_range(pa, sz);
-    return lean_box(0);
-}
-
-LEAN_EXPORT lean_object * el2_hal_enable_mmu(uint64_t l1_pa, uint64_t tcr) {
-    el2_enable_mmu_caches(l1_pa, tcr);
-    return lean_box(0);
-}
-
-LEAN_EXPORT lean_object * el2_hal_install_stage2(uint64_t l1_pa, uint64_t vtcr) {
-    el2_install_stage2(l1_pa, vtcr);
-    return lean_box(0);
-}
+LEAN_EXPORT uint64_t el2_hal_enable_dit(void) { return el2_enable_dit(); }
+LEAN_EXPORT lean_object * el2_hal_dcache_clean(uint64_t pa, uint64_t sz) { el2_dcache_clean_range(pa, sz); return lean_box(0); }
+LEAN_EXPORT lean_object * el2_hal_dcache_civac(uint64_t pa, uint64_t sz) { el2_dcache_civac_range(pa, sz); return lean_box(0); }
+LEAN_EXPORT lean_object * el2_hal_enable_mmu(uint64_t l1_pa, uint64_t tcr) { el2_enable_mmu_caches(l1_pa, tcr); return lean_box(0); }
+LEAN_EXPORT lean_object * el2_hal_install_stage2(uint64_t l1_pa, uint64_t vtcr) { el2_install_stage2(l1_pa, vtcr); return lean_box(0); }
 
 LEAN_EXPORT lean_object * el2_hal_enter_el1(uint64_t entry, uint64_t sp,
                                             uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {

@@ -92,9 +92,11 @@ def hsi2c2Base           : UInt64 := 0x10890000 -- Rear UW IMX858
 def hsi2c3Base           : UInt64 := 0x108A0000 -- Front IMX858
 def hsi2c5Base           : UInt64 := 0x108C0000 -- Rear S5KGNK
 def addrRearGnk          : UInt64 := 0x3D
+def addrRearGn8          : UInt64 := 0x56
 def addrFrontImx858      : UInt64 := 0x1A
 def addrRearUw           : UInt64 := 0x1A
 def chipIdRearGnk        : UInt64 := 0x08EF
+def chipIdRearGn8        : UInt64 := 0x08E8
 def chipIdFrontImx858    : UInt64 := 0x0858
 def chipIdRearUw         : UInt64 := 0x0858
 
@@ -1172,6 +1174,144 @@ def startStream (sensorSel32 testPattern32 : UInt32) : BaseIO UInt64 := do
   let streaming : UInt64 := if isRealFrameTicking modeSel fcBefore fcAfter then 1 else 0
   return packSensorStreamResult streaming fcAfter fcBefore modeSel outW outH
 
+private def rdGn8Hex16 (reg16 : UInt64) : BaseIO String := do
+  let r ← i2cRead16 hsi2c5Base addrRearGn8 reg16 2
+  if (r &&& okBit) == 0 then return "NACK"
+  return Console.hex64Str (r &&& 0xFFFF)
+
+/-- Diagnostic dump of `S5KGN8@0x56` (`hsi2c_5`) power-on 16-bit BE CCS/SMIA registers. -/
+def probeS5kGn8Regs : BaseIO String := do
+  i2cInitBus hsi2c5Base
+  let r00 ← rdGn8Hex16 0x0000
+  let r02 ← rdGn8Hex16 0x0002
+  let r04 ← rdGn8Hex16 0x0004
+  let r100 ← rdGn8Hex16 0x0100
+  let r110 ← rdGn8Hex16 0x0110
+  let r112 ← rdGn8Hex16 0x0112
+  let r114 ← rdGn8Hex16 0x0114
+  let r136 ← rdGn8Hex16 0x0136
+  let r300 ← rdGn8Hex16 0x0300
+  let r302 ← rdGn8Hex16 0x0302
+  let r304 ← rdGn8Hex16 0x0304
+  let r306 ← rdGn8Hex16 0x0306
+  let r308 ← rdGn8Hex16 0x0308
+  let r30a ← rdGn8Hex16 0x030A
+  let r30c ← rdGn8Hex16 0x030C
+  let r30e ← rdGn8Hex16 0x030E
+  let r340 ← rdGn8Hex16 0x0340
+  let r342 ← rdGn8Hex16 0x0342
+  let r344 ← rdGn8Hex16 0x0344
+  let r346 ← rdGn8Hex16 0x0346
+  let r348 ← rdGn8Hex16 0x0348
+  let r34a ← rdGn8Hex16 0x034A
+  let r34c ← rdGn8Hex16 0x034C
+  let r34e ← rdGn8Hex16 0x034E
+  let r600 ← rdGn8Hex16 0x0600
+  let r808 ← rdGn8Hex16 0x0808
+  let r820 ← rdGn8Hex16 0x0820
+  return "GN8_REGS: id=" ++ r00 ++ " rev=" ++ r02 ++ " fc=" ++ r04 ++
+    " m100=" ++ r100 ++ " csi=(" ++ r110 ++ "," ++ r112 ++ "," ++ r114 ++ ")" ++
+    " exck=" ++ r136 ++ " pll=(" ++ r300 ++ "," ++ r302 ++ "," ++ r304 ++ "," ++ r306 ++ "|" ++
+    r308 ++ "," ++ r30a ++ "," ++ r30c ++ "," ++ r30e ++ ")" ++
+    " roi=(" ++ r340 ++ "," ++ r342 ++ "," ++ r344 ++ "," ++ r346 ++ "," ++
+    r348 ++ "," ++ r34a ++ "," ++ r34c ++ "," ++ r34e ++ ")" ++
+    " pat=" ++ r600 ++ " phy=(" ++ r808 ++ "," ++ r820 ++ ")\n"
+
+/-- Minimal factory-default stream test for `S5KGN8@0x56` (no PLL/ROI overwrite). -/
+def startS5kGn8FactoryStream (pat : UInt64) : BaseIO UInt64 := do
+  let _ ← enableMclk 0
+  let bus := hsi2c5Base
+  let addr := addrRearGn8
+  i2cInitBus bus
+  let rId ← i2cRead16 bus addr regS5kModelId 2
+  if (rId &&& okBit) == 0 then return packWriteFail 0 regS5kModelId
+  let e1 ← wr16Step bus addr 1 regModeSelect 0x0000; if e1 != 0 then return e1
+  delayMs 5
+  let _ ← wr16Step bus addr 4 regExckFreq exckFreq24576Mhz
+  let _ ← wr16Step bus addr 26 regTestPatternMode (pat &&& 0xFFFF)
+  let rFc0 ← i2cRead16 bus addr regFrameCount 1
+  let fcBefore := if (rFc0 &&& okBit) != 0 then rFc0 &&& 0xFF else 0xFF
+  let e27 ← wr16Step bus addr 27 regModeSelect 0x0100; if e27 != 0 then return e27
+  delayMs 60
+  let rFc1 ← i2cRead16 bus addr regFrameCount 1
+  let fc1 := if (rFc1 &&& okBit) != 0 then rFc1 &&& 0xFF else 0xFF
+  let fcAfter ←
+    if fc1 != fcBefore && fc1 != 0xFF then pure fc1
+    else do
+      delayMs 60
+      let rFc2 ← i2cRead16 bus addr regFrameCount 1
+      pure (if (rFc2 &&& okBit) != 0 then rFc2 &&& 0xFF else fc1)
+  let rMode ← i2cRead16 bus addr regModeSelect 1
+  let modeSel := if (rMode &&& okBit) != 0 then rMode &&& 0xFF else 0
+  let rW ← i2cRead16 bus addr regXOutputSize 2
+  let outW := if (rW &&& okBit) != 0 then rW &&& 0xFFFF else 0
+  let rH ← i2cRead16 bus addr regYOutputSize 2
+  let outH := if (rH &&& okBit) != 0 then rH &&& 0xFFFF else 0
+  let streaming : UInt64 := if isRealFrameTicking modeSel fcBefore fcAfter then 1 else 0
+  return packSensorStreamResult streaming fcAfter fcBefore modeSel outW outH
+
+/-- Stallion (`Pixel 10a`) `S5KGN8@0x56` 1920x1080 16-bit SMIA D-PHY/C-PHY RAW10 stream. -/
+def startS5kGn8Stream1080p (patFlags32 : UInt32) : BaseIO UInt64 := do
+  let _ ← enableMclk 0
+  let bus := hsi2c5Base
+  let addr := addrRearGn8
+  i2cInitBus bus
+  let rId ← i2cRead16 bus addr regS5kModelId 2
+  if (rId &&& okBit) == 0 then return packWriteFail 0 regS5kModelId
+  let pf64 := patFlags32.toUInt64
+  let pat := extractTestPattern pf64
+  let cphy := isCphyFlag pf64
+  let twoLane := isTwoLaneFlag pf64
+  let lowRate := isLowRateFlag pf64
+  let laneMode := csiLaneModeFor2 cphy twoLane
+  let opMpy := opPllMpyFor lowRate
+  let e1  ← wr16Step bus addr 1  regModeSelect      0x0000;          if e1  != 0 then return e1
+  delayMs 5
+  let e2  ← wr16Step bus addr 2  regCsiDataFormat   csiFormatRaw10;  if e2  != 0 then return e2
+  let e3  ← wr16Step bus addr 3  regCsiLaneMode     (laneMode <<< 8); if e3 != 0 then return e3
+  let e4  ← wr16Step bus addr 4  regExckFreq        exckFreq24576Mhz; if e4 != 0 then return e4
+  let e6  ← wr16Step bus addr 6  regS5kVtPixClkDiv  0x0005; if e6  != 0 then return e6
+  let e7  ← wr16Step bus addr 7  regS5kVtSysClkDiv  0x0002; if e7  != 0 then return e7
+  let e8  ← wr16Step bus addr 8  regS5kPrePllClkDiv 0x0004; if e8  != 0 then return e8
+  let e9  ← wr16Step bus addr 9  regS5kPllMpy       0x0060; if e9  != 0 then return e9
+  let e10 ← wr16Step bus addr 10 regS5kOpPixClkDiv  0x000A; if e10 != 0 then return e10
+  let e11 ← wr16Step bus addr 11 regS5kOpSysClkDiv  0x0002; if e11 != 0 then return e11
+  let e12 ← wr16Step bus addr 12 regS5kSecPrePllDiv 0x0004; if e12 != 0 then return e12
+  let e13 ← wr16Step bus addr 13 regS5kSecPllMpy    opMpy;  if e13 != 0 then return e13
+  let e14 ← wr16Step bus addr 14 regFrameLengthLines previewFrameLines; if e14 != 0 then return e14
+  let e15 ← wr16Step bus addr 15 regLineLengthPck    previewLineLenPck; if e15 != 0 then return e15
+  let e16 ← wr16Step bus addr 16 regXAddrStart      0;      if e16 != 0 then return e16
+  let e17 ← wr16Step bus addr 17 regYAddrStart      0;      if e17 != 0 then return e17
+  let e18 ← wr16Step bus addr 18 regXAddrEnd        1919;   if e18 != 0 then return e18
+  let e19 ← wr16Step bus addr 19 regYAddrEnd        1079;   if e19 != 0 then return e19
+  let e20 ← wr16Step bus addr 20 regXOutputSize     1920;   if e20 != 0 then return e20
+  let e21 ← wr16Step bus addr 21 regYOutputSize     1080;   if e21 != 0 then return e21
+  let e22 ← wr16Step bus addr 22 regDigCropWidth    1920;   if e22 != 0 then return e22
+  let e23 ← wr16Step bus addr 23 regDigCropHeight   1080;   if e23 != 0 then return e23
+  let e24 ← wr16Step bus addr 24 regCoarseIntegTime 0x0C00; if e24 != 0 then return e24
+  let e25 ← wr16Step bus addr 25 regAnaGainGlobal   0x0080; if e25 != 0 then return e25
+  let e26 ← wr16Step bus addr 26 regTestPatternMode (pat &&& 0xFFFF); if e26 != 0 then return e26
+  let rFc0 ← i2cRead16 bus addr regFrameCount 1
+  let fcBefore := if (rFc0 &&& okBit) != 0 then rFc0 &&& 0xFF else 0xFF
+  let e27 ← wr16Step bus addr 27 regModeSelect 0x0100; if e27 != 0 then return e27
+  delayMs 60
+  let rFc1 ← i2cRead16 bus addr regFrameCount 1
+  let fc1 := if (rFc1 &&& okBit) != 0 then rFc1 &&& 0xFF else 0xFF
+  let fcAfter ←
+    if fc1 != fcBefore && fc1 != 0xFF then pure fc1
+    else do
+      delayMs 60
+      let rFc2 ← i2cRead16 bus addr regFrameCount 1
+      pure (if (rFc2 &&& okBit) != 0 then rFc2 &&& 0xFF else fc1)
+  let rMode ← i2cRead16 bus addr regModeSelect 1
+  let modeSel := if (rMode &&& okBit) != 0 then rMode &&& 0xFF else 0
+  let rW ← i2cRead16 bus addr regXOutputSize 2
+  let outW := if (rW &&& okBit) != 0 then rW &&& 0xFFFF else 1920
+  let rH ← i2cRead16 bus addr regYOutputSize 2
+  let outH := if (rH &&& okBit) != 0 then rH &&& 0xFFFF else 1080
+  let streaming : UInt64 := if isRealFrameTicking modeSel fcBefore fcAfter then 1 else 0
+  return packSensorStreamResult streaming fcAfter fcBefore modeSel outW outH
+
 private def wr16As8Step (bus addr step reg16 val16 : UInt64) : BaseIO UInt64 := do
   let okHi ← i2cWrite16Val8 bus addr reg16 ((val16 >>> 8) &&& 0xFF)
   if okHi == 0 then return packWriteFail step reg16
@@ -1267,6 +1407,30 @@ def stopStream (sensorSel32 : UInt32) : BaseIO UInt32 := do
   if (rMode &&& okBit) != 0 && (rMode &&& 0xFF) == 0 then return 1
   return 0
 
+def stopStreamFor (isStallion : Bool) (sensorSel32 : UInt32) : BaseIO UInt32 := do
+  let sel := sensorSel32.toUInt64
+  if isStallion && sel == sensorSelRearGnk then
+    i2cInitBus hsi2c5Base
+    let wOk ← i2cWrite16Val16 hsi2c5Base addrRearGn8 regModeSelect 0x0000
+    if wOk == 0 then return 0
+    delayMs 10
+    let rMode ← i2cRead16 hsi2c5Base addrRearGn8 regModeSelect 1
+    if (rMode &&& okBit) != 0 && (rMode &&& 0xFF) == 0 then return 1
+    return 0
+  stopStream sensorSel32
+
+def setPatternStallion (sensorSel32 patMode32 : UInt32) : BaseIO UInt32 := do
+  let sel := sensorSel32.toUInt64
+  if sel == 0 then
+    let pat := patMode32.toUInt64 &&& 0xFFFF
+    i2cInitBus hsi2c5Base
+    let wOk ← i2cWrite16Val16 hsi2c5Base addrRearGn8 regTestPatternMode pat
+    if wOk == 0 then return 0
+    let rPat ← i2cRead16 hsi2c5Base addrRearGn8 regTestPatternMode 2
+    if (rPat &&& okBit) != 0 && (rPat &&& 0xFFFF) == pat then return 1
+    return 0
+  setPattern8 sensorSel32 patMode32
+
 /-- Probe Front 42 MP selfie sensor (`Taotie@0x1A` on `hsi2c_3@0x108A0000`).
     Reads 16-bit Model ID at Sony IMX register `0x0016`, falling back to Samsung S5K `0x0000`.
     Returns `(ok<<63) | (isSony<<62) | (regAddr<<16) | chipId`. -/
@@ -1349,11 +1513,11 @@ def writeReg (sensorSel32 reg1632 val1632 widthBytes32 : UInt32) : BaseIO UInt32
 
 /-- Live diagnostic readback of MIPI TX registers (`0x0100`, `0x0111`, `0x0114`, `0x0808`, `0x0820..21`, `0x0005`).
     Returns `(okBit) | (okMask[5:0] <<< 56) | (fc <<< 48) | (linkRateH <<< 32) | (phyCtrl <<< 24) | (lane <<< 16) | (sig <<< 8) | modeSel`. -/
-def dumpMipiRegs (sensorSel32 : UInt32) : BaseIO UInt64 := do
+def dumpMipiRegsFor (isStallion : Bool) (sensorSel32 : UInt32) : BaseIO UInt64 := do
   let sel := sensorSel32.toUInt64
   if sel > 2 then return 0
   let bus := sensorBusBasePure sel
-  let addr := sensorI2cAddrPure sel
+  let addr := if isStallion && sel == sensorSelRearGnk then addrRearGn8 else sensorI2cAddrPure sel
   i2cInitBus bus
   let rMode ← i2cRead16 bus addr regModeSelect 1
   let rSig  ← i2cRead16 bus addr regCsiSignalingMode 1
@@ -1375,6 +1539,9 @@ def dumpMipiRegs (sensorSel32 : UInt32) : BaseIO UInt64 := do
   let linkH   := if m4 != 0 then rLink &&& 0xFFFF else 0
   let fc      := if m5 != 0 then rFc   &&& 0xFF else 0xFF
   return packMipiRegsDump okMask fc linkH phyCtrl lane sig modeSel
+
+def dumpMipiRegs (sensorSel32 : UInt32) : BaseIO UInt64 :=
+  dumpMipiRegsFor false sensorSel32
 
 /-- Live C-PHY timing tuner: stops stream (`0x0100=0`), disables cal preamble/scrambling (`0x0830/0832/0835/0870`),
     switches `0x0808` (`autoMode!=0 -> AUTO(0)` without clobbering `0x0841..0x0851`; `autoMode==0 -> MANUAL(2)`

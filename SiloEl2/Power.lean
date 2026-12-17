@@ -163,10 +163,25 @@ def wakeScreen : BaseIO Bool := do
   btnStateRef.set { st with screenSleeping := false }
   return true
 
+def toggleSleep : BaseIO Bool := do
+  let st ← btnStateRef.get
+  let next := !st.screenSleeping
+  btnStateRef.set { st with screenSleeping := next }
+  return next
+
 /-- Issues PSCI `SYSTEM_OFF` (`0x84000008`) via allowlisted SMC on hardware. -/
 def psciSystemOff (isQemuVirt : Bool) : BaseIO Unit := do
   if isQemuVirt then return ()
   let _ ← Hal.smc4Allowlisted false psciSystemOffFid 0 0 0
+
+/-- Enters low-power CPU idle via `CNTHCTL_EL2.EVNTEN + WFE` for `ms` milliseconds while sleeping
+    (zero GICD/GICR MMIO accesses). -/
+def idleSleepMs (_isQemuVirt : Bool) (ms : UInt64) : BaseIO Unit := do
+  if ms == 0 then return ()
+  let frq ← Hal.cntfrq
+  let ticks := (frq * ms) / 1000
+  if ticks > 0 then
+    Hal.idleWait ticks
 
 /-! ## MAX77779 Telemetry Scaling (Exact Integer Math, Zero Floats) -/
 
@@ -319,8 +334,7 @@ private def fmtSigned16 (v : UInt64) : String :=
   else "+" ++ Nat.repr (v &&& 0xFFFF).toNat
 
 def statusString (isQemuVirt : Bool) : BaseIO String := do
-  let now ← Hal.timeMs
-  let _ ← pollTelemetry isQemuVirt now true
+  -- Non-blocking read-only telemetry: returns cached FG/charger state immediately (<1ms) + live GPIO buttons
   let btns ← readButtons isQemuVirt
   let pct ← batPctRef.get
   let chg ← chargingRef.get
@@ -328,16 +342,19 @@ def statusString (isQemuVirt : Bool) : BaseIO String := do
   let cur ← currMaS16Ref.get
   let tmp ← tempDcS16Ref.get
   let vbus ← vbusPresRef.get
+  let fgOn ← fgOnlineRef.get
   let slp ← isScreenSleeping
   let pctStr := if pct <= 100 then Nat.repr pct.toNat ++ "%" else "--"
   return "PWR bat=" ++ pctStr ++
+    " fg=" ++ (if fgOn then "1" else "0") ++
     " chg=" ++ (if chg then "1" else "0") ++
     " vcell=" ++ Nat.repr vc.toNat ++ "mV" ++
     " curr=" ++ fmtSigned16 cur ++ "mA" ++
     " temp01=" ++ fmtSigned16 tmp ++
     " vbus=" ++ (if vbus then "1" else "0") ++
     " btns=0x" ++ Nat.repr btns.toNat ++
-    " sleep=" ++ (if slp then "1" else "0") ++ "\n"
+    " sleep=" ++ (if slp then "1" else "0") ++
+    " idle=evnt_wfe\n"
 
 def selfTestPower (scratchBase : UInt64) : BaseIO Bool := do
   let btnOk :=
@@ -367,9 +384,16 @@ def selfTestPower (scratchBase : UInt64) : BaseIO Bool := do
     isChargingFromRegs 0xFE00 0x20 &&
     !isChargingFromRegs 0xFE00 0 &&
     Hal.isSmcAllowlisted psciSystemOffFid 0 0
-  let ok := btnOk && shortSleepOk && longOffOk && volOk && scaleOk
+  let t0 ← Hal.timeMs
+  idleSleepMs true 5
+  let t1 ← Hal.timeMs
+  let wfiSleepOk := t1 >= t0 + 3
+  let pStrT ← statusString true
+  let pStrF ← statusString false
+  let strOk := pStrT.startsWith "PWR bat=" && pStrF.startsWith "PWR bat="
+  let ok := btnOk && shortSleepOk && longOffOk && volOk && scaleOk && wfiSleepOk && strOk
   Console.puts scratchBase "QEMU Power/FG   : "
-  Console.println scratchBase (if ok then "PASS" else "FAIL")
+  Console.println scratchBase (if ok then "PASS (GPIO/FG/WFI)" else "FAIL")
   return ok
 
 end Power

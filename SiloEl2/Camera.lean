@@ -26,6 +26,8 @@ initialize patFlagsRef    : IO.Ref UInt32 ← IO.mkRef 0xB0   -- 0xB0=Live 1080p
 initialize csisPortRef    : IO.Ref UInt32 ← IO.mkRef 1      -- 1=CSIS1 (Rear UW), 6=CSIS6 (Front)
 initialize s2mpuArmedRef  : IO.Ref Bool   ← IO.mkRef false
 initialize shotsRef       : IO.Ref UInt32 ← IO.mkRef 0
+initialize lastSnapSelRef : IO.Ref UInt32 ← IO.mkRef 0
+initialize snapBannerUntilMsRef : IO.Ref UInt64 ← IO.mkRef 0
 initialize frameCntRef    : IO.Ref UInt32 ← IO.mkRef 0
 initialize fpsEstRef      : IO.Ref UInt32 ← IO.mkRef 0
 initialize fpsAccRef      : IO.Ref UInt32 ← IO.mkRef 0
@@ -35,6 +37,15 @@ initialize lastNzRef      : IO.Ref Bool   ← IO.mkRef false
 initialize lastDiagRef    : IO.Ref String ← IO.mkRef "CAM IDLE"
 
 def isViewfinderOpen : BaseIO Bool := viewOpenRef.get
+
+def getSnapUiStatus : BaseIO (UInt32 × UInt32) := do
+  return (← shotsRef.get, ← lastSnapSelRef.get)
+
+def nextSensorSel (isStallion : Bool) (cur : UInt32) : UInt32 :=
+  if isStallion then
+    if cur == 0 then 1 else if cur == 1 then 2 else 0
+  else
+    if cur == 2 then 1 else 2
 
 private def csisModeSel (port patFlags : UInt32) : UInt32 :=
   let isCphy := (patFlags &&& 0x10) != 0
@@ -88,8 +99,10 @@ def startPipeline (isStallion : Bool) (sel patFlags : UInt32) : BaseIO String :=
   let (pmicR, slgR, sensR, uwR) ←
     if isStallion then
       let p ← CameraHw.acpmEnableRailsStallion
-      let s ← CameraHw.slg51002InitStallion
-      let f ← CameraHw.probeSensorsStallion
+      let s ← if sel == 0 then CameraHw.slg51002InitStallionAll else CameraHw.slg51002InitStallion
+      let f ← if sel == 0 then CameraHw.probeSensorsStallionAll else CameraHw.probeSensorsStallion
+      if sel == 0 then
+        let _ ← CameraSensor.enableMclk 0
       let _ ← CameraSensor.enableMclk 1
       let _ ← CameraSensor.enableMclk 2
       pure (p, s, f, f)
@@ -109,7 +122,9 @@ def startPipeline (isStallion : Bool) (sel patFlags : UInt32) : BaseIO String :=
   let csisR ← CameraCsis.camCsisInit csisMode 1920 1080 camDmaBase
   let wdmaR ← CameraCsis.camCsisWdmaArm port 1920 1080 camDmaBase
   let strmR ←
-    if isStallion then CameraSensor.startImx712Stream1080p sel (patFlags &&& 0x0F)
+    if isStallion then
+      if sel == 0 then CameraSensor.startS5kGn8Stream1080p patFlags
+      else CameraSensor.startImx712Stream1080p sel (patFlags &&& 0x0F)
     else CameraSensor.startStream sel patFlags
   sensorSelRef.set sel
   patFlagsRef.set patFlags
@@ -120,7 +135,7 @@ def startPipeline (isStallion : Bool) (sel patFlags : UInt32) : BaseIO String :=
   fpsAccRef.set 0
   fpsT0MsRef.set (← Hal.timeMs)
   let (pfR, wdR) ← waitForFirstFrame port 12
-  let mipiR ← CameraSensor.dumpMipiRegs sel
+  let mipiR ← CameraSensor.dumpMipiRegsFor isStallion sel
   let summary :=
     "CAM UP: board=" ++ (if isStallion then "stallion" else "komodo") ++
     " sel=" ++ Nat.repr sel.toNat ++
@@ -142,8 +157,9 @@ def startPipeline (isStallion : Bool) (sel patFlags : UInt32) : BaseIO String :=
 
 def stopPipeline : BaseIO Unit := do
   if ← liveOnRef.get then
-    if !(← isStallionRef.get) then
-      let _ ← CameraSensor.stopStream 0
+    let isStal ← isStallionRef.get
+    if !isStal || (← sensorSelRef.get) == 0 then
+      let _ ← CameraSensor.stopStreamFor isStal 0
     let _ ← CameraSensor.stopStream 1
     let _ ← CameraSensor.stopStream 2
     let _ ← CameraCsis.camCsisPowerOff
@@ -321,21 +337,32 @@ private def drawChrome (fb : @& Hal.FbSurface) (hasLive : Bool) : BaseIO Unit :=
   let port ← csisPortRef.get
   let fps ← fpsEstRef.get
   let shots ← shotsRef.get
+  let snapSel ← lastSnapSelRef.get
+  let snapUntil ← snapBannerUntilMsRef.get
+  let now ← Hal.timeMs
   let isStal ← isStallionRef.get
   let w := fb.width
   let topY := Oled.trustedTopY + 12
   Oled.fillRect fb 24 topY (w - 48) 120 Oled.colCardBg
-  let sensorName := if isStal then "IMX712" else "IMX858"
+  let sensorName :=
+    if isStal then (if sel == 0 then "S5KGN8" else "IMX712")
+    else (if sel == 0 then "S5KGNK" else "IMX858")
   let lensStr :=
     if sel == 1 then "FRONT " ++ sensorName ++ " 1080P"
     else if sel == 2 then "REAR UW " ++ sensorName ++ " 1080P"
-    else "REAR MAIN"
+    else "REAR MAIN " ++ sensorName ++ " 1080P"
   let modeStr := if (pat &&& 2) != 0 then "COLORBAR" else "LIVE"
   let liveCol := if hasLive then Oled.colGreen else Oled.colAmber
   Oled.drawString fb 48 (topY + 20) 3 lensStr Oled.colWhite Oled.colCardBg
-  Oled.drawString fb 48 (topY + 68) 2
-    ("CSIS" ++ Nat.repr port.toNat ++ " | " ++ modeStr ++ " | FPS=" ++ Nat.repr fps.toNat ++ " | SHOTS=" ++ Nat.repr shots.toNat)
-    liveCol Oled.colCardBg
+  if shots > 0 && now < snapUntil then
+    let sTag := if snapSel == 1 then "FRONT" else if snapSel == 2 then "UW" else "MAIN"
+    Oled.drawString fb 48 (topY + 68) 2
+      ("SAVED #" ++ Nat.repr shots.toNat ++ " (" ++ sTag ++ " 304x228 RGB24 IN RAM)")
+      Oled.colGreen Oled.colCardBg
+  else
+    Oled.drawString fb 48 (topY + 68) 2
+      ("CSIS" ++ Nat.repr port.toNat ++ " | " ++ modeStr ++ " | FPS=" ++ Nat.repr fps.toNat ++ " | SHOTS=" ++ Nat.repr shots.toNat)
+      liveCol Oled.colCardBg
 
   let btnY : UInt32 := fb.height - 240
   let btnH : UInt32 := 140
@@ -381,6 +408,10 @@ def tickViewfinder (fb : @& Hal.FbSurface) (_isStallion : Bool) (scratchBase : U
       drawChrome fb true
   else if fcnt == 1 then
     drawChrome fb false
+  let snapUntil ← snapBannerUntilMsRef.get
+  if snapUntil != 0 && now >= snapUntil then
+    snapBannerUntilMsRef.set 0
+    drawChrome fb hasVar
 
 def enterViewfinder (fb : @& Hal.FbSurface) (isStallion : Bool) (scratchBase : UInt64) : BaseIO String := do
   isStallionRef.set isStallion
@@ -405,19 +436,28 @@ def handleViewfinderTap (fb : @& Hal.FbSurface) (isStallion : Bool) (_scratchBas
     else if x >= pad * 3 + bw * 2 && x < pad * 3 + bw * 3 then 2
     else if x >= pad * 4 + bw * 3 && x < pad * 4 + bw * 4 then 3
     else 0xFF
-  if bIdx == 0 then -- FLIP (Rear UW <-> Front)
+  if bIdx == 0 then -- FLIP (stallion: Main S5KGN8 -> Front IMX712 -> Rear UW IMX712; komodo: Rear UW <-> Front)
     stopPipeline
-    let nextSel : UInt32 := if (← sensorSelRef.get) == 2 then 1 else 2
+    let nextSel := nextSensorSel isStallion (← sensorSelRef.get)
     let _ ← startPipeline isStallion nextSel (← patFlagsRef.get)
     drawChrome fb (← lastNzRef.get)
     return false
   else if bIdx == 1 then -- SNAPSHOT / SHUTTER
+    let curSel ← sensorSelRef.get
     shotsRef.set ((← shotsRef.get) + 1)
+    lastSnapSelRef.set curSel
+    let now ← Hal.timeMs
+    snapBannerUntilMsRef.set (now + 2500)
     let (vpX, vpY, vpW, vpH) := vpRect fb
-    debayer1080pFrame fb vpX vpY ((← sensorSelRef.get) == 1) (((← patFlagsRef.get) &&& 2) != 0) true (← pspanRef.get)
-    Oled.fillRect fb vpX vpY vpW 24 Oled.colWhite
+    debayer1080pFrame fb vpX vpY (curSel == 1) (((← patFlagsRef.get) &&& 2) != 0) true (← pspanRef.get)
+    Oled.fillRect fb vpX vpY vpW 10 Oled.colWhite
+    Oled.fillRect fb vpX (vpY + vpH - 10) vpW 10 Oled.colWhite
+    Oled.fillRect fb vpX vpY 10 vpH Oled.colWhite
+    Oled.fillRect fb (vpX + vpW - 10) vpY 10 vpH Oled.colWhite
     Oled.flushRows fb.fbBase fb.stride vpY vpH
-    Hal.delayMs 30
+    Hal.delayMs 35
+    debayer1080pFrame fb vpX vpY (curSel == 1) (((← patFlagsRef.get) &&& 2) != 0) false (← pspanRef.get)
+    Oled.flushRows fb.fbBase fb.stride vpY vpH
     drawChrome fb (← lastNzRef.get)
     return false
   else if bIdx == 2 then -- LIVE <-> COLORBARS
@@ -426,7 +466,7 @@ def handleViewfinderTap (fb : @& Hal.FbSurface) (isStallion : Bool) (_scratchBas
     patFlagsRef.set nextPat
     let patMode : UInt32 := if (nextPat &&& 2) != 0 then 2 else 0
     let _ ←
-      if isStallion then CameraSensor.setPattern8 (← sensorSelRef.get) patMode
+      if isStallion then CameraSensor.setPatternStallion (← sensorSelRef.get) patMode
       else CameraSensor.setPattern (← sensorSelRef.get) patMode
     drawChrome fb (← lastNzRef.get)
     return false
@@ -498,7 +538,7 @@ def usbCaptureRgb24Frame (fb : @& Hal.FbSurface) (isStallion : Bool) (scratchBas
     return (msg, none)
   if subcmd == 4 then
     stopPipeline
-    let nextSel : UInt32 := if (← sensorSelRef.get) == 2 then 1 else 2
+    let nextSel := nextSensorSel isStallion (← sensorSelRef.get)
     let msg ← startPipeline isStallion nextSel (← patFlagsRef.get)
     if ← viewOpenRef.get then drawChrome fb (← lastNzRef.get)
     return (msg, none)
@@ -506,8 +546,71 @@ def usbCaptureRgb24Frame (fb : @& Hal.FbSurface) (isStallion : Bool) (scratchBas
     stopPipeline
     viewOpenRef.set false
     return ("CAM EXIT: powered off\n", none)
+  if subcmd == 0x10 then
+    let rep ← CameraHw.probeStallionSensors
+    let regs ← CameraSensor.probeS5kGn8Regs
+    return (rep ++ regs, none)
+  if subcmd == 0x11 || subcmd == 0x12 || subcmd == 0x13 then
+    stopPipeline
+    let _ ← CameraHw.acpmEnableRailsStallion
+    let _ ← CameraHw.slg51002InitStallionAll
+    let _ ← CameraHw.probeSensorsStallionAll
+    let _ ← CameraSensor.enableMclk 0
+    let _ ← CameraCsis.camCsisPowerOn
+    let _ ← armS2mpu
+    let gFact ← CameraSensor.startS5kGn8FactoryStream 2
+    Hal.delayMs 30
+    let msg ←
+      if subcmd == 0x11 then do
+        let d03 ← CameraCsis.camCsisScanAll9 0
+        pure ("GN8_FACT strm=" ++ Console.hex64Str gFact ++ " dphy03=" ++ Console.hex64Str d03 ++ "\n")
+      else if subcmd == 0x12 then do
+        let d47 ← CameraCsis.camCsisScanAll9 4
+        let d8  ← CameraCsis.camCsisScanAll9 8
+        pure ("GN8_FACT strm=" ++ Console.hex64Str gFact ++
+          " dphy47=" ++ Console.hex64Str d47 ++ " dphy8=" ++ Console.hex64Str d8 ++ "\n")
+      else do
+        let c03 ← CameraCsis.camCsisScanAll9Cphy 0
+        let c47 ← CameraCsis.camCsisScanAll9Cphy 4
+        let c8  ← CameraCsis.camCsisScanAll9Cphy 8
+        pure ("GN8_FACT strm=" ++ Console.hex64Str gFact ++
+          " cphy=(" ++ Console.hex64Str c03 ++ "," ++ Console.hex64Str c47 ++ "," ++ Console.hex64Str c8 ++ ")\n")
+    let _ ← CameraSensor.stopStreamFor isStallion 0
+    let _ ← CameraCsis.camCsisPowerOff
+    return (msg, none)
+  if subcmd == 0x14 then
+    stopPipeline
+    let s0 ← startPipeline isStallion 0 0x02
+    let (v0, mn0, mx0, m0, sd0, nz0, t0, _) ← analyzeRaw10Stats scratchBase
+    let pf0 ← CameraCsis.camCsisPollFrame 0
+    let wd0 ← CameraCsis.camCsisWdmaStatus 0
+    let dg0 ← CameraCsis.camCsisDiagPort 0
+    stopPipeline
+    return (s0 ++
+      "MAIN_1080P: var=" ++ (if v0 then "1" else "0") ++
+      " min=" ++ Nat.repr mn0.toNat ++ " max=" ++ Nat.repr mx0.toNat ++
+      " mean_x100=" ++ Nat.repr m0.toNat ++ " std_x100=" ++ Nat.repr sd0.toNat ++
+      " nz=" ++ Nat.repr nz0.toNat ++ "/" ++ Nat.repr t0.toNat ++
+      " pf=" ++ Console.hex64Str pf0 ++ " wd=" ++ Console.hex64Str wd0 ++
+      " dg=" ++ Console.hex64Str dg0 ++ " faults=" ++ Nat.repr faults.toNat ++ "\n", none)
+  if subcmd == 0x15 then
+    stopPipeline
+    let s0 ← startPipeline isStallion 0 0x02
+    let mut swpOut := s0
+    for idx in [:6] do
+      let hs : UInt32 := 12 + idx.toUInt32 * 4
+      let d ← CameraCsis.camCsisDphySetSettle 0 hs 1 1920 1080
+      let _ ← CameraCsis.camCsisWdmaArm 0 1920 1080 camDmaBase
+      Hal.delayMs 50
+      let w ← CameraCsis.camCsisWdmaStatus 0
+      let (_, _, _, _, _, nzs, _, _) ← analyzeRaw10Stats scratchBase
+      swpOut := swpOut ++ "  GN8_SWP hs=" ++ Nat.repr hs.toNat ++
+        " diag=" ++ Console.hex64Str d ++ " wd=" ++ Console.hex64Str w ++
+        " nz=" ++ Nat.repr nzs.toNat ++ "/4332\n"
+    stopPipeline
+    return (swpOut, none)
 
-  let sel : UInt32 := if subcmd == 1 then 1 else 2
+  let sel : UInt32 := if subcmd == 7 then 0 else if subcmd == 1 then 1 else 2
   let pat ← patFlagsRef.get
   if !(← liveOnRef.get) || (← sensorSelRef.get) != sel then
     stopPipeline

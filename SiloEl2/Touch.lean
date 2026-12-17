@@ -840,6 +840,16 @@ def focalPoll (isQemuVirt : Bool) (bus : @& Hal.SpiTouchBus) (crcMode : UInt64) 
     return decodeFocalFrame b1 b3 b4 b5 b6 b7 b8
   return 0
 
+/-- Restores clean SPI20 FIFO state and drains any stale touch report on screen wake. -/
+def wakeTouch (isQemuVirt isStallion : Bool) (bus : @& Hal.SpiTouchBus) (crcMode : UInt64) : BaseIO Unit := do
+  if isQemuVirt then return ()
+  spiFlushFifo bus.spiBase
+  Hal.wr32 (bus.spiBase + regSlaveSel) 1
+  if isStallion then
+    let _ ← focalPoll false bus crcMode
+  else
+    let _ ← tcmV1EnableTouchReport bus.spiBase
+
 /-! ## 5. `ln_uk_ui_ring` (`sharedBase + 0x1000`) SPSC Push -/
 
 def pushUiRingEvent (sharedBase : UInt64) (evType x y : UInt32) : BaseIO Bool := do

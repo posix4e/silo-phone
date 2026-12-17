@@ -124,7 +124,7 @@ if undef != 0 or non_1027 != 0:
     sys.exit("WINNOW EL1 ELF audit failed!")
 PY
 
-echo "4. Extracting build/winnow_el1.bin & packing SILOEL1F image build/winnow_el1.img..."
+echo "4. Extracting build/winnow_el1.bin & packing SILOEL1F + SILO_MANIFEST into build/winnow_el1.img..."
 "$LD" -pie -nostdlib --no-dynamic-linker --gc-sections --oformat binary \
   -T el1_winnow/winnow_el1.ld \
   -o build/winnow_el1.bin \
@@ -137,18 +137,10 @@ echo "4. Extracting build/winnow_el1.bin & packing SILOEL1F image build/winnow_e
   build/winnow_el1_objs/winnow_el1_main.o \
   "${LEAN_OBJS[@]}"
 
-python3 - <<'PY'
-import struct, sys
-
-payload = open("build/winnow_el1.bin", "rb").read()
-assert 0 < len(payload) <= 0x00380000, f"Unexpected winnow_el1.bin size {len(payload)}"
-h = 14695981039346656037
-for b in payload:
-    h ^= b
-    h = (h * 1099511628211) & 0xFFFFFFFFFFFFFFFF
-hdr = struct.pack("<QQQQ32s", 0x46314C454F4C4953, len(payload), h, 0x3130574F4E4E4957, b"\x00" * 32)
-assert len(hdr) == 64
-img = hdr + payload
-open("build/winnow_el1.img", "wb").write(img)
-print(f"Wrote build/winnow_el1.img ({len(img)} B, payload={len(payload)} B, tag=WINNOW01, fnv1a64=0x{h:016x})")
-PY
+python3 tools/pack_silo_el1.py \
+  --bin build/winnow_el1.bin \
+  --out build/winnow_el1.img \
+  --app-id com.btcswift.app \
+  --uses "keychain.*,http.*,random.bytes,clock.now,timezone,fb.flip" \
+  --tag WINNOW01 \
+  --max-bytes 3670016

@@ -1,21 +1,17 @@
-/* Freestanding Lean 4.35.0 runtime extensions & Silo EL2 HVC bridges for Winnow EL1 */
+/* Freestanding Lean 4.35.0 runtime extensions & Stage-2 CapBroker bridges for Winnow EL1 */
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
 #include "lean/lean.h"
+#include "ln_cap_abi.h"
 
-#define WINNOW_SHM_RNG_OFF  0x00040000ULL
-#define WINNOW_SHM_KV_OFF   0x00040100ULL
-#define WINNOW_SHM_NET_OFF  0x00041000ULL
 #define WINNOW_KV_MAX_KEY   64u
 #define WINNOW_KV_MAX_VAL   2048u
 #define WINNOW_NET_MAX_REQ  2048u
-#define WINNOW_NET_MAX_RESP 16000u
+#define WINNOW_NET_MAX_RESP 8192u
 
+#define HVC_NET_KICK        8ULL
 #define HVC_TIME_MS         9ULL
-#define HVC_WINNOW_RNG      11ULL
-#define HVC_WINNOW_KV       12ULL
-#define HVC_WINNOW_NET      13ULL
 
 volatile uintptr_t g_winnow_shared_base = 0u;
 volatile uint8_t   g_winnow_exit_requested = 0u;
@@ -423,19 +419,334 @@ LEAN_EXPORT uint64_t winnow_hvc_time_ms(void) {
     return winnow_hvc(HVC_TIME_MS, 0ULL, 0ULL, 0ULL);
 }
 
+static char     g_cap_req_json[LN_CAP_JSON_SLOT_MAX + 1u];
+static char     g_cap_resp_json[LN_CAP_JSON_SLOT_MAX + 1u];
+static char     g_cap_field_buf[LN_CAP_JSON_SLOT_MAX + 1u];
+static uint8_t  g_cap_body_buf[WINNOW_NET_MAX_RESP + 32u];
+static uint64_t g_cap_next_id = 1ULL;
+
+static inline int cap_hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static size_t cap_hex_decode(const char * hex, size_t hex_len, uint8_t * out, size_t out_cap) {
+    size_t n = 0u;
+    for (size_t i = 0u; i + 1u < hex_len && n < out_cap; i += 2u) {
+        int hi = cap_hex_nibble(hex[i]);
+        int lo = cap_hex_nibble(hex[i + 1u]);
+        if (hi < 0 || lo < 0) break;
+        out[n++] = (uint8_t)((hi << 4) | lo);
+    }
+    return n;
+}
+
+static bool cap_buf_append_str(char * buf, size_t cap, size_t * pos, const char * s) {
+    while (*s) {
+        if (*pos + 1u >= cap) return false;
+        buf[(*pos)++] = *s++;
+    }
+    buf[*pos] = '\0';
+    return true;
+}
+
+static bool cap_buf_append_u64(char * buf, size_t cap, size_t * pos, uint64_t v) {
+    char tmp[24];
+    int n = 0;
+    if (v == 0ULL) tmp[n++] = '0';
+    else { while (v > 0ULL && n < 24) { tmp[n++] = (char)('0' + (v % 10ULL)); v /= 10ULL; } }
+    if (*pos + (size_t)n >= cap) return false;
+    while (n > 0) buf[(*pos)++] = tmp[--n];
+    buf[*pos] = '\0';
+    return true;
+}
+
+static bool cap_buf_append_json_esc(char * buf, size_t cap, size_t * pos, const uint8_t * s, size_t len) {
+    static const char hx[] = "0123456789abcdef";
+    for (size_t i = 0u; i < len; i++) {
+        uint8_t c = s[i];
+        if (c == '"' || c == '\\') {
+            if (*pos + 2u >= cap) return false;
+            buf[(*pos)++] = '\\'; buf[(*pos)++] = (char)c;
+        } else if (c == '\n') {
+            if (*pos + 2u >= cap) return false;
+            buf[(*pos)++] = '\\'; buf[(*pos)++] = 'n';
+        } else if (c == '\r') {
+            if (*pos + 2u >= cap) return false;
+            buf[(*pos)++] = '\\'; buf[(*pos)++] = 'r';
+        } else if (c == '\t') {
+            if (*pos + 2u >= cap) return false;
+            buf[(*pos)++] = '\\'; buf[(*pos)++] = 't';
+        } else if (c < 0x20u) {
+            if (*pos + 6u >= cap) return false;
+            buf[(*pos)++] = '\\'; buf[(*pos)++] = 'u';
+            buf[(*pos)++] = '0'; buf[(*pos)++] = '0';
+            buf[(*pos)++] = hx[(c >> 4) & 0xFu]; buf[(*pos)++] = hx[c & 0xFu];
+        } else {
+            if (*pos + 1u >= cap) return false;
+            buf[(*pos)++] = (char)c;
+        }
+    }
+    buf[*pos] = '\0';
+    return true;
+}
+
+static bool cap_buf_append_hex(char * buf, size_t cap, size_t * pos, const uint8_t * data, size_t len) {
+    static const char hx[] = "0123456789abcdef";
+    if (*pos + len * 2u >= cap) return false;
+    for (size_t i = 0u; i < len; i++) {
+        buf[(*pos)++] = hx[(data[i] >> 4) & 0xFu];
+        buf[(*pos)++] = hx[data[i] & 0xFu];
+    }
+    buf[*pos] = '\0';
+    return true;
+}
+
+static inline size_t cap_cstrlen(const char * s) {
+    size_t n = 0u;
+    while (s[n] != '\0') n++;
+    return n;
+}
+
+static inline int cap_memeq(const void * a, const void * b, size_t n) {
+    const uint8_t * pa = (const uint8_t *)a;
+    const uint8_t * pb = (const uint8_t *)b;
+    for (size_t i = 0u; i < n; i++) {
+        if (pa[i] != pb[i]) return 0;
+    }
+    return 1;
+}
+
+static bool winnow_cap_call_json(const char * cap_name, const char * args_json) {
+    if (g_winnow_shared_base == 0u) return false;
+    struct ln_cap_json_ring * req = ln_cap_get_req_ring(g_winnow_shared_base);
+    struct ln_cap_json_ring * resp = ln_cap_get_resp_ring(g_winnow_shared_base);
+
+    dcache_civac_range((uintptr_t)req, 192u);
+    dcache_civac_range((uintptr_t)resp, 192u);
+    if (req->magic != LN_CAP_JSON_RING_MAGIC || resp->magic != LN_CAP_JSON_RING_MAGIC) {
+        return false;
+    }
+
+    uint64_t id = g_cap_next_id++;
+    size_t pos = 0u;
+    if (!cap_buf_append_str(g_cap_req_json, sizeof(g_cap_req_json), &pos, "{\"id\":") ||
+        !cap_buf_append_u64(g_cap_req_json, sizeof(g_cap_req_json), &pos, id) ||
+        !cap_buf_append_str(g_cap_req_json, sizeof(g_cap_req_json), &pos, ",\"name\":\"") ||
+        !cap_buf_append_json_esc(g_cap_req_json, sizeof(g_cap_req_json), &pos,
+                                 (const uint8_t *)cap_name, cap_cstrlen(cap_name)) ||
+        !cap_buf_append_str(g_cap_req_json, sizeof(g_cap_req_json), &pos, "\",\"args\":") ||
+        !cap_buf_append_str(g_cap_req_json, sizeof(g_cap_req_json), &pos, args_json) ||
+        !cap_buf_append_str(g_cap_req_json, sizeof(g_cap_req_json), &pos, "}")) {
+        return false;
+    }
+    if (pos > LN_CAP_JSON_SLOT_MAX) return false;
+
+    uint32_t slot_idx = req->head % LN_CAP_JSON_RING_SLOTS;
+    if (ln_cap_json_push(req, id, (const uint8_t *)g_cap_req_json, (uint32_t)pos, 0u) != 0) {
+        return false;
+    }
+    dcache_civac_range((uintptr_t)&req->slots[slot_idx], 64u + pos);
+    dcache_civac_range((uintptr_t)req, 192u);
+
+    uint64_t proc = ln_cap_hvc_call(0ULL, 0ULL);
+    if (proc == 0ULL) return false;
+
+    dcache_civac_range((uintptr_t)resp, 192u);
+    while (resp->tail != resp->head) {
+        uint32_t ridx = resp->tail % LN_CAP_JSON_RING_SLOTS;
+        dcache_civac_range((uintptr_t)&resp->slots[ridx], sizeof(struct ln_cap_json_slot));
+        uint64_t out_id = 0ULL;
+        uint32_t out_len = 0u;
+        uint32_t out_flags = 0u;
+        if (ln_cap_json_pop(resp, &out_id, (uint8_t *)g_cap_resp_json, LN_CAP_JSON_SLOT_MAX,
+                            &out_len, &out_flags) == 1) {
+            dcache_civac_range((uintptr_t)resp, 192u);
+            if (out_id == id && out_len <= LN_CAP_JSON_SLOT_MAX) {
+                g_cap_resp_json[out_len] = '\0';
+                return true;
+            }
+        } else {
+            break;
+        }
+    }
+    return false;
+}
+
+static const char * cap_skip_ws(const char * p) {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    return p;
+}
+
+static const char * cap_skip_json_val(const char * p) {
+    p = cap_skip_ws(p);
+    if (*p == '"') {
+        p++;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1]) p += 2;
+            else p++;
+        }
+        if (*p == '"') p++;
+        return p;
+    }
+    if (*p == '{' || *p == '[') {
+        int depth = 1;
+        p++;
+        while (*p && depth > 0) {
+            if (*p == '"') {
+                p++;
+                while (*p && *p != '"') {
+                    if (*p == '\\' && p[1]) p += 2;
+                    else p++;
+                }
+                if (*p == '"') p++;
+            } else if (*p == '{' || *p == '[') {
+                depth++; p++;
+            } else if (*p == '}' || *p == ']') {
+                depth--; p++;
+            } else {
+                p++;
+            }
+        }
+        return p;
+    }
+    while (*p && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+        p++;
+    }
+    return p;
+}
+
+static const char * cap_find_obj_field(const char * obj, const char * key) {
+    const char * p = cap_skip_ws(obj);
+    if (*p != '{') return NULL;
+    p++;
+    size_t klen = cap_cstrlen(key);
+    while (*p) {
+        p = cap_skip_ws(p);
+        if (*p == '}') return NULL;
+        if (*p == ',') { p++; continue; }
+        if (*p != '"') return NULL;
+        p++;
+        const char * kstart = p;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1]) p += 2;
+            else p++;
+        }
+        size_t cur_klen = (size_t)(p - kstart);
+        if (*p == '"') p++;
+        p = cap_skip_ws(p);
+        if (*p != ':') return NULL;
+        p = cap_skip_ws(p + 1);
+        if (cur_klen == klen && cap_memeq(kstart, key, klen)) {
+            return p;
+        }
+        p = cap_skip_json_val(p);
+    }
+    return NULL;
+}
+
+static int cap_parse_json_str(const char * val_ptr, char * out, size_t out_cap) {
+    if (!val_ptr) return -1;
+    const char * p = cap_skip_ws(val_ptr);
+    if (*p != '"') return -1;
+    p++;
+    size_t n = 0u;
+    while (*p && *p != '"') {
+        uint8_t ch;
+        if (*p == '\\' && p[1]) {
+            p++;
+            if (*p == 'n') ch = '\n';
+            else if (*p == 'r') ch = '\r';
+            else if (*p == 't') ch = '\t';
+            else if (*p == 'u' && p[1] && p[2] && p[3] && p[4]) {
+                int a = cap_hex_nibble(p[1]), b = cap_hex_nibble(p[2]);
+                int c = cap_hex_nibble(p[3]), d = cap_hex_nibble(p[4]);
+                uint32_t cp = (a >= 0 && b >= 0 && c >= 0 && d >= 0)
+                    ? (uint32_t)((a << 12) | (b << 8) | (c << 4) | d) : '?';
+                p += 4;
+                if (cp <= 0x7Fu) {
+                    if (n + 1u < out_cap) out[n++] = (char)cp;
+                } else if (cp <= 0x7FFu) {
+                    if (n + 2u < out_cap) {
+                        out[n++] = (char)(0xC0u | (cp >> 6));
+                        out[n++] = (char)(0x80u | (cp & 0x3Fu));
+                    }
+                } else {
+                    if (n + 3u < out_cap) {
+                        out[n++] = (char)(0xE0u | (cp >> 12));
+                        out[n++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+                        out[n++] = (char)(0x80u | (cp & 0x3Fu));
+                    }
+                }
+                p++;
+                continue;
+            } else {
+                ch = (uint8_t)*p;
+            }
+            p++;
+        } else {
+            ch = (uint8_t)*p++;
+        }
+        if (n + 1u < out_cap) out[n++] = (char)ch;
+    }
+    out[n] = '\0';
+    return (int)n;
+}
+
+static bool cap_result_bool(const char * key, bool def_val) {
+    const char * res = cap_find_obj_field(g_cap_resp_json, "result");
+    if (!res) return def_val;
+    const char * val = cap_find_obj_field(res, key);
+    if (!val) return def_val;
+    val = cap_skip_ws(val);
+    if (cap_memeq(val, "true", 4)) return true;
+    if (cap_memeq(val, "false", 5)) return false;
+    return def_val;
+}
+
+static bool cap_result_u32(const char * key, uint32_t * out) {
+    const char * res = cap_find_obj_field(g_cap_resp_json, "result");
+    if (!res) return false;
+    const char * val = cap_find_obj_field(res, key);
+    if (!val) return false;
+    val = cap_skip_ws(val);
+    if (*val < '0' || *val > '9') return false;
+    uint32_t v = 0u;
+    while (*val >= '0' && *val <= '9') {
+        v = v * 10u + (uint32_t)(*val - '0');
+        val++;
+    }
+    *out = v;
+    return true;
+}
+
+static int cap_result_str(const char * key, char * out, size_t out_cap) {
+    const char * res = cap_find_obj_field(g_cap_resp_json, "result");
+    if (!res) return -1;
+    const char * val = cap_find_obj_field(res, key);
+    return cap_parse_json_str(val, out, out_cap);
+}
+
 LEAN_EXPORT lean_obj_res winnow_hvc_rng_bytes(uint32_t n) {
     if (n > 64u) n = 64u;
     lean_obj_res arr = lean_alloc_sarray(1u, (size_t)n, (size_t)n);
     uint8_t * dst = lean_sarray_cptr(arr);
     if (n == 0u || g_winnow_shared_base == 0u) return arr;
-    uintptr_t buf = g_winnow_shared_base + WINNOW_SHM_RNG_OFF;
-    dcache_civac_range(buf, 64u);
-    uint64_t got = winnow_hvc(HVC_WINNOW_RNG, (uint64_t)n, 0ULL, 0ULL);
-    dcache_civac_range(buf, 64u);
-    const volatile uint8_t * src = (const volatile uint8_t *)buf;
-    for (uint32_t i = 0u; i < n; i++) {
-        dst[i] = (got > 0ULL) ? src[i] : (uint8_t)(i * 17u + 3u);
+    char args[64];
+    size_t pos = 0u;
+    cap_buf_append_str(args, sizeof(args), &pos, "{\"count\":");
+    cap_buf_append_u64(args, sizeof(args), &pos, (uint64_t)n);
+    cap_buf_append_str(args, sizeof(args), &pos, "}");
+    if (winnow_cap_call_json("random.bytes", args)) {
+        int slen = cap_result_str("hex", g_cap_field_buf, sizeof(g_cap_field_buf));
+        if (slen >= (int)(n * 2u) &&
+            cap_hex_decode(g_cap_field_buf, (size_t)slen, dst, (size_t)n) == (size_t)n) {
+            return arr;
+        }
     }
+    for (uint32_t i = 0u; i < n; i++) dst[i] = (uint8_t)(i * 17u + 3u);
     return arr;
 }
 
@@ -443,23 +754,21 @@ LEAN_EXPORT lean_obj_res winnow_hvc_kv_get(b_lean_obj_arg key) {
     if (g_winnow_shared_base == 0u) return lean_alloc_sarray(1u, 0u, 0u);
     size_t klen = lean_string_byte_size(key);
     if (klen == 0u || klen > WINNOW_KV_MAX_KEY) return lean_alloc_sarray(1u, 0u, 0u);
-    uintptr_t kv = g_winnow_shared_base + WINNOW_SHM_KV_OFF;
-    volatile uint32_t * hdr = (volatile uint32_t *)kv;
-    volatile uint8_t * kbuf = (volatile uint8_t *)(kv + 8u);
-    const char * ks = lean_string_cstr(key);
-    hdr[0] = (uint32_t)klen;
-    hdr[1] = 0u;
-    for (size_t i = 0u; i < klen; i++) kbuf[i] = (uint8_t)ks[i];
-    dcache_civac_range(kv, 256u);
-    uint64_t vlen = winnow_hvc(HVC_WINNOW_KV, 0ULL, (uint64_t)klen, 0ULL);
-    dcache_civac_range(kv, 8u + WINNOW_KV_MAX_KEY + WINNOW_KV_MAX_VAL);
-    if (vlen == 0xFFFFFFFFFFFFFFFFULL || vlen > WINNOW_KV_MAX_VAL) {
+    char args[512];
+    size_t pos = 0u;
+    const uint8_t * ks = (const uint8_t *)lean_string_cstr(key);
+    if (!cap_buf_append_str(args, sizeof(args), &pos, "{\"service\":\"com.btcswift.app\",\"key\":\"") ||
+        !cap_buf_append_json_esc(args, sizeof(args), &pos, ks, klen) ||
+        !cap_buf_append_str(args, sizeof(args), &pos, "\",\"hex\":true}")) {
         return lean_alloc_sarray(1u, 0u, 0u);
     }
-    lean_obj_res out = lean_alloc_sarray(1u, (size_t)vlen, (size_t)vlen);
+    if (!winnow_cap_call_json("keychain.get", args)) return lean_alloc_sarray(1u, 0u, 0u);
+    int slen = cap_result_str("hex", g_cap_field_buf, sizeof(g_cap_field_buf));
+    if (slen <= 0) return lean_alloc_sarray(1u, 0u, 0u);
+    size_t vlen = cap_hex_decode(g_cap_field_buf, (size_t)slen, g_cap_body_buf, WINNOW_KV_MAX_VAL);
+    lean_obj_res out = lean_alloc_sarray(1u, vlen, vlen);
     uint8_t * dst = lean_sarray_cptr(out);
-    const volatile uint8_t * vbuf = (const volatile uint8_t *)(kv + 72u);
-    for (size_t i = 0u; i < (size_t)vlen; i++) dst[i] = vbuf[i];
+    for (size_t i = 0u; i < vlen; i++) dst[i] = g_cap_body_buf[i];
     return out;
 }
 
@@ -468,110 +777,137 @@ LEAN_EXPORT uint8_t winnow_hvc_kv_put(b_lean_obj_arg key, b_lean_obj_arg val) {
     size_t klen = lean_string_byte_size(key);
     size_t vlen = lean_sarray_size(val);
     if (klen == 0u || klen > WINNOW_KV_MAX_KEY || vlen > WINNOW_KV_MAX_VAL) return 0u;
-    uintptr_t kv = g_winnow_shared_base + WINNOW_SHM_KV_OFF;
-    volatile uint32_t * hdr = (volatile uint32_t *)kv;
-    volatile uint8_t * kbuf = (volatile uint8_t *)(kv + 8u);
-    volatile uint8_t * vbuf = (volatile uint8_t *)(kv + 72u);
-    const char * ks = lean_string_cstr(key);
+    static char kv_args[4600];
+    size_t pos = 0u;
+    const uint8_t * ks = (const uint8_t *)lean_string_cstr(key);
     const uint8_t * vs = ((const lean_sarray_object *)val)->m_data;
-    hdr[0] = (uint32_t)klen;
-    hdr[1] = (uint32_t)vlen;
-    for (size_t i = 0u; i < klen; i++) kbuf[i] = (uint8_t)ks[i];
-    for (size_t i = 0u; i < vlen; i++) vbuf[i] = vs[i];
-    dcache_civac_range(kv, 72u + vlen);
-    uint64_t ok = winnow_hvc(HVC_WINNOW_KV, 1ULL, (uint64_t)klen, (uint64_t)vlen);
-    return ok ? 1u : 0u;
+    if (!cap_buf_append_str(kv_args, sizeof(kv_args), &pos, "{\"service\":\"com.btcswift.app\",\"key\":\"") ||
+        !cap_buf_append_json_esc(kv_args, sizeof(kv_args), &pos, ks, klen) ||
+        !cap_buf_append_str(kv_args, sizeof(kv_args), &pos, "\",\"hex\":\"") ||
+        !cap_buf_append_hex(kv_args, sizeof(kv_args), &pos, vs, vlen) ||
+        !cap_buf_append_str(kv_args, sizeof(kv_args), &pos, "\"}")) {
+        return 0u;
+    }
+    if (!winnow_cap_call_json("keychain.set", kv_args)) return 0u;
+    return cap_result_bool("ok", false) ? 1u : 0u;
 }
 
 LEAN_EXPORT uint8_t winnow_hvc_kv_del(b_lean_obj_arg key) {
     if (g_winnow_shared_base == 0u) return 0u;
     size_t klen = lean_string_byte_size(key);
     if (klen == 0u || klen > WINNOW_KV_MAX_KEY) return 0u;
-    uintptr_t kv = g_winnow_shared_base + WINNOW_SHM_KV_OFF;
-    volatile uint32_t * hdr = (volatile uint32_t *)kv;
-    volatile uint8_t * kbuf = (volatile uint8_t *)(kv + 8u);
-    const char * ks = lean_string_cstr(key);
-    hdr[0] = (uint32_t)klen;
-    hdr[1] = 0u;
-    for (size_t i = 0u; i < klen; i++) kbuf[i] = (uint8_t)ks[i];
-    dcache_civac_range(kv, 128u);
-    uint64_t ok = winnow_hvc(HVC_WINNOW_KV, 2ULL, (uint64_t)klen, 0ULL);
-    return ok ? 1u : 0u;
+    char args[512];
+    size_t pos = 0u;
+    const uint8_t * ks = (const uint8_t *)lean_string_cstr(key);
+    if (!cap_buf_append_str(args, sizeof(args), &pos, "{\"service\":\"com.btcswift.app\",\"key\":\"") ||
+        !cap_buf_append_json_esc(args, sizeof(args), &pos, ks, klen) ||
+        !cap_buf_append_str(args, sizeof(args), &pos, "\"}")) {
+        return 0u;
+    }
+    if (!winnow_cap_call_json("keychain.delete", args)) return 0u;
+    return cap_result_bool("ok", false) ? 1u : 0u;
 }
 
 LEAN_EXPORT uint32_t winnow_hvc_net_status(void) {
     if (g_winnow_shared_base == 0u) return 0u;
-    uintptr_t nm = g_winnow_shared_base + WINNOW_SHM_NET_OFF;
-    (void)winnow_hvc(HVC_WINNOW_NET, 0ULL, 0ULL, 0ULL);
-    dcache_civac_range(nm, 64u);
-    const volatile uint32_t * hdr = (const volatile uint32_t *)nm;
-    return hdr[0]; /* bit 0=wifi_up, bit 1=dhcp_up */
+    (void)winnow_hvc(HVC_NET_KICK, 0ULL, 0ULL, 0ULL);
+    dcache_civac_range(g_winnow_shared_base + 1024u, 64u);
+    const volatile uint32_t * wshm = (const volatile uint32_t *)(g_winnow_shared_base + 1024u);
+    if (wshm[0] == 0x57494649u) {
+        uint32_t dhcp_ip = wshm[1];
+        uint8_t booted = *((const volatile uint8_t *)(g_winnow_shared_base + 1024u + 12u));
+        uint32_t st = (booted ? 1u : 0u) | (dhcp_ip != 0u ? 2u : 0u);
+        if (st != 0u) return st;
+    }
+    dcache_civac_range(g_winnow_shared_base + 0x0800u, 64u);
+    const volatile uint64_t * ctrl64 = (const volatile uint64_t *)(g_winnow_shared_base + 0x0800u);
+    if (*ctrl64 == 0x4C4E554B30303031ULL) {
+        uint8_t link_up = *((const volatile uint8_t *)(g_winnow_shared_base + 0x0800u + 34u));
+        uint32_t ip = *((const volatile uint32_t *)(g_winnow_shared_base + 0x0800u + 36u));
+        if (link_up && ip != 0u) return 3u;
+    }
+    return 0u;
 }
 
 LEAN_EXPORT lean_obj_res winnow_hvc_signet_get(b_lean_obj_arg path) {
     if (g_winnow_shared_base == 0u) return lean_mk_string("");
     size_t plen = lean_string_byte_size(path);
     if (plen == 0u || plen > WINNOW_NET_MAX_REQ) return lean_mk_string("");
-    uintptr_t nm = g_winnow_shared_base + WINNOW_SHM_NET_OFF;
-    volatile uint32_t * hdr = (volatile uint32_t *)nm;
-    volatile uint8_t * pbuf = (volatile uint8_t *)(nm + 64u);
-    const char * ps = lean_string_cstr(path);
-    hdr[0] = 0u; hdr[1] = 0u; hdr[2] = (uint32_t)plen;
-    for (size_t i = 0u; i < plen; i++) pbuf[i] = (uint8_t)ps[i];
-    dcache_civac_range(nm, 64u + plen);
-    uint64_t ok = winnow_hvc(HVC_WINNOW_NET, 1ULL, (uint64_t)plen, 0ULL);
-    dcache_civac_range(nm, 64u + WINNOW_NET_MAX_RESP);
-    if (ok == 0ULL) return lean_mk_string("");
-    uint32_t http_st = hdr[1];
-    uint32_t rlen = hdr[2];
-    if (http_st < 200u || http_st >= 300u || rlen == 0u || rlen > WINNOW_NET_MAX_RESP) {
+    static char get_args[4096];
+    size_t pos = 0u;
+    const uint8_t * ps = (const uint8_t *)lean_string_cstr(path);
+    if (!cap_buf_append_str(get_args, sizeof(get_args), &pos, "{\"url\":\"https://mempool.space") ||
+        !cap_buf_append_json_esc(get_args, sizeof(get_args), &pos, ps, plen) ||
+        !cap_buf_append_str(get_args, sizeof(get_args), &pos, "\",\"maxBytes\":8192}")) {
         return lean_mk_string("");
     }
-    return lean_mk_string_from_bytes((const char *)(nm + 64u), (size_t)rlen);
+    if (!winnow_cap_call_json("http.get", get_args)) return lean_mk_string("");
+    uint32_t http_st = 0u;
+    if (!cap_result_u32("status", &http_st) || http_st < 200u || http_st >= 300u) {
+        return lean_mk_string("");
+    }
+    int hex_len = cap_result_str("body", g_cap_field_buf, sizeof(g_cap_field_buf));
+    if (hex_len <= 0) return lean_mk_string("");
+    size_t rlen = cap_hex_decode(g_cap_field_buf, (size_t)hex_len, g_cap_body_buf, WINNOW_NET_MAX_RESP);
+    return lean_mk_string_from_bytes((const char *)g_cap_body_buf, rlen);
 }
 
 LEAN_EXPORT lean_obj_res winnow_hvc_signet_post(b_lean_obj_arg path, b_lean_obj_arg body) {
-    static char post_out[WINNOW_NET_MAX_RESP + 32u];
+    static char post_out[WINNOW_NET_MAX_RESP + 64u];
     if (g_winnow_shared_base == 0u) return lean_mk_string("ERR:0:no_shm");
     size_t plen = lean_string_byte_size(path);
     size_t blen = lean_string_byte_size(body);
     if (plen == 0u || plen > 512u || blen == 0u || blen > 1200u) {
         return lean_mk_string("ERR:0:bad_len");
     }
-    uintptr_t nm = g_winnow_shared_base + WINNOW_SHM_NET_OFF;
-    volatile uint32_t * hdr = (volatile uint32_t *)nm;
-    volatile uint8_t * pbuf = (volatile uint8_t *)(nm + 64u);
-    const char * ps = lean_string_cstr(path);
-    const char * bs = lean_string_cstr(body);
-    hdr[0] = 0u; hdr[1] = 0u; hdr[2] = (uint32_t)plen; hdr[3] = 0u;
-    for (size_t i = 0u; i < plen; i++) pbuf[i] = (uint8_t)ps[i];
-    for (size_t i = 0u; i < blen; i++) pbuf[plen + i] = (uint8_t)bs[i];
-    dcache_civac_range(nm, 64u + plen + blen);
-    uint64_t ok = winnow_hvc(HVC_WINNOW_NET, 2ULL, (uint64_t)plen, (uint64_t)blen);
-    dcache_civac_range(nm, 64u + WINNOW_NET_MAX_RESP);
-    uint32_t http_st = hdr[1];
-    uint32_t rlen = hdr[2];
-    uint32_t tls_err = hdr[3];
-    if (rlen > WINNOW_NET_MAX_RESP) rlen = WINNOW_NET_MAX_RESP;
+    static char post_args[4600];
+    size_t pos = 0u;
+    const uint8_t * ps = (const uint8_t *)lean_string_cstr(path);
+    const uint8_t * bs = (const uint8_t *)lean_string_cstr(body);
+    if (!cap_buf_append_str(post_args, sizeof(post_args), &pos, "{\"url\":\"https://mempool.space") ||
+        !cap_buf_append_json_esc(post_args, sizeof(post_args), &pos, ps, plen) ||
+        !cap_buf_append_str(post_args, sizeof(post_args), &pos,
+                            "\",\"method\":\"POST\",\"headers\":{\"Content-Type\":\"text/plain\"},\"body\":\"") ||
+        !cap_buf_append_hex(post_args, sizeof(post_args), &pos, bs, blen) ||
+        !cap_buf_append_str(post_args, sizeof(post_args), &pos, "\",\"maxBytes\":8192}")) {
+        return lean_mk_string("ERR:0:bad_args");
+    }
+    if (!winnow_cap_call_json("http.request", post_args)) {
+        return lean_mk_string("ERR:net:0");
+    }
+    uint32_t http_st = 0u;
+    bool has_st = cap_result_u32("status", &http_st);
+    int hex_len = cap_result_str("body", g_cap_field_buf, sizeof(g_cap_field_buf));
+    size_t rlen = (hex_len > 0)
+        ? cap_hex_decode(g_cap_field_buf, (size_t)hex_len, g_cap_body_buf, WINNOW_NET_MAX_RESP)
+        : 0u;
     size_t op = 0u;
-    if (ok != 0ULL && http_st >= 200u && http_st < 300u && rlen > 0u) {
+    if (has_st && http_st >= 200u && http_st < 300u && rlen > 0u) {
         post_out[op++] = 'O'; post_out[op++] = 'K'; post_out[op++] = ':';
-        for (size_t i = 0u; i < (size_t)rlen; i++) post_out[op++] = (char)pbuf[i];
+        for (size_t i = 0u; i < rlen; i++) post_out[op++] = (char)g_cap_body_buf[i];
         return lean_mk_string_from_bytes(post_out, op);
     }
     post_out[op++] = 'E'; post_out[op++] = 'R'; post_out[op++] = 'R'; post_out[op++] = ':';
-    uint32_t code = (http_st > 0u) ? http_st : tls_err;
-    if (http_st == 0u) {
+    if (!has_st || http_st == 0u) {
         post_out[op++] = 'n'; post_out[op++] = 'e'; post_out[op++] = 't'; post_out[op++] = ':';
-    }
-    char tmp[16];
-    int tn = 0;
-    if (code == 0u) tmp[tn++] = '0';
-    else { uint32_t v = code; while (v > 0u && tn < 16) { tmp[tn++] = (char)('0' + (v % 10u)); v /= 10u; } }
-    while (tn > 0) post_out[op++] = tmp[--tn];
-    if (rlen > 0u) {
-        post_out[op++] = ':';
-        for (size_t i = 0u; i < (size_t)rlen; i++) post_out[op++] = (char)pbuf[i];
+        post_out[op++] = '0';
+        int elen = cap_result_str("error", g_cap_field_buf, sizeof(g_cap_field_buf));
+        if (elen > 0) {
+            post_out[op++] = ':';
+            size_t take = (size_t)elen < 128u ? (size_t)elen : 128u;
+            for (size_t i = 0u; i < take; i++) post_out[op++] = g_cap_field_buf[i];
+        }
+    } else {
+        char tmp[16];
+        int tn = 0;
+        uint32_t v = http_st;
+        while (v > 0u && tn < 16) { tmp[tn++] = (char)('0' + (v % 10u)); v /= 10u; }
+        while (tn > 0) post_out[op++] = tmp[--tn];
+        if (rlen > 0u) {
+            post_out[op++] = ':';
+            size_t take = rlen < 256u ? rlen : 256u;
+            for (size_t i = 0u; i < take; i++) post_out[op++] = (char)g_cap_body_buf[i];
+        }
     }
     return lean_mk_string_from_bytes(post_out, op);
 }

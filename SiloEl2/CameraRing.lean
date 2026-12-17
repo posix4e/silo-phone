@@ -244,6 +244,11 @@ private structure CamRingState where
 
 initialize camRingStateRef : IO.Ref CamRingState ← IO.mkRef {}
 
+/-- Returns `(sensorSel, dmaBase, buf0Off, buf1Off, width, height)` for hardware WDMA hooks. -/
+def getActiveWdmaParams : BaseIO (UInt32 × UInt64 × UInt64 × UInt64 × UInt32 × UInt32) := do
+  let st ← camRingStateRef.get
+  return (st.sensorSel, st.dmaBase, st.buf0Off, st.buf1Off, st.width, st.height)
+
 /-- Lists supported camera sensors for `komodo` (`!isStallion`) or `stallion` (`isStallion`). -/
 def listSensors (isStallion : Bool) : List SensorInfo :=
   if isStallion then

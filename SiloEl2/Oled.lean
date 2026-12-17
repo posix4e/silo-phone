@@ -156,6 +156,7 @@ structure ActiveSurface where
   deriving Inhabited
 
 initialize activeSurfaceRef : IO.Ref (Option ActiveSurface) ← IO.mkRef none
+initialize cameraPrivacyRef : IO.Ref Bool ← IO.mkRef false
 
 private def recordSurface (fbBase : UInt64) (w h stride : UInt32) (maxBytes : UInt64) : BaseIO Unit :=
   activeSurfaceRef.set (some { fbBase := fbBase, width := w, height := h, stride := stride, maxBytes := maxBytes })
@@ -309,12 +310,46 @@ def drawString (fb : @& Hal.FbSurface) (x y scale : UInt32) (s : String) (fg bg 
     if cx + adv <= fb.width then
       drawCharScaled fb cx y scale utf[i] fg bg
 
+private def paintCameraPrivacyOnFb (fb : @& Hal.FbSurface) (active : Bool) : BaseIO Unit := do
+  let badgeW : UInt32 := 196
+  let badgeY : UInt32 := 24
+  let badgeH : UInt32 := 40
+  if fb.fbBase == 0 || fb.width < badgeW + 48 || fb.height < trustedTopY then
+    return ()
+  let badgeX := fb.width - badgeW - 24
+  if active then
+    let bg : UInt32 := 0xFF064E3B
+    fillRect fb badgeX badgeY badgeW badgeH bg
+    fillRect fb (badgeX + 12) (badgeY + 12) 16 16 colGreen
+    drawString fb (badgeX + 38) (badgeY + 12) 2 "CAM ON" colWhite bg
+  else
+    fillRect fb badgeX badgeY badgeW badgeH colBarBg
+
+/-- Updates the EL2 trusted-band camera privacy indicator (`y < trustedTopY`). -/
+def setCameraPrivacyBadge (active : Bool) : BaseIO Unit := do
+  cameraPrivacyRef.set active
+  match ← activeSurfaceRef.get with
+  | none => pure ()
+  | some s =>
+    let fb : Hal.FbSurface := {
+      fbBase := s.fbBase
+      width := s.width
+      height := s.height
+      stride := s.stride
+      maxBytes := s.maxBytes
+    }
+    paintCameraPrivacyOnFb fb active
+    if fb.fbBase != 0 && fb.height >= trustedTopY then
+      flushRows fb.fbBase fb.stride 24 40
+
 /-- Draws the immutable EL2 Trusted Top Band strictly inside `y in [0, 176)`. -/
 def drawTrustedTopBar (fb : @& Hal.FbSurface) (boardTag : String) (wifiUp usbUp : Bool) (faults : UInt64)
     (batPct : UInt32 := 255) (charging : Bool := false) : BaseIO Unit := do
   fillRect fb 0 0 fb.width (trustedTopY - 2) colBarBg
   fillRect fb 0 (trustedTopY - 2) fb.width 2 colCyan
   drawString fb 32 32 3 ("SILO EL2 | " ++ boardTag) colWhite colBarBg
+  if ← cameraPrivacyRef.get then
+    paintCameraPrivacyOnFb fb true
   let netTag := if wifiUp then "WIFI:UP " else "WIFI:-- "
   let usbTag := if usbUp then "USB:UP " else "USB:-- "
   let batTag :=

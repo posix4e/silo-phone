@@ -20,7 +20,7 @@ EL1_FB_CFLAGS=(
 
 echo "Building PIE EL1 FramebufferShell + OFL fonts (build/pixel_el1_fb.img)..."
 "$CC" -c "${EL1_FB_CFLAGS[@]}" -o build/pixel_el1_fb_entry.o el1_fb/pixel_el1_fb_entry.S
-"$CC" -c "${EL1_FB_CFLAGS[@]}" -I build -I "$LN_FB_DIR" -Wall -Wextra -Werror -o build/pixel_el1_fb.o el1_fb/pixel_el1_fb.c
+"$CC" -c "${EL1_FB_CFLAGS[@]}" -I el1_fb -I build -I "$LN_FB_DIR" -Wall -Wextra -Werror -o build/pixel_el1_fb.o el1_fb/pixel_el1_fb.c
 "$CC" -c "${EL1_FB_CFLAGS[@]}" -I "$LN_FB_DIR" -Wall -Wextra -Werror -o build/pixel_el1_ln_ttf.o "$LN_FB_DIR/ln_ttf.c"
 "$CC" -c "${EL1_FB_CFLAGS[@]}" -I "$LN_FB_DIR" -Wall -Wextra -Werror -o build/pixel_el1_ln_fb_core.o "$LN_FB_DIR/ln_fb_core.c"
 
@@ -69,16 +69,9 @@ PY
   -o build/pixel_el1_fb.bin \
   build/pixel_el1_fb_entry.o build/pixel_el1_fb.o build/pixel_el1_ln_ttf.o build/pixel_el1_ln_fb_core.o
 
-python3 - <<'PY'
-import struct
-payload = open("build/pixel_el1_fb.bin", "rb").read()
-h = 14695981039346656037
-mask = 0xFFFFFFFFFFFFFFFF
-for b in payload:
-    h ^= b
-    h = (h * 1099511628211) & mask
-hdr = struct.pack("<QQQ40s", 0x46314C454F4C4953, len(payload), h, b"\x00" * 40)
-out = hdr + payload
-open("build/pixel_el1_fb.img", "wb").write(out)
-print(f"Wrote build/pixel_el1_fb.img ({len(out)} bytes; el1_fb={len(payload)} bytes, fnv1a64=0x{h:016x})")
-PY
+python3 tools/pack_silo_el1.py \
+  --bin build/pixel_el1_fb.bin \
+  --out build/pixel_el1_fb.img \
+  --app-id dev.silo.phone \
+  --uses "auth,keychain.*,ble.*,random.bytes,clock.*,audio.*,camera.*,fb.flip" \
+  --max-bytes 2097152

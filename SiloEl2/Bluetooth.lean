@@ -287,14 +287,39 @@ private def asciiLowerStr (s : String) : String := Id.run do
   | some low => return low
   | none => return s
 
+private def hasPrefixUtf8 (b pfx : @& ByteArray) : Bool :=
+  if b.size < pfx.size then false
+  else Id.run do
+    for i in [:pfx.size] do
+      if b.get! i != pfx.get! i then return false
+    return true
+
+private def hasSuffixUtf8 (b sfx : @& ByteArray) : Bool :=
+  if b.size < sfx.size then false
+  else Id.run do
+    let base := b.size - sfx.size
+    for i in [:sfx.size] do
+      if b.get! (base + i) != sfx.get! i then return false
+    return true
+
+private def sliceStrUtf8 (b : @& ByteArray) (s e : Nat) : String := Id.run do
+  let stop := if e < b.size then e else b.size
+  if s >= stop then return ""
+  let mut out := ByteArray.emptyWithCapacity (stop - s)
+  for i in [s:stop] do
+    out := out.push (b.get! i)
+  return String.fromUTF8? out |>.getD ""
+
 private def normalizeUuid16Or128 (u : String) : String :=
   let low := asciiLowerStr u
-  let stripped := if low.startsWith "0x" then (low.drop 2).toString else low
+  let lowB := low.toUTF8
+  let stripped := if hasPrefixUtf8 lowB "0x".toUTF8 then sliceStrUtf8 lowB 2 lowB.size else low
+  let sb := stripped.toUTF8
   -- Match canonical Bluetooth Base UUID 0000xxxx-0000-1000-8000-00805f9b34fb -> xxxx
-  if stripped.length == 36 &&
-     stripped.startsWith "0000" &&
-     stripped.endsWith "-0000-1000-8000-00805f9b34fb" then
-    ((stripped.drop 4).take 4).toString
+  if sb.size == 36 &&
+     hasPrefixUtf8 sb "0000".toUTF8 &&
+     hasSuffixUtf8 sb "-0000-1000-8000-00805f9b34fb".toUTF8 then
+    sliceStrUtf8 sb 4 8
   else
     stripped
 
@@ -1015,7 +1040,10 @@ def bleScan (isQemuVirt : Bool) (services : List String) (seconds : Option Nat :
   let deadlineMs := t0 + (durSec * 1000).toUInt64
   let foundList ← bleScanLoop 256 deadlineMs services []
   let _ ← leScanStop false
-  return .ok foundList.toArray
+  let mut out := Array.emptyWithCapacity foundList.length
+  for a in foundList do
+    out := out.push a
+  return .ok out
 
 /-- Broker entrypoint for `ble.connect` — returns `.unsupported` until ATT/GATT/L2CAP lands. -/
 def bleConnect (_services : List String) (_timeout : Option Nat := none) :

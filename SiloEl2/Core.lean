@@ -30,7 +30,7 @@ import SiloEl2.CameraCsis
 import SiloEl2.CameraDebayer
 import SiloEl2.Camera
 import SiloEl2.NvConfig
-import SiloEl2.WinnowHost
+import SiloEl2.CapBroker
 import SiloEl2.CrashDump
 
 /-! Top-Level 3-Layer Pure Lean 4 Silo EL2 Core (`silo_el2_lean_main`, `silo_el2_lean_trap`). -/
@@ -53,24 +53,36 @@ private def wdtTame : BaseIO Unit := do
   wdtTameOne 0x10060000
   wdtTameOne 0x10070000
 
-private def checkMagicAt (initrdS initrdE off guestBase : UInt64) : BaseIO UInt64 := do
+private structure StagedEl1Info where
+  plen : UInt64 := 0
+  tag  : UInt64 := 0
+  deriving Inhabited
+
+private def checkMagicAt (initrdS initrdE off guestBase : UInt64) : BaseIO StagedEl1Info := do
   let hdr := initrdS + off
   let magic ← Hal.rd64LeMem hdr
-  if magic != WifiKexec.el1FbMagic then return 0
+  if magic != WifiKexec.el1FbMagic then return {}
   let plen ← Hal.rd64LeMem (hdr + 8)
   let ehash ← Hal.rd64LeMem (hdr + 16)
   let tag ← Hal.rd64LeMem (hdr + 24)
+  let manOff := (← Hal.rd32 (hdr + 32)).toUInt64
+  let manLen := (← Hal.rd32 (hdr + 36)).toUInt64
   let initrdLen := initrdE - initrdS
-  let maxLen := if tag == WinnowHost.winnowTagMagic then WinnowHost.winnowEl1Max else WifiKexec.kexecEl1Max
-  if plen == 0 || plen > maxLen || off + 64 + plen > initrdLen then return 0
+  let maxLen := if tag == CapBroker.winnowTagMagic then CapBroker.winnowEl1Max else WifiKexec.kexecEl1Max
+  let manBoundsOk := manLen == 0 || (manOff <= plen && manLen >= 32 && manLen <= 16384 && manOff + manLen <= plen)
+  if plen == 0 || plen > maxLen || off + 64 + plen > initrdLen || !manBoundsOk then return {}
   let got ← Hal.fnv1a64Mem (hdr + 64) plen.toNat
-  if got != ehash then return 0
+  if got != ehash then return {}
   Hal.memmove guestBase (hdr + 64) plen
   Hal.dcacheCivac guestBase plen
-  return plen
+  if !(← CapBroker.installManifestIfPresent guestBase manOff manLen) then
+    Hal.memzero guestBase plen
+    Hal.dcacheCivac guestBase plen
+    return {}
+  return { plen := plen, tag := tag }
 
-private partial def scanRangeForEl1 (initrdS initrdE guestBase cur limit step : UInt64) : BaseIO UInt64 := do
-  if cur > limit then return 0
+private partial def scanRangeForEl1 (initrdS initrdE guestBase cur limit step : UInt64) : BaseIO StagedEl1Info := do
+  if cur > limit then return {}
   let hdr := initrdS + cur
   let hit ←
     if step == 4 && (hdr &&& 3) == 0 then
@@ -79,29 +91,33 @@ private partial def scanRangeForEl1 (initrdS initrdE guestBase cur limit step : 
       pure ((← Hal.rd8 hdr) == 0x53 && (← Hal.rd8 (hdr + 1)) == 0x49 &&
             (← Hal.rd8 (hdr + 2)) == 0x4C && (← Hal.rd8 (hdr + 3)) == 0x4F)
   if hit then
-    let plen ← checkMagicAt initrdS initrdE cur guestBase
-    if plen > 0 then return plen
+    let info ← checkMagicAt initrdS initrdE cur guestBase
+    if info.plen > 0 then return info
   scanRangeForEl1 initrdS initrdE guestBase (cur + step) limit step
 
-private def stageEl1Initrd (initrdS initrdE guestBase : UInt64) : BaseIO UInt64 := do
-  if initrdS == 0 || initrdE <= initrdS + 64 then return 0
+private def stageEl1InitrdInfo (initrdS initrdE guestBase : UInt64) : BaseIO StagedEl1Info := do
+  if initrdS == 0 || initrdE <= initrdS + 64 then return {}
   let initrdLen := initrdE - initrdS
   let limit := initrdLen - 64
   -- 1. Check offset 0 first (QEMU single ramdisk)
   let headClean := if initrdLen <= 0x00100000 then initrdLen else 0x00100000
   Hal.dcacheCivac initrdS headClean
   let p0 ← checkMagicAt initrdS initrdE 0 guestBase
-  if p0 > 0 then return p0
+  if p0.plen > 0 then return p0
   -- 2. Scan concatenated ABL initrd tail window (up to last 1 MiB) cleanly
   let tailWin : UInt64 := if initrdLen > 0x00100000 then 0x00100000 else initrdLen
   let rawStart := initrdLen - tailWin
   let startAligned := (rawStart + 3) &&& (~~~(3 : UInt64))
   Hal.dcacheCivac (initrdS + rawStart) tailWin
   let p4 ← scanRangeForEl1 initrdS initrdE guestBase startAligned limit (if (initrdS &&& 3) == 0 then 4 else 1)
-  if p4 > 0 then return p4
+  if p4.plen > 0 then return p4
   -- 3. Unaligned 1-byte fallback over final 768 KiB if vendor ramdisk size wasn't 4-byte aligned
   let unalOff := if limit > 0x000C0000 then limit - 0x000C0000 else 0
   scanRangeForEl1 initrdS initrdE guestBase unalOff limit 1
+
+private def stageEl1Initrd (initrdS initrdE guestBase : UInt64) : BaseIO UInt64 := do
+  let info ← stageEl1InitrdInfo initrdS initrdE guestBase
+  return info.plen
 
 @[export silo_el2_lean_trap]
 def el2LeanTrap (tfPa esr far : UInt64) : BaseIO Unit := do
@@ -110,10 +126,12 @@ def el2LeanTrap (tfPa esr far : UInt64) : BaseIO Unit := do
     match ← trapWifiSlot.get with
     | some wRef => WifiKexec.pumpL2Once wRef stRef true
     | none => pure ()
-  let winnowFn : UInt64 → UInt64 → UInt64 → UInt64 → BaseIO UInt64 := fun op a0 a1 a2 => do
+  let capCallFn : UInt64 → UInt64 → BaseIO (UInt64 × UInt64 × UInt64) :=
+    CapBroker.handleHvcCapCall
+  let fbFlipFn : UInt64 → UInt64 → BaseIO Bool := fun fbOff seq => do
     let st ← stRef.get
-    WinnowHost.handleWinnowHvc (← trapWifiSlot.get) st.sharedBase op a0 a1 a2
-  Stage2.handleTrap stRef pumpFn winnowFn tfPa esr far
+    CapBroker.handleHvcFbFlip st.guestBase st.sharedBase fbOff seq
+  Stage2.handleTrap stRef pumpFn capCallFn fbFlipFn tfPa esr far
 
 private def trimCtrlTail (s : String) : String :=
   let utf := s.toUTF8
@@ -143,7 +161,7 @@ private def runStagedEl1WithSp (scratchBase sharedBase guestBase spOff stagedLen
   return if raw == "" then "EL1 MirageOS rc=" ++ Nat.repr rc.toNat else raw
 
 private def runStagedEl1 (scratchBase sharedBase guestBase stagedLen : UInt64) : BaseIO String :=
-  runStagedEl1WithSp scratchBase sharedBase guestBase WinnowHost.silophoneEl1SpOff stagedLen
+  runStagedEl1WithSp scratchBase sharedBase guestBase CapBroker.silophoneEl1SpOff stagedLen
 
 private structure HwDashCtx where
   fb               : Hal.FbSurface
@@ -234,12 +252,12 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
   Hal.wr64 (ctx.sharedBase + 576) ((ctx.fb.width.toUInt64 <<< 16) ||| ctx.fb.height.toUInt64)
   Hal.dcacheCivac ctx.sharedBase 1024
   let isWinnow ← ctx.winnowActiveRef.get
-  let spOff := if isWinnow then WinnowHost.winnowEl1SpOff else WinnowHost.silophoneEl1SpOff
+  let spOff := if isWinnow then CapBroker.winnowEl1SpOff else CapBroker.silophoneEl1SpOff
   let t0 ← Hal.timeMs
   let rc ← Hal.callEl1 ctx.guestBase (ctx.guestBase + spOff) (ctx.scratchBase + 0x7F00)
     ctx.sharedBase ctx.guestBase (ctx.guestBase + Stage2.guestSize)
   let t1 ← Hal.timeMs
-  if ← WinnowHost.takeKvDirty then
+  if ← CapBroker.takeWinnowKvDirty then
     let sv ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
     Console.puts ctx.scratchBase ("HW NV1 WINNOW     : " ++ sv)
   Hal.dcacheCivac (ctx.sharedBase + 640) 64
@@ -250,9 +268,8 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
   return (rc, tab, actId, actArg, scrollPx, t1 - t0)
 
 private def switchToWinnow (ctx : HwDashCtx) : BaseIO Bool := do
-  WinnowHost.setWinnowActive false
   ctx.winnowActiveRef.set false
-  WinnowHost.wipeTransientShm ctx.sharedBase
+  CapBroker.wipeTransientShm ctx.sharedBase
   Hal.memzero ctx.guestBase Stage2.guestSize
   Hal.dcacheCivac ctx.guestBase Stage2.guestSize
   let wLen ← stageEl1Initrd (← Hal.embedWinnowStart) (← Hal.embedWinnowEnd) ctx.guestBase
@@ -262,22 +279,20 @@ private def switchToWinnow (ctx : HwDashCtx) : BaseIO Bool := do
     let sLen' ← if sLen > 0 then pure sLen else stageEl1Initrd (← Hal.embedEl1Start) (← Hal.embedEl1End) ctx.guestBase
     if sLen' > 0 then
       ctx.stagedLenRef.set sLen'
-      let _ ← runStagedEl1WithSp ctx.scratchBase ctx.sharedBase ctx.guestBase WinnowHost.silophoneEl1SpOff sLen'
+      let _ ← runStagedEl1WithSp ctx.scratchBase ctx.sharedBase ctx.guestBase CapBroker.silophoneEl1SpOff sLen'
     return false
   ctx.stagedLenRef.set wLen
-  WinnowHost.setWinnowActive true
   ctx.winnowActiveRef.set true
   Hal.wr64 (ctx.sharedBase + 512) 0
   Hal.wr64 (ctx.sharedBase + 576) ((ctx.fb.width.toUInt64 <<< 16) ||| ctx.fb.height.toUInt64)
   Hal.dcacheCivac ctx.sharedBase 1024
-  let _ ← runStagedEl1WithSp ctx.scratchBase ctx.sharedBase ctx.guestBase WinnowHost.winnowEl1SpOff wLen
+  let _ ← runStagedEl1WithSp ctx.scratchBase ctx.sharedBase ctx.guestBase CapBroker.winnowEl1SpOff wLen
   Console.println ctx.scratchBase ("[EL2/SILO] Switched guest -> Winnow Signet EL1 (" ++ Nat.repr wLen.toNat ++ " B)")
   return true
 
 private def switchBackToSilo (ctx : HwDashCtx) : BaseIO Bool := do
-  WinnowHost.setWinnowActive false
   ctx.winnowActiveRef.set false
-  WinnowHost.wipeTransientShm ctx.sharedBase
+  CapBroker.wipeTransientShm ctx.sharedBase
   Hal.memzero ctx.guestBase Stage2.guestSize
   Hal.dcacheCivac ctx.guestBase Stage2.guestSize
   let sLen ← stageEl1Initrd ctx.fdtInitrdS ctx.fdtInitrdE ctx.guestBase
@@ -287,7 +302,7 @@ private def switchBackToSilo (ctx : HwDashCtx) : BaseIO Bool := do
   Hal.wr64 (ctx.sharedBase + 512) 0
   Hal.wr64 (ctx.sharedBase + 576) ((ctx.fb.width.toUInt64 <<< 16) ||| ctx.fb.height.toUInt64)
   Hal.dcacheCivac ctx.sharedBase 1024
-  let _ ← runStagedEl1WithSp ctx.scratchBase ctx.sharedBase ctx.guestBase WinnowHost.silophoneEl1SpOff sLen'
+  let _ ← runStagedEl1WithSp ctx.scratchBase ctx.sharedBase ctx.guestBase CapBroker.silophoneEl1SpOff sLen'
   Console.println ctx.scratchBase ("[EL2/SILO] Switched guest -> SiloPhone EL1 (" ++ Nat.repr sLen'.toNat ++ " B)")
   return true
 
@@ -373,11 +388,18 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
 
 private def handleHotLoadedEl1 (ctx : HwDashCtx) (plen ehash : UInt64) : BaseIO String := do
   ctx.stagedLenRef.set plen
+  CapBroker.wipeTransientShm ctx.sharedBase
   let hdrTag ← Hal.rd64LeMem (ctx.scratchBase + 0x5818)
-  let isWinnow := hdrTag == WinnowHost.winnowTagMagic
-  WinnowHost.setWinnowActive isWinnow
+  let manOff := (← Hal.rd32 (ctx.scratchBase + 0x5820)).toUInt64
+  let manLen := (← Hal.rd32 (ctx.scratchBase + 0x5824)).toUInt64
+  let manBoundsOk := manLen == 0 || (manOff <= plen && manLen >= 32 && manLen <= 16384 && manOff + manLen <= plen)
+  if !manBoundsOk then
+    return "USB EL1: ERR bad_manifest_bounds"
+  if !(← CapBroker.installManifestIfPresent ctx.guestBase manOff manLen) then
+    return "USB EL1: ERR bad_manifest"
+  let isWinnow := hdrTag == CapBroker.winnowTagMagic
   ctx.winnowActiveRef.set isWinnow
-  let spOff := if isWinnow then WinnowHost.winnowEl1SpOff else WinnowHost.silophoneEl1SpOff
+  let spOff := if isWinnow then CapBroker.winnowEl1SpOff else CapBroker.silophoneEl1SpOff
   Hal.wr64 (ctx.sharedBase + 512) 0
   Hal.wr64 (ctx.sharedBase + 576) ((ctx.fb.width.toUInt64 <<< 16) ||| ctx.fb.height.toUInt64)
   Hal.dcacheCivac ctx.sharedBase 1024
@@ -389,7 +411,7 @@ private def handleHotLoadedEl1 (ctx : HwDashCtx) (plen ehash : UInt64) : BaseIO 
   let rc ← Hal.callEl1 ctx.guestBase (ctx.guestBase + spOff) (ctx.scratchBase + 0x7F00)
     ctx.sharedBase ctx.guestBase (ctx.guestBase + Stage2.guestSize)
   let t1 ← Hal.timeMs
-  if ← WinnowHost.takeKvDirty then
+  if ← CapBroker.takeWinnowKvDirty then
     let sv ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
     Console.puts ctx.scratchBase ("HW NV1 WINNOW     : " ++ sv)
   let stAfter ← ctx.stRef.get
@@ -915,6 +937,7 @@ private partial def runHwInteractiveLoop
   Usb.pollConsoleOnce usbArena false ctx.isStallion ctx.scratchBase stNow.faultTotal ctx.guestBase
     onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd CrashDump.triggerFatalPanic
   let wNow ← ctx.wRef.get
+  CapBroker.pumpAudioIfActive
   if wNow.active && wNow.booted then
     WifiKexec.pollWifiDevOnce ctx.wRef ctx.stRef (fun eth => do
       VoiceCall.onRxEth ctx.wRef ctx.isStallion eth
@@ -1129,6 +1152,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   let isStallion := fdt.isStallion || (!fdt.isQemuVirt && fb.width == 1080 && fb.height == 2424)
   Modem.setBoardContext isStallion fdt
   wRef.set { (← wRef.get) with isStallion := isStallion }
+  CapBroker.initContext sharedBase guestBase scratchBase fdt.isQemuVirt isStallion none (some wRef)
   let boardTag := if fdt.isQemuVirt then "QEMU-VIRT" else if isStallion then "STALLION" else "KOMODO"
   CrashDump.setBootContext fdt.isQemuVirt isStallion boardTag scratchBase runtimeBase t0
   Console.puts scratchBase "OLED FB           : base="; Console.putHex64 scratchBase fb.fbBase
@@ -1178,8 +1202,9 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let camCsisOk ← CameraCsis.selfTestCameraCsis scratchBase
     let camDebOk ← CameraDebayer.selfTestCameraDebayer scratchBase
     let nvOk ← NvConfig.selfTestNvConfig scratchBase
+    let capBrokerOk ← CapBroker.selfTestCapBroker sharedBase guestBase scratchBase
     let m2bOk := ufsOk && pcieOk && dhcpOk && tlsOk && beeperOk && modemOk && sipOk && tipcOk && aocOk && audOk &&
-      camHwOk && camSensOk && camCsisOk && camDebOk && nvOk
+      camHwOk && camSensOk && camCsisOk && camDebOk && nvOk && capBrokerOk
     Console.puts scratchBase "QEMU M2B ColdBoot : "
     if m2bOk then Console.println scratchBase "PASS"
     else
@@ -1187,12 +1212,11 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       Hal.psciOff
       return ()
 
-    let stagedLen ← stageEl1Initrd fdt.initrdStart fdt.initrdEnd guestBase
-    if stagedLen > 0 then
-      let qemuWinnow := (← Hal.rd64LeMem (fdt.initrdStart + 24)) == WinnowHost.winnowTagMagic
-      WinnowHost.setWinnowActive qemuWinnow
-      let qemuSpOff := if qemuWinnow then WinnowHost.winnowEl1SpOff else WinnowHost.silophoneEl1SpOff
-      Console.puts scratchBase "EL1 INITRD -> STAGED payload="; Console.putDec scratchBase stagedLen; Console.println scratchBase " B"
+    let staged ← stageEl1InitrdInfo fdt.initrdStart fdt.initrdEnd guestBase
+    if staged.plen > 0 then
+      let qemuWinnow := staged.tag == CapBroker.winnowTagMagic
+      let qemuSpOff := if qemuWinnow then CapBroker.winnowEl1SpOff else CapBroker.silophoneEl1SpOff
+      Console.puts scratchBase "EL1 INITRD -> STAGED payload="; Console.putDec scratchBase staged.plen; Console.println scratchBase " B"
       Console.println scratchBase "[EL2/SILO] Dropping into caged EL1 MirageOS Unikernel...\n"
       Hal.icIallu
       Hal.enterEl1 guestBase (guestBase + qemuSpOff) 0 sharedBase guestBase (guestBase + Stage2.guestSize)

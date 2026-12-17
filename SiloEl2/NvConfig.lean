@@ -7,7 +7,7 @@ import SiloEl2.WifiS2mpu
 import SiloEl2.WifiBoot
 import SiloEl2.Beeper
 import SiloEl2.VoiceCall
-import SiloEl2.WinnowHost
+import SiloEl2.CapBroker
 
 /-! Cold-Reboot Encrypted Configuration Manager (`SILO_NV1` on LUN0 `klog` tail A/B slots). -/
 
@@ -286,7 +286,7 @@ def saveSnapshot (scratchBase : UInt64)
   let (wAuto, wKey, wSsid, wPsk) ← WifiBoot.getSavedCreds
   let (bCfg, bTls, bHostIp, bWanIp, bPort, bPubHost, bPin, bTok) ← Beeper.exportPersistCfg
   let (sMode, sGwIp, sGwPort, sHost, sDom, sUser, sPass, sPin) ← VoiceCall.exportPersistCfg
-  let (sigMn, sigIdx, sigHost, sigSpki) ← WinnowHost.exportPersistCfg
+  let (sigMn, sigIdx, sigHost, sigSpki) ← CapBroker.exportWinnowPersistCfg
   let cfg : NvCfg := {
     wifiAutoJoin := wAuto
     wifiDevKey := wKey
@@ -373,7 +373,7 @@ def applyToRuntime (scratchBase sharedBase : UInt64) (isStallion : Bool)
   if cfg.sipCfg then
     VoiceCall.importPersistCfg cfg.sipMode cfg.sipGwIp cfg.sipGwPort
       cfg.sipHost cfg.sipDomain cfg.sipUser cfg.sipPass cfg.sipSpkiPin
-  WinnowHost.importPersistCfg cfg.signetMnemonic cfg.signetRecvIdx cfg.signetHost cfg.signetSpki
+  CapBroker.importWinnowPersistCfg cfg.signetMnemonic cfg.signetRecvIdx cfg.signetHost cfg.signetSpki
   WifiBoot.setSavedCreds cfg.wifiAutoJoin cfg.wifiDevKey cfg.wifiSsid cfg.wifiPsk
   if cfg.wifiAutoJoin && cfg.wifiSsid.size > 0 && cfg.wifiEn && !cfg.airplane then
     let _ ← WifiBoot.joinWifiAndDhcp scratchBase isStallion wRef stRef cfg.wifiDevKey cfg.wifiSsid cfg.wifiPsk sharedBase
@@ -463,16 +463,16 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
           WifiWpa.bytesEq dec.signetMnemonic cfg.signetMnemonic &&
           WifiWpa.bytesEq dec.signetHost cfg.signetHost &&
           WifiWpa.bytesEq dec.signetSpki cfg.signetSpki
-        WinnowHost.importPersistCfg dec.signetMnemonic dec.signetRecvIdx dec.signetHost dec.signetSpki
-        let (exMn, exIdx, exHost, exSpki) ← WinnowHost.exportPersistCfg
+        CapBroker.importWinnowPersistCfg dec.signetMnemonic dec.signetRecvIdx dec.signetHost dec.signetSpki
+        let (exMn, exIdx, exHost, exSpki) ← CapBroker.exportWinnowPersistCfg
         let kvRtOk :=
           WifiWpa.bytesEq exMn cfg.signetMnemonic &&
           exIdx == 7 &&
           WifiWpa.bytesEq exHost cfg.signetHost &&
           WifiWpa.bytesEq exSpki cfg.signetSpki &&
-          WinnowHost.defaultMempoolSpkiPin.size == 32
+          CapBroker.defaultMempoolSpkiPin.size == 32
         -- Clean up QEMU test KV store before boot
-        WinnowHost.importPersistCfg (ByteArray.emptyWithCapacity 0) 0 (ByteArray.emptyWithCapacity 0) (ByteArray.emptyWithCapacity 0)
+        CapBroker.importWinnowPersistCfg (ByteArray.emptyWithCapacity 0) 0 (ByteArray.emptyWithCapacity 0) (ByteArray.emptyWithCapacity 0)
         let tampered := b12.set! 64 ((b12.get! 64) ^^^ 0xFF)
         let fallbackOk :=
           match pickNewestValid k (some (36869, b11)) (some (36868, tampered)) with

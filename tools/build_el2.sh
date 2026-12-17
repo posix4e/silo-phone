@@ -58,7 +58,7 @@ fi
 if [ -f "build/winnow_el1.img" ]; then
   EMBED_EL1_FLAG+=("-DSILO_EMBED_WINNOW_IMG=\"build/winnow_el1.img\"")
 fi
-"$CC" -c "${EL2_COMMON_CFLAGS[@]}" "${EMBED_EL1_FLAG[@]}" -Oz -o build/el2/pixel_boot.o pixel_boot.S
+"$CC" -c "${EL2_COMMON_CFLAGS[@]}" ${EMBED_EL1_FLAG[@]+"${EMBED_EL1_FLAG[@]}"} -Oz -o build/el2/pixel_boot.o pixel_boot.S
 "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -Wall -Wextra -Werror -o build/el2/el2_hal.o el2/el2_hal.c
 "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -Wall -Wextra -Werror -o build/el2/ln_unikernel_rt.o "$LN_UK_DIR/ln_unikernel_rt.c"
 
@@ -110,7 +110,8 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/CameraRing.c"
   ".lake/build/ir/SiloEl2/Camera.c"
   ".lake/build/ir/SiloEl2/NvConfig.c"
-  ".lake/build/ir/SiloEl2/WinnowHost.c"
+  ".lake/build/ir/SiloEl2/CapJson.c"
+  ".lake/build/ir/SiloEl2/CapBroker.c"
   ".lake/build/ir/SiloEl2/CrashDump.c"
   ".lake/build/ir/SiloEl2/Core.c"
 )
@@ -456,6 +457,7 @@ for req in [
     "QEMU CamSensor  : PASS",
     "QEMU CamCsis    : PASS",
     "QEMU CamDebayer : PASS",
+    "QEMU CapBroker  : PASS (TLV/8-caps/Key/Vault/CF-Access/Date/Flip)",
     "QEMU M2B ColdBoot : PASS",
     "STATUS: ALL CHECKS PASSED!",
 ]:

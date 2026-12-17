@@ -38,6 +38,7 @@ import SiloEl2.CameraDebayer
 import SiloEl2.CameraRing
 import SiloEl2.Camera
 import SiloEl2.NvConfig
-import SiloEl2.WinnowHost
+import SiloEl2.CapJson
+import SiloEl2.CapBroker
 import SiloEl2.CrashDump
 import SiloEl2.Core

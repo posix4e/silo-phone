@@ -33,6 +33,9 @@ def sdv1Magic      : UInt32 := 0x31564453 -- "SDV1" LE
 def el1FbMagic     : UInt64 := 0x46314C454F4C4953 -- "SILOEL1F" LE
 def l2MaxFrame     : Nat    := 1536
 
+initialize manifestInstallHookRef : IO.Ref (UInt64 → UInt64 → UInt64 → BaseIO Bool) ←
+  IO.mkRef (fun _ _ _ => pure true)
+
 -- Handoff byte offsets (`sizeof(struct silo_kexec_handoff) == 712`)
 private def hoKexecCnt   : UInt64 := 16
 private def hoEl1Staged  : UInt64 := 20
@@ -808,8 +811,11 @@ def pollWifiDevOnce (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapState)
       let magic ← Hal.rd64LeMem kexecEl1Pa
       let plen ← Hal.rd64LeMem (kexecEl1Pa + 8)
       let ehash ← Hal.rd64LeMem (kexecEl1Pa + 16)
+      let manOff := (← Hal.rd32 (kexecEl1Pa + 32)).toUInt64
+      let manLen := (← Hal.rd32 (kexecEl1Pa + 36)).toUInt64
+      let manBoundsOk := manLen == 0 || (manOff <= plen && manLen >= 32 && manLen <= 16384 && manOff + manLen <= plen)
       let okHdr := w.el1Ready && w.el1Len > 64 && w.el1Len.toUInt64 <= kexecEl1Max &&
-        imgH == w.el1Hash && magic == el1FbMagic && plen > 0 && (64 + plen) == w.el1Len.toUInt64
+        imgH == w.el1Hash && magic == el1FbMagic && plen > 0 && (64 + plen) == w.el1Len.toUInt64 && manBoundsOk
       if !okHdr then
         sendSdv1Reply wRef w.pendPeerIp w.pendPort w.pendMacHi w.pendMacLo w.pendCmd 2 w.pendSeq w.el1Len 0 "EL1 MIRAGE: ERR bad_hdr\n".toUTF8
       else
@@ -822,21 +828,25 @@ def pollWifiDevOnce (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapState)
           syncCtrlNet st.sharedBase w
           Console.clearEl1Capture st.scratchBase
           Hal.dcacheCivac st.guestBase plen
-          Hal.icIallu
-          let t0 ← Hal.timeMs
-          let rc ← Hal.callEl1 st.guestBase (st.guestBase + 0x00300000) 0 st.sharedBase st.guestBase (st.guestBase + Stage2.guestSize)
-          let t1 ← Hal.timeMs
-          if rc == 0xFFFFFFFFFFFFFFFF then
-            sendSdv1Reply wRef w.pendPeerIp w.pendPort w.pendMacHi w.pendMacLo w.pendCmd 2 w.pendSeq w.el1Len 0 "EL1 MIRAGE: ERR trap\n".toUTF8
+          let manOk ← (← manifestInstallHookRef.get) st.guestBase manOff manLen
+          if !manOk then
+            sendSdv1Reply wRef w.pendPeerIp w.pendPort w.pendMacHi w.pendMacLo w.pendCmd 2 w.pendSeq w.el1Len 0 "EL1 MIRAGE: ERR manifest\n".toUTF8
           else
-            let cap ← Console.readEl1Capture st.scratchBase
-            let mut reply := ("EL1 MIRAGE: OK payload=" ++ Nat.repr plen.toNat ++
-              " rc=" ++ Nat.repr rc.toNat ++ " ms=" ++ Nat.repr (t1 - t0).toNat ++ "\n").toUTF8
-            let maxCap := if reply.size < 999 then 999 - reply.size else 0
-            let takeCap := if cap.size < maxCap then cap.size else maxCap
-            for i in [:takeCap] do reply := reply.push (cap.get! i)
-            if reply.size > 0 && reply.get! (reply.size - 1) != 10 then reply := reply.push 10
-            sendSdv1Reply wRef w.pendPeerIp w.pendPort w.pendMacHi w.pendMacLo w.pendCmd 1 w.pendSeq w.el1Len 0 reply
+            Hal.icIallu
+            let t0 ← Hal.timeMs
+            let rc ← Hal.callEl1 st.guestBase (st.guestBase + 0x00300000) 0 st.sharedBase st.guestBase (st.guestBase + Stage2.guestSize)
+            let t1 ← Hal.timeMs
+            if rc == 0xFFFFFFFFFFFFFFFF then
+              sendSdv1Reply wRef w.pendPeerIp w.pendPort w.pendMacHi w.pendMacLo w.pendCmd 2 w.pendSeq w.el1Len 0 "EL1 MIRAGE: ERR trap\n".toUTF8
+            else
+              let cap ← Console.readEl1Capture st.scratchBase
+              let mut reply := ("EL1 MIRAGE: OK payload=" ++ Nat.repr plen.toNat ++
+                " rc=" ++ Nat.repr rc.toNat ++ " ms=" ++ Nat.repr (t1 - t0).toNat ++ "\n").toUTF8
+              let maxCap := if reply.size < 999 then 999 - reply.size else 0
+              let takeCap := if cap.size < maxCap then cap.size else maxCap
+              for i in [:takeCap] do reply := reply.push (cap.get! i)
+              if reply.size > 0 && reply.get! (reply.size - 1) != 10 then reply := reply.push 10
+              sendSdv1Reply wRef w.pendPeerIp w.pendPort w.pendMacHi w.pendMacLo w.pendCmd 1 w.pendSeq w.el1Len 0 reply
     else if w.pendCmd == 0x13 then
       let useEl1 := (w.pendArg0 &&& 1) != 0
       let kh ← Hal.fnv1a64Mem kexecKernelPa w.kernLen.toNat

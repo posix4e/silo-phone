@@ -1,7 +1,6 @@
 #include <stddef.h>
 #include <stdint.h>
-#include "LNHvcCaps.h"
-#include "LNHvcDeniedOps.h"
+#include "ln_cap_abi.h"
 #include "ln_fb_core.h"
 #include "SiloPhoneWire.h"
 
@@ -292,6 +291,88 @@ static uint64_t try_steal_silo_ram(uint64_t addr) {
     register uint64_t x0 __asm__("x0") = addr;
     __asm__ __volatile__("ldr x0, [x0]" : "+r"(x0) :: "memory");
     return x0;
+}
+
+static void fb_dcache_civac(uintptr_t addr, size_t len) {
+    uintptr_t p = addr & ~(uintptr_t)63u;
+    uintptr_t end = addr + len;
+    while (p < end) {
+        __asm__ __volatile__("dc civac, %0" :: "r"(p) : "memory");
+        p += 64u;
+    }
+    __asm__ __volatile__("dsb sy" ::: "memory");
+}
+
+static int fb_str_contains(const char * hay, const char * needle) {
+    size_t nlen = 0u;
+    while (needle[nlen] != '\0') nlen++;
+    if (nlen == 0u) return 1;
+    for (size_t i = 0u; hay[i] != '\0'; i++) {
+        size_t j = 0u;
+        while (j < nlen && hay[i + j] == needle[j]) j++;
+        if (j == nlen) return 1;
+    }
+    return 0;
+}
+
+static int fb_cap_call(uint64_t shared_base, uint64_t id, const char * name,
+                       const char * args_json, char * resp_out, size_t resp_cap) {
+    static char req_json[2048];
+    struct ln_cap_json_ring * req = ln_cap_get_req_ring((uintptr_t)shared_base);
+    struct ln_cap_json_ring * resp = ln_cap_get_resp_ring((uintptr_t)shared_base);
+
+    fb_dcache_civac((uintptr_t)req, 192u);
+    fb_dcache_civac((uintptr_t)resp, 192u);
+    if (req->magic != LN_CAP_JSON_RING_MAGIC || resp->magic != LN_CAP_JSON_RING_MAGIC) {
+        return 0;
+    }
+
+    size_t pos = 0u;
+    const char * pfx = "{\"id\":";
+    for (size_t i = 0u; pfx[i] != '\0'; i++) req_json[pos++] = pfx[i];
+    {
+        char tmp[24];
+        int tn = 0;
+        uint64_t v = id;
+        if (v == 0ULL) tmp[tn++] = '0';
+        else { while (v > 0ULL && tn < 24) { tmp[tn++] = (char)('0' + (v % 10ULL)); v /= 10ULL; } }
+        while (tn > 0) req_json[pos++] = tmp[--tn];
+    }
+    const char * mid = ",\"name\":\"";
+    for (size_t i = 0u; mid[i] != '\0'; i++) req_json[pos++] = mid[i];
+    for (size_t i = 0u; name[i] != '\0' && pos + 32u < sizeof(req_json); i++) req_json[pos++] = name[i];
+    const char * mid2 = "\",\"args\":";
+    for (size_t i = 0u; mid2[i] != '\0'; i++) req_json[pos++] = mid2[i];
+    for (size_t i = 0u; args_json[i] != '\0' && pos + 4u < sizeof(req_json); i++) req_json[pos++] = args_json[i];
+    req_json[pos++] = '}';
+    req_json[pos] = '\0';
+
+    uint32_t slot_idx = req->head % LN_CAP_JSON_RING_SLOTS;
+    if (ln_cap_json_push(req, id, (const uint8_t *)req_json, (uint32_t)pos, 0u) != 0) return 0;
+    fb_dcache_civac((uintptr_t)&req->slots[slot_idx], 64u + pos);
+    fb_dcache_civac((uintptr_t)req, 192u);
+
+    if (ln_cap_hvc_call(0ULL, 0ULL) == 0ULL) return 0;
+
+    fb_dcache_civac((uintptr_t)resp, 192u);
+    while (resp->tail != resp->head) {
+        uint32_t ridx = resp->tail % LN_CAP_JSON_RING_SLOTS;
+        fb_dcache_civac((uintptr_t)&resp->slots[ridx], sizeof(struct ln_cap_json_slot));
+        uint64_t out_id = 0ULL;
+        uint32_t out_len = 0u;
+        uint32_t out_flags = 0u;
+        if (ln_cap_json_pop(resp, &out_id, (uint8_t *)resp_out, (uint32_t)(resp_cap - 1u),
+                            &out_len, &out_flags) == 1) {
+            fb_dcache_civac((uintptr_t)resp, 192u);
+            if (out_id == id && out_len < resp_cap) {
+                resp_out[out_len] = '\0';
+                return 1;
+            }
+        } else {
+            break;
+        }
+    }
+    return 0;
 }
 
 /* ============================================================================
@@ -1871,21 +1952,38 @@ void pixel_el1_fb_main(uint64_t silo_secret_addr, uint64_t shared_region_base,
         call_hvc(0, 6, 0, (bad_pin << 32) | good_pin);
     }
 
-    /* TEST 6: Generated LNHvcCaps.h least-privilege HVC capability gating */
-    uint64_t cap_auth = call_hvc(LN_HVC_OP_AUTH, 0, 0, 0);
-    uint64_t cap_kc   = call_hvc(LN_HVC_OP_KEYCHAIN_GET, 0, 0, 0);
-    uint64_t cap_ble  = call_hvc(LN_HVC_OP_BLE_CONNECT, 0, 0, 0);
-    uint64_t cap_http = call_hvc(LN_HVC_DENIED_OP_HTTP_GET, 0, 0, 0);
-    uint64_t cap_ck   = call_hvc(LN_HVC_DENIED_OP_CLOUDKIT_SAVE, 0, 0, 0);
-    uint64_t cap_push = call_hvc(LN_HVC_DENIED_OP_PUSH_REGISTER, 0, 0, 0);
-    if (cap_auth == 1 && cap_kc == 1 && cap_ble == 1
-        && cap_http == 0xFFFFFFFFFFFFFFFFULL
-        && cap_ck   == 0xFFFFFFFFFFFFFFFFULL
-        && cap_push == 0xFFFFFFFFFFFFFFFFULL) {
-        call_hvc(0, 7, 1, 0);
-        passed++;
-    } else {
-        call_hvc(0, 7, 0, 0);
+    /* TEST 6: Stage-2 CapBroker SPSC JSON ring + SILO_MANIFEST gating (`dev.silo.phone`) */
+    {
+        static char cap_resp[2048];
+        int ok6 = 1;
+        ok6 &= fb_cap_call(shared_region_base, 101ULL, "random.bytes", "{\"count\":16}", cap_resp, sizeof(cap_resp))
+            && fb_str_contains(cap_resp, "\"hex\":\"");
+        ok6 &= fb_cap_call(shared_region_base, 102ULL, "keychain.set",
+                           "{\"key\":\"fb_test\",\"value\":\"silo_ok\"}", cap_resp, sizeof(cap_resp))
+            && fb_str_contains(cap_resp, "\"ok\":true");
+        ok6 &= fb_cap_call(shared_region_base, 103ULL, "keychain.get",
+                           "{\"key\":\"fb_test\"}", cap_resp, sizeof(cap_resp))
+            && fb_str_contains(cap_resp, "\"value\":\"silo_ok\"");
+        ok6 &= fb_cap_call(shared_region_base, 104ULL, "keychain.delete",
+                           "{\"key\":\"fb_test\"}", cap_resp, sizeof(cap_resp))
+            && fb_str_contains(cap_resp, "\"ok\":true");
+        ok6 &= fb_cap_call(shared_region_base, 105ULL, "ble.state", "{}", cap_resp, sizeof(cap_resp))
+            && fb_str_contains(cap_resp, "\"state\":\"");
+        ok6 &= fb_cap_call(shared_region_base, 106ULL, "clock.now", "{}", cap_resp, sizeof(cap_resp))
+            && fb_str_contains(cap_resp, "\"monoMs\":");
+        ok6 &= fb_cap_call(shared_region_base, 107ULL, "http.get",
+                           "{\"url\":\"https://example.org/\"}", cap_resp, sizeof(cap_resp))
+            && fb_str_contains(cap_resp, "\"kind\":\"denied\"");
+        ok6 &= fb_cap_call(shared_region_base, 108ULL, "cloudkit.save", "{}", cap_resp, sizeof(cap_resp))
+            && fb_str_contains(cap_resp, "\"kind\":\"denied\"");
+        ok6 &= fb_cap_call(shared_region_base, 109ULL, "push.register", "{}", cap_resp, sizeof(cap_resp))
+            && fb_str_contains(cap_resp, "\"kind\":\"denied\"");
+        if (ok6) {
+            call_hvc(0, 7, 1, 0);
+            passed++;
+        } else {
+            call_hvc(0, 7, 0, 0);
+        }
     }
 
     /* TEST 7: Real FramebufferShell + OFL fonts in 30 MiB Pixel cage */

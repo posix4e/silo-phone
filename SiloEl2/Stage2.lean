@@ -29,9 +29,8 @@ private def hvcYield        : UInt64 := 7
 private def hvcNetKick      : UInt64 := 8
 private def hvcTimeMs       : UInt64 := 9
 private def hvcConsoleWrite : UInt64 := 10
-private def hvcWinnowRng    : UInt64 := 11
-private def hvcWinnowKv     : UInt64 := 12
-private def hvcWinnowNet    : UInt64 := 13
+private def hvcCapCall      : UInt64 := 0x0200
+private def hvcFbFlip       : UInt64 := 0x0201
 
 structure TrapState where
   scratchBase        : UInt64
@@ -140,7 +139,8 @@ private def isPrintableOrTabNl (b : UInt8) : Bool :=
   (b >= 0x20 && b <= 0x7E) || b == 10 || b == 13 || b == 9
 
 def handleTrap (stateRef : IO.Ref TrapState) (pumpNetFn : BaseIO Unit)
-    (winnowHvcFn : UInt64 → UInt64 → UInt64 → UInt64 → BaseIO UInt64)
+    (capCallFn : UInt64 → UInt64 → BaseIO (UInt64 × UInt64 × UInt64))
+    (fbFlipFn : UInt64 → UInt64 → BaseIO Bool)
     (tfPa esr far : UInt64) : BaseIO Unit := do
   let ec := (esr >>> 26) &&& 0x3F
   let st ← stateRef.get
@@ -250,11 +250,6 @@ def handleTrap (stateRef : IO.Ref TrapState) (pumpNetFn : BaseIO Unit)
       Hal.wr64 tfPa (← Hal.timeMs)
       return ()
 
-    if op == hvcWinnowRng || op == hvcWinnowKv || op == hvcWinnowNet then
-      let a2 ← Hal.rd64 (tfPa + 24)
-      Hal.wr64 tfPa (← winnowHvcFn op a0 a1 a2)
-      return ()
-
     if op == hvcYield || op == hvcNetKick then
       pumpNetFn
       Hal.wr64 tfPa 1
@@ -288,15 +283,25 @@ def handleTrap (stateRef : IO.Ref TrapState) (pumpNetFn : BaseIO Unit)
         Hal.wr64 tfPa 0xFFFFFFFFFFFFFFFF
       return ()
 
-    if op >= 0x0100 && op < 0x0140 then
-      let bit := op - 0x0100
-      let allowed := ((((0x000000007F0003FB : UInt64) >>> bit) &&& 1) == 1) && !(op == 0x0103 && a1 == 0x4B435244)
+    if op == hvcCapCall then
+      let (rc, allowedInc, deniedInc) ← capCallFn a0 a1
       let stCur ← stateRef.get
-      if allowed then
-        stateRef.set { stCur with trapsCapAllowed := stCur.trapsCapAllowed + 1 }
+      stateRef.set {
+        stCur with
+        trapsCapAllowed := stCur.trapsCapAllowed + allowedInc
+        trapsCapDenied := stCur.trapsCapDenied + deniedInc
+      }
+      Hal.wr64 tfPa rc
+      return ()
+
+    if op == hvcFbFlip then
+      let accepted ← fbFlipFn a0 a1
+      let stCur ← stateRef.get
+      if accepted then
+        stateRef.set { stCur with trapsFbAccepted := stCur.trapsFbAccepted + 1 }
         Hal.wr64 tfPa 1
       else
-        stateRef.set { stCur with trapsCapDenied := stCur.trapsCapDenied + 1 }
+        stateRef.set { stCur with trapsFbDenied := stCur.trapsFbDenied + 1 }
         Hal.wr64 tfPa 0xFFFFFFFFFFFFFFFF
       return ()
 

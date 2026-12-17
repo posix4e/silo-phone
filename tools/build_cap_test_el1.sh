@@ -14,7 +14,7 @@ CFLAGS=(
   -ffreestanding -nostdinc
   -isystem "$TOOLCHAIN/include/clang"
   -O2 -ffp-contract=off -std=c99 -fpie -fno-stack-protector
-  -mstrict-align -fdata-sections -ffunction-sections
+  -mstrict-align -mgeneral-regs-only -fno-vectorize -fno-slp-vectorize -fdata-sections -ffunction-sections
 )
 
 "$CC" -c "${CFLAGS[@]}" -o build/cap_test_entry.o el1_cap_test/cap_test_entry.S

@@ -8,18 +8,16 @@ import SiloEl2.Drbg
 import SiloEl2.VaultStore
 import SiloEl2.SecElem
 import SiloEl2.KeyBackend
-import SiloEl2.Tls13
 import SiloEl2.WifiKexec
-import SiloEl2.Beeper
 import SiloEl2.Bluetooth
 import SiloEl2.Aoc
 import SiloEl2.Audio
 import SiloEl2.AudioRing
-import SiloEl2.Camera
+import SiloEl2.CameraHw
 import SiloEl2.CameraCsis
 import SiloEl2.CameraRing
-import SiloEl2.SipPhone
 import SiloEl2.CapJson
+import SiloEl2.ServiceHvcs
 
 /-! # SiloEl2.CapBroker — Stage-2 Capability Broker, `SILO_MANIFEST` TLV & 8-Family Router
 
@@ -370,6 +368,9 @@ private def builtinPolicies : List AppPolicy :=
         ((1 : UInt64) <<< 8) ||| ((1 : UInt64) <<< 10) |||
         ((1 : UInt64) <<< 11) ||| ((1 : UInt64) <<< 12)
       httpOrigins := [] }
+  , { appId := "dev.silo.netguest"
+      allowedCapMask64 := ((1 : UInt64) <<< 7) ||| ((1 : UInt64) <<< 8) ||| ((1 : UInt64) <<< 9)
+      httpOrigins := [] }
   , { appId := "test.silo.capbroker"
       allowedCapMask64 := allBrokerMask64 ||| ((1 : UInt64) <<< 0)
       httpOrigins := [] }
@@ -426,6 +427,11 @@ structure BrokerState where
   deriving Inhabited
 
 initialize brokerRef : IO.Ref BrokerState ← IO.mkRef {}
+initialize httpProxyPumpHookRef : IO.Ref (Option (BaseIO Unit)) ← IO.mkRef none
+initialize nextProxyReqIdRef : IO.Ref UInt64 ← IO.mkRef 1
+
+def setHttpProxyPumpHook (fn? : Option (BaseIO Unit)) : BaseIO Unit :=
+  httpProxyPumpHookRef.set fn?
 
 private def findPolicy (policies : List AppPolicy) (appId : String) : AppPolicy :=
   match policies.find? fun p => p.appId == appId with
@@ -504,12 +510,12 @@ def mkAudioHwHooks (isQemuVirt isStallion : Bool) : AudioRing.AudioHwHooks :=
         let gotSamples := rd &&& 0xFFFF
         if gotSamples == 0 then return 0
         let gotBytes := (gotSamples <<< 1).toUInt32
-        let rxBase ← SipPhone.rxBufBaseRef.get
+        let rxBase ← Aoc.voipRxBufBaseRef.get
         if rxBase == 0 then return 0
         Hal.memmove dstPa rxBase gotBytes.toUInt64
         return gotBytes
       onWriteDownlink := fun srcPa lenBytes => do
-        let txBase ← SipPhone.txBufBaseRef.get
+        let txBase ← Aoc.voipTxBufBaseRef.get
         if txBase == 0 || lenBytes == 0 || (lenBytes &&& 1) != 0 then return false
         Hal.memmove txBase srcPa lenBytes.toUInt64
         let nSamples := lenBytes >>> 1
@@ -521,11 +527,22 @@ def mkCameraHwHooks (isQemuVirt isStallion : Bool) : CameraRing.CameraHwHooks :=
     { onPrivacyChanged := fun active _sel => Oled.setCameraPrivacyBadge active }
   else
     { onStart := fun sel _w _h b0Pa _b1Pa => do
-        let summary ← Camera.startPipeline isStallion sel 0xB0
+        let _ ← if isStallion then CameraHw.acpmEnableRailsStallion else CameraHw.acpmEnableRails
+        let ponR ← CameraCsis.camCsisPowerOn
+        let camSmptPa : UInt64 := 0x844C0000
+        let gb := CameraCsis.camBuf0Base >>> 30
+        for w in [:2048] do
+          let word := CameraCsis.exportCamBuildSmptWord gb w.toUInt64 CameraCsis.camBuf0Base CameraCsis.camDefaultDmaSize
+          Hal.wr32 (camSmptPa + w.toUInt64 * 4) word.toUInt32
+        Hal.dcacheClean camSmptPa 8192
+        let s2R ← CameraCsis.camCsisS2mpuCage CameraCsis.camBuf0Base CameraCsis.camDefaultDmaSize camSmptPa 1
         let port := if sel == 1 then 6 else if sel == 2 then 1 else 0
-        let _ ← CameraCsis.camCsisWdmaArm port 1920 1080 b0Pa
-        return hasPrefixStr summary "CAM UP:"
-      onStop := Camera.stopPipeline
+        let csisR ← CameraCsis.camCsisInit (0x80 + (port &&& 0xF)) 1920 1080 b0Pa
+        let wdmaR ← CameraCsis.camCsisWdmaArm port 1920 1080 b0Pa
+        return ponR != 0 && (s2R >>> 32) == 2 && csisR != 0 && wdmaR != 0
+      onStop := do
+        let _ ← CameraCsis.camCsisPowerOff
+        CameraHw.powerOff
       onPollFrame := fun wdmaIdx => do
         let (sensorSel, dmaBase, buf0Off, buf1Off, _, _) ← CameraRing.getActiveWdmaParams
         let port := if sensorSel == 1 then 6 else if sensorSel == 2 then 1 else 0
@@ -555,6 +572,18 @@ private def initOneJsonRing (ringPa : UInt64) : BaseIO Unit := do
   Hal.dmb
   Hal.dcacheCivac ringPa jsonHdrBytes
 
+def initOneSvcRing (ringPa : UInt64) (magic slots slotBytes : UInt32) : BaseIO Unit := do
+  if ringPa == 0 then return ()
+  Hal.memzero ringPa 4096
+  Hal.wr32 (ringPa + 0x00) 0
+  Hal.wr32 (ringPa + 0x40) 0
+  Hal.wr32 (ringPa + 0x80) magic
+  Hal.wr32 (ringPa + 0x84) slots
+  Hal.wr32 (ringPa + 0x88) slotBytes
+  Hal.wr32 (ringPa + 0x8C) 0
+  Hal.dmb
+  Hal.dcacheCivac ringPa 4096
+
 def initControlRings (sharedBase : UInt64) : BaseIO Unit := do
   if sharedBase == 0 then return ()
   AudioRing.initRings sharedBase
@@ -562,6 +591,10 @@ def initControlRings (sharedBase : UInt64) : BaseIO Unit := do
   Hal.dcacheCivac (sharedBase + CameraRing.camMetaOff) CameraRing.camMetaRegionSize
   initOneJsonRing (sharedBase + capReqRingOff)
   initOneJsonRing (sharedBase + capRespRingOff)
+  initOneSvcRing (sharedBase + 0x000D0000) 0x4E505251 8 4096  -- "NPRQ"
+  initOneSvcRing (sharedBase + 0x000E0000) 0x4E505253 8 4096  -- "NPRS"
+  initOneSvcRing (sharedBase + 0x000F0000) 0x4E534B54 16 2048 -- "NSKT"
+  initOneSvcRing (sharedBase + 0x00100000) 0x4E534B52 16 2048 -- "NSKR"
 
 private def jsonRingUsed (head tail : UInt32) : UInt32 := head - tail
 
@@ -1149,6 +1182,115 @@ private def serializeHttpRequest (method path host : String) (headers : List (St
   for i in [:body.size] do out := out.push (body.get! i)
   return out
 
+private def parseKeyValHdrLines (raw : String) : List (String × String) := Id.run do
+  let b := raw.toUTF8
+  let mut out : List (String × String) := []
+  let mut pos : Nat := 0
+  while pos < b.size do
+    let mut eol := pos
+    while eol < b.size && b.get! eol != 0x0A do
+      eol := eol + 1
+    let lineEnd := if eol > pos && b.get! (eol - 1) == 0x0D then eol - 1 else eol
+    if lineEnd > pos then
+      let ln := bytesSlice b pos lineEnd
+      if let some col := findByteFrom ln 0x3A 0 then
+        let k := trimAsciiStr (strSlice ln 0 col)
+        let v := trimAsciiStr (strSlice ln (col + 1) ln.size)
+        if !k.isEmpty then
+          out := out ++ [(k, v)]
+    pos := if eol < b.size then eol + 1 else b.size
+  return out
+
+private def httpMethodCode : String → UInt16
+  | "GET"    => 1
+  | "POST"   => 2
+  | "PUT"    => 3
+  | "PATCH"  => 4
+  | "DELETE" => 5
+  | _        => 0
+
+private def proxyHttpViaSvcRing (sharedBase : UInt64) (appId method : String) (uEff : ParsedHttpUrl)
+    (flags : UInt32) (headers : List (String × String)) (body : ByteArray) :
+    BaseIO (Option (UInt16 × List (String × String) × ByteArray)) := do
+  if sharedBase == 0 then return none
+  let reqRing := sharedBase + 0x000D0000
+  let respRing := sharedBase + 0x000E0000
+  Hal.dcacheCivac reqRing 256
+  Hal.dcacheCivac respRing 256
+  if (← Hal.rd32 (reqRing + 0x80)) != 0x4E505251 || (← Hal.rd32 (respRing + 0x80)) != 0x4E505253 then
+    return none
+
+  let aidB := appId.toUTF8
+  let fullUrl := uEff.scheme ++ "://" ++ uEff.host ++ ":" ++ Nat.repr uEff.port.toNat ++ uEff.path
+  let urlB := fullUrl.toUTF8
+  let mut hdrStr := ""
+  for (k, v) in headers do
+    hdrStr := hdrStr ++ k ++ ": " ++ v ++ "\n"
+  let hdrB := hdrStr.toUTF8
+  let totalData := aidB.size + urlB.size + hdrB.size + body.size
+  if totalData > 4064 then return none
+
+  let h ← Hal.rd32 (reqRing + 0x00)
+  Hal.dmb
+  let t ← Hal.rd32 (reqRing + 0x40)
+  if h - t >= 8 then return none
+
+  let reqId ← nextProxyReqIdRef.get
+  nextProxyReqIdRef.set (reqId + 1)
+  let sPa := reqRing + 4096 + (h % 8).toUInt64 * 4096
+  Hal.memzero sPa 4096
+  Hal.wr64 (sPa + 0) reqId
+  Hal.wr32 (sPa + 8) flags
+  Hal.wr16 (sPa + 12) (httpMethodCode method)
+  Hal.wr16 (sPa + 14) aidB.size.toUInt16
+  Hal.wr16 (sPa + 16) urlB.size.toUInt16
+  Hal.wr16 (sPa + 18) hdrB.size.toUInt16
+  Hal.wr32 (sPa + 20) body.size.toUInt32
+  Hal.wr32 (sPa + 24) 0
+  Hal.wr32 (sPa + 28) 0
+  let mut off : UInt64 := 32
+  if aidB.size > 0 then Hal.writeBytes (sPa + off) aidB 0 aidB.size.toUInt32; off := off + aidB.size.toUInt64
+  if urlB.size > 0 then Hal.writeBytes (sPa + off) urlB 0 urlB.size.toUInt32; off := off + urlB.size.toUInt64
+  if hdrB.size > 0 then Hal.writeBytes (sPa + off) hdrB 0 hdrB.size.toUInt32; off := off + hdrB.size.toUInt64
+  if body.size > 0 then Hal.writeBytes (sPa + off) body 0 body.size.toUInt32
+  Hal.dcacheClean sPa 4096
+  Hal.dmb
+  Hal.wr32 (reqRing + 0x00) (h + 1)
+  Hal.dmb
+  Hal.dcacheCivac (reqRing + 0x00) 64
+
+  -- Wake NetGuest (VMID 1) and run synchronous pump iterations if registered
+  let _ ← ServiceHvcs.onIpcNotifyHvc 0 1 1 reqId 0
+  for _ in [:24] do
+    if let some pumpFn ← httpProxyPumpHookRef.get then
+      pumpFn
+    Hal.dcacheCivac respRing 256
+    let rh ← Hal.rd32 (respRing + 0x00)
+    Hal.dmb
+    let rt ← Hal.rd32 (respRing + 0x40)
+    if rh != rt && rh - rt <= 8 then
+      let rPa := respRing + 4096 + (rt % 8).toUInt64 * 4096
+      Hal.dcacheCivac rPa 4096
+      let outId ← Hal.rd64 (rPa + 0)
+      let status16 ← Hal.rd16 (rPa + 12)
+      let hdrLen := (← Hal.rd16 (rPa + 18)).toNat
+      let bodyLen := (← Hal.rd32 (rPa + 20)).toNat
+      let errCode ← Hal.rd32 (rPa + 24)
+      Hal.dmb
+      Hal.wr32 (respRing + 0x40) (rt + 1)
+      Hal.dmb
+      Hal.dcacheCivac (respRing + 0x40) 64
+      if outId == reqId && errCode == 0 && 32 + hdrLen + bodyLen <= 4096 then
+        let rHdrB ← if hdrLen > 0 then Hal.readBytes (rPa + 32) hdrLen.toUInt32
+          else pure (ByteArray.emptyWithCapacity 0)
+        let rBodyB ← if bodyLen > 0 then Hal.readBytes (rPa + 32 + hdrLen.toUInt64) bodyLen.toUInt32
+          else pure (ByteArray.emptyWithCapacity 0)
+        let rHdrs := parseKeyValHdrLines (String.fromUTF8? rHdrB |>.getD "")
+        return some (status16, rHdrs, rBodyB)
+      else
+        return none
+  return none
+
 private def handleHttpCap (appId cap : String) (args : JVal) : BaseIO JVal := do
   let some url := args.fieldStr? "url" | return .obj [("error", .str "bad-url")]
   let some u := parseHttpUrl? url | return .obj [("error", .str "bad-url")]
@@ -1210,7 +1352,7 @@ private def handleHttpCap (appId cap : String) (args : JVal) : BaseIO JVal := do
     | none =>
       return errJson "cf-access-missing" "denied" s!"EL2 CF-Access credentials not provisioned for {appId}"
 
-  -- Use mock HTTP transport when installed (QEMU integration test), else BCM4390 + Tls13
+  -- Use mock HTTP transport when installed (unit tests), else NetGuest/TlsProxy SPSC proxy rings (`NPRQ`/`NPRS`)
   let resp? : Option (UInt16 × List (String × String) × ByteArray) ←
     match st.mockHttpFn? with
     | some mockFn => mockFn {
@@ -1222,40 +1364,10 @@ private def handleHttpCap (appId cap : String) (args : JVal) : BaseIO JVal := do
         body := bodyBytes
       }
     | none =>
-      match st.wRef? with
-      | none => pure none
-      | some wRef => do
-        let w ← wRef.get
-        if !w.active || w.dhcpIp == 0 then
-          pure none
-        else
-          let reqBytes := serializeHttpRequest method uEff.path uEff.host finalHeaders bodyBytes
-          if reqBytes.size == 0 || reqBytes.size > 1400 then
-            pure none
-          else
-            let hostBytes := uEff.host.toUTF8
-            let dstIpOpt ←
-              if origPol.overrideIp != 0 then pure (some origPol.overrideIp)
-              else Beeper.resolveDnsA wRef hostBytes
-            match dstIpOpt with
-            | none => pure none
-            | some dstIp =>
-              let (httpSt, hdrEnd, bodyLen) ←
-                if uEff.scheme == "https" then
-                  Beeper.httpsRequestToPhysBuf wRef dstIp uEff.port hostBytes origPol.spkiPinSha256
-                    reqBytes Beeper.hwRxBufPa Beeper.hwRxBufCap
-                else
-                  Beeper.httpRequestToPhysBuf wRef dstIp uEff.port reqBytes Beeper.hwRxBufPa Beeper.hwRxBufCap
-              if httpSt == 0 then pure none
-              else
-                let hdrBytes ← if hdrEnd > 0 then Hal.readBytes Beeper.hwRxBufPa hdrEnd.toUInt32
-                  else pure (ByteArray.emptyWithCapacity 0)
-                let hdrStr := String.fromUTF8? hdrBytes |>.getD ""
-                let hdrs := parseRespHeaders hdrStr
-                let takeBody := if bodyLen <= maxBytes then bodyLen else maxBytes + 1
-                let bBytes ← if takeBody > 0 then Hal.readBytes (Beeper.hwRxBufPa + hdrEnd.toUInt64) takeBody.toUInt32
-                  else pure (ByteArray.emptyWithCapacity 0)
-                pure (some (httpSt, hdrs, bBytes))
+      let pFlags : UInt32 :=
+        (if uEff.scheme == "https" then 1 else 0) |||
+        (if origPol.injectCfAccess then 4 else 0)
+      proxyHttpViaSvcRing st.sharedBase appId method uEff pFlags finalHeaders bodyBytes
 
   match resp? with
   | none => return .obj [("error", .str "response")]

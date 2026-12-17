@@ -18,6 +18,8 @@
  *   [0x110000, 0x112000)  vault_svc_shm       ("VSVC", HVC_VAULT_SIGN/UNSEAL staging)
  *   [0x112000, 0x113000)  net_guest_status    ("NSTS", NetGuest telemetry/IP block)
  *   [0x113000, 0x114000)  voice_guest_status  ("VSTS", VoiceGuest SIP/RTP telemetry block)
+ *   [0x114000, 0x115000)  wifi_vault_req      ("VLTU", WifiDriverGuest PMK unseal request)
+ *   [0x115000, 0x116000)  wifi_vault_resp     ("VLTR", WifiDriverGuest PMK unseal response)
  */
 #ifndef LN_SERVICE_ABI_H
 #define LN_SERVICE_ABI_H
@@ -79,6 +81,9 @@
 #define LN_SVC_VOICE_STATUS_OFF  0x00113000u
 #define LN_SVC_VOICE_STATUS_MAGIC 0x56535453u /* "VSTS" */
 
+#define LN_SVC_VAULT_REQ_OFF     0x00114000u /* "VLTU" (disjoint 4 KiB page) */
+#define LN_SVC_VAULT_RESP_OFF    0x00115000u /* "VLTR" (disjoint 4 KiB page) */
+
 /* Socket protocol & transport flags */
 #define LN_SOCK_PROTO_UDP        17u
 #define LN_SOCK_PROTO_TCP        6u
@@ -96,6 +101,7 @@
 #define LN_IPC_TARGET_VOICE      2u
 #define LN_IPC_TARGET_WIFI       3u
 #define LN_IPC_TARGET_MODEM      4u
+#define LN_IPC_TARGET_MEDIA      5u
 
 /* SPSC HTTP Proxy Ring Slot (4096 B) */
 struct ln_svc_proxy_slot {
@@ -246,6 +252,10 @@ static inline uint64_t ln_svc_hvc_vault_unseal(uint64_t shm_off, uint64_t origin
 
 static inline uint64_t ln_svc_hvc_ipc_notify(uint64_t target_guest, uint64_t reason) {
     return ln_svc_hvc3(LN_HVC_IPC_NOTIFY, target_guest, reason, 0ULL);
+}
+
+static inline uint64_t ln_svc_hvc_fb_flip(uint64_t back_idx, uint16_t dirty_y, uint16_t dirty_h) {
+    return ln_svc_hvc3(LN_HVC_FB_FLIP, back_idx, ((uint64_t)dirty_y << 16) | (uint64_t)dirty_h, 0ULL);
 }
 
 #endif /* LN_SERVICE_ABI_H */

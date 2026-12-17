@@ -1,4 +1,5 @@
 import SiloEl2.Hal
+import SiloEl2.Console
 
 /-! # SiloModemPcie — Pure Lean 4 Tensor G4 (`komodo`) Exynos 5400 5G Modem Power-On, `s5910` SPMI, PCIe0 & S2MPU v9 Hardware DMA Cage
 
@@ -2137,6 +2138,49 @@ def modemPcie0BootStage2Psp (pspPhys : UInt64) (pspSizeFlags : UInt32) : BaseIO 
   let gpa5Now ← hwRead32 gpa5DatAddr
   return ((0x5420 : UInt64) <<< 48) ||| ((gpa5Now.toUInt64 &&& 0xFF) <<< 40) |||
          (ltssmStateL0 <<< 32) ||| idWord.toUInt64
+
+/-- Locks `S2MPU_HSI1` to `DENY ALL` and (on real hardware) shuts down the Exynos 5400 baseband + PCIe0. -/
+def lockAndPowerOff (isQemuVirt : Bool) : BaseIO String := do
+  if !isQemuVirt then
+    Hal.memzero modemDefaultDmaBase 0x10000
+    Hal.dcacheCivac modemDefaultDmaBase 0x10000
+    powerOffS5400
+  return "MODEM LOCK: OK s2mpu_hsi1=DENY_ALL\n"
+
+/-- Checks whether `S2MPU_HSI1` is armed for `modemDefaultDmaBase` and (on real hardware)
+    PCIe0 is linked at L0 with `BAR0 == 0x40000000`. -/
+initialize qemuS2mpuArmedRef : IO.Ref Bool ← IO.mkRef true
+
+def setQemuS2mpuArmed (armed : Bool) : BaseIO Unit :=
+  qemuS2mpuArmedRef.set armed
+
+def isModemArmedForDoorbell (isQemuVirt : Bool) : BaseIO Bool := do
+  if isQemuVirt then
+    return ← qemuS2mpuArmedRef.get
+  let s2Armed ← checkS2mpuHsi1ArmedForGb (modemDefaultDmaBase >>> 30)
+  if !s2Armed then return false
+  isBar0MappedL0
+
+/-- Narrow service-HVC AP2CP doorbell ring gated on `S2MPU_HSI1` armed + PCIe0 BAR0 mapped at L0. -/
+def ringAp2CpDoorbell (isQemuVirt : Bool) (dbVal : UInt32) : BaseIO UInt64 := do
+  let armed ← isModemArmedForDoorbell isQemuVirt
+  if !armed then return 0
+  if isQemuVirt then return 1
+  let ok ← ringAp2CpDoorbellRetry (if dbVal == 0 then ap2cpIntMsg else dbVal) 5
+  return if ok then 1 else 0
+
+def selfTestModemPcie (scratchBase : UInt64) : BaseIO Bool := do
+  let w132 := exportBuildCageSmptWord 2 132 0x84200000 0x200000 == 0xDDDDDDDD
+  let w0 := exportBuildCageSmptWord 2 0 0x84200000 0x200000 == 0x11111111
+  let wGb3 := exportBuildGb3SmptWord 2047 == 0x11111111
+  let bsOk := decodeBootStage5400 0x0041 != 0
+  let s2FailClosed := !isS2mpuHsi1RegStateArmed 0x90000001 8 0xFEDCBA98 0 0 0 0
+  let s2QemuOk := isS2mpuHsi1RegStateArmed 0x90000001 8 0 0 0 0 0xFF
+  let ok := w132 && w0 && wGb3 && bsOk && s2FailClosed && s2QemuOk
+  Console.puts scratchBase "QEMU ModemPcie  : "
+  if ok then Console.println scratchBase "PASS (S2MPU-HSI1/SMPT/PCIe0-cage)"
+  else Console.println scratchBase "FAIL"
+  return ok
 
 end ModemPcie
 

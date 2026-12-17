@@ -4,7 +4,6 @@ import SiloEl2.Ufs
 import SiloEl2.Ext4
 import SiloEl2.WifiS2mpu
 import SiloEl2.TrustyTipc
-import SiloEl2.SipPhone
 
 /-! # SiloEl2.Aoc — Pure Lean 4 Tensor G4 AoC DSP, GSA/Trusty Loader, IPC, DMIC & VoIP PCM16 Bridge
 
@@ -28,6 +27,10 @@ namespace SiloEl2
 namespace Aoc
 
 def okBit              : UInt64 := (1 : UInt64) <<< 63
+
+/-- Shared EL2/EL1 VoIP PCM RX/TX scratch buffers (4 KiB each in EL2-guarded DRAM). -/
+initialize voipRxBufBaseRef : IO.Ref UInt64 ← IO.mkRef 0x844A0000
+initialize voipTxBufBaseRef : IO.Ref UInt64 ← IO.mkRef 0x844A1000
 def faultSentinel      : UInt32 := 0xDEADFA17
 
 -- ACPM IPC Mailbox & Non-Secure APM SRAM (`Touch.lean` verified)
@@ -406,7 +409,7 @@ theorem aoc_ipc_and_dsp_verified :
 /-! ## Low-Level Hardware Helpers (Cache-Coherent DRAM + GSA + ACPM) -/
 
 private def txWrite8 (off val : UInt64) : BaseIO Unit := do
-  let txBase ← SipPhone.txBufBaseRef.get
+  let txBase ← voipTxBufBaseRef.get
   Hal.wr8 (txBase + off) val.toUInt8
 
 private def txWriteLe16 (off val : UInt64) : BaseIO Unit := do
@@ -418,15 +421,15 @@ private def txWriteLe32 (off val : UInt64) : BaseIO Unit := do
   txWriteLe16 (off + 2) (val >>> 16)
 
 private def txRead8 (off : UInt64) : BaseIO UInt64 := do
-  let txBase ← SipPhone.txBufBaseRef.get
+  let txBase ← voipTxBufBaseRef.get
   return (← Hal.rd8 (txBase + off)).toUInt64
 
 private def rxWrite8 (off val : UInt64) : BaseIO Unit := do
-  let rxBase ← SipPhone.rxBufBaseRef.get
+  let rxBase ← voipRxBufBaseRef.get
   Hal.wr8 (rxBase + off) val.toUInt8
 
 private def rxRead8 (off : UInt64) : BaseIO UInt64 := do
-  let rxBase ← SipPhone.rxBufBaseRef.get
+  let rxBase ← voipRxBufBaseRef.get
   return (← Hal.rd8 (rxBase + off)).toUInt64
 
 private def probeWrite32 (addr : UInt64) (val : UInt32) : BaseIO UInt32 :=
@@ -790,7 +793,7 @@ def writeVoipRxFromTxBuf (ctrlPhys : UInt64) (svcIdx numSamples : UInt32) : Base
   let ringSz := rSz.toUInt64
   if ringSz < nBytes || (ringSz &&& 1) != 0 || wo.toUInt64 >= ringSz || !isValidAocDramRange ringBase ringSz then return 0
   if aocRingAvailToWrite ringSz bw.toUInt64 br.toUInt64 < nBytes then return 0
-  let txBase ← SipPhone.txBufBaseRef.get
+  let txBase ← voipTxBufBaseRef.get
   let woU := wo.toUInt64
   let firstBytes := if woU + nBytes <= ringSz then nBytes else ringSz - woU
   let secondBytes := nBytes - firstBytes
@@ -858,7 +861,7 @@ def readVoipTxToRxBuf (ctrlPhys : UInt64) (svcIdx maxSamples : UInt32) : BaseIO 
   Hal.dcacheCivac (ringBase + curRo) firstBytes
   if secondBytes > 0 then
     Hal.dcacheCivac ringBase secondBytes
-  let rxBase ← SipPhone.rxBufBaseRef.get
+  let rxBase ← voipRxBufBaseRef.get
   let peak0 ← copyAlignedRingSlice rxBase (ringBase + curRo) 0 firstBytes 0
   let peak ←
     if secondBytes > 0 then

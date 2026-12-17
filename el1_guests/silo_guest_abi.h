@@ -40,9 +40,9 @@
 #define SILO_SHM_CAM_META_OFF    0x00068000ULL
 #define SILO_CAM_META_MAGIC      0x43414D31u /* "CAM1" */
 
-/* Phase 3 Vault Unseal Request/Response mailbox in shared_base */
-#define SILO_SHM_VAULT_REQ_OFF   0x000D0000ULL
-#define SILO_SHM_VAULT_RESP_OFF  0x000D1000ULL
+/* Phase 3 Vault Unseal Request/Response mailbox in shared_base (disjoint above VSTS 0x113000..0x114000) */
+#define SILO_SHM_VAULT_REQ_OFF   0x00114000ULL
+#define SILO_SHM_VAULT_RESP_OFF  0x00115000ULL
 #define SILO_VAULT_REQ_MAGIC     0x564C5455u /* "VLTU" */
 #define SILO_VAULT_RESP_MAGIC    0x564C5452u /* "VLTR" */
 #define SILO_VAULT_OP_UNSEAL_PMK 1u

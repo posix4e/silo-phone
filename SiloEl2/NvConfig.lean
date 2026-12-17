@@ -4,9 +4,7 @@ import SiloEl2.Console
 import SiloEl2.Ufs
 import SiloEl2.Vault
 import SiloEl2.WifiS2mpu
-import SiloEl2.WifiBoot
-import SiloEl2.Beeper
-import SiloEl2.VoiceCall
+import SiloEl2.ServiceHvcs
 import SiloEl2.CapBroker
 
 /-! Cold-Reboot Encrypted Configuration Manager (`SILO_NV1` on LUN0 `klog` tail A/B slots). -/
@@ -57,8 +55,12 @@ structure NvCfg where
   signetMnemonic : ByteArray := ByteArray.emptyWithCapacity 0
   signetHost     : ByteArray := ByteArray.emptyWithCapacity 0
   signetSpki     : ByteArray := ByteArray.emptyWithCapacity 0
+  deriving Inhabited
 
 initialize loadedOkRef  : IO.Ref Bool   ← IO.mkRef false
+initialize persistedCfgRef : IO.Ref NvCfg ← IO.mkRef {}
+
+private def bytesEq (a b : @& ByteArray) : Bool := a == b
 initialize scannedRef   : IO.Ref Bool   ← IO.mkRef false
 initialize lastSeqRef   : IO.Ref UInt32 ← IO.mkRef 0
 initialize lastSlotRef  : IO.Ref UInt64 ← IO.mkRef 1
@@ -280,35 +282,13 @@ def loadFromUfs (scratchBase : UInt64) : BaseIO (Option NvCfg) := do
     lastErrRef.set "loaded"
     return some cfg
 
-/-- Snapshots current Wi-Fi, Beeper, SIP, and Vault/device state and writes an A/B `SILO_NV1` block to `klog`. -/
+/-- Snapshots current persisted radio/app metadata and Vault/device state and writes an A/B `SILO_NV1` block to `klog`. -/
 def saveSnapshot (scratchBase : UInt64)
     (lockdown airplane wifiEn : Bool) (gate : Vault.VaultRevealGate) : BaseIO String := do
-  let (wAuto, wKey, wSsid, wPsk) ← WifiBoot.getSavedCreds
-  let (bCfg, bTls, bHostIp, bWanIp, bPort, bPubHost, bPin, bTok) ← Beeper.exportPersistCfg
-  let (sMode, sGwIp, sGwPort, sHost, sDom, sUser, sPass, sPin) ← VoiceCall.exportPersistCfg
+  let prev ← persistedCfgRef.get
   let (sigMn, sigIdx, sigHost, sigSpki) ← CapBroker.exportWinnowPersistCfg
   let cfg : NvCfg := {
-    wifiAutoJoin := wAuto
-    wifiDevKey := wKey
-    wifiSsid := wSsid
-    wifiPsk := wPsk
-    beeperCfg := bCfg
-    beeperTls := bTls
-    beeperHostIp := bHostIp
-    beeperWanIp := bWanIp
-    beeperPort := bPort
-    beeperPubHost := bPubHost
-    beeperSpkiPin := bPin
-    beeperToken := bTok
-    sipCfg := (sGwIp != 0) || (sHost.size > 0)
-    sipMode := sMode
-    sipGwIp := sGwIp
-    sipGwPort := sGwPort
-    sipHost := sHost
-    sipDomain := sDom
-    sipUser := sUser
-    sipPass := sPass
-    sipSpkiPin := sPin
+    prev with
     vaultPinLo := 0
     vaultPinHi := 0
     vaultAttempts := gate.attemptsRemaining
@@ -321,6 +301,7 @@ def saveSnapshot (scratchBase : UInt64)
     signetHost := sigHost
     signetSpki := sigSpki
   }
+  persistedCfgRef.set cfg
   let pt := encodeNvCfg cfg
   if pt.size > Vault.nv1MaxPtBytes then
     lastErrRef.set "payload_too_big"
@@ -364,19 +345,14 @@ def saveSnapshot (scratchBase : UInt64)
     lastErrRef.set ("write_err=" ++ Console.hex64Str wr)
     return "NV1 SAVE: ERR wr=" ++ Console.hex64Str wr ++ "\n"
 
-/-- Restores loaded `NvCfg` into `WifiBoot`, `Beeper`, and `VoiceCall` runtime state, auto-joining Wi-Fi if configured. -/
-def applyToRuntime (scratchBase sharedBase : UInt64) (isStallion : Bool)
-    (wRef : IO.Ref WifiKexec.WdevState) (stRef : IO.Ref Stage2.TrapState)
+/-- Restores loaded `NvCfg` into EL2 runtime policy/kill-switches and Winnow KV store;
+    radio/protocol credentials stay sealed for isolated EL1 service guests (`HVC_VAULT_UNSEAL`). -/
+def applyToRuntime (_scratchBase _sharedBase : UInt64) (_isStallion : Bool)
+    (_wRef : IO.Ref WifiKexec.WdevState) (_stRef : IO.Ref Stage2.TrapState)
     (cfg : NvCfg) : BaseIO (Bool × Bool × Bool × Vault.VaultRevealGate) := do
-  Beeper.importPersistCfg sharedBase cfg.beeperCfg cfg.beeperTls cfg.beeperHostIp cfg.beeperWanIp
-    cfg.beeperPort cfg.beeperPubHost cfg.beeperSpkiPin cfg.beeperToken
-  if cfg.sipCfg then
-    VoiceCall.importPersistCfg cfg.sipMode cfg.sipGwIp cfg.sipGwPort
-      cfg.sipHost cfg.sipDomain cfg.sipUser cfg.sipPass cfg.sipSpkiPin
+  persistedCfgRef.set cfg
+  ServiceHvcs.setKillSwitches cfg.airplane cfg.lockdown
   CapBroker.importWinnowPersistCfg cfg.signetMnemonic cfg.signetRecvIdx cfg.signetHost cfg.signetSpki
-  WifiBoot.setSavedCreds cfg.wifiAutoJoin cfg.wifiDevKey cfg.wifiSsid cfg.wifiPsk
-  if cfg.wifiAutoJoin && cfg.wifiSsid.size > 0 && cfg.wifiEn && !cfg.airplane then
-    let _ ← WifiBoot.joinWifiAndDhcp scratchBase isStallion wRef stRef cfg.wifiDevKey cfg.wifiSsid cfg.wifiPsk sharedBase
   let gate : Vault.VaultRevealGate := {
     attemptsRemaining := cfg.vaultAttempts
     lockedOut := cfg.vaultLocked
@@ -443,7 +419,7 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
     return s
   let v1CompatOk := match decodeNvCfg v1Slice with
     | some v1 =>
-      WifiWpa.bytesEq v1.wifiSsid cfg.wifiSsid &&
+      bytesEq v1.wifiSsid cfg.wifiSsid &&
       v1.signetMnemonic.size == 0 && v1.signetRecvIdx == 0 &&
       v1.signetHost.size == 0 && v1.signetSpki.size == 0
     | none => false
@@ -455,21 +431,21 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
       | some (slot, seq, _, dec) =>
         let fieldsOk :=
           slot == 1 && seq == 12 &&
-          WifiWpa.bytesEq dec.wifiSsid cfg.wifiSsid &&
-          WifiWpa.bytesEq dec.beeperPubHost cfg.beeperPubHost &&
-          WifiWpa.bytesEq dec.sipHost cfg.sipHost &&
+          bytesEq dec.wifiSsid cfg.wifiSsid &&
+          bytesEq dec.beeperPubHost cfg.beeperPubHost &&
+          bytesEq dec.sipHost cfg.sipHost &&
           dec.sipMode == 2 && dec.sipGwPort == 5061 && dec.vaultAttempts == 4 &&
           dec.signetRecvIdx == 7 &&
-          WifiWpa.bytesEq dec.signetMnemonic cfg.signetMnemonic &&
-          WifiWpa.bytesEq dec.signetHost cfg.signetHost &&
-          WifiWpa.bytesEq dec.signetSpki cfg.signetSpki
+          bytesEq dec.signetMnemonic cfg.signetMnemonic &&
+          bytesEq dec.signetHost cfg.signetHost &&
+          bytesEq dec.signetSpki cfg.signetSpki
         CapBroker.importWinnowPersistCfg dec.signetMnemonic dec.signetRecvIdx dec.signetHost dec.signetSpki
         let (exMn, exIdx, exHost, exSpki) ← CapBroker.exportWinnowPersistCfg
         let kvRtOk :=
-          WifiWpa.bytesEq exMn cfg.signetMnemonic &&
+          bytesEq exMn cfg.signetMnemonic &&
           exIdx == 7 &&
-          WifiWpa.bytesEq exHost cfg.signetHost &&
-          WifiWpa.bytesEq exSpki cfg.signetSpki &&
+          bytesEq exHost cfg.signetHost &&
+          bytesEq exSpki cfg.signetSpki &&
           CapBroker.defaultMempoolSpkiPin.size == 32
         -- Clean up QEMU test KV store before boot
         CapBroker.importWinnowPersistCfg (ByteArray.emptyWithCapacity 0) 0 (ByteArray.emptyWithCapacity 0) (ByteArray.emptyWithCapacity 0)

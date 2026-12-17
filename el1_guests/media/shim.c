@@ -64,8 +64,8 @@ LEAN_EXPORT uint64_t media_guest_i2c_cam(uint64_t bus_id, uint64_t addr7, uint64
     return ok_bit;
 }
 
-LEAN_EXPORT uint64_t media_guest_fb_flip(uint64_t fb_off, uint64_t seq) {
-    return silo_hvc4(SILO_HVC_FB_FLIP, fb_off, seq, 0ULL);
+LEAN_EXPORT uint64_t media_guest_fb_flip(uint64_t a0, uint64_t a1) {
+    return silo_hvc4(SILO_HVC_FB_FLIP, a0, a1, 0ULL);
 }
 
 /* 1-Pass ARM64 NEON Kernel: 16 source RAW10 pixels (20 bytes/row x 2 rows) -> 8 ARGB8888 pixels */

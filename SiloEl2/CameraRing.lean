@@ -249,6 +249,9 @@ def getActiveWdmaParams : BaseIO (UInt32 × UInt64 × UInt64 × UInt64 × UInt32
   let st ← camRingStateRef.get
   return (st.sensorSel, st.dmaBase, st.buf0Off, st.buf1Off, st.width, st.height)
 
+def getFrameSeq : BaseIO UInt64 := do
+  return (← camRingStateRef.get).seq
+
 /-- Lists supported camera sensors for `komodo` (`!isStallion`) or `stallion` (`isStallion`). -/
 def listSensors (isStallion : Bool) : List SensorInfo :=
   if isStallion then

@@ -326,6 +326,23 @@ def onLowerIrq (tfPa intid : UInt64) : BaseIO Unit := do
       flushPendingVirqOnCurrentCore curSlot
   Gicv3.armCnthpTicks (← quantumTicksRef.get)
 
+private def wakeBlockedVmid (targetVmid cpu : UInt64) : BaseIO UInt64 := do
+  let mut woke : UInt64 := 0
+  for i in [:maxVcpus] do
+    let p ← ctxBase i.toUInt64
+    if (← Hal.rd64 (p + offState)) == stateBlocked && (← Hal.rd64 (p + offVmid)) == targetVmid then
+      Hal.wr64 (p + offState) stateReady
+      Hal.wr64 (p + offWakeTick) 0
+      woke := woke + 1
+  if woke > 0 then
+    Gicv3.sendSgi (if (cpu &&& 1) == 0 then 1 else 0) Gicv3.sgiIpiWake.toUInt64
+  return woke
+
+def wakeVmid (targetVmid : UInt64) : BaseIO UInt64 := do
+  if !(← schedBatchActiveRef.get) then return 0
+  let cpu ← Hal.cpuId
+  wakeBlockedVmid targetVmid cpu
+
 private def schedTrapHook (tfPa op a0 : UInt64) : BaseIO Bool := do
   if !(← schedBatchActiveRef.get) then return false
   let cpu ← Hal.cpuId
@@ -334,16 +351,8 @@ private def schedTrapHook (tfPa op a0 : UInt64) : BaseIO Bool := do
   let curP ← ctxBase curSlot
 
   if op == Stage2.hvcIpcNotify then
-    let targetVmid := a0
-    let mut woke := false
-    for i in [:maxVcpus] do
-      let p ← ctxBase i.toUInt64
-      if (← Hal.rd64 (p + offState)) == stateBlocked && (← Hal.rd64 (p + offVmid)) == targetVmid then
-        Hal.wr64 (p + offState) stateReady
-        Hal.wr64 (p + offWakeTick) 0
-        woke := true
-    if woke then
-      Gicv3.sendSgi (if (cpu &&& 1) == 0 then 1 else 0) Gicv3.sgiIpiWake.toUInt64
+    if a0 < Stage2.maxVmids.toUInt64 then
+      let _ ← wakeBlockedVmid a0 cpu
     return false
 
   if op == Stage2.hvcYield then

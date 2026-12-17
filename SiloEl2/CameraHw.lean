@@ -1112,6 +1112,75 @@ def probeStallionSensors : BaseIO String := do
     " id16=" ++ Console.hex64Str u16 ++ "\n"
   return out
 
+/-- Strict fail-closed sensor allowlist for `HVC_I2C_CAM = 0x0205`:
+    permits ONLY `hsi2c_2/3/4/5` camera sensor/VCM/EEPROM 7-bit addresses; rejects PMIC (`0x75`/`0x77`),
+    unknown buses, and invalid addresses. -/
+def isAllowedSensorI2cOp (busId addr7 : UInt64) : Bool :=
+  if busId == 2 then addr7 == addrRearUwTaotie
+  else if busId == 3 then addr7 == addrFrontTaotie
+  else if busId == 4 then
+    addr7 == 0x1A || addr7 == 0x3D || addr7 == 0x56 || addr7 == 0x0C || addr7 == 0x50
+  else if busId == 5 then addr7 == addrRearGnk || addr7 == addrRearBarghest
+  else false
+
+private def busBaseForSensorId (busId : UInt64) : UInt64 :=
+  if busId == 2 then hsi2c2Base
+  else if busId == 3 then hsi2c3Base
+  else if busId == 4 then hsi2c4Base
+  else if busId == 5 then hsi2c5Base
+  else 0
+
+private def i2cWriteReg16Val16 (busBase addr7 reg16 val16 : UInt64) : BaseIO UInt64 := do
+  let st0 ← hwRead32 (busBase + 0x24)
+  hwWrite32 (busBase + 0x24) st0
+  i2cDrainRx busBase 64
+  hwWrite32 (busBase + 0x70) (((addr7 &&& 0x7F) <<< 10)).toUInt32
+  hwWrite32 (busBase + 0x04) 0x00010013
+  let ctl0 ← hwRead32 (busBase + 0x00)
+  hwWrite32 (busBase + 0x00) ((ctl0 &&& 0xFFFFFF3F) ||| 0x00000089)
+  let conf0 ← hwRead32 (busBase + 0x40)
+  hwWrite32 (busBase + 0x40) (conf0 ||| 0x80000000)
+  hwWrite32 (busBase + 0x20) 0x0FC3
+  hwWrite32 (busBase + 0x44) 0x80020004
+  hwWrite32 (busBase + 0x34) ((reg16 >>> 8) &&& 0xFF).toUInt32
+  hwWrite32 (busBase + 0x34) (reg16 &&& 0xFF).toUInt32
+  hwWrite32 (busBase + 0x34) ((val16 >>> 8) &&& 0xFF).toUInt32
+  hwWrite32 (busBase + 0x34) (val16 &&& 0xFF).toUInt32
+  let st ← i2cPollTrans busBase 200000
+  hwWrite32 (busBase + 0x20) 0
+  if (st &&& 0x0080) == 0 || (st &&& 0x0700) != 0 then
+    i2cInitBus busBase
+    return 0
+  return 1
+
+/-- Allowlisted `HVC_I2C_CAM = 0x0205` sensor I2C dispatcher.
+    Returns `(1 << 63) | val` on allowed read/write, or `0` fail-closed on any violation. -/
+def sensorI2cOp (isQemuVirt : Bool) (busId addr7 isRead widthBytes reg16 val : UInt64) : BaseIO UInt64 := do
+  if !isAllowedSensorI2cOp busId addr7 then return 0
+  if (widthBytes != 1 && widthBytes != 2) || reg16 > 0xFFFF then return 0
+  if isQemuVirt then
+    if isRead != 0 then
+      if busId == 3 && addr7 == 0x1A then
+        if reg16 == 0x0016 then return okBit ||| 0x0858
+        if reg16 == 0x034C then return okBit ||| 640
+        return okBit ||| 0x0001
+      if busId == 5 && (addr7 == 0x3D || addr7 == 0x56) then
+        if reg16 == 0x0000 then return okBit ||| 0x08EF
+        if reg16 == 0x034C then return okBit ||| 640
+        return okBit ||| 0x0001
+      return okBit ||| 0x0001
+    return okBit
+  let base := busBaseForSensorId busId
+  if base == 0 || isIspfeForbiddenAddr base then return 0
+  if isRead != 0 then
+    i2cReadReg16 base addr7 reg16 widthBytes
+  else if widthBytes == 1 then
+    let ok ← i2cWriteReg16Val8 base addr7 reg16 (val &&& 0xFF)
+    return if ok != 0 then okBit else 0
+  else
+    let ok ← i2cWriteReg16Val16 base addr7 reg16 (val &&& 0xFFFF)
+    return if ok != 0 then okBit else 0
+
 def selfTestCameraHw (scratchBase : UInt64) : BaseIO Bool := do
   let ok :=
     packMfdCmd0 1 s2mpg15SpeedyCh pmicTypeTop s2mpg15RegChipId == 0x0001100B &&

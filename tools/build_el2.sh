@@ -82,21 +82,13 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/Ext4.c"
   ".lake/build/ir/SiloEl2/WifiS2mpu.c"
   ".lake/build/ir/SiloEl2/WifiPcie.c"
-  ".lake/build/ir/SiloEl2/WifiWpa.c"
-  ".lake/build/ir/SiloEl2/Dhcp.c"
-  ".lake/build/ir/SiloEl2/WifiBoot.c"
   ".lake/build/ir/SiloEl2/Stage2.c"
   ".lake/build/ir/SiloEl2/Scheduler.c"
   ".lake/build/ir/SiloEl2/Vault.c"
   ".lake/build/ir/SiloEl2/Drbg.c"
   ".lake/build/ir/SiloEl2/VaultStore.c"
   ".lake/build/ir/SiloEl2/WifiKexec.c"
-  ".lake/build/ir/SiloEl2/Tls13.c"
   ".lake/build/ir/SiloEl2/ModemPcie.c"
-  ".lake/build/ir/SiloEl2/ModemFs.c"
-  ".lake/build/ir/SiloEl2/Modem.c"
-  ".lake/build/ir/SiloEl2/Beeper.c"
-  ".lake/build/ir/SiloEl2/SipPhone.c"
   ".lake/build/ir/SiloEl2/TrustyTipc.c"
   ".lake/build/ir/SiloEl2/SecElem.c"
   ".lake/build/ir/SiloEl2/KeyBackend.c"
@@ -104,16 +96,13 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/Audio.c"
   ".lake/build/ir/SiloEl2/AudioRing.c"
   ".lake/build/ir/SiloEl2/Bluetooth.c"
-  ".lake/build/ir/SiloEl2/VoiceCall.c"
   ".lake/build/ir/SiloEl2/CameraHw.c"
-  ".lake/build/ir/SiloEl2/CameraSensor.c"
   ".lake/build/ir/SiloEl2/CameraCsis.c"
-  ".lake/build/ir/SiloEl2/CameraDebayer.c"
   ".lake/build/ir/SiloEl2/CameraRing.c"
-  ".lake/build/ir/SiloEl2/Camera.c"
   ".lake/build/ir/SiloEl2/NvConfig.c"
   ".lake/build/ir/SiloEl2/CapJson.c"
   ".lake/build/ir/SiloEl2/CapBroker.c"
+  ".lake/build/ir/SiloEl2/ServiceHvcs.c"
   ".lake/build/ir/SiloEl2/CrashDump.c"
   ".lake/build/ir/SiloEl2/Core.c"
 )
@@ -1075,6 +1064,7 @@ elif [ -f "build/mirage_DnsHttpClient.img" ]; then
 fi
 
 if [ -n "$QEMU_INITRD" ]; then
+  export QEMU_INITRD
   echo "6. Booting build/silo-lean-el2.Image + initrd $QEMU_INITRD in QEMU..."
   python3 - "$QEMU_INITRD" <<'PY'
 import select, subprocess, sys, time
@@ -1119,24 +1109,24 @@ for req in [
     "QEMU Oled/Touch/Usb : PASS",
     "QEMU Ufs/Ext4   : PASS",
     "QEMU WifiPcie   : PASS",
-    "QEMU Wpa/Dhcp   : PASS",
-    "QEMU Tls13      : PASS",
-    "QEMU Beeper     : PASS",
-    "QEMU Modem      : PASS",
-    "QEMU SipPhone   : PASS",
+    "QEMU ModemPcie  : PASS",
     "QEMU TrustyTipc : PASS",
     "QEMU Aoc        : PASS",
     "QEMU Audio      : PASS",
     "QEMU CamHw      : PASS",
-    "QEMU CamSensor  : PASS",
     "QEMU CamCsis    : PASS",
-    "QEMU CamDebayer : PASS",
+    "QEMU NvConfig   : PASS",
     "QEMU CapBroker  : PASS (TLV/8-caps/Key/Vault/CF-Access/Date/Flip)",
+    "QEMU ServiceHvcs: PASS (Vault/BlkRO/DB-KillSw/CamI2C/IPC)",
     "QEMU M2B ColdBoot : PASS",
     "STATUS: ALL CHECKS PASSED!",
 ]:
     if req not in txt:
         sys.exit(f"QEMU boot missing expected line: {req}")
+import os
+if os.environ.get("QEMU_INITRD", "").find("cap_test_el1") >= 0:
+    if "EL1 CAP TEST    : PASS" not in txt:
+        sys.exit("QEMU boot missing expected line: EL1 CAP TEST    : PASS")
 PY
 
   echo "6b. Booting build/silo-sec-test.Image in QEMU (P-256 KATs + VaultStore + SecElem + TrustyTipc)..."
@@ -1226,4 +1216,10 @@ for req in [
     if req not in txt:
         sys.exit(f"QEMU p1-test missing expected line: {req}")
 PY
+
+  if [ -f "build/guest_net_tls.img" ] && [ -f "build/guest_voice.img" ] && \
+     [ -f "build/guest_wifi.img" ] && [ -f "build/guest_modem.img" ] && \
+     [ -f "build/guest_media.img" ] && [ -f "build/cap_test_el1.img" ]; then
+    bash "$SCRIPT_DIR/build_multi_vmid_test.sh"
+  fi
 fi

@@ -217,65 +217,74 @@ LEAN_EXPORT lean_object * ng_cap_random_bytes(uint32_t count) {
 }
 
 LEAN_EXPORT lean_object * ng_vault_unseal(b_lean_obj_arg app_id, b_lean_obj_arg origin, b_lean_obj_arg kind) {
-    static char args[512];
-    static char resp[2048];
-    static char val[1024];
-
-    size_t apos = 0u;
-    put_str(args, sizeof(args), &apos, "{\"appId\":\"");
-    put_str(args, sizeof(args), &apos, lean_string_cstr(app_id));
-    put_str(args, sizeof(args), &apos, "\",\"origin\":\"");
-    put_str(args, sizeof(args), &apos, lean_string_cstr(origin));
-    put_str(args, sizeof(args), &apos, "\",\"key\":\"");
-    put_str(args, sizeof(args), &apos, lean_string_cstr(kind));
-    put_str(args, sizeof(args), &apos, "\"}");
-
-    if (cap_call_json("keychain.get", args, resp, sizeof(resp)) &&
-        extract_json_str(resp, "\"value\":", val, sizeof(val))) {
-        size_t vlen = 0u;
-        while (val[vlen] != '\0') vlen++;
-        if (vlen > 0u) {
-            lean_obj_res arr = lean_alloc_sarray(1u, vlen, vlen);
-            uint8_t * dst = lean_sarray_cptr(arr);
-            for (size_t i = 0u; i < vlen; i++) dst[i] = (uint8_t)val[i];
-            return arr;
+    if (g_shared_base != 0u) {
+        volatile struct ln_svc_vault_shm * v =
+            (volatile struct ln_svc_vault_shm *)(uintptr_t)(g_shared_base + (uintptr_t)LN_SVC_VAULT_SHM_OFF);
+        volatile uint8_t * raw = (volatile uint8_t *)v;
+        for (size_t i = 0u; i < sizeof(*v); i++) raw[i] = 0u;
+        v->magic = LN_SVC_VAULT_MAGIC;
+        v->op    = LN_VAULT_OP_UNSEAL;
+        const char * aid = lean_string_cstr(app_id);
+        const char * org = lean_string_cstr(origin);
+        const char * knd = lean_string_cstr(kind);
+        size_t al = 0u, ol = 0u, kl = 0u;
+        while (aid[al] != '\0' && al + 1u < sizeof(v->app_id)) { v->app_id[al] = (uint8_t)aid[al]; al++; }
+        while (org[ol] != '\0' && ol + 1u < sizeof(v->origin)) { v->origin[ol] = (uint8_t)org[ol]; ol++; }
+        while (knd[kl] != '\0' && kl + 1u < sizeof(v->in_buf)) { v->in_buf[kl] = (uint8_t)knd[kl]; kl++; }
+        v->app_id_len = (uint32_t)al;
+        v->origin_len = (uint32_t)ol;
+        v->in_len     = (uint32_t)kl;
+        dcache_civac_range((uintptr_t)v, sizeof(*v));
+        uint64_t rc = ln_svc_hvc_vault_unseal(LN_SVC_VAULT_SHM_OFF, (uint64_t)ol);
+        dcache_civac_range((uintptr_t)v, sizeof(*v));
+        if (rc != 0ULL && v->magic == LN_SVC_VAULT_MAGIC && v->status == 1u &&
+            v->out_len > 0u && v->out_len <= sizeof(v->out_buf)) {
+            lean_obj_res out = lean_alloc_sarray(1u, (size_t)v->out_len, (size_t)v->out_len);
+            uint8_t * dst = lean_sarray_cptr(out);
+            for (uint32_t i = 0u; i < v->out_len; i++) dst[i] = v->out_buf[i];
+            for (size_t i = 0u; i < sizeof(v->out_buf); i++) v->out_buf[i] = 0u;
+            dcache_civac_range((uintptr_t)v->out_buf, sizeof(v->out_buf));
+            return out;
         }
+        for (size_t i = 0u; i < sizeof(v->out_buf); i++) v->out_buf[i] = 0u;
+        dcache_civac_range((uintptr_t)v->out_buf, sizeof(v->out_buf));
     }
     return lean_alloc_sarray(1u, 0u, 0u);
 }
 
 LEAN_EXPORT lean_object * ng_vault_sign(b_lean_obj_arg app_id, b_lean_obj_arg origin,
                                         b_lean_obj_arg key_id, b_lean_obj_arg digest32) {
-    static uint8_t req_buf[384];
-    static uint8_t resp_sig[64];
-
     size_t dlen = lean_sarray_size(digest32);
-    if (dlen != 32u) return lean_alloc_sarray(1u, 0u, 0u);
+    if (dlen != 32u || g_shared_base == 0u) return lean_alloc_sarray(1u, 0u, 0u);
 
-    /* Pack compact signing descriptor in guest RAM + issue HVC_VAULT_SIGN (0x0202) */
-    size_t pos = 0u;
-    const char * parts[3] = {
-        lean_string_cstr(app_id),
-        lean_string_cstr(origin),
-        lean_string_cstr(key_id)
-    };
-    for (int p = 0; p < 3; p++) {
-        const char * s = parts[p];
-        while (*s != '\0' && pos + 36u < sizeof(req_buf)) req_buf[pos++] = (uint8_t)*s++;
-        if (pos + 36u < sizeof(req_buf)) req_buf[pos++] = '\0';
-    }
+    volatile struct ln_svc_vault_shm * v =
+        (volatile struct ln_svc_vault_shm *)(uintptr_t)(g_shared_base + (uintptr_t)LN_SVC_VAULT_SHM_OFF);
+    volatile uint8_t * raw = (volatile uint8_t *)v;
+    for (size_t i = 0u; i < sizeof(*v); i++) raw[i] = 0u;
+
+    v->magic = LN_SVC_VAULT_MAGIC;
+    v->op    = LN_VAULT_OP_SIGN;
+    const char * aid = lean_string_cstr(app_id);
+    const char * org = lean_string_cstr(origin);
+    const char * kid = lean_string_cstr(key_id);
+    size_t al = 0u, ol = 0u, kl = 0u;
+    while (aid[al] != '\0' && al + 1u < sizeof(v->app_id)) { v->app_id[al] = (uint8_t)aid[al]; al++; }
+    while (org[ol] != '\0' && ol + 1u < sizeof(v->origin)) { v->origin[ol] = (uint8_t)org[ol]; ol++; }
+    while (kid[kl] != '\0' && kl + 1u < sizeof(v->key_id)) { v->key_id[kl] = (uint8_t)kid[kl]; kl++; }
+    v->app_id_len = (uint32_t)al;
+    v->origin_len = (uint32_t)ol;
+    v->key_id_len = (uint32_t)kl;
+    v->in_len     = 32u;
     const uint8_t * dig = lean_sarray_cptr(digest32);
-    for (size_t i = 0u; i < 32u; i++) req_buf[pos++] = dig[i];
-    dcache_civac_range((uintptr_t)req_buf, pos);
-    dcache_civac_range((uintptr_t)resp_sig, sizeof(resp_sig));
+    for (size_t i = 0u; i < 32u; i++) v->in_buf[i] = dig[i];
+    dcache_civac_range((uintptr_t)v, sizeof(*v));
 
-    uint64_t rc = hvc3(LN_HVC_VAULT_SIGN, (uint64_t)(uintptr_t)req_buf, (uint64_t)pos,
-                       (uint64_t)(uintptr_t)resp_sig);
-    if (rc == 64ULL) {
-        dcache_civac_range((uintptr_t)resp_sig, sizeof(resp_sig));
+    uint64_t rc = ln_svc_hvc_vault_sign(LN_SVC_VAULT_SHM_OFF, 32ULL);
+    dcache_civac_range((uintptr_t)v, sizeof(*v));
+    if (rc != 0ULL && v->magic == LN_SVC_VAULT_MAGIC && v->status == 1u && v->out_len == 64u) {
         lean_obj_res out = lean_alloc_sarray(1u, 64u, 64u);
         uint8_t * dst = lean_sarray_cptr(out);
-        for (size_t i = 0u; i < 64u; i++) dst[i] = resp_sig[i];
+        for (size_t i = 0u; i < 64u; i++) dst[i] = v->out_buf[i];
         return out;
     }
     return lean_alloc_sarray(1u, 0u, 0u);

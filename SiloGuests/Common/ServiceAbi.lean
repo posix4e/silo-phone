@@ -96,6 +96,11 @@ def netStatusMagic     : UInt32 := 0x4E535453 -- "NSTS"
 def voiceStatusOff     : UInt64 := 0x00113000
 def voiceStatusMagic   : UInt32 := 0x56535453 -- "VSTS"
 
+def vaultReqShmOff     : UInt64 := 0x00114000 -- "VLTU" (WifiDriverGuest PMK unseal req)
+def vaultRespShmOff    : UInt64 := 0x00115000 -- "VLTR" (WifiDriverGuest PMK unseal resp)
+def vaultReqMagic      : UInt32 := 0x564C5455 -- "VLTU"
+def vaultRespMagic     : UInt32 := 0x564C5452 -- "VLTR"
+
 -- SPSC header field offsets (64B cache-line separated)
 def ringHeadOff        : UInt64 := 0x00
 def ringTailOff        : UInt64 := 0x40
@@ -123,6 +128,9 @@ def proxyFlagMtlsSign     : UInt32 := (1 : UInt32) <<< 3
 
 def ipcTargetNetTls    : UInt64 := 1
 def ipcTargetVoice     : UInt64 := 2
+def ipcTargetWifi      : UInt64 := 3
+def ipcTargetModem     : UInt64 := 4
+def ipcTargetMedia     : UInt64 := 5
 
 /-! ## 3. Kernel-Checked Layout & Alignment Theorems -/
 
@@ -139,12 +147,16 @@ theorem phase2_stage2_layout_disjoint_and_aligned :
     sockRxRingOff + sockRingSize == vaultSvcShmOff &&
     vaultSvcShmOff + vaultSvcShmSize == netStatusOff &&
     netStatusOff + 0x1000 == voiceStatusOff &&
-    voiceStatusOff + 0x1000 <= sharedRegionSize &&
+    voiceStatusOff + 0x1000 == vaultReqShmOff &&
+    vaultReqShmOff + 0x1000 == vaultRespShmOff &&
+    vaultRespShmOff + 0x1000 <= sharedRegionSize &&
     (proxyReqRingOff &&& 0xFFF) == 0 &&
     (proxyRespRingOff &&& 0xFFF) == 0 &&
     (sockTxRingOff &&& 0xFFF) == 0 &&
     (sockRxRingOff &&& 0xFFF) == 0 &&
     (vaultSvcShmOff &&& 0xFFF) == 0 &&
+    (vaultReqShmOff &&& 0xFFF) == 0 &&
+    (vaultRespShmOff &&& 0xFFF) == 0 &&
     proxyHdrBytes + proxySlots.toUInt64 * proxySlotBytes.toUInt64 <= proxyRingSize &&
     sockHdrBytes + sockSlots.toUInt64 * sockSlotBytes.toUInt64 <= sockRingSize &&
     ringTailOff == 64 && ringMagicOff == 128 := by

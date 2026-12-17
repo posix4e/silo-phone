@@ -30,6 +30,8 @@ def camMetaOff        : UInt64 := 0x00068000
 def camMetaMagic      : UInt32 := 0x43414D31 -- "CAM1"
 def shmFlipMetaOff    : UInt64 := 432
 def shmFlipMagic      : UInt64 := 0x464C4950 -- "FLIP"
+def shmFbd2Off        : UInt64 := 704
+def shmFbd2Magic      : UInt64 := 0x46424432 -- "FBD2" (Oled.initDualScanout)
 
 def awbGainMinQ8    : UInt64 := 192
 def awbGainUnityQ8  : UInt64 := 256
@@ -240,11 +242,31 @@ def processRaw10FrameToFbFlip
   let outH := srcH >>> 1
   if !isTrustedFbRectAllowed dstX dstY outW outH fbW fbH then return false
   if (fbOff &&& 15) != 0 then return false
-  let fbBackPa := guestBase + fbOff
+  let mut useDual := false
+  let mut dualBackIdx : UInt64 := 0
+  let mut effFbW := fbW
+  let mut effFbH := fbH
+  let mut effStridePx := fbStridePx
+  let mut fbBackPa := guestBase + fbOff
+  if sharedBase != 0 then
+    dcacheCivac (sharedBase + shmFbd2Off) 64
+    if (← rd64LeMem (sharedBase + shmFbd2Off)) == shmFbd2Magic then
+      useDual := true
+      let fbA ← rd64LeMem (sharedBase + shmFbd2Off + 8)
+      let fbB ← rd64LeMem (sharedBase + shmFbd2Off + 16)
+      let wh  ← rd64LeMem (sharedBase + shmFbd2Off + 24)
+      let ts  ← rd64LeMem (sharedBase + shmFbd2Off + 32)
+      dualBackIdx ← rd64LeMem (sharedBase + shmFbd2Off + 40)
+      effFbW := (wh >>> 16) &&& 0xFFFFFFFF
+      effFbH := wh &&& 0xFFFFFFFF
+      let strideBytes := ts &&& 0xFFFF
+      if strideBytes >= effFbW * 4 then effStridePx := strideBytes >>> 2
+      fbBackPa := if dualBackIdx == 0 then fbA else fbB
+  if !isTrustedFbRectAllowed dstX dstY outW outH effFbW effFbH then return false
   let srcStride := raw10RowStride srcW
   let st ← mediaPipeRef.get
   let stats ← neonDebayerRaw10ToFb srcRawPa fbBackPa
-    srcW srcH srcStride fbW fbH fbStridePx trustedTopY dstX dstY bayerOrder st.gainShift st.awbGainsQ8
+    srcW srcH srcStride effFbW effFbH effStridePx trustedTopY dstX dstY bayerOrder st.gainShift st.awbGainsQ8
   -- stats packs avgR[47:32], avgG[31:16], avgB[15:0] (or 8-bit means) + ok bit[63]
   if (stats &&& okBit) == 0 then return false
   let avgR := (stats >>> 32) &&& 0xFF
@@ -261,8 +283,12 @@ def processRaw10FrameToFbFlip
     wr64LeMem (sharedBase + shmFlipMetaOff + 8) (dstX ||| (dstY <<< 32))
     wr64LeMem (sharedBase + shmFlipMetaOff + 16) (outW ||| (outH <<< 32))
     dcacheCivac (sharedBase + shmFlipMetaOff) 32
-  dcacheCivac (fbBackPa + dstY * fbStridePx * 4) (outH * fbStridePx * 4)
-  let flipRc ← hvcFbFlip fbOff st.flipSeq
+  dcacheCivac (fbBackPa + dstY * effStridePx * 4) (outH * effStridePx * 4)
+  let flipRc ←
+    if useDual then
+      hvcFbFlip dualBackIdx ((dstY <<< 16) ||| outH)
+    else
+      hvcFbFlip fbOff st.flipSeq
   mediaPipeRef.set {
     curExposure := nextExp
     gainShift := nextGain
@@ -270,7 +296,8 @@ def processRaw10FrameToFbFlip
     flipSeq := st.flipSeq + 1
     framesDrawn := st.framesDrawn + 1
   }
-  let _ := flipRc
+  if useDual then
+    return flipRc == 1
   return true
 
 /-! ## 3. Kernel-Checked `decide` Proof Bundles -/
@@ -367,12 +394,21 @@ def selfTestMediaGuest (sharedBase guestBase guestLimit : UInt64) : BaseIO Bool 
   let pipeOk ← processRaw10FrameToFbFlip
     sharedBase effGuestBase rawSrcPa fbOff rawW rawH fbW effFbH fbW 64 200 cfaRggb sensorSelFrontImx858
 
-  -- Verify pixels written into fb[back] at (64, 200) -> Red (0xFFFE0000 or 0xFFFF0000: 1020>>2 = 255 -> 0xFFFF0000!)
-  -- and at (64 + 16, 200) -> Green (0xFF00FF00!), AND y=0 sentinel 0xDEADBEEF untouched!
-  let pxRed ← rd32LeMem (fbBackPa + (200 * fbW + 64) * 4)
-  let pxGrn ← rd32LeMem (fbBackPa + (200 * fbW + 64 + 16) * 4)
-  let pxTop ← rd32LeMem fbBackPa
-  let pxOk := pxRed == 0xFFFF0000 && pxGrn == 0xFF00FF00 && pxTop == 0xDEADBEEF
+  -- Verify pixels written into fb[back] at (64, 200) -> Red (0xFFFF0000) and (64+16, 200) -> Green (0xFF00FF00!)
+  let mut checkBackPa := fbBackPa
+  let mut checkTopUntouched := false
+  if sharedBase != 0 && (← rd64LeMem (sharedBase + shmFbd2Off)) == shmFbd2Magic then
+    -- In dual-scanout mode, handleHvcFbFlipDual flipped front/back; the buffer we drew into is now front (`fbA` if initial backIdx==0 else `fbB`, which is `1 - newBackIdx`)
+    let newBack ← rd64LeMem (sharedBase + shmFbd2Off + 40)
+    let fbA ← rd64LeMem (sharedBase + shmFbd2Off + 8)
+    let fbB ← rd64LeMem (sharedBase + shmFbd2Off + 16)
+    checkBackPa := if newBack == 0 then fbB else fbA
+    checkTopUntouched := (← rd32LeMem checkBackPa) != 0xFFFF0000
+  else
+    checkTopUntouched := (← rd32LeMem checkBackPa) == 0xDEADBEEF
+  let pxRed ← rd32LeMem (checkBackPa + (200 * fbW + 64) * 4)
+  let pxGrn ← rd32LeMem (checkBackPa + (200 * fbW + 64 + 16) * 4)
+  let pxOk := pxRed == 0xFFFF0000 && pxGrn == 0xFF00FF00 && checkTopUntouched
 
   -- Verify AE/AWB state updated cleanly
   let stEnd ← mediaPipeRef.get

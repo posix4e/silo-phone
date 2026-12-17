@@ -24,11 +24,13 @@ SECTIONS
         *(.got*)
     }
 
-    .data : ALIGN(16) {
+    . = ALIGN(4096);
+
+    .data : ALIGN(4096) {
         *(.data*)
     }
 
-    .bss (NOLOAD) : ALIGN(16) {
+    .bss (NOLOAD) : ALIGN(4096) {
         _el1_bss_start = .;
         *(.bss*)
         *(COMMON)

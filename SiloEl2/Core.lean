@@ -13,24 +13,21 @@ import SiloEl2.Ufs
 import SiloEl2.Ext4
 import SiloEl2.WifiS2mpu
 import SiloEl2.WifiPcie
-import SiloEl2.WifiWpa
-import SiloEl2.Dhcp
-import SiloEl2.WifiBoot
-import SiloEl2.Tls13
-import SiloEl2.Beeper
-import SiloEl2.Modem
-import SiloEl2.SipPhone
+import SiloEl2.Stage2
+import SiloEl2.Scheduler
+import SiloEl2.Vault
+import SiloEl2.WifiKexec
+import SiloEl2.ModemPcie
 import SiloEl2.TrustyTipc
 import SiloEl2.Aoc
 import SiloEl2.Audio
-import SiloEl2.VoiceCall
+import SiloEl2.AudioRing
 import SiloEl2.CameraHw
-import SiloEl2.CameraSensor
 import SiloEl2.CameraCsis
-import SiloEl2.CameraDebayer
-import SiloEl2.Camera
+import SiloEl2.CameraRing
 import SiloEl2.NvConfig
 import SiloEl2.CapBroker
+import SiloEl2.ServiceHvcs
 import SiloEl2.CrashDump
 
 /-! Top-Level 3-Layer Pure Lean 4 Silo EL2 Core (`silo_el2_lean_main`, `silo_el2_lean_trap`). -/
@@ -200,20 +197,33 @@ private def fmtInt64Str (v : UInt64) : String :=
 
 private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) :
     BaseIO (UInt64 × UInt64 × UInt64 × UInt64 × UInt64 × UInt64) := do
-  WifiBoot.syncEl1WifiShm ctx.sharedBase ctx.wRef
-  Beeper.syncEl1BeeperShm ctx.sharedBase
   let w ← ctx.wRef.get
-  let (bUnread, bHttpSt) ← Beeper.getSummaryFlags
-  let (cellEn, cellUp, modemS2) ← Modem.getUiStatus
-  let (sipOk, inCall, callState, callElapsed, rtpPkts, audioReady, activeBcd, activeLen) ← VoiceCall.getUiStatus
+  let nstsMagic ← if ctx.sharedBase != 0 then Hal.rd32 (ctx.sharedBase + 0x00112000) else pure 0
+  let (bUnread, bHttpSt) ←
+    if nstsMagic == 0x4E535453 then
+      let u ← Hal.rd32 (ctx.sharedBase + 0x00112030)
+      let st ← Hal.rd32 (ctx.sharedBase + 0x00112034)
+      pure (u, st)
+    else pure (0, 0)
+  let vstsMagic ← if ctx.sharedBase != 0 then Hal.rd32 (ctx.sharedBase + 0x00113000) else pure 0
+  let (sipOk, callState, callElapsed, rtpPkts) ←
+    if vstsMagic == 0x56535453 then
+      let rg ← Hal.rd32 (ctx.sharedBase + 0x00113004)
+      let cs ← Hal.rd32 (ctx.sharedBase + 0x00113008)
+      let tx ← Hal.rd32 (ctx.sharedBase + 0x0011300C)
+      pure (rg != 0, cs, (0 : UInt32), tx)
+    else pure (false, 0, 0, 0)
+  let inCall := callState == 2 || callState == 3
+  let modemArmed ← ModemPcie.isModemArmedForDoorbell false
+  let cellEn := modemArmed
+  let cellUp := modemArmed
+  let modemS2 : UInt8 := if modemArmed then 2 else 1
+  let audioReady ← AudioRing.isStreamOpen
   let lockOn ← ctx.lockdownRef.get
   let airOn  ← ctx.airplaneRef.get
   let wifiOn ← ctx.wifiEnRef.get
-  let dialBcd ← ctx.dialBcdRef.get
-  let dialLen ← ctx.dialLenRef.get
-  let useActive := inCall || callState == 5
-  let dispBcd := if useActive then activeBcd else dialBcd
-  let dispLen := if useActive then activeLen else dialLen
+  let dispBcd ← ctx.dialBcdRef.get
+  let dispLen ← ctx.dialLenRef.get
   let wifiReady : UInt64 := if w.active && w.dhcpIp != 0 then 1 else 0
   let (batPct, charging, sleeping) ← Power.getBatteryUi
   if sleeping then
@@ -238,8 +248,8 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
     ((if modemS2 == 2 then (1 : UInt64) else 0) <<< 32) |||
     ((if w.booted then (1 : UInt64) else 0) <<< 36) |||
     ((1 : UInt64) <<< 44)
-  let (camShots, snapSel) ← Camera.getSnapUiStatus
-  let snapPack : UInt64 := (camShots.toUInt64 &&& (0xFFF : UInt64)) ||| ((snapSel.toUInt64 &&& (0xF : UInt64)) <<< 12)
+  let camShots ← CameraRing.getFrameSeq
+  let snapPack : UInt64 := camShots &&& (0xFFF : UInt64)
   let pack71 : UInt64 := snapPack ||| (bHttpSt.toUInt64 <<< 16) ||| (rtpPkts.toUInt64 <<< 32)
   Hal.wr64 (ctx.sharedBase + 512) 1
   Hal.wr64 (ctx.sharedBase + 520) evType
@@ -311,37 +321,8 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
     return (← switchToWinnow ctx)
   if actId == 27 then
     return (← switchBackToSilo ctx)
-  if actId == 13 then
-    let _ ← WifiBoot.scanWifiForUi ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef
-    return true
-  if actId == 14 then
-    let _ ← WifiBoot.joinWifiFromEl1Shm ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef ctx.stRef
-    if (← ctx.wRef.get).active && (← ctx.wRef.get).dhcpIp != 0 then
-      let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
-    return true
-  if actId == 15 then
-    WifiBoot.syncEl1WifiShm ctx.sharedBase ctx.wRef
-    return true
-  if actId == 16 || actId == 7 then
-    let _ ← Beeper.syncChats ctx.sharedBase ctx.wRef
-    return true
-  if actId == 17 then
-    let _ ← Beeper.syncMessages ctx.sharedBase ctx.wRef actArg.toUInt8
-    return true
-  if actId == 18 then
-    let _ ← Beeper.sendReplyFromEl1Shm ctx.sharedBase ctx.wRef
-    return true
-  if actId == 21 then
-    let _ ← Beeper.startChatFromEl1Shm ctx.sharedBase ctx.wRef
-    return true
-  if actId == 4 then
-    let _ ← Modem.toggleCellular false ctx.scratchBase
-    return true
-  if actId == 5 then
-    let _ ← Modem.bringUpModem false ctx.scratchBase
-    return true
   if actId == 6 then
-    let _ ← Modem.lockAndPowerOff false
+    let _ ← ModemPcie.lockAndPowerOff false
     return true
   if actId == 8 then
     let len ← ctx.dialLenRef.get
@@ -357,32 +338,25 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
       ctx.dialBcdRef.set (bcd >>> 4)
       ctx.dialLenRef.set (len - 1)
     return true
-  if actId == 10 then
-    let _ ← VoiceCall.startOutgoingCall ctx.wRef ctx.isStallion (← ctx.dialBcdRef.get) (← ctx.dialLenRef.get)
-    return true
-  if actId == 19 then
-    let _ ← VoiceCall.answerIncomingCall ctx.wRef ctx.isStallion
-    return true
-  if actId == 20 then
-    let _ ← VoiceCall.hangupOrDecline ctx.wRef ctx.isStallion
-    return true
-  if actId == 11 then
-    let _ ← Camera.enterViewfinder ctx.fb ctx.isStallion ctx.scratchBase
-    return false
   if actId == 1 then
     let v := !(← ctx.lockdownRef.get)
     ctx.lockdownRef.set v
+    ServiceHvcs.setKillSwitches (← ctx.airplaneRef.get) v
     let _ ← NvConfig.saveSnapshot ctx.scratchBase v (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
     return true
   if actId == 2 then
     let v := !(← ctx.airplaneRef.get)
     ctx.airplaneRef.set v
+    ServiceHvcs.setKillSwitches v (← ctx.lockdownRef.get)
     let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get) v (← ctx.wifiEnRef.get) {}
     return true
   if actId == 3 then
     let v := !(← ctx.wifiEnRef.get)
     ctx.wifiEnRef.set v
     let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) v {}
+    return true
+  if actId >= 4 then
+    let _ ← ServiceHvcs.onIpcNotifyHvc 0 1 actId actArg 0
     return true
   return false
 
@@ -469,11 +443,6 @@ private def handleHotLoadedEl1 (ctx : HwDashCtx) (plen ehash : UInt64) : BaseIO 
     " hash=" ++ Console.hex64Str ehash ++ " out=" ++ line ++ "\n"
 
 private def handleEl1Tap (ctx : HwDashCtx) (x y : UInt32) : BaseIO String := do
-  if ← Camera.isViewfinderOpen then
-    let exited ← Camera.handleViewfinderTap ctx.fb ctx.isStallion ctx.scratchBase x y
-    if exited then
-      let _ ← runEl1FbInteractiveStep ctx 0 0 0
-    return "CAM TAP: x=" ++ Nat.repr x.toNat ++ " y=" ++ Nat.repr y.toNat ++ " exited=" ++ (if exited then "1" else "0") ++ "\n"
   if !(← ctx.el1FbReadyRef.get) then return "EL1 FB TAP: ERR not_ready\n"
   ctx.el1FbViewRef.set true
   let (_, tab0, actId, actArg, _, dt0) ← runEl1FbInteractiveStep ctx 1 x.toUInt64 y.toUInt64
@@ -580,7 +549,7 @@ private def fmtAocBinHeader (ufsArena : @& Hal.UfsDmaArena) (va0 : UInt64) (path
       " bl=" ++ Console.hex64Str sBlO.toUInt64 ++ "+" ++ Console.hex64Str sBlS.toUInt64 ++
       " info=" ++ Console.hex64Str sInfo.toUInt64 ++ " str=" ++ verStr ++ "\n"
 
-private def runLiveAudioAocProbe (scratchBase : UInt64) (_isStallion : Bool) : BaseIO String := do
+private def runLiveAudioAocProbe (_scratchBase : UInt64) (_isStallion : Bool) : BaseIO String := do
   let pdCfg  ← Hal.probeRd32 0x15462280
   let pdSt   ← Hal.probeRd32 0x15462284
   let aReq0  ← Hal.probeRd32 0x154B0000
@@ -667,11 +636,11 @@ private def listAocServicesSummary : BaseIO String := do
 
 private def runLiveAudioDump (scratchBase : UInt64) (isStallion : Bool) (sub : UInt8) : BaseIO (String × ByteArray) := do
   if sub == 4 then
-    let msg ← VoiceCall.probeAudio isStallion scratchBase
+    let aocMsg ← runLiveAudioAocProbe scratchBase isStallion
     let svcs ← listAocServicesSummary
-    return (msg ++ svcs, ByteArray.emptyWithCapacity 0)
+    return (aocMsg ++ svcs, ByteArray.emptyWithCapacity 0)
   else if sub == 6 then
-    let txPa ← SipPhone.txBufBaseRef.get
+    let txPa ← Aoc.voipTxBufBaseRef.get
     -- Stage 160 quiet PCM16 samples (0x0080 peak) for VoIP RX ring check
     for i in [:160] do
       let s : UInt16 := if (i &&& 0xF) < 8 then 0x0080 else 0xFF80
@@ -711,9 +680,6 @@ private def handlePowerSleepToggle (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouch
   ctx.lastTouchDownRef.set false
   ctx.touchDraggedRef.set false
   if sleeping then
-    if ← Camera.isViewfinderOpen then
-      Camera.stopPipeline
-      Camera.viewOpenRef.set false
     Oled.sleepScreen ctx.fb
   else
     if touchOnline then
@@ -729,7 +695,7 @@ private def handlePowerSleepToggle (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouch
   return "SLEEP=" ++ (if sleeping then "1" else "0") ++ " idle=evnt_wfe\n"
 
 private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
-    (usbArena : @& Hal.UsbDmaArena) (touchCrcMode : UInt64) (touchOnline : Bool) (c : UInt8) : BaseIO String := do
+    (_usbArena : @& Hal.UsbDmaArena) (touchCrcMode : UInt64) (touchOnline : Bool) (c : UInt8) : BaseIO String := do
   if c == 0x4D then -- 'M'
     let curLen ← ctx.stagedLenRef.get
     let line ← runStagedEl1 ctx.scratchBase ctx.sharedBase ctx.guestBase curLen
@@ -738,65 +704,18 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
     runLiveUfsProbe ctx.scratchBase ctx.isStallion
   else if c == 0x77 then -- 'w'
     runLivePcieProbe ctx.scratchBase
-  else if c == 0x57 then -- 'W'
-    let msg ← WifiBoot.bootWifiFromUfs ctx.scratchBase ctx.isStallion ctx.wRef
-    WifiBoot.syncEl1WifiShm ctx.sharedBase ctx.wRef
-    return msg
-  else if c == 0x53 then -- 'S'
-    let msg ← WifiBoot.scanWifiDiag ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef
-    if ← ctx.el1FbViewRef.get then
-      let _ ← runEl1FbInteractiveStep ctx 0 0 0
-    return msg
-  else if c == 0x44 then -- 'D'
-    WifiBoot.checkLinkDiag ctx.wRef
-  else if c == 0x42 then -- 'B'
-    let msg ← Beeper.syncChats ctx.sharedBase ctx.wRef
-    if ← ctx.el1FbViewRef.get then
-      let _ ← runEl1FbInteractiveStep ctx 0 0 0
-    return msg
-  else if c == 0x62 then -- 'b'
-    Beeper.statusString
-  else if c == 0x63 then -- 'c'
-    let logCell : String → BaseIO Unit := fun s =>
-      Usb.usbTxChunked usbArena false (s ++ "\n").toUTF8
-    let msg ← Modem.bringUpModem false ctx.scratchBase logCell
-    if ← ctx.el1FbViewRef.get then
-      let _ ← runEl1FbInteractiveStep ctx 0 0 0
-    return msg
   else if c == 0x78 then -- 'x'
-    let msg ← Modem.lockAndPowerOff false
+    let msg ← ModemPcie.lockAndPowerOff false
     if ← ctx.el1FbViewRef.get then
       let _ ← runEl1FbInteractiveStep ctx 0 0 0
     return msg
-  else if c == 0x6D then -- 'm': read-only stallion modem FDT/MMIO/UFS TOC probe
-    let wNow ← ctx.wRef.get
-    Modem.probeStallionLayout wNow.fdtPa ctx.scratchBase
-  else if c == 0x72 then -- 'r': read-only SIP status
-    VoiceCall.statusString
-  else if c == 0x52 then -- 'R': force SIP REGISTER
-    let _ ← VoiceCall.sendRegister ctx.wRef
-    if ← ctx.el1FbViewRef.get then
-      let _ ← runEl1FbInteractiveStep ctx 0 0 0
-    VoiceCall.statusString
-  else if c == 0x6B then -- 'k'
-    let cs ← VoiceCall.getCallState
-    if cs == 5 then
-      let _ ← VoiceCall.answerIncomingCall ctx.wRef ctx.isStallion
-    else if cs == 1 || cs == 2 || cs == 3 then
-      let _ ← VoiceCall.hangupOrDecline ctx.wRef ctx.isStallion
-    if ← ctx.el1FbViewRef.get then
-      let _ ← runEl1FbInteractiveStep ctx 0 0 0
-    VoiceCall.statusString
+  else if c == 0x6D then -- 'm': read-only S2MPU_HSI1 / PCIe0 modem probe
+    let armed ← ModemPcie.isModemArmedForDoorbell false
+    return "MODEM HSI1 armed=" ++ (if armed then "1" else "0") ++ "\n"
   else if c == 0x61 then -- 'a'
-    let msg ← VoiceCall.probeAudio ctx.isStallion ctx.scratchBase
-    let svcs ← listAocServicesSummary
-    if ← ctx.el1FbViewRef.get then
-      let _ ← runEl1FbInteractiveStep ctx 0 0 0
-    return msg ++ svcs
+    listAocServicesSummary
   else if c == 0x41 then -- 'A': read-only AoC/Audio/UFS firmware probe
     runLiveAudioAocProbe ctx.scratchBase ctx.isStallion
-  else if c == 0x43 then -- 'C': camera probe + live frame stats
-    Camera.usbDiagAndCaptureStats ctx.isStallion ctx.scratchBase (← ctx.stRef.get).faultTotal
   else if c == 0x67 then -- 'g': read-only GPT dump
     let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
       (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 2
@@ -815,41 +734,25 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
   else if c == 0x7A then -- 'z': toggle OLED/WFE screen sleep/wake cleanly
     handlePowerSleepToggle ctx touchBus touchCrcMode touchOnline
   else if c == 0x4F then -- 'O': clean PSCI SYSTEM_OFF
-    if ← Camera.isViewfinderOpen then
-      Camera.stopPipeline
-      Camera.viewOpenRef.set false
-    let _ ← Modem.lockAndPowerOff false
+    let _ ← ModemPcie.lockAndPowerOff false
     Oled.sleepScreen ctx.fb
     Power.psciSystemOff false
     return "POWEROFF\n"
+  else if c == 0x57 || c == 0x53 || c == 0x44 || c == 0x42 || c == 0x62 ||
+          c == 0x63 || c == 0x72 || c == 0x52 || c == 0x6B || c == 0x43 then
+    return "[EL2] protocol offloaded to isolated EL1 service guest\n"
   else
     return ""
 
-private def handleBeeperCfg (ctx : HwDashCtx) (hostIp : UInt32) (port : UInt16) (tok : ByteArray) : BaseIO String := do
-  let msg ← Beeper.provision ctx.sharedBase ctx.wRef hostIp port tok
-  VoiceCall.autoProvisionFromHost ctx.wRef hostIp
-  let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
-    (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
-  if ← ctx.el1FbViewRef.get then
-    let _ ← runEl1FbInteractiveStep ctx 0 0 0
-  return msg
+private def handleBeeperCfg (_ctx : HwDashCtx) (_hostIp : UInt32) (_port : UInt16) (_tok : ByteArray) : BaseIO String :=
+  pure "[EL2] beeper config offloaded to NetGuest/VaultStore\n"
 
-private def handleSipCfg (ctx : HwDashCtx) (gwIp : UInt32) (gwPort : UInt16) : BaseIO String := do
-  let msg ← VoiceCall.provision ctx.wRef gwIp gwPort
-  let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
-    (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
-  if ← ctx.el1FbViewRef.get then
-    let _ ← runEl1FbInteractiveStep ctx 0 0 0
-  return msg
+private def handleSipCfg (_ctx : HwDashCtx) (_gwIp : UInt32) (_gwPort : UInt16) : BaseIO String :=
+  pure "[EL2] sip config offloaded to VoiceGuest\n"
 
-private def handleBeeperPubCfg (ctx : HwDashCtx) (wanIp : UInt32) (port : UInt16)
-    (pubHost pin tok : ByteArray) : BaseIO String := do
-  let msg ← Beeper.provisionPublic ctx.sharedBase ctx.wRef wanIp port pubHost pin tok
-  let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
-    (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
-  if ← ctx.el1FbViewRef.get then
-    let _ ← runEl1FbInteractiveStep ctx 0 0 0
-  return msg
+private def handleBeeperPubCfg (_ctx : HwDashCtx) (_wanIp : UInt32) (_port : UInt16)
+    (_pubHost _pin _tok : ByteArray) : BaseIO String :=
+  pure "[EL2] beeper public config offloaded to NetGuest\n"
 
 private def handleCamCap (ctx : HwDashCtx) (subcmd : UInt8) : BaseIO (String × Option (UInt64 × UInt64)) := do
   if subcmd == 6 then
@@ -861,43 +764,18 @@ private def handleCamCap (ctx : HwDashCtx) (subcmd : UInt8) : BaseIO (String × 
     if fdtSz <= 64 || fdtSz > 0x200000 then
       return ("FDT DUMP: bad size", none)
     return ("FDT DUMP: bytes=" ++ Nat.repr fdtSz.toNat ++ "\n<DATA>", some (fdtPa, fdtSz))
-  let wasView ← Camera.isViewfinderOpen
-  let res ← Camera.usbCaptureRgb24Frame ctx.fb ctx.isStallion ctx.scratchBase (← ctx.stRef.get).faultTotal subcmd
-  if wasView && !(← Camera.isViewfinderOpen) && (← ctx.el1FbViewRef.get) then
-    let _ ← runEl1FbInteractiveStep ctx 0 0 0
-  return res
+  return ("[EL2] camera debayer/capture offloaded to MediaGuest\n", none)
 
-private def handleSipWanCfg (ctx : HwDashCtx) (cfg : Usb.SipWanCfg) : BaseIO String := do
-  let msg ← VoiceCall.provisionWan ctx.wRef cfg.mode cfg.gwIp cfg.gwPort cfg.host cfg.dom cfg.user cfg.pass cfg.pin
-  let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
-    (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
-  if ← ctx.el1FbViewRef.get then
-    let _ ← runEl1FbInteractiveStep ctx 0 0 0
-  return msg
+private def handleSipWanCfg (_ctx : HwDashCtx) (_cfg : Usb.SipWanCfg) : BaseIO String :=
+  pure "[EL2] sip wan config offloaded to VoiceGuest\n"
 
-private def handleWifiJoin (ctx : HwDashCtx) (devKey : UInt64) (ssid psk : ByteArray) : BaseIO String := do
-  let msg ← WifiBoot.joinWifiAndDhcp ctx.scratchBase ctx.isStallion ctx.wRef ctx.stRef devKey ssid psk ctx.sharedBase
-  let wUp ← ctx.wRef.get
-  if wUp.active && wUp.dhcpIp != 0 then
-    let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get)
-      (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
-  if ← ctx.el1FbViewRef.get then
-    let _ ← runEl1FbInteractiveStep ctx 0 0 0
-  else if wUp.active && wUp.dhcpIp != 0 then
-    let ipStr := "WIFI SDV1 :5111 IP=" ++
-      Nat.repr ((wUp.dhcpIp >>> 24) &&& 0xFF).toNat ++ "." ++
-      Nat.repr ((wUp.dhcpIp >>> 16) &&& 0xFF).toNat ++ "." ++
-      Nat.repr ((wUp.dhcpIp >>> 8) &&& 0xFF).toNat ++ "." ++
-      Nat.repr (wUp.dhcpIp &&& 0xFF).toNat
-    Oled.drawBootDashboard ctx.fb ctx.boardTag ctx.pinGateOk true ctx.ufsCap ctx.pcieWord ctx.touchWord ctx.usbProbe ipStr
-  return msg
+private def handleWifiJoin (_ctx : HwDashCtx) (_devKey : UInt64) (_ssid _psk : ByteArray) : BaseIO String :=
+  pure "[EL2] wifi wpa/dhcp offloaded to WifiDriverGuest + NetGuest\n"
 
-private def handlePostHandoffExtra (scratchBase sharedBase : UInt64) (isStallion : Bool)
-    (wRef : IO.Ref WifiKexec.WdevState) (c : UInt8) : BaseIO String := do
+private def handlePostHandoffExtra (scratchBase _sharedBase : UInt64) (isStallion : Bool)
+    (_wRef : IO.Ref WifiKexec.WdevState) (c : UInt8) : BaseIO String := do
   if c == 0x75 then runLiveUfsProbe scratchBase isStallion
   else if c == 0x77 then runLivePcieProbe scratchBase
-  else if c == 0x53 then WifiBoot.scanWifiDiag scratchBase sharedBase isStallion wRef
-  else if c == 0x44 then WifiBoot.checkLinkDiag wRef
   else return ""
 
 private def handlePostHandoffTick (fb : Hal.FbSurface) (isStallion touchOnline : Bool)
@@ -939,30 +817,12 @@ private partial def runHwInteractiveLoop
   let wNow ← ctx.wRef.get
   CapBroker.pumpAudioIfActive
   if wNow.active && wNow.booted then
-    WifiKexec.pollWifiDevOnce ctx.wRef ctx.stRef (fun eth => do
-      VoiceCall.onRxEth ctx.wRef ctx.isStallion eth
-      Beeper.onRxEth ctx.wRef eth)
-  if ← Modem.isRmnetReady then
-    match ← Modem.rmnetPollRxIpPacket false with
-    | some ipv4 =>
-      match Modem.rmnetWrapIpv4ToEth ipv4 0x0200 0x00000001 0x0200 0x00000002 with
-      | some eth =>
-        VoiceCall.onRxEth ctx.wRef ctx.isStallion eth
-        Beeper.onRxEth ctx.wRef eth
-      | none => pure ()
-    | none => pure ()
-  let (vcDirty, vcAutoSw) ← VoiceCall.tick ctx.wRef ctx.isStallion
-  let canBeeperBg := ((wNow.active && wNow.dhcpIp != 0) || (← Modem.isRmnetReady)) &&
-    (← VoiceCall.getCallState) == 0 && !(← ctx.lastTouchDownRef.get) && !(← Camera.isViewfinderOpen)
-  let (bpDirty, bpNewNotif, bpClearNotif) ← Beeper.tick ctx.sharedBase ctx.wRef canBeeperBg
+    WifiKexec.pollWifiDevOnce ctx.wRef ctx.stRef (fun _eth => pure ())
   let nowMs ← Hal.timeMs
   let batChanged ← Power.pollTelemetry false nowMs
   let btnAct ← Power.pollButtons false nowMs
   if btnAct.powerOff then
-    if ← Camera.isViewfinderOpen then
-      Camera.stopPipeline
-      Camera.viewOpenRef.set false
-    let _ ← Modem.lockAndPowerOff false
+    let _ ← ModemPcie.lockAndPowerOff false
     Oled.sleepScreen ctx.fb
     Power.psciSystemOff false
     return ()
@@ -974,52 +834,27 @@ private partial def runHwInteractiveLoop
     ctx.lastTouchDownRef.set false
     ctx.touchDraggedRef.set false
     if isSleeping then
-      if ← Camera.isViewfinderOpen then
-        Camera.stopPipeline
-        Camera.viewOpenRef.set false
       Oled.sleepScreen ctx.fb
     else
       if touchOnline then
         Touch.wakeTouch false ctx.isStallion touchBus touchCrcMode
-      let netReady := (wNow.active && wNow.dhcpIp != 0) || (← Modem.isRmnetReady)
+      let netReady := wNow.active && wNow.dhcpIp != 0
       Oled.drawTrustedTopBar ctx.fb ctx.boardTag netReady true stNow.faultTotal batPctNow chgNow
       if ← ctx.el1FbViewRef.get then
         let _ ← runEl1FbInteractiveStep ctx 0 0 0
       else
         Oled.drawBootDashboard ctx.fb ctx.boardTag ctx.pinGateOk true ctx.ufsCap ctx.pcieWord ctx.touchWord ctx.usbProbe "SILO EL2 WAKE"
   if btnAct.volUpPress then
-    if ← Camera.isViewfinderOpen then
-      Camera.stopPipeline
-      Camera.viewOpenRef.set false
-    let netReady := (wNow.active && wNow.dhcpIp != 0) || (← Modem.isRmnetReady)
+    let netReady := wNow.active && wNow.dhcpIp != 0
     Oled.drawTrustedTopBar ctx.fb ctx.boardTag netReady true stNow.faultTotal batPctNow chgNow
     if ← ctx.el1FbViewRef.get then
       let _ ← runEl1FbInteractiveStep ctx 3 0 0
-  let mut wokeByAlert := false
-  if vcAutoSw || bpNewNotif then
-    if ← Power.wakeScreen then
-      wokeByAlert := true
-      ctx.lastTouchDownRef.set false
-      ctx.touchDraggedRef.set false
-      if touchOnline then
-        Touch.wakeTouch false ctx.isStallion touchBus touchCrcMode
-  if (vcAutoSw && (← Camera.isViewfinderOpen)) then
-    Camera.stopPipeline
-    Camera.viewOpenRef.set false
   let (_, _, sleepingNow) ← Power.getBatteryUi
-  if bpNewNotif && !sleepingNow && !(← Camera.isViewfinderOpen) then
-    let (nTitle, nPrev, nUnread) ← Beeper.getNotifBanner
-    Oled.drawBeeperNotifBar ctx.fb ctx.boardTag nTitle nPrev nUnread
-    VoiceCall.pulseMsgNotif ctx.isStallion
-  else if (bpClearNotif || batChanged || wokeByAlert) && !sleepingNow && !(← Camera.isViewfinderOpen) then
-    let netReady := (wNow.active && wNow.dhcpIp != 0) || (← Modem.isRmnetReady)
+  if batChanged && !sleepingNow then
+    let netReady := wNow.active && wNow.dhcpIp != 0
     Oled.drawTrustedTopBar ctx.fb ctx.boardTag netReady true stNow.faultTotal batPctNow chgNow
-    if wokeByAlert && !(← ctx.el1FbViewRef.get) then
-      Oled.drawBootDashboard ctx.fb ctx.boardTag ctx.pinGateOk true ctx.ufsCap ctx.pcieWord ctx.touchWord ctx.usbProbe "SILO EL2 WAKE"
-  if !sleepingNow && (← Camera.isViewfinderOpen) then
-    Camera.tickViewfinder ctx.fb ctx.isStallion ctx.scratchBase
-  else if !sleepingNow && (vcDirty || vcAutoSw || bpDirty || bpNewNotif || batChanged || wokeByAlert) && (← ctx.el1FbViewRef.get) then
-    let _ ← runEl1FbInteractiveStep ctx (if vcAutoSw then 4 else 0) 0 0
+  if !sleepingNow && batChanged && (← ctx.el1FbViewRef.get) then
+    let _ ← runEl1FbInteractiveStep ctx 0 0 0
   let nextTaps ←
     if touchOnline && !sleepingNow then do
       let ev ←
@@ -1031,15 +866,7 @@ private partial def runHwInteractiveLoop
         let py := ((ev >>> 16) &&& 0xFFFF).toUInt32
         let _ ← Touch.pushUiRingEvent ctx.sharedBase Touch.uiEvTap px py
         let tNext := taps + 1
-        if (← Camera.isViewfinderOpen) then
-          if !(← ctx.lastTouchDownRef.get) then
-            ctx.lastTouchDownRef.set true
-            ctx.touchDownXRef.set px
-            ctx.touchDownYRef.set py
-            ctx.touchLastYRef.set py
-            ctx.touchDraggedRef.set false
-          pure tNext
-        else if (← ctx.el1FbViewRef.get) then
+        if (← ctx.el1FbViewRef.get) then
           if !(← ctx.lastTouchDownRef.get) then
             ctx.lastTouchDownRef.set true
             ctx.touchDownXRef.set px
@@ -1067,15 +894,7 @@ private partial def runHwInteractiveLoop
       else if stCode == 2 || (ctx.isStallion && stCode == 3 && (← ctx.lastTouchDownRef.get)) then do
         let wasDown ← ctx.lastTouchDownRef.get
         ctx.lastTouchDownRef.set false
-        if wasDown && (← Camera.isViewfinderOpen) then
-          let downX ← ctx.touchDownXRef.get
-          let downY ← ctx.touchDownYRef.get
-          ctx.touchDraggedRef.set false
-          if downY >= Oled.trustedTopY then
-            let exited ← Camera.handleViewfinderTap ctx.fb ctx.isStallion ctx.scratchBase downX downY
-            if exited then
-              let _ ← runEl1FbInteractiveStep ctx 0 0 0
-        else if wasDown && (← ctx.el1FbViewRef.get) then
+        if wasDown && (← ctx.el1FbViewRef.get) then
           let dragged ← ctx.touchDraggedRef.get
           let downX ← ctx.touchDownXRef.get
           let downY ← ctx.touchDownYRef.get
@@ -1095,7 +914,7 @@ private partial def runHwInteractiveLoop
   if sleepingNow then
     Power.idleSleepMs false (if wNow.active then 25 else 50)
   else
-    Hal.delayMs (if wNow.active then 1 else 2)
+    Power.waitTimerMs false (if wNow.active then 1 else 2)
   runHwInteractiveLoop ctx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
     onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd nextTaps (pollTick + 1)
 
@@ -1150,9 +969,9 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
 
   let fb ← Oled.probeSplash fdt.isQemuVirt fdt.isStallion
   let isStallion := fdt.isStallion || (!fdt.isQemuVirt && fb.width == 1080 && fb.height == 2424)
-  Modem.setBoardContext isStallion fdt
   wRef.set { (← wRef.get) with isStallion := isStallion }
   CapBroker.initContext sharedBase guestBase scratchBase fdt.isQemuVirt isStallion none (some wRef)
+  ServiceHvcs.installCallbacks fdt.isQemuVirt isStallion sharedBase
   let boardTag := if fdt.isQemuVirt then "QEMU-VIRT" else if isStallion then "STALLION" else "KOMODO"
   CrashDump.setBootContext fdt.isQemuVirt isStallion boardTag scratchBase runtimeBase t0
   Console.puts scratchBase "OLED FB           : base="; Console.putHex64 scratchBase fb.fbBase
@@ -1189,22 +1008,17 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
 
     let ufsOk ← Ext4.selfTestUfsExt4 scratchBase
     let pcieOk ← WifiPcie.selfTestWifiPcie scratchBase
-    let dhcpOk ← Dhcp.selfTestWpaDhcp scratchBase
-    let tlsOk ← Tls13.selfTestTls13 scratchBase
-    let beeperOk ← Beeper.selfTestBeeper scratchBase
-    let modemOk ← Modem.selfTestModem scratchBase
-    let sipOk ← SipPhone.selfTestSip scratchBase
+    let modemPcieOk ← ModemPcie.selfTestModemPcie scratchBase
     let tipcOk ← TrustyTipc.selfTestTrustyTipc scratchBase
     let aocOk ← Aoc.selfTestAoc scratchBase
     let audOk ← Audio.selfTestAudio scratchBase
     let camHwOk ← CameraHw.selfTestCameraHw scratchBase
-    let camSensOk ← CameraSensor.selfTestCameraSensor scratchBase
     let camCsisOk ← CameraCsis.selfTestCameraCsis scratchBase
-    let camDebOk ← CameraDebayer.selfTestCameraDebayer scratchBase
     let nvOk ← NvConfig.selfTestNvConfig scratchBase
     let capBrokerOk ← CapBroker.selfTestCapBroker sharedBase guestBase scratchBase
-    let m2bOk := ufsOk && pcieOk && dhcpOk && tlsOk && beeperOk && modemOk && sipOk && tipcOk && aocOk && audOk &&
-      camHwOk && camSensOk && camCsisOk && camDebOk && nvOk && capBrokerOk
+    let svcHvcsOk ← ServiceHvcs.selfTestServiceHvcs scratchBase
+    let m2bOk := ufsOk && pcieOk && modemPcieOk && tipcOk && aocOk && audOk &&
+      camHwOk && camCsisOk && nvOk && capBrokerOk && svcHvcsOk
     Console.puts scratchBase "QEMU M2B ColdBoot : "
     if m2bOk then Console.println scratchBase "PASS"
     else
@@ -1304,9 +1118,8 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     Console.puts scratchBase " total="; Console.putDec scratchBase (tOled - t0); Console.println scratchBase ""
 
     let haptCold ←
-      if (← Hal.probeRd32 0x10C90000) != 0xDEADFA17 then VoiceCall.initSafeHaptics
+      if (← Hal.probeRd32 0x10C90000) != 0xDEADFA17 then Audio.hapticsInit
       else pure 0
-    VoiceCall.setScratchBase scratchBase
     Console.puts scratchBase "HW Safe Haptics   : "; Console.putHex64 scratchBase haptCold; Console.println scratchBase ""
     let el1FbReadyRef ← IO.mkRef bootEl1FbOk
     let el1FbViewRef ← IO.mkRef bootEl1FbOk

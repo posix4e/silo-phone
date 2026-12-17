@@ -1814,6 +1814,26 @@ def selfTestWifiPcie (scratchBase : UInt64) : BaseIO Bool := do
   else Console.println scratchBase "FAIL"
   return ok
 
+/-- Service-HVC narrow PCIe1 doorbell helper gated on S2MPU_HSI2 armed and (on hardware)
+    PCIe1 link L0 + valid BAR0. Never exposes PCIe RC DBI/iATU config registers to EL1. -/
+def ringDoorbellFromService (isQemuVirt : Bool) (ringIdx wIdx : UInt32) : BaseIO UInt64 := do
+  if ringIdx.toUInt64 >= 256 then return 0
+  let s2p ← WifiS2mpu.probeHsi2S2mpu isQemuVirt
+  let protEn := (s2p >>> 40) &&& 0xFF
+  let l1v1 := (s2p >>> 16) &&& 0xFF
+  if protEn == 0 || l1v1 == 0 then return 0
+  if isQemuVirt then return 1
+  let bus := mkStallionPcie1Bus ()
+  let linked ← isPcie1LinkedL0 bus
+  if !linked then return 0
+  let b0 ← getActiveBar0Base bus
+  if b0 == 0 then return 0
+  let pcie2 ← bcmFindCoreBase false bus bcmCorePcie2.toUInt32
+  if (pcie2 &&& 0xFFFFFFFF) == 0 then return 0
+  let dbVal := flowDoorbellWord32 ringIdx wIdx
+  Hal.withBcmWindow (mkBcmBarWin bus.cfg0Base (pcie2 &&& 0xFFFFFFFF))
+    (fun w => bcmRingH2dDoorbell false bus w dbVal)
+
 end WifiPcie
 
 end SiloEl2

@@ -283,6 +283,9 @@ private structure AudioStreamState where
 
 initialize audioStreamRef : IO.Ref AudioStreamState ← IO.mkRef {}
 
+def isStreamOpen : BaseIO Bool := do
+  return (← audioStreamRef.get).isOpen
+
 /-! ## 4. Lock-Free SPSC PCM Ring Primitives (`dmb ish` + D-Cache Clean/Invalidate) -/
 
 private def initOneRing (ringPa : UInt64) : BaseIO Unit := do

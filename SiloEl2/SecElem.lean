@@ -700,8 +700,14 @@ private def fmtSw16 (res : UInt64) : String :=
   hexFixedStr ((res >>> 48) &&& 0xFFFF) 4
 
 -- One-shot cached hardware identifiers for BLAKE3-DRBG seeding (avoids repeated SPI/TIPC overhead)
-initialize eseCplcCacheRef : IO.Ref (Bool × UInt64) ← IO.mkRef (false, 0)
-initialize kmSeedCacheRef  : IO.Ref (Bool × UInt64) ← IO.mkRef (false, 0)
+initialize eseCplcCacheRef  : IO.Ref (Bool × UInt64) ← IO.mkRef (false, 0)
+initialize kmSeedCacheRef   : IO.Ref (Bool × UInt64) ← IO.mkRef (false, 0)
+initialize allowSlowHwSeedRef : IO.Ref Bool ← IO.mkRef false
+
+/-- Enable synchronous `ST54L` SPI15 + Trusty KeyMint TIPC entropy mixing in `seedBlake3Drbg`
+    once early cold-boot hardware (`Usb.usbInit`) has finished enumerating. -/
+def enableSlowHwSeed : BaseIO Unit :=
+  allowSlowHwSeedRef.set true
 
 /-- Non-destructive hardware probe + 48-bit `ST54L` `GET CHALLENGE` TRNG read.
     Returns `none` on QEMU or if `spi_15` / `ST54L` is unavailable. -/
@@ -863,8 +869,9 @@ private def mixTrustyKeymintEntropyOnce (isQemuVirt : Bool) (preSeed32 : @& Byte
     Returns `(hwEntropyUsed, seed32)`. -/
 def seedBlake3Drbg (isQemuVirt : Bool) (salt64 : UInt64) : BaseIO (Bool × ByteArray) := do
   let ticks ← if isQemuVirt then pure (salt64 ^^^ 0x51454D5554524E47) else Hal.cntpct
-  let trngOpt ← readTrng48Safe isQemuVirt
-  let cplcOpt ← readCplc48Safe isQemuVirt
+  let slowOk := !isQemuVirt && (← allowSlowHwSeedRef.get)
+  let trngOpt ← if slowOk then readTrng48Safe false else pure none
+  let cplcOpt ← if slowOk then readCplc48Safe false else pure none
   let trngWord := trngOpt.getD 0
   let cplcWord := cplcOpt.getD 0
   let m0 := eseMixEntropy trngWord (salt64 ^^^ ticks ^^^ cplcWord)
@@ -876,7 +883,7 @@ def seedBlake3Drbg (isQemuVirt : Bool) (salt64 : UInt64) : BaseIO (Bool × ByteA
   preSeed := pushU64Le preSeed preDig.w1
   preSeed := pushU64Le preSeed preDig.w2
   preSeed := pushU64Le preSeed preDig.w3
-  let (kmOk, kmWord) ← mixTrustyKeymintEntropyOnce isQemuVirt preSeed
+  let (kmOk, kmWord) ← if slowOk then mixTrustyKeymintEntropyOnce false preSeed else pure (false, 0)
   let hwUsed := trngOpt.isSome || cplcOpt.isSome || kmOk
   if !kmOk then
     return (hwUsed, preSeed)

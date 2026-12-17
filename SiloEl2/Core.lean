@@ -1449,6 +1449,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       if usbProbe != 0xDEADFA17 then Usb.usbInit usbArena false isStallion
       else pure 0xDEADFA17
     Console.puts scratchBase "HW Usb DWC3       : "; Console.putHex64 scratchBase usbInitWord; Console.println scratchBase ""
+    SecElem.enableSlowHwSeed
     runHwInteractiveLoop dashCtx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
       onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onMailVaultCfg 0 0
     return ()
@@ -1472,6 +1473,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   let touchOnline := (touchInitWord >>> 48) == 1
   let usbArena := Hal.mkUsbDmaArena (← Hal.usbDmaPa)
   let _ ← Usb.usbInit usbArena false isStallion
+  SecElem.enableSlowHwSeed
   let hwTick : BaseIO Unit :=
     handlePostHandoffTick fb isStallion touchOnline scratchBase sharedBase guestBase
       touchCrcMode touchMaxX touchMaxY stRef wRef touchBus usbArena

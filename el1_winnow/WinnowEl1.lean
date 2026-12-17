@@ -1,11 +1,18 @@
 import LeanNative.Erase
 import WinnowApp.View
 import WinnowApp.Update
+import Winnow.Bytes
 import Winnow.Keys.BIP39
 import Winnow.Keys.BIP32
 import Winnow.Keys.BIP86
 import Winnow.Crypto.Bech32
 import Winnow.Crypto.Sha2
+import Winnow.Tx.AddressDecoder
+import Winnow.Tx.Transaction
+import Winnow.Tx.TransactionBuilder
+import Winnow.Tx.SighashBIP341
+import SecpCt.Keys
+import SecpCt.Schnorr
 
 /-! Standalone EL1 Winnow Wallet guest application (`SILOEL1F`) on Silo EL2.
     Strictly defaults to Bitcoin Signet / Testnet (`coinType = 1`, `tb` Bech32m HRP,
@@ -21,20 +28,55 @@ open WinnowApp LeanNative Winnow Winnow.Keys
 @[extern "winnow_hvc_kv_del"]          opaque hvcKvDel          (key : @& String) : BaseIO UInt8
 @[extern "winnow_hvc_net_status"]      opaque hvcNetStatus      : BaseIO UInt32
 @[extern "winnow_hvc_signet_get"]      opaque hvcSignetGet      (path : @& String) : BaseIO String
+@[extern "winnow_hvc_signet_post"]     opaque hvcSignetPost     (path body : @& String) : BaseIO String
 @[extern "winnow_hvc_request_exit_silo"] opaque hvcRequestExitSilo : BaseIO Unit
 @[extern "winnow_hvc_log"]               opaque hvcLog             (s : @& String) : BaseIO Unit
 
+structure SignetUtxo where
+  txidHex   : String
+  vout      : UInt32
+  valueSats : Nat
+  confirmed : Bool
+  height    : Nat
+  isChange  : Bool
+  addrIdx   : Nat
+  spk       : ByteArray
+  deriving Inhabited
+
+structure SignetFees where
+  fastestSatVb : Nat := 2
+  halfHrSatVb  : Nat := 1
+  hourSatVb    : Nat := 1
+  minSatVb     : Nat := 1
+  deriving Inhabited
+
+structure SignetReview where
+  inputs     : SendInputs
+  summary    : Preview
+  destAddr   : String
+  destSpk    : ByteArray
+  amountSats : Nat
+  feeSats    : Nat
+  changeSats : Option Nat
+  changeSpk  : ByteArray
+  selected   : List SignetUtxo
+  deriving Inhabited
+
 structure WinnowState where
-  model        : Model
-  mnemonic     : Option String := none
-  recvIdx      : Nat := 0
-  tipHeight    : Nat := 0
-  balanceSats  : Nat := 0
-  utxoCount    : Nat := 0
-  clipboard    : String := ""
-  kbdPath      : Option (List Nat) := none
-  kbdText      : String := ""
-  kbdDigits    : Bool := false
+  model         : Model
+  mnemonic      : Option String := none
+  recvIdx       : Nat := 0
+  tipHeight     : Nat := 0
+  balanceSats   : Nat := 0
+  utxoCount     : Nat := 0
+  utxos         : List SignetUtxo := []
+  fees          : SignetFees := {}
+  pendingReview : Option SignetReview := none
+  lastRawTxHex  : Option (String × String) := none
+  clipboard     : String := ""
+  kbdPath       : Option (List Nat) := none
+  kbdText       : String := ""
+  kbdDigits     : Bool := false
   deriving Inhabited
 
 private def kvKeyMnemonic : String := "signet_mnemonic"
@@ -55,7 +97,22 @@ private def initialModel : Model :=
     settings := signetSettings
     cloud := { available := [], busy := false, issue := none } }
 
-private def deriveSignetTaprootAddress (mnemonic : String) (idx : Nat) : Except String String := do
+private def deriveSignetTaprootForAcct (acct : HDKey) (isChange : Bool) (idx : Nat) :
+    Except String (HDKey × String × ByteArray) := do
+  let chain := if isChange then 1 else 0
+  let child ← match acct.derived s!"{chain}/{idx}" with
+    | .ok k => pure k
+    | .error _ => throw "BIP86 derive path error"
+  let internalKey := BIP86.xonlyPublicKey child
+  let tweaked ← match BIP86.tweakedOutputKey internalKey with
+    | .ok q => pure q
+    | .error _ => throw "TapTweak key error"
+  let spk := ByteArray.mk #[0x51, 0x20] ++ tweaked
+  match SegwitAddress.encode "tb" 1 tweaked with
+  | .ok addr => pure (child, addr, spk)
+  | .error e => throw s!"Bech32m error: {e.name}"
+
+private def deriveSignetAccount (mnemonic : String) : Except String HDKey := do
   if let .error e := BIP39.validate mnemonic then
     throw s!"BIP39 error: {e.name}"
   let seed := BIP39.seed mnemonic ""
@@ -63,20 +120,14 @@ private def deriveSignetTaprootAddress (mnemonic : String) (idx : Nat) : Except 
     | .ok k => pure k
     | .error _ => throw "BIP32 master key error"
   -- Strict Signet/Testnet coin type = 1 (m/86'/1'/0')
-  let acct ← match BIP86.accountKey master (coinType := 1) (account := 0) with
-    | .ok k => pure k
-    | .error _ => throw "BIP86 account key error"
-  let extKey ← match acct.derived s!"0/{idx}" with
-    | .ok k => pure k
-    | .error _ => throw "BIP86 derive path error"
-  let internalKey := BIP86.xonlyPublicKey extKey
-  let tweaked ← match BIP86.tweakedOutputKey internalKey with
-    | .ok q => pure q
-    | .error _ => throw "TapTweak key error"
-  -- Strict Signet/Testnet HRP = "tb", witness version 1 (Taproot Bech32m)
-  match SegwitAddress.encode "tb" 1 tweaked with
-  | .ok addr => pure addr
-  | .error e => throw s!"Bech32m error: {e.name}"
+  match BIP86.accountKey master (coinType := 1) (account := 0) with
+  | .ok k => pure k
+  | .error _ => throw "BIP86 account key error"
+
+private def deriveSignetTaprootAddress (mnemonic : String) (idx : Nat) : Except String String := do
+  let acct ← deriveSignetAccount mnemonic
+  let (_, addr, _) ← deriveSignetTaprootForAcct acct false idx
+  pure addr
 
 private def parseNatField? (json key : String) : Option Nat := Id.run do
   let needle := "\"" ++ key ++ "\":"
@@ -87,6 +138,201 @@ private def parseNatField? (json key : String) : Option Nat := Id.run do
     let digits := String.ofList (trimmed.toList.takeWhile Char.isDigit)
     if digits.isEmpty then none else digits.toNat?
   | _ => none
+
+private def parseBoolField? (json key : String) : Option Bool := Id.run do
+  let needle := "\"" ++ key ++ "\":"
+  let parts := json.splitOn needle
+  match parts with
+  | _ :: rest :: _ =>
+    let trimmed := rest.trimAsciiStart.copy
+    if trimmed.startsWith "true" then some true
+    else if trimmed.startsWith "false" then some false
+    else none
+  | _ => none
+
+private def isHexChar (c : Char) : Bool :=
+  ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F')
+
+private def parseTxidAfterKey? (chunk : String) : Option String := Id.run do
+  let trimmed := chunk.trimAsciiStart.copy
+  if !trimmed.startsWith ":" then return none
+  let afterColon := (trimmed.drop 1).trimAsciiStart.copy
+  if !afterColon.startsWith "\"" then return none
+  let hexStr := String.ofList ((afterColon.drop 1).copy.toList.takeWhile isHexChar)
+  if hexStr.length == 64 then some (AddressDecoder.asciiLower hexStr) else none
+
+private def parseUtxoList (json : String) (isChange : Bool) (addrIdx : Nat) (spk : ByteArray) : List SignetUtxo := Id.run do
+  let parts := json.splitOn "\"txid\""
+  let mut out : List SignetUtxo := []
+  match parts with
+  | [] => return []
+  | _ :: chunks =>
+    for chunk in chunks do
+      match parseTxidAfterKey? chunk, parseNatField? chunk "vout", parseNatField? chunk "value" with
+      | some txidHex, some vout, some valueSats =>
+        let confirmed := (parseBoolField? chunk "confirmed").getD false
+        let height := (parseNatField? chunk "block_height").getD 0
+        out := out ++ [{
+          txidHex := txidHex
+          vout := vout.toUInt32
+          valueSats := valueSats
+          confirmed := confirmed
+          height := height
+          isChange := isChange
+          addrIdx := addrIdx
+          spk := spk
+        }]
+      | _, _, _ => pure ()
+    return out
+
+private def dedupUtxos (xs : List SignetUtxo) : List SignetUtxo := Id.run do
+  let mut out : List SignetUtxo := []
+  for u in xs do
+    let dup := out.any fun e => e.txidHex == u.txidHex && e.vout == u.vout
+    if !dup then out := out ++ [u]
+  return out
+
+private def parseFeesJson (json : String) (prev : SignetFees) : SignetFees :=
+  let f := (parseNatField? json "fastestFee").getD prev.fastestSatVb
+  let h := (parseNatField? json "halfHourFee").getD prev.halfHrSatVb
+  let hr := (parseNatField? json "hourFee").getD prev.hourSatVb
+  let mn := (parseNatField? json "minimumFee").getD prev.minSatVb
+  { fastestSatVb := max 1 f
+    halfHrSatVb := max 1 h
+    hourSatVb := max 1 hr
+    minSatVb := max 1 mn }
+
+private def fetchRecommendedFees (prev : SignetFees) : BaseIO SignetFees := do
+  let body ← hvcSignetGet "/signet/api/v1/fees/recommended"
+  if body.isEmpty then return prev
+  return parseFeesJson body prev
+
+private def resolveRateMilliFor (fees : SignetFees) (inputs : SendInputs) : Except String Nat := do
+  let floorMilli := fees.minSatVb * 1000
+  let ov := inputs.override.trimAscii.copy
+  if !ov.isEmpty then
+    match WinnowApp.parseRateMilli ov (trimNewlines := true) with
+    | some m =>
+      if m == 0 || m > 10_000_000 then
+        throw s!"Invalid fee rate override: {ov} sat/vB"
+      pure (max m floorMilli)
+    | none => throw s!"Invalid fee rate override: {ov} sat/vB"
+  else
+    let baseSat :=
+      if inputs.priority == 0 then fees.hourSatVb
+      else if inputs.priority == 2 then fees.fastestSatVb
+      else fees.halfHrSatVb
+    pure (max (baseSat * 1000) floorMilli)
+
+private def outputDustThreshold (spk : ByteArray) : Nat :=
+  let n := spk.size
+  let compactLen := if n < 0xFD then 1 else if n <= 0xFFFF then 3 else 5
+  let outSz := 8 + compactLen + n
+  let ver : UInt8 := if 0 < n then spk.get! 0 else 0xFF
+  let len1 : Nat := if 1 < n then (spk.get! 1).toNat else 0
+  let isWit := n >= 4 && (ver == 0x00 || (ver >= 0x51 && ver <= 0x60)) &&
+    n == 2 + len1 && n <= 42
+  let spendSz := if isWit then 32 + 4 + 1 + 107 / 4 + 4 else 32 + 4 + 1 + 107 + 4
+  (outSz + spendSz) * 3
+
+private def feeForTxShape (inputCount : Nat) (outputs : Array Transaction.Output) (rateMilli : Nat) : Nat :=
+  let vs := TransactionBuilder.signedVSize inputCount outputs 66
+  ((vs.toNat * rateMilli) + 999) / 1000
+
+private def sortUtxosDesc (xs : List SignetUtxo) : List SignetUtxo :=
+  (xs.toArray.qsort (fun a b => a.valueSats > b.valueSats)).toList
+
+private def selectSignetUtxos (utxos : List SignetUtxo) (destSpk changeSpk : ByteArray)
+    (amountSats rateMilli : Nat) : Except String (List SignetUtxo × Nat × Option Nat) := do
+  if utxos.isEmpty then
+    throw "There are no spendable Signet coins."
+  let destDust := outputDustThreshold destSpk
+  if amountSats < destDust then
+    throw s!"The {amountSats}-sat payment is below the {destDust}-sat relay minimum."
+  let changeDust := outputDustThreshold changeSpk
+  let payOut : Transaction.Output := { value := Int64.ofInt amountSats, scriptPubKey := destSpk }
+  let chgOutDummy : Transaction.Output := { value := Int64.ofInt changeDust, scriptPubKey := changeSpk }
+  let sorted := sortUtxosDesc utxos
+  let rec go (rem : List SignetUtxo) (sel : List SignetUtxo) (sum : Nat) :
+      Except String (List SignetUtxo × Nat × Option Nat) := do
+    match rem with
+    | [] =>
+      let nIn := sel.length
+      let fNoChg := feeForTxShape nIn #[payOut] rateMilli
+      if nIn > 0 && sum >= amountSats + fNoChg then
+        pure (sel, sum - amountSats, none)
+      else
+        let need := amountSats + feeForTxShape (max 1 nIn) #[payOut] rateMilli
+        throw s!"Insufficient Signet funds: {sum} sats available, {need} sats required."
+    | u :: rest =>
+      let sel' := sel ++ [u]
+      let sum' := sum + u.valueSats
+      let nIn := sel'.length
+      let fWithChg := feeForTxShape nIn #[payOut, chgOutDummy] rateMilli
+      if sum' >= amountSats + fWithChg + changeDust then
+        pure (sel', fWithChg, some (sum' - amountSats - fWithChg))
+      else
+        let fNoChg := feeForTxShape nIn #[payOut] rateMilli
+        if sum' >= amountSats + fNoChg then
+          if rest.isEmpty then
+            pure (sel', sum' - amountSats, none)
+          else
+            go rest sel' sum'
+        else
+          go rest sel' sum'
+  go sorted [] 0
+
+private def signAndBuildSignetTx (mn : String) (rev : SignetReview) (tipHeight : Nat) :
+    BaseIO (Except String (String × String)) := do
+  match deriveSignetAccount mn with
+  | .error e => return .error e
+  | .ok acct =>
+    let mut outpoints : Array Transaction.Outpoint := #[]
+    let mut spentOutputs : Array SighashBIP341.SpentOutput := #[]
+    let mut keyPaths : Array (Bool × Nat) := #[]
+    for u in rev.selected do
+      match Winnow.ofHex? u.txidHex with
+      | some txidBe =>
+        if txidBe.size != 32 then
+          return .error s!"Invalid UTXO txid length: {u.txidHex}"
+        outpoints := outpoints.push { txid := Winnow.ByteArray.reverse txidBe, vout := u.vout }
+        spentOutputs := spentOutputs.push { amount := Int64.ofInt u.valueSats, scriptPubKey := u.spk }
+        keyPaths := keyPaths.push (u.isChange, u.addrIdx)
+      | none =>
+        return .error s!"Invalid UTXO txid hex: {u.txidHex}"
+    let payment : Winnow.Payment := { amount := Int64.ofInt rev.amountSats, scriptPubKey := rev.destSpk }
+    let chgPayment : Option Winnow.Payment := rev.changeSats.map fun c =>
+      { amount := Int64.ofInt c, scriptPubKey := rev.changeSpk }
+    let unsignedTx ← match TransactionBuilder.build outpoints #[payment] chgPayment (some 1) id
+        TransactionBuilder.defaultSequence tipHeight.toUInt32 with
+      | .ok tx => pure tx
+      | .error e => return .error s!"Tx build error: {e.name}"
+    let mut signedInputs := unsignedTx.inputs
+    for idx in [:signedInputs.size] do
+      let (isChg, addrIdx) := keyPaths[idx]!
+      let child ← match deriveSignetTaprootForAcct acct isChg addrIdx with
+        | .ok (k, _, _) => pure k
+        | .error e => return .error e
+      let some rawPriv := child.privateKey | return .error "Missing private key"
+      let tweakedPriv ← match BIP86.tweakedPrivateKey rawPriv with
+        | .ok sk => pure sk
+        | .error _ => return .error "TapTweak secret key error"
+      let sighash32 ← match SighashBIP341.sighash unsignedTx idx spentOutputs .default none none with
+        | .ok h => pure h
+        | .error e => return .error s!"Sighash error: {e.name}"
+      let aux ← hvcRngBytes 32
+      if aux.size != 32 then
+        return .error "EL2 CSPRNG returned short aux entropy"
+      match SecpCt.signVerified tweakedPriv sighash32 aux with
+      | some sig64 =>
+        signedInputs := signedInputs.modify idx fun inp => { inp with witness := #[sig64] }
+      | none =>
+        return .error s!"Schnorr sign failed on input {idx}"
+    let signedTx : Transaction := { unsignedTx with inputs := signedInputs }
+    let rawBytes := signedTx.serialized true
+    let rawHex := Winnow.hex rawBytes
+    let txidHex := Winnow.hex (Winnow.ByteArray.reverse signedTx.txid)
+    return .ok (txidHex, rawHex)
 
 private def readStoredMnemonic : BaseIO (Option String) := do
   let ba ← hvcKvGet kvKeyMnemonic
@@ -107,12 +353,22 @@ private def readStoredRecvIdx : BaseIO Nat := do
   | some s => return s.trimAscii.copy.toNat?.getD 0
   | none => return 0
 
-private def signetSummary (st : WinnowState) : BaseIO (Status × SyncPhase) := do
+private def scanAddressesToCheck (recvIdx : Nat) : List (Bool × Nat) := Id.run do
+  let mut xs : List (Bool × Nat) := [(false, 0)]
+  let start := if recvIdx > 6 then recvIdx - 6 else 1
+  if recvIdx >= 1 then
+    for i in [start : recvIdx + 1] do
+      if i > 0 then xs := xs ++ [(false, i)]
+  xs := xs ++ [(true, 0)]
+  return xs
+
+private def signetSummary (st : WinnowState) : BaseIO (Status × SyncPhase × List SignetUtxo × SignetFees) := do
   let netSt ← hvcNetStatus
   let dhcpUp := (netSt &&& 2) != 0
   let mut tip := st.tipHeight
   let mut bal := st.balanceSats
-  let mut txCnt := st.utxoCount
+  let mut utxos := st.utxos
+  let mut fees := st.fees
   let mut peers := 0
   let mut errMsg : Option String :=
     if dhcpUp then none else some "Signet offline — connect Wi-Fi in Silo Settings"
@@ -123,31 +379,44 @@ private def signetSummary (st : WinnowState) : BaseIO (Status × SyncPhase) := d
     | some h =>
       tip := h
       peers := 1
+      fees ← fetchRecommendedFees st.fees
+      if let some mn := st.mnemonic then
+        if let .ok acct := deriveSignetAccount mn then
+          let mut fetched : List SignetUtxo := []
+          let mut anyOk := false
+          for (isChg, addrIdx) in scanAddressesToCheck st.recvIdx do
+            if let .ok (_, addr, spk) := deriveSignetTaprootForAcct acct isChg addrIdx then
+              let utxoBody ← hvcSignetGet ("/signet/api/address/" ++ addr ++ "/utxo")
+              if utxoBody.trimAsciiStart.copy.startsWith "[" then
+                anyOk := true
+                fetched := fetched ++ parseUtxoList utxoBody isChg addrIdx spk
+          if anyOk then
+            utxos := dedupUtxos fetched
+            bal := utxos.foldl (fun acc u => acc + u.valueSats) 0
+          else
+            errMsg := some "Signet UTXO query failed (check Wi-Fi / Esplora)"
     | none =>
-      errMsg := some "Signet Esplora idle (provision SPKI pin or local Esplora in KV)"
+      errMsg := some "Signet Esplora unreachable (check Wi-Fi / signet_host / signet_spki)"
       phase := .peerDiscoveryFailed
-    if let some mn := st.mnemonic then
-      if let .ok addr := deriveSignetTaprootAddress mn st.recvIdx then
-        let addrJson ← hvcSignetGet ("/signet/api/address/" ++ addr)
-        if !addrJson.isEmpty then
-          let funded := (parseNatField? addrJson "funded_txo_sum").getD 0
-          let spent := (parseNatField? addrJson "spent_txo_sum").getD 0
-          let cnt := (parseNatField? addrJson "tx_count").getD 0
-          bal := if funded >= spent then funded - spent else 0
-          txCnt := cnt
-          peers := 1
-          errMsg := none
-          phase := .synced
+  let history : List HistoryItem := utxos.map fun u =>
+    { txid := u.txidHex
+      height := u.height
+      received := Int.ofNat u.valueSats
+      spent := 0
+      fee := none }
   let status : Status :=
     { balance := Int.ofNat bal
-      utxoCount := txCnt
+      utxoCount := utxos.length
+      history := history
+      payments := history.map fun h => { item := h, source := .wallet }
       peerCount := peers
       tipHeight := tip
       nextScanHeight := tip
       syncing := false
+      feeFloorMilli := some (fees.minSatVb * 1000)
       lastSyncError := errMsg
       lastCheckedAgo := if peers > 0 then some "just now" else none }
-  return (status, phase)
+  return (status, phase, utxos, fees)
 
 private def isSpaceSep (s : String) : List String :=
   (s.splitOn " ").filter (fun w => !w.isEmpty)
@@ -164,17 +433,19 @@ partial def runCmds (st : WinnowState) : List Cmd → BaseIO WinnowState
       let s' := { s with network := .signet }
       runCmds { st with model := { st.model with settings := s' } } rest
     | .openWallet g _net _isBoot =>
-      let (status, phase) ← signetSummary st
+      let (status, phase, utxos, fees) ← signetSummary st
+      let st0 := { st with tipHeight := status.tipHeight, balanceSats := status.balance.toNat,
+                           utxoCount := status.utxoCount, utxos := utxos, fees := fees }
       let summary : WalletSummary := { id := "signet-0", slot := "", active := true, name := "Signet Vault" }
-      match st.mnemonic with
+      match st0.mnemonic with
       | some _ =>
-        let (m1, cs1) := WinnowApp.step (.host (.walletPlace g "" [summary])) st.model
+        let (m1, cs1) := WinnowApp.step (.host (.walletPlace g "" [summary])) st0.model
         let (m2, cs2) := WinnowApp.step (.host (.booted g (.opened "signet-0"))) m1
         let (m3, cs3) := WinnowApp.step (.host (.snapshot g status phase true)) m2
-        runCmds { st with model := m3 } (cs1 ++ cs2 ++ cs3 ++ rest)
+        runCmds { st0 with model := m3 } (cs1 ++ cs2 ++ cs3 ++ rest)
       | none =>
-        let (m1, cs1) := WinnowApp.step (.host (.booted g .missing)) st.model
-        runCmds { st with model := m1 } (cs1 ++ rest)
+        let (m1, cs1) := WinnowApp.step (.host (.booted g .missing)) st0.model
+        runCmds { st0 with model := m1 } (cs1 ++ rest)
     | .createWallet g _net =>
       let ent ← hvcRngBytes 16
       match BIP39.mnemonic ent with
@@ -189,7 +460,7 @@ partial def runCmds (st : WinnowState) : List Cmd → BaseIO WinnowState
         | .ok _addr =>
           let _ ← hvcKvPut kvKeyMnemonic words.toUTF8
           let _ ← hvcKvPut kvKeyRecvIdx "0".toUTF8
-          let st1 := { st with mnemonic := some words, recvIdx := 0, balanceSats := 0, utxoCount := 0 }
+          let st1 := { st with mnemonic := some words, recvIdx := 0, balanceSats := 0, utxoCount := 0, utxos := [], pendingReview := none }
           let summary : WalletSummary := { id := "signet-0", slot := "", active := true, name := "Signet Vault" }
           let (m1, cs1) := WinnowApp.step (.host (.walletPlace g "" [summary])) st1.model
           let (m2, cs2) := WinnowApp.step (.host (.created g "signet-0")) m1
@@ -205,7 +476,7 @@ partial def runCmds (st : WinnowState) : List Cmd → BaseIO WinnowState
         | .ok addr =>
           let _ ← hvcKvPut kvKeyMnemonic clean.toUTF8
           let _ ← hvcKvPut kvKeyRecvIdx "0".toUTF8
-          let st1 := { st with mnemonic := some clean, recvIdx := 0 }
+          let st1 := { st with mnemonic := some clean, recvIdx := 0, utxos := [], pendingReview := none }
           let summary : WalletSummary := { id := "signet-0", slot := "", active := true, name := "Signet Vault" }
           let (m1, cs1) := WinnowApp.step (.host (.walletPlace g "" [summary])) st1.model
           let (m2, cs2) := WinnowApp.step (.host (.imported g "signet-0" s!"Signet BIP86 (tb1p)\n{addr}")) m1
@@ -239,14 +510,117 @@ partial def runCmds (st : WinnowState) : List Cmd → BaseIO WinnowState
     | .deleteWallet g =>
       let _ ← hvcKvDel kvKeyMnemonic
       let _ ← hvcKvDel kvKeyRecvIdx
-      let st1 := { st with mnemonic := none, recvIdx := 0, balanceSats := 0, utxoCount := 0 }
+      let st1 := { st with mnemonic := none, recvIdx := 0, balanceSats := 0, utxoCount := 0, utxos := [], pendingReview := none, lastRawTxHex := none }
       let (m1, cs1) := WinnowApp.step (.host (.deleted g)) st1.model
       runCmds { st1 with model := m1 } (cs1 ++ rest)
     | .refresh g | .syncNow g | .retryPeers g | .startNetworking g _ | .reconnect g _ =>
-      let (status, phase) ← signetSummary st
-      let st1 := { st with tipHeight := status.tipHeight, balanceSats := status.balance.toNat, utxoCount := status.utxoCount }
+      let (status, phase, utxos, fees) ← signetSummary st
+      let st1 := { st with tipHeight := status.tipHeight, balanceSats := status.balance.toNat,
+                           utxoCount := status.utxoCount, utxos := utxos, fees := fees }
       let (m1, cs1) := WinnowApp.step (.host (.snapshot g status phase true)) st1.model
       runCmds { st1 with model := m1 } (cs1 ++ rest)
+    | .resolveRate g inputs _ =>
+      let netSt ← hvcNetStatus
+      let fees ← if (netSt &&& 2) != 0 then fetchRecommendedFees st.fees else pure st.fees
+      let st1 := { st with fees := fees }
+      match resolveRateMilliFor fees inputs with
+      | .ok rateMilli =>
+        let (m1, cs1) := WinnowApp.step (.host (.resolvedRate g inputs rateMilli)) st1.model
+        runCmds { st1 with model := m1 } (cs1 ++ rest)
+      | .error err =>
+        let (m1, cs1) := WinnowApp.step (.host (.failed g (.payment .rate) false err)) st1.model
+        runCmds { st1 with model := m1 } (cs1 ++ rest)
+    | .previewSend g inputs =>
+      let netSt ← hvcNetStatus
+      let dhcpUp := (netSt &&& 2) != 0
+      let mut stCur := st
+      if dhcpUp then
+        let fees' ← fetchRecommendedFees stCur.fees
+        stCur := { stCur with fees := fees' }
+        if stCur.utxos.isEmpty then
+          let (status, _, utxos', fees'') ← signetSummary stCur
+          stCur := { stCur with tipHeight := status.tipHeight, balanceSats := status.balance.toNat,
+                                utxoCount := status.utxoCount, utxos := utxos', fees := fees'' }
+      let failPreview := fun (msg : String) => do
+        let (m1, cs1) := WinnowApp.step (.host (.failed g (.payment .send) false msg)) stCur.model
+        runCmds { stCur with model := m1, pendingReview := none } (cs1 ++ rest)
+      let some mn := stCur.mnemonic | return ← failPreview "No Signet wallet open."
+      let destAddr := inputs.destination.trimAscii.copy
+      let destSpk ← match AddressDecoder.scriptPubKey destAddr .signet with
+        | .ok spk => pure spk
+        | .error e => return ← failPreview s!"Invalid Signet address ({e.name})."
+      let some amt := inputs.amount.trimAscii.copy.toNat?
+        | return ← failPreview "Enter an amount in sats."
+      if amt == 0 then return ← failPreview "Enter an amount in sats."
+      let rateMilli ← match resolveRateMilliFor stCur.fees inputs with
+        | .ok r => pure r
+        | .error e => return ← failPreview e
+      let (_, _, changeSpk) ← match deriveSignetAccount mn with
+        | .ok acct =>
+          match deriveSignetTaprootForAcct acct true 0 with
+          | .ok r => pure r
+          | .error e => return ← failPreview e
+        | .error e => return ← failPreview e
+      match selectSignetUtxos stCur.utxos destSpk changeSpk amt rateMilli with
+      | .error e => return ← failPreview e
+      | .ok (selected, feeSats, changeSats) =>
+        let summary : Preview :=
+          { destination := destAddr
+            amount := amt
+            fee := feeSats
+            feeRateMilli := rateMilli
+            inputCount := selected.length
+            change := changeSats
+            locktimeLagsTip := stCur.tipHeight == 0 }
+        let rev : SignetReview :=
+          { inputs := inputs
+            summary := summary
+            destAddr := destAddr
+            destSpk := destSpk
+            amountSats := amt
+            feeSats := feeSats
+            changeSats := changeSats
+            changeSpk := changeSpk
+            selected := selected }
+        let (m1, cs1) := WinnowApp.step (.host (.previewed g inputs summary)) stCur.model
+        runCmds { stCur with model := m1, pendingReview := some rev } (cs1 ++ rest)
+    | .sendPayment g inputs p =>
+      let failSend := fun (msg : String) => do
+        let (m1, cs1) := WinnowApp.step (.host (.failed g (.payment .send) false msg)) st.model
+        runCmds { st with model := m1 } (cs1 ++ rest)
+      let some mn := st.mnemonic | return ← failSend "No Signet wallet open."
+      let some rev := st.pendingReview | return ← failSend "Review expired; review payment again."
+      if rev.inputs != inputs || rev.summary.destination != p.destination || rev.summary.amount != p.amount || rev.summary.fee != p.fee then
+        return ← failSend "Payment inputs changed; review again."
+      let netSt ← hvcNetStatus
+      if (netSt &&& 2) == 0 then
+        return ← failSend "Signet offline — connect Wi-Fi before sending."
+      match ← signAndBuildSignetTx mn rev st.tipHeight with
+      | .error e => return ← failSend e
+      | .ok (localTxid, rawHex) =>
+        let postRes ← hvcSignetPost "/signet/api/tx" rawHex
+        if postRes.startsWith "OK:" then
+          let respTxid := (postRes.drop 3).trimAscii.copy
+          let finalTxid := if respTxid.length == 64 then respTxid else localTxid
+          hvcLog s!"[WINNOW/SIGNET] broadcast txid={finalTxid} hex_len={rawHex.length}\n"
+          let remUtxos := st.utxos.filter fun u =>
+            !(rev.selected.any fun s => s.txidHex == u.txidHex && s.vout == u.vout)
+          let st1 := { st with utxos := remUtxos, pendingReview := none, lastRawTxHex := some (finalTxid, rawHex) }
+          let (m1, cs1) := WinnowApp.step (.host (.sent g finalTxid [])) st1.model
+          runCmds { st1 with model := m1 } (cs1 ++ rest)
+        else
+          let errDetail := (postRes.drop 4).trimAscii.copy
+          hvcLog s!"[WINNOW/SIGNET] broadcast ERR: {errDetail}\n"
+          return ← failSend s!"Signet broadcast failed ({errDetail})"
+    | .rawTransaction g txid =>
+      let hexOpt := match st.lastRawTxHex with
+        | some (t, h) => if t == txid then some h else none
+        | none => none
+      let (m1, cs1) := WinnowApp.step (.host (.rawTransaction g txid hexOpt)) st.model
+      runCmds { st with model := m1 } (cs1 ++ rest)
+    | .watchRelay g txid =>
+      let (m1, cs1) := WinnowApp.step (.host (.relay g txid (.announced 1))) st.model
+      runCmds { st with model := m1 } (cs1 ++ rest)
     | .copy text _ =>
       runCmds { st with clipboard := text } rest
     | .paste target =>
@@ -377,20 +751,49 @@ def bootSelfTest : BaseIO UInt64 := do
   -- 1. Exercise EL2 CSPRNG HVC 11 (must succeed)
   let rng ← hvcRngBytes 16
   let tRng := rng.size == 16
-  -- 2. Exercise BIP39 standard test vector (16 zero bytes) + BIP86 Signet (coinType=1, hrp="tb")
+  -- 2. Exercise BIP39 standard test vector (16 zero bytes) + BIP86 Signet (coinType=1, hrp="tb") + UTXO/fee/Taproot sign
   let zero16 : ByteArray := ByteArray.mk (Array.replicate 16 0)
   let tDerive ← match BIP39.mnemonic zero16 with
     | .error e =>
       hvcLog s!"[WINNOW/ERR] mnemonic: {e.name}\n"
       pure false
     | .ok words =>
-      match deriveSignetTaprootAddress words 0 with
-      | .ok addr =>
-        hvcLog s!"[WINNOW/TEST] signet_addr={addr}\n"
-        pure (addr.startsWith "tb1p")
+      match deriveSignetAccount words with
       | .error err =>
-        hvcLog s!"[WINNOW/ERR] derive: {err}\n"
+        hvcLog s!"[WINNOW/ERR] acct: {err}\n"
         pure false
+      | .ok acct =>
+        match deriveSignetTaprootForAcct acct false 0, deriveSignetTaprootForAcct acct true 0 with
+        | .ok (_, addr, spk), .ok (_, _, chgSpk) =>
+          hvcLog s!"[WINNOW/TEST] signet_addr={addr}\n"
+          let sampleUtxoJson := "[{\"txid\":\"23f82536f271efa6195fe6a1f72518ea8907da5f3923219716bece34e99a381e\",\"vout\":1,\"status\":{\"confirmed\":true,\"block_height\":45186},\"value\":10000}]"
+          let parsedUtxos := parseUtxoList sampleUtxoJson false 0 spk
+          let fees := parseFeesJson "{\"fastestFee\":3,\"halfHourFee\":2,\"hourFee\":1,\"minimumFee\":1}" {}
+          let signOk ← match parsedUtxos, AddressDecoder.scriptPubKey addr .signet with
+            | [u], .ok destSpk =>
+              match selectSignetUtxos [u] destSpk chgSpk 2000 (fees.halfHrSatVb * 1000) with
+              | .ok (sel, feeSats, chgSats) =>
+                let rev : SignetReview :=
+                  { inputs := { destination := addr, amount := "2000", network := .signet }
+                    summary := { destination := addr, amount := 2000, fee := feeSats, feeRateMilli := 2000,
+                                 inputCount := sel.length, change := chgSats, locktimeLagsTip := false }
+                    destAddr := addr, destSpk := destSpk, amountSats := 2000, feeSats := feeSats,
+                    changeSats := chgSats, changeSpk := chgSpk, selected := sel }
+                match ← signAndBuildSignetTx words rev 335000 with
+                | .ok (txidHex, rawHex) =>
+                  hvcLog s!"[WINNOW/TEST] tx_sign_ok txid={txidHex.take 16} raw_bytes={rawHex.length / 2}\n"
+                  pure (txidHex.length == 64 && rawHex.length > 200)
+                | .error e =>
+                  hvcLog s!"[WINNOW/ERR] tx_sign: {e}\n"
+                  pure false
+              | .error e =>
+                hvcLog s!"[WINNOW/ERR] select: {e}\n"
+                pure false
+            | _, _ => pure false
+          pure (addr.startsWith "tb1p" && fees.fastestSatVb == 3 && signOk)
+        | .error err, _ | _, .error err =>
+          hvcLog s!"[WINNOW/ERR] derive: {err}\n"
+          pure false
   -- 3. Exercise View -> Wire rendering with Back to Silo injection
   let st ← initState
   let (_, wire) := viewWire st

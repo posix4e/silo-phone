@@ -7,6 +7,7 @@ import SiloEl2.WifiS2mpu
 import SiloEl2.WifiBoot
 import SiloEl2.Beeper
 import SiloEl2.VoiceCall
+import SiloEl2.WinnowHost
 
 /-! Cold-Reboot Encrypted Configuration Manager (`SILO_NV1` on LUN0 `klog` tail A/B slots). -/
 
@@ -51,6 +52,11 @@ structure NvCfg where
   lockdown : Bool := true
   airplane : Bool := false
   wifiEn   : Bool := true
+
+  signetRecvIdx  : UInt32 := 0
+  signetMnemonic : ByteArray := ByteArray.emptyWithCapacity 0
+  signetHost     : ByteArray := ByteArray.emptyWithCapacity 0
+  signetSpki     : ByteArray := ByteArray.emptyWithCapacity 0
 
 initialize loadedOkRef  : IO.Ref Bool   ← IO.mkRef false
 initialize scannedRef   : IO.Ref Bool   ← IO.mkRef false
@@ -125,12 +131,17 @@ def encodeNvCfg (c : NvCfg) : ByteArray := Id.run do
   b := pushBytesU16 b c.sipUser 64
   b := pushBytesU16 b c.sipPass 96
   b := pushBytesU16 b c.sipSpkiPin 32
+  b := pushU32Le b c.signetRecvIdx
+  b := pushBytesU16 b c.signetMnemonic 512
+  b := pushBytesU16 b c.signetHost 64
+  b := pushBytesU16 b c.signetSpki 32
   return b
 
 def decodeNvCfg (b : @& ByteArray) : Option NvCfg := do
   if b.size < 40 then none
   if SiloPlatform.read32Le b 0 != snvcMagic then none
-  if SiloPlatform.read16Le b 4 != snvcVersion then none
+  let ver := SiloPlatform.read16Le b 4
+  if ver != snvcVersion && ver != 2 then none
   let flags := SiloPlatform.read16Le b 6
   let wifiDevKey := SiloPlatform.read64Le b 8
   let beeperHostIp := SiloPlatform.read32Le b 16
@@ -151,7 +162,19 @@ def decodeNvCfg (b : @& ByteArray) : Option NvCfg := do
   let (sipDomain, o7) ← takeBytesU16 b o6 64
   let (sipUser, o8) ← takeBytesU16 b o7 64
   let (sipPass, o9) ← takeBytesU16 b o8 96
-  let (sipSpkiPin, _) ← takeBytesU16 b o9 32
+  let (sipSpkiPin, o10) ← takeBytesU16 b o9 32
+  -- Backwards-compatible with v1 snapshots that end right after sipSpkiPin
+  let (signetRecvIdx, signetMnemonic, signetHost, signetSpki) ←
+    if o10 == b.size then
+      some ((0 : UInt32), ByteArray.emptyWithCapacity 0, ByteArray.emptyWithCapacity 0, ByteArray.emptyWithCapacity 0)
+    else if o10 + 4 <= b.size then do
+      let sIdx := SiloPlatform.read32Le b o10
+      let (sMn, o11) ← takeBytesU16 b (o10 + 4) 512
+      let (sHost, o12) ← takeBytesU16 b o11 64
+      let (sSpki, _) ← takeBytesU16 b o12 32
+      some (sIdx, sMn, sHost, sSpki)
+    else
+      none
   some {
     wifiAutoJoin := (flags &&& 1) != 0
     wifiDevKey := wifiDevKey
@@ -181,6 +204,10 @@ def decodeNvCfg (b : @& ByteArray) : Option NvCfg := do
     lockdown := (flags &&& 32) != 0
     airplane := (flags &&& 64) != 0
     wifiEn := (flags &&& 128) != 0
+    signetRecvIdx := signetRecvIdx
+    signetMnemonic := signetMnemonic
+    signetHost := signetHost
+    signetSpki := signetSpki
   }
 
 /-- Derives a deterministic 64-bit `SILO_NV1` device key from the LUN0 GPT DiskGUID. -/
@@ -259,6 +286,7 @@ def saveSnapshot (scratchBase : UInt64)
   let (wAuto, wKey, wSsid, wPsk) ← WifiBoot.getSavedCreds
   let (bCfg, bTls, bHostIp, bWanIp, bPort, bPubHost, bPin, bTok) ← Beeper.exportPersistCfg
   let (sMode, sGwIp, sGwPort, sHost, sDom, sUser, sPass, sPin) ← VoiceCall.exportPersistCfg
+  let (sigMn, sigIdx, sigHost, sigSpki) ← WinnowHost.exportPersistCfg
   let cfg : NvCfg := {
     wifiAutoJoin := wAuto
     wifiDevKey := wKey
@@ -288,6 +316,10 @@ def saveSnapshot (scratchBase : UInt64)
     lockdown := lockdown
     airplane := airplane
     wifiEn := wifiEn
+    signetRecvIdx := sigIdx
+    signetMnemonic := sigMn
+    signetHost := sigHost
+    signetSpki := sigSpki
   }
   let pt := encodeNvCfg cfg
   if pt.size > Vault.nv1MaxPtBytes then
@@ -341,6 +373,7 @@ def applyToRuntime (scratchBase sharedBase : UInt64) (isStallion : Bool)
   if cfg.sipCfg then
     VoiceCall.importPersistCfg cfg.sipMode cfg.sipGwIp cfg.sipGwPort
       cfg.sipHost cfg.sipDomain cfg.sipUser cfg.sipPass cfg.sipSpkiPin
+  WinnowHost.importPersistCfg cfg.signetMnemonic cfg.signetRecvIdx cfg.signetHost cfg.signetSpki
   WifiBoot.setSavedCreds cfg.wifiAutoJoin cfg.wifiDevKey cfg.wifiSsid cfg.wifiPsk
   if cfg.wifiAutoJoin && cfg.wifiSsid.size > 0 && cfg.wifiEn && !cfg.airplane then
     let _ ← WifiBoot.joinWifiAndDhcp scratchBase isStallion wRef stRef cfg.wifiDevKey cfg.wifiSsid cfg.wifiPsk sharedBase
@@ -367,6 +400,8 @@ def statusString : BaseIO String := do
     " msg=" ++ err ++ "\n"
 
 def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
+  let testMnemonic := "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".toUTF8
+  let testPin : ByteArray := ByteArray.mk (Array.replicate 32 0xA5)
   let cfg : NvCfg := {
     wifiAutoJoin := true
     wifiDevKey := 0x1122334455667788
@@ -393,8 +428,25 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
     lockdown := true
     airplane := false
     wifiEn := true
+    signetRecvIdx := 7
+    signetMnemonic := testMnemonic
+    signetHost := "mempool.space".toUTF8
+    signetSpki := testPin
   }
   let pt := encodeNvCfg cfg
+  -- Verify backwards-compatibility with v1 snapshots truncated right after sipSpkiPin (no Winnow suffix)
+  let v1OnlySize := pt.size - (4 + 2 + testMnemonic.size + 2 + "mempool.space".toUTF8.size + 2 + testPin.size)
+  let v1Slice := Id.run do
+    let mut s := ByteArray.emptyWithCapacity v1OnlySize
+    for i in [:v1OnlySize] do
+      s := s.push (pt.get! i)
+    return s
+  let v1CompatOk := match decodeNvCfg v1Slice with
+    | some v1 =>
+      WifiWpa.bytesEq v1.wifiSsid cfg.wifiSsid &&
+      v1.signetMnemonic.size == 0 && v1.signetRecvIdx == 0 &&
+      v1.signetHost.size == 0 && v1.signetSpki.size == 0
+    | none => false
   let k := deriveNvKey 0x0102030405060708 0x1112131415161718
   let ok ←
     match Vault.sealNv1Block k 0xAA01 11 pt, Vault.sealNv1Block k 0xAA02 12 pt with
@@ -406,13 +458,27 @@ def selfTestNvConfig (scratchBase : UInt64) : BaseIO Bool := do
           WifiWpa.bytesEq dec.wifiSsid cfg.wifiSsid &&
           WifiWpa.bytesEq dec.beeperPubHost cfg.beeperPubHost &&
           WifiWpa.bytesEq dec.sipHost cfg.sipHost &&
-          dec.sipMode == 2 && dec.sipGwPort == 5061 && dec.vaultAttempts == 4
+          dec.sipMode == 2 && dec.sipGwPort == 5061 && dec.vaultAttempts == 4 &&
+          dec.signetRecvIdx == 7 &&
+          WifiWpa.bytesEq dec.signetMnemonic cfg.signetMnemonic &&
+          WifiWpa.bytesEq dec.signetHost cfg.signetHost &&
+          WifiWpa.bytesEq dec.signetSpki cfg.signetSpki
+        WinnowHost.importPersistCfg dec.signetMnemonic dec.signetRecvIdx dec.signetHost dec.signetSpki
+        let (exMn, exIdx, exHost, exSpki) ← WinnowHost.exportPersistCfg
+        let kvRtOk :=
+          WifiWpa.bytesEq exMn cfg.signetMnemonic &&
+          exIdx == 7 &&
+          WifiWpa.bytesEq exHost cfg.signetHost &&
+          WifiWpa.bytesEq exSpki cfg.signetSpki &&
+          WinnowHost.defaultMempoolSpkiPin.size == 32
+        -- Clean up QEMU test KV store before boot
+        WinnowHost.importPersistCfg (ByteArray.emptyWithCapacity 0) 0 (ByteArray.emptyWithCapacity 0) (ByteArray.emptyWithCapacity 0)
         let tampered := b12.set! 64 ((b12.get! 64) ^^^ 0xFF)
         let fallbackOk :=
           match pickNewestValid k (some (36869, b11)) (some (36868, tampered)) with
           | some (slotF, seqF, _, _) => slotF == 0 && seqF == 11
           | none => false
-        pure (fieldsOk && fallbackOk)
+        pure (fieldsOk && v1CompatOk && kvRtOk && fallbackOk)
       | none => pure false
     | _, _ => pure false
   Console.puts scratchBase "QEMU NvConfig   : "

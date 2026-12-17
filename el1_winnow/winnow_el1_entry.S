@@ -67,6 +67,10 @@ _el1_start:
     b 4b
 
 .Ljump_main:
+    adrp x0, _el1_vectors
+    add  x0, x0, :lo12:_el1_vectors
+    msr  vbar_el1, x0
+    isb
     mov x0, x20
     mov x1, x21
     mov x2, x22
@@ -75,4 +79,23 @@ _el1_start:
 
 6:
     wfe
+    b 6b
+
+.balign 2048
+_el1_vectors:
+    .rept 16
+    b .Lexc_trap
+    .balign 128
+    .endr
+
+.Lexc_trap:
+    sub sp, sp, #64
+    stp x0, x1, [sp, #0]
+    stp x19, x22, [sp, #16]
+    stp x23, x30, [sp, #32]
+    mrs x0, esr_el1
+    mrs x1, elr_el1
+    mrs x2, far_el1
+    mov x3, sp
+    bl winnow_el1_exc_panic
     b 6b

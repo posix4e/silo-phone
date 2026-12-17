@@ -314,6 +314,49 @@ static void append_u64(char * buf, int * pos, int cap, uint64_t v) {
     buf[*pos] = '\0';
 }
 
+static void append_hex64(char * buf, int * pos, int cap, uint64_t v) {
+    static const char hx[] = "0123456789abcdef";
+    append_str(buf, pos, cap, "0x");
+    int started = 0;
+    for (int i = 60; i >= 0; i -= 4) {
+        uint8_t d = (uint8_t)((v >> i) & 0xFULL);
+        if (d != 0u || started || i == 0) {
+            started = 1;
+            if (*pos + 1 < cap) buf[(*pos)++] = hx[d];
+        }
+    }
+    buf[*pos] = '\0';
+}
+
+extern uint8_t _el1_start[];
+void winnow_el1_exc_panic(uint64_t esr, uint64_t elr, uint64_t far, const uint64_t * regs) {
+    char msg[224];
+    int mp = 0;
+    uint64_t base = (uint64_t)(uintptr_t)_el1_start;
+    uint64_t lr = regs[5];
+    append_str(msg, &mp, (int)sizeof(msg), "[WINNOW/EXC] esr=");
+    append_hex64(msg, &mp, (int)sizeof(msg), esr);
+    append_str(msg, &mp, (int)sizeof(msg), " elr_off=");
+    append_hex64(msg, &mp, (int)sizeof(msg), elr >= base ? elr - base : elr);
+    append_str(msg, &mp, (int)sizeof(msg), " far=");
+    append_hex64(msg, &mp, (int)sizeof(msg), far);
+    append_str(msg, &mp, (int)sizeof(msg), " lr_off=");
+    append_hex64(msg, &mp, (int)sizeof(msg), lr >= base ? lr - base : lr);
+    append_str(msg, &mp, (int)sizeof(msg), " x0=");
+    append_hex64(msg, &mp, (int)sizeof(msg), regs[0]);
+    append_str(msg, &mp, (int)sizeof(msg), " x1=");
+    append_hex64(msg, &mp, (int)sizeof(msg), regs[1]);
+    append_str(msg, &mp, (int)sizeof(msg), " x19=");
+    append_hex64(msg, &mp, (int)sizeof(msg), regs[2]);
+    append_str(msg, &mp, (int)sizeof(msg), " x22=");
+    append_hex64(msg, &mp, (int)sizeof(msg), regs[3]);
+    append_str(msg, &mp, (int)sizeof(msg), "\n");
+    __asm__ __volatile__("dmb ish" ::: "memory");
+    (void)call_hvc(10ULL, (uint64_t)(uintptr_t)msg, (uint64_t)mp, 0ULL);
+    call_hvc(4, 0ULL, 0ULL, 0ULL);
+    for (;;) __asm__ __volatile__("wfe");
+}
+
 static void publish_fb_and_exit(volatile uint64_t * shm, const struct winnow_arena * a,
                                 int render_ok, uint64_t fast_mode,
                                 uint64_t act_id, uint64_t ret_val) {

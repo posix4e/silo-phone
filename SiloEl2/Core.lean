@@ -237,6 +237,9 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
   let rc ← Hal.callEl1 ctx.guestBase (ctx.guestBase + spOff) (ctx.scratchBase + 0x7F00)
     ctx.sharedBase ctx.guestBase (ctx.guestBase + Stage2.guestSize)
   let t1 ← Hal.timeMs
+  if ← WinnowHost.takeKvDirty then
+    let sv ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
+    Console.puts ctx.scratchBase ("HW NV1 WINNOW     : " ++ sv)
   Hal.dcacheCivac (ctx.sharedBase + 640) 64
   let actId    ← Hal.rd64 (ctx.sharedBase + 640)
   let actArg   ← Hal.rd64 (ctx.sharedBase + 648)
@@ -384,6 +387,9 @@ private def handleHotLoadedEl1 (ctx : HwDashCtx) (plen ehash : UInt64) : BaseIO 
   let rc ← Hal.callEl1 ctx.guestBase (ctx.guestBase + spOff) (ctx.scratchBase + 0x7F00)
     ctx.sharedBase ctx.guestBase (ctx.guestBase + Stage2.guestSize)
   let t1 ← Hal.timeMs
+  if ← WinnowHost.takeKvDirty then
+    let sv ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
+    Console.puts ctx.scratchBase ("HW NV1 WINNOW     : " ++ sv)
   let stAfter ← ctx.stRef.get
   let fbOk := stAfter.trapsFbAccepted - stBefore.trapsFbAccepted
   if fbOk > 0 then

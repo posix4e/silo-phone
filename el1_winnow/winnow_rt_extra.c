@@ -530,6 +530,52 @@ LEAN_EXPORT lean_obj_res winnow_hvc_signet_get(b_lean_obj_arg path) {
     return lean_mk_string_from_bytes((const char *)(nm + 64u), (size_t)rlen);
 }
 
+LEAN_EXPORT lean_obj_res winnow_hvc_signet_post(b_lean_obj_arg path, b_lean_obj_arg body) {
+    static char post_out[WINNOW_NET_MAX_RESP + 32u];
+    if (g_winnow_shared_base == 0u) return lean_mk_string("ERR:0:no_shm");
+    size_t plen = lean_string_byte_size(path);
+    size_t blen = lean_string_byte_size(body);
+    if (plen == 0u || plen > 512u || blen == 0u || blen > 1200u) {
+        return lean_mk_string("ERR:0:bad_len");
+    }
+    uintptr_t nm = g_winnow_shared_base + WINNOW_SHM_NET_OFF;
+    volatile uint32_t * hdr = (volatile uint32_t *)nm;
+    volatile uint8_t * pbuf = (volatile uint8_t *)(nm + 64u);
+    const char * ps = lean_string_cstr(path);
+    const char * bs = lean_string_cstr(body);
+    hdr[0] = 0u; hdr[1] = 0u; hdr[2] = (uint32_t)plen; hdr[3] = 0u;
+    for (size_t i = 0u; i < plen; i++) pbuf[i] = (uint8_t)ps[i];
+    for (size_t i = 0u; i < blen; i++) pbuf[plen + i] = (uint8_t)bs[i];
+    dcache_civac_range(nm, 64u + plen + blen);
+    uint64_t ok = winnow_hvc(HVC_WINNOW_NET, 2ULL, (uint64_t)plen, (uint64_t)blen);
+    dcache_civac_range(nm, 64u + WINNOW_NET_MAX_RESP);
+    uint32_t http_st = hdr[1];
+    uint32_t rlen = hdr[2];
+    uint32_t tls_err = hdr[3];
+    if (rlen > WINNOW_NET_MAX_RESP) rlen = WINNOW_NET_MAX_RESP;
+    size_t op = 0u;
+    if (ok != 0ULL && http_st >= 200u && http_st < 300u && rlen > 0u) {
+        post_out[op++] = 'O'; post_out[op++] = 'K'; post_out[op++] = ':';
+        for (size_t i = 0u; i < (size_t)rlen; i++) post_out[op++] = (char)pbuf[i];
+        return lean_mk_string_from_bytes(post_out, op);
+    }
+    post_out[op++] = 'E'; post_out[op++] = 'R'; post_out[op++] = 'R'; post_out[op++] = ':';
+    uint32_t code = (http_st > 0u) ? http_st : tls_err;
+    if (http_st == 0u) {
+        post_out[op++] = 'n'; post_out[op++] = 'e'; post_out[op++] = 't'; post_out[op++] = ':';
+    }
+    char tmp[16];
+    int tn = 0;
+    if (code == 0u) tmp[tn++] = '0';
+    else { uint32_t v = code; while (v > 0u && tn < 16) { tmp[tn++] = (char)('0' + (v % 10u)); v /= 10u; } }
+    while (tn > 0) post_out[op++] = tmp[--tn];
+    if (rlen > 0u) {
+        post_out[op++] = ':';
+        for (size_t i = 0u; i < (size_t)rlen; i++) post_out[op++] = (char)pbuf[i];
+    }
+    return lean_mk_string_from_bytes(post_out, op);
+}
+
 LEAN_EXPORT lean_obj_res winnow_hvc_request_exit_silo(void) {
     g_winnow_exit_requested = 1u;
     return lean_box(0);
@@ -589,6 +635,71 @@ double l_Float_ofScientific(lean_object * m_obj, uint8_t s, lean_object * e_obj)
 lean_object * l_Int_toNat(b_lean_obj_arg a) {
     int64_t v = lean_scalar_to_int64(a);
     return lean_box(v > 0 ? (size_t)v : 0u);
+}
+
+uint64_t lean_int64_of_int(b_lean_obj_arg a) {
+    return (uint64_t)lean_scalar_to_int64(a);
+}
+
+uint8_t lean_int64_dec_lt(uint64_t a, uint64_t b) {
+    return ((int64_t)a < (int64_t)b) ? 1u : 0u;
+}
+
+uint8_t lean_int64_dec_le(uint64_t a, uint64_t b) {
+    return ((int64_t)a <= (int64_t)b) ? 1u : 0u;
+}
+
+uint8_t l_ByteArray_isEmpty(b_lean_obj_arg b) {
+    return (lean_sarray_size(b) == 0u) ? 1u : 0u;
+}
+
+lean_object * l_Array_ofFn___redArg(lean_object * n_obj, lean_object * f) {
+    size_t n = lean_unbox(n_obj);
+    lean_dec(n_obj);
+    size_t bytes = sizeof(lean_array_object) + sizeof(lean_object *) * n;
+    lean_array_object * dst = (lean_array_object *)ln_uk_alloc_bytes(bytes);
+    dst->m_header.m_rc = 1;
+    dst->m_header.m_cs_sz = 0;
+    dst->m_header.m_other = 0;
+    dst->m_header.m_tag = LEAN_ARRAY_TAG;
+    dst->m_size = n;
+    dst->m_capacity = n;
+    for (size_t i = 0u; i < n; i++) {
+        lean_inc(f);
+        dst->m_data[i] = lean_apply_1(f, lean_box(i));
+    }
+    lean_dec(f);
+    return (lean_object *)dst;
+}
+
+lean_object * l_Array_insertIdxIfInBounds___redArg(lean_object * a, b_lean_obj_arg idx_obj, lean_object * v) {
+    size_t n = lean_array_size(a);
+    size_t idx = lean_is_scalar(idx_obj) ? lean_unbox(idx_obj) : (n + 1u);
+    if (idx > n) {
+        lean_dec(v);
+        return a;
+    }
+    size_t bytes = sizeof(lean_array_object) + sizeof(lean_object *) * (n + 1u);
+    lean_array_object * dst = (lean_array_object *)ln_uk_alloc_bytes(bytes);
+    dst->m_header.m_rc = 1;
+    dst->m_header.m_cs_sz = 0;
+    dst->m_header.m_other = 0;
+    dst->m_header.m_tag = LEAN_ARRAY_TAG;
+    dst->m_size = n + 1u;
+    dst->m_capacity = n + 1u;
+    for (size_t i = 0u; i < idx; i++) {
+        lean_object * e = lean_array_uget_borrowed(a, i);
+        lean_inc(e);
+        dst->m_data[i] = e;
+    }
+    dst->m_data[idx] = v;
+    for (size_t i = idx; i < n; i++) {
+        lean_object * e = lean_array_uget_borrowed(a, i);
+        lean_inc(e);
+        dst->m_data[i + 1u] = e;
+    }
+    lean_dec(a);
+    return (lean_object *)dst;
 }
 
 lean_object * l_Char_utf8Size(uint32_t c) {
@@ -808,81 +919,75 @@ lean_object * l_List_get_x21Internal___redArg(lean_object * def_val, b_lean_obj_
     return def_val;
 }
 
-lean_object * l_List_drop___redArg(b_lean_obj_arg n_obj, lean_object * xs) {
+lean_object * l_List_drop___redArg(b_lean_obj_arg n_obj, b_lean_obj_arg xs) {
     size_t n = lean_is_scalar(n_obj) ? lean_unbox(n_obj) : 0u;
-    lean_object * cur = xs;
+    lean_object * cur = (lean_object *)xs;
     while (n > 0u && !lean_is_scalar(cur)) {
-        lean_object * tail = lean_ctor_get(cur, 1);
-        lean_inc(tail);
-        lean_dec_ref(cur);
-        cur = tail;
+        cur = lean_ctor_get(cur, 1);
         n--;
     }
+    lean_inc(cur);
     return cur;
 }
 
 lean_object * l___private_Init_Data_List_Impl_0__List_takeTR_go___redArg(b_lean_obj_arg full, lean_object * xs, lean_object * n_obj, lean_object * acc) {
-    (void)full;
     size_t n = lean_is_scalar(n_obj) ? lean_unbox(n_obj) : 0u;
     lean_dec(n_obj);
     lean_object * cur = xs;
-    lean_object * rev = acc;
+    lean_object * arr = acc;
     while (n > 0u && !lean_is_scalar(cur)) {
         lean_object * h = lean_ctor_get(cur, 0);
         lean_object * t = lean_ctor_get(cur, 1);
         lean_inc(h);
         lean_inc(t);
         lean_dec_ref(cur);
-        lean_object * node = lean_alloc_ctor(1, 2, 0);
-        lean_ctor_set(node, 0, h);
-        lean_ctor_set(node, 1, rev);
-        rev = node;
+        arr = lean_array_push(arr, h);
         cur = t;
         n--;
     }
-    lean_dec(cur);
-    lean_object * out = lean_box(0);
-    while (!lean_is_scalar(rev)) {
-        lean_object * next = lean_ctor_get(rev, 1);
-        lean_ctor_set(rev, 1, out);
-        out = rev;
-        rev = next;
+    if (lean_is_scalar(cur)) {
+        lean_dec(arr);
+        lean_inc((lean_object *)full);
+        return (lean_object *)full;
     }
-    return out;
+    lean_dec(cur);
+    return lean_array_to_list(arr);
 }
 
 lean_object * l___private_Init_Data_List_Impl_0__List_eraseIdxTR_go___redArg(b_lean_obj_arg full, lean_object * xs, lean_object * idx_obj, lean_object * acc) {
-    (void)full;
     size_t idx = lean_is_scalar(idx_obj) ? lean_unbox(idx_obj) : (size_t)-1;
     lean_dec(idx_obj);
     lean_object * cur = xs;
-    lean_object * rev = acc;
-    size_t pos = 0u;
-    while (!lean_is_scalar(cur)) {
+    lean_object * arr = acc;
+    while (idx > 0u && !lean_is_scalar(cur)) {
         lean_object * h = lean_ctor_get(cur, 0);
         lean_object * t = lean_ctor_get(cur, 1);
-        lean_inc(t);
-        if (pos == idx) {
-            lean_dec_ref(cur);
-            cur = t;
-            break;
-        }
         lean_inc(h);
+        lean_inc(t);
         lean_dec_ref(cur);
+        arr = lean_array_push(arr, h);
+        cur = t;
+        idx--;
+    }
+    if (lean_is_scalar(cur)) {
+        lean_dec(arr);
+        lean_inc((lean_object *)full);
+        return (lean_object *)full;
+    }
+    lean_object * tail = lean_ctor_get(cur, 1);
+    lean_inc(tail);
+    lean_dec_ref(cur);
+    lean_object * out = tail;
+    size_t n = lean_array_size(arr);
+    for (size_t i = n; i > 0u; i--) {
+        lean_object * h = lean_array_uget_borrowed(arr, i - 1u);
+        lean_inc(h);
         lean_object * node = lean_alloc_ctor(1, 2, 0);
         lean_ctor_set(node, 0, h);
-        lean_ctor_set(node, 1, rev);
-        rev = node;
-        cur = t;
-        pos++;
+        lean_ctor_set(node, 1, out);
+        out = node;
     }
-    lean_object * out = cur;
-    while (!lean_is_scalar(rev)) {
-        lean_object * next = lean_ctor_get(rev, 1);
-        lean_ctor_set(rev, 1, out);
-        out = rev;
-        rev = next;
-    }
+    lean_dec(arr);
     return out;
 }
 

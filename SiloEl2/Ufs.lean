@@ -1612,11 +1612,12 @@ def promoteHsGearDiag (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (refBufPa
     " rs=" ++ Console.hex64Str rsel.toUInt64 ++
     " p140=" ++ Console.hex64Str p140.toUInt64
   let cands : List (UInt64 × UInt64 × UInt64 × UInt64) :=
-    [(4, 2, 0x11, 1), (3, 2, 0x11, 3), (3, 1, 0x11, 3), (1, 2, 0x11, 3), (1, 1, 0x11, 3)]
+    [(4, 2, 0x11, 1), (3, 2, 0x11, 3), (3, 1, 0x11, 3), (1, 2, 0x11, 3), (1, 1, 0x11, 3), (1, 1, 0x44, 3)]
   for (gear, ser, pwr, adapt) in cands do
     if gear <= maxG then
       let gr ← setHsGearEx false gear ser pwr adapt
-      let tag := " g" ++ Nat.repr gear.toNat ++ "s" ++ Nat.repr ser.toNat ++ "="
+      let tag := " g" ++ Nat.repr gear.toNat ++ "s" ++ Nat.repr ser.toNat ++
+        (if pwr == 0x44 then "a" else "") ++ "="
       if (gr >>> 63) == 1 then
         let nop ← nopPingProbe arena
         if (nop >>> 32) == 1 then
@@ -1629,9 +1630,23 @@ def promoteHsGearDiag (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (refBufPa
             else
               diag := diag ++ tag ++ "hash"
           else
-            diag := diag ++ tag ++ "rd:" ++ Console.hex64Str rd
+            let uecPa ← hciRd32 false regUecpa
+            let uecDl ← hciRd32 false regUecdl
+            diag := diag ++ tag ++ "rd:" ++ Console.hex64Str rd ++
+              "(pa:" ++ Console.hex64Str uecPa.toUInt64 ++ ",dl:" ++ Console.hex64Str uecDl.toUInt64 ++ ")"
         else
-          diag := diag ++ tag ++ "nop:" ++ Console.hex64Str nop
+          let uecPa ← hciRd32 false regUecpa
+          let uecDl ← hciRd32 false regUecdl
+          let uecN  ← hciRd32 false regUecn
+          let uecT  ← hciRd32 false regUect
+          let uecD  ← hciRd32 false regUecdme
+          diag := diag ++ tag ++ "nop:" ++ Console.hex64Str nop ++
+            "(gr:" ++ Console.hex64Str gr ++
+            ",pa:" ++ Console.hex64Str uecPa.toUInt64 ++
+            ",dl:" ++ Console.hex64Str uecDl.toUInt64 ++
+            ",n:" ++ Console.hex64Str uecN.toUInt64 ++
+            ",t:" ++ Console.hex64Str uecT.toUInt64 ++
+            ",d:" ++ Console.hex64Str uecD.toUInt64 ++ ")"
       else
         let uecPa ← hciRd32 false regUecpa
         let uecDl ← hciRd32 false regUecdl

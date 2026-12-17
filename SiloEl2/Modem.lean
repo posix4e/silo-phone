@@ -1,13 +1,19 @@
 import SiloEl2.Hal
 import SiloEl2.Console
 import SiloEl2.ModemPcie
+import SiloEl2.ModemFs
 import SiloEl2.Ufs
 import SiloEl2.Ext4
 import SiloEl2.WifiS2mpu
+import SiloEl2.WifiKexec
 import SiloEl2.Fdt
+import SiloEl2.Touch
+import SiloEl2.Power
+import SiloEl2.Usb
 
 /-! Pure Lean 4 Exynos 5400 5G Modem Lifecycle Orchestrator (`S2MPU_HSI1`, `s5910` SPMI,
-    PCIe0 Gen1 L0, Inbound SHMEM/MSI, `SIM_DET`, `modem_a` GPT probe, and UI status). -/
+    PCIe0 Gen1 L0, Inbound SHMEM/MSI, UDL, `PKTPROC` UL/DL, 24B Exynos `SIT` RIL + PDP,
+    `rmnet0` L2<->L3 bridge, and automatic Wi-Fi -> LTE routing). -/
 
 namespace SiloEl2
 
@@ -16,11 +22,23 @@ namespace Modem
 def modemDmaBase      : UInt64 := 0x84200000
 def modemStageBufPa   : UInt64 := 0x84280000
 def modemShmemGb3Base : UInt64 := 0xE8000000
+def modemPktprocUlBase : UInt64 := 0xE9C00000
 def modemIpcShmemBase : UInt64 := 0xEA400000
+def modemMsiRmemBase  : UInt64 := 0xF6200000
 def modemSmpt0Pa      : UInt64 := 0x84490000
 def modemSmpt1Pa      : UInt64 := 0x84492000
 def modemExt4WorkPa   : UInt64 := 0x84420000
+def modemUfsStagePa   : UInt64 := 0x84440000 -- 256 KiB inside UFS S2MPU 0x84400000..0x84480000
 def modemStage1Bl1Len : UInt32 := 0x0000B400 -- 46,080 B signed Stage-1 BL1 slice inside TOC[1] BOOT
+
+-- Disjoint cached RAM staging buffers (`0x86000000..0x86CFFFFF`)
+def rfCfgRawPa        : UInt64 := 0x86000000
+def rfCfgRawMax       : UInt64 := 0x00800000 -- 8 MiB
+def rfCfgGzPa         : UInt64 := 0x86800000
+def rfCfgGzMax        : UInt64 := 0x00400000 -- 4 MiB
+def udlFramePa        : UInt64 := 0x86C00000 -- 64 KiB UDL / FMT scratch
+def fwStreamPa        : UInt64 := 0x86C80000 -- 256 KiB UFS prefetch cache for MAIN
+def fwStreamChunkSz   : UInt64 := 0x00040000 -- 256 KiB
 
 abbrev SimStatus := UInt8
 
@@ -39,6 +57,14 @@ def simStatusStr (s : SimStatus) : String :=
   else if s == simReady then "ready"
   else "unknown"
 
+structure TocEntry where
+  name  : String := ""
+  bOff  : UInt32 := 0
+  mOff  : UInt32 := 0
+  size  : UInt32 := 0
+  crc   : UInt32 := 0
+  deriving Inhabited
+
 structure ModemToc where
   valid    : Bool   := false
   bootOff  : UInt32 := 0
@@ -51,6 +77,7 @@ structure ModemToc where
   vssSize  : UInt32 := 0
   infoOff  : UInt32 := 0
   infoSize : UInt32 := 0
+  entries  : List TocEntry := []
   deriving Nonempty
 
 structure ModemState where
@@ -77,25 +104,50 @@ structure ModemState where
   deriving Nonempty
 
 initialize modemRef : IO.Ref ModemState ← IO.mkRef {}
+initialize isStallionRef : IO.Ref Bool ← IO.mkRef false
+initialize fdtInfoRef : IO.Ref Fdt.FdtInfo ← IO.mkRef {}
 
-/-! ## SIT (Samsung IPC Tunnel) & RMNET IP Data Plane (Cleanly Separable from Wi-Fi) -/
+def setBoardContext (isStallion : Bool) (fdt : Fdt.FdtInfo) : BaseIO Unit := do
+  isStallionRef.set isStallion
+  fdtInfoRef.set fdt
 
-def sipc5StartMask          : UInt8  := 0xF0
-def sipc5FmtChannel         : UInt8  := 0xEB
-def sipc5RawChBase          : UInt8  := 0x0A -- rmnet0 = 0x0A + cid
+/-! ## Exynos 5400 `SHMEM_IPC`, `STD_UDL`, `PKTPROC` & 24B `SIT` Protocol -/
+
+def exynosFmtCh0            : UInt8  := 245
+def exynosFmtCh1            : UInt8  := 246
+def exynosBootCh            : UInt8  := 241
+def exynosPdpChBase         : UInt8  := 180 -- EXYNOS_CH_EX_ID_PDP_0 = 181..211 (180 + cid)
+
 def sitMsgTypeReq           : UInt8  := 0x00
 def sitMsgTypeRsp           : UInt8  := 0x01
 def sitMsgTypeInd           : UInt8  := 0x02
 
-def sitGetSimStatus         : UInt16 := 0x0001
-def sitGetImei              : UInt16 := 0x0015
-def sitSetRadioPower        : UInt16 := 0x0017
-def sitSetupDataCall        : UInt16 := 0x001B
-def sitGetDataCallList      : UInt16 := 0x001C
-def sitDeactivateDataCall   : UInt16 := 0x001D
-def sitIndSimStatusChanged  : UInt16 := 0x03E9
+-- Verified Exynos 5400 SIT message IDs (`SiloModemControl.lean`)
+def sitGetSimStatus         : UInt16 := 0x0200
+def sitSetUiccSub           : UInt16 := 0x0249
+def sitSetupDataCall        : UInt16 := 0x0600
+def sitGetDataCallList      : UInt16 := 0x0602
+def sitSetIaApn             : UInt16 := 0x0603
+def sitSetMobileData        : UInt16 := 0x0625
+def sitGetPsRegState        : UInt16 := 0x0701
+def sitGetSignal            : UInt16 := 0x0704
+def sitSetPsService         : UInt16 := 0x0710
+def sitSetPrefData          : UInt16 := 0x0740
+def sitSetAllowedNtw        : UInt16 := 0x074F
+def sitSetRadioPower        : UInt16 := 0x0800
+def sitSetScreenState       : UInt16 := 0x0902
+def sitIndNitzTime          : UInt16 := 0x0905
+def sitIndSignalFlood       : UInt16 := 0x0906
+def sitSetDevInfo           : UInt16 := 0x0922
+def sitSetUnsolFilter       : UInt16 := 0x0928
+def sitSetModemsConfig      : UInt16 := 0x093F
+def sitSetApSystemTime      : UInt16 := 0x0949
+def sitGetNitzTime          : UInt16 := 0x0955
+def sitOemSetCarrierCfg     : UInt16 := 0x4600
+def sitOemInd4601           : UInt16 := 0x4601
+def sitOemSetSgcVal         : UInt16 := 0x4605
 
--- Exynos `s5400` SHMEM_IPC (`0xEA400000`) & PKTPROC (`0xE8000000`) offsets from `stallion` FDT `/cpif`
+-- Exynos `s5400` SHMEM_IPC (`0xEA400000`) & PKTPROC (`0xE8000000`) offsets
 def shmemFmtHtOff           : UInt64 := 0x0008
 def shmemRawHtOff           : UInt64 := 0x0018
 def shmemFmtTxBaseOff       : UInt64 := 0x1000
@@ -105,7 +157,6 @@ def shmemRawTxBaseOff       : UInt64 := 0x3000
 def shmemRawRxBaseOff       : UInt64 := 0x200000
 def shmemRawTxQSize         : UInt64 := 0x1FD000
 def shmemRawRxQSize         : UInt64 := 0x200000
-def pktprocUlOff            : UInt64 := 0x1C00000
 
 abbrev NetRoute := UInt8
 
@@ -117,6 +168,9 @@ structure RmnetState where
   up            : Bool      := false
   radioOn       : Bool      := false
   cid           : UInt8     := 0
+  slot          : UInt8     := 1 -- 0=SIM0(ch245,cid1), 1=eSIM1(ch246,cid17)
+  regState      : UInt8     := 0
+  rat           : UInt8     := 0
   ipv4Be        : UInt32    := 0
   dnsBe         : UInt32    := 0
   mtu           : UInt16    := 1420
@@ -130,6 +184,28 @@ structure RmnetState where
   deriving Nonempty
 
 initialize rmnetRef : IO.Ref RmnetState ← IO.mkRef {}
+
+private structure IpcSeqState where
+  udlFrameSeq : UInt16 := 0
+  udlChSeq    : UInt8  := 0
+  fmtFrameSeq : UInt16 := 0
+  fmtChSeq    : UInt8  := 0
+  dlDone0     : UInt32 := 0
+  dlDone1     : UInt32 := 0
+  dlDone2     : UInt32 := 0
+  dlDone3     : UInt32 := 0
+  deriving Nonempty
+
+initialize ipcSeqRef : IO.Ref IpcSeqState ← IO.mkRef {}
+initialize seen4601MaskRef : IO.Ref UInt8 ← IO.mkRef 0
+initialize simCarrier0Ref : IO.Ref String ← IO.mkRef ""
+initialize simCarrier1Ref : IO.Ref String ← IO.mkRef ""
+initialize carrierShaRef : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
+
+def sitOemInd4602      : UInt16 := 0x4602
+def sitSetSimCardPower : UInt16 := 0x024C
+def sitSetDataProfile  : UInt16 := 0x0613
+def sitSetStackStatus  : UInt16 := 0x080F
 
 def selectActiveRoute (wifiUp rmnetUp : Bool) : NetRoute :=
   if wifiUp then routeWifi
@@ -165,79 +241,155 @@ private def readLe32At (b : @& ByteArray) (off : Nat) : UInt32 :=
     ((b[off + 2]).toUInt32 <<< 16) ||| ((b[off + 3]).toUInt32 <<< 24)
   else 0
 
-/-- Encodes a 12-byte Samsung SIT (`mif,protocol=1`, `ipc_version=0x32`) message + payload. -/
-def buildSitMsg (msgId token : UInt16) (msgType : UInt8) (payload : @& ByteArray) : ByteArray := Id.run do
-  let totalLen : UInt16 := (12 + payload.size).toUInt16
-  let mut out := ByteArray.emptyWithCapacity (12 + payload.size)
+private def readBe32At (b : @& ByteArray) (off : Nat) : UInt32 :=
+  if h : off + 3 < b.size then
+    ((b[off]).toUInt32 <<< 24) ||| ((b[off + 1]).toUInt32 <<< 16) |||
+    ((b[off + 2]).toUInt32 <<< 8) ||| (b[off + 3]).toUInt32
+  else 0
+
+@[inline]
+private def exynosPad8 (len : UInt32) : UInt32 :=
+  let r := len &&& 7
+  if r == 0 then 0 else 8 - r
+
+@[inline]
+private def circSpace (qsize head tail : UInt32) : UInt32 :=
+  if qsize == 0 || head >= qsize || tail >= qsize then 0
+  else
+    let used := if head >= tail then head - tail else (qsize - tail) + head
+    if used + 1 >= qsize then 0 else qsize - used - 1
+
+@[inline]
+private def circUsage (qsize head tail : UInt32) : UInt32 :=
+  if qsize == 0 || head >= qsize || tail >= qsize then 0
+  else if head >= tail then head - tail
+  else (qsize - tail) + head
+
+@[inline]
+private def circAdvance (qsize ptr delta : UInt32) : UInt32 :=
+  if qsize == 0 || ptr >= qsize || delta >= qsize then 0
+  else
+    let s := ptr + delta
+    if s >= qsize then s - qsize else s
+
+@[inline]
+private def udlCmdPair (opKind stageId isBoot : UInt32) : UInt64 :=
+  let s4 := (stageId <<< 4) &&& 0xFFFFFFFF
+  if opKind == 0 then
+    let req := if stageId == 0xF then 0xA400 else 0xA100 ||| (s4 &&& 0xFFF0)
+    let exp := if stageId == 0xF then 0xC400 else 0xC100 ||| (s4 &&& 0xFFF0)
+    (exp.toUInt64 <<< 32) ||| req.toUInt64
+  else if opKind == 1 then
+    let req := 0xA10B ||| (s4 &&& 0xFFF0)
+    let exp := 0xC10B ||| (s4 &&& 0xFFF0)
+    (exp.toUInt64 <<< 32) ||| req.toUInt64
+  else if opKind == 2 then
+    let req := 0xA301 ||| (s4 &&& 0xFFF0)
+    let exp := 0xC300 ||| (s4 &&& 0xFFF0)
+    (exp.toUInt64 <<< 32) ||| req.toUInt64
+  else if opKind == 3 then
+    let req := if isBoot != 0 then 0xA00B ||| (s4 &&& 0x5FF0) else 0xA10D ||| (s4 &&& 0x5EF0)
+    let exp := if isBoot != 0 then 0xC00B ||| (s4 &&& 0x3FF0) else 0xC10D ||| (s4 &&& 0x3EF0)
+    (exp.toUInt64 <<< 32) ||| req.toUInt64
+  else 0
+
+/-- Encodes a 12-byte Exynos Link Header (`0xABCD` LE) + 12-byte RCM REQ (`type=0`) + payload (`24B + pay`). -/
+def buildExynosSitReq (ch : UInt8) (fseq : UInt16) (cseq : UInt8)
+    (msgId : UInt16) (token : UInt32) (payload : @& ByteArray) : ByteArray := Id.run do
+  let rcmLen : UInt16 := (12 + payload.size).toUInt16
+  let flen : UInt16 := (24 + payload.size).toUInt16
+  let mut out := ByteArray.emptyWithCapacity flen.toNat
+  -- 12 B Exynos link header
+  out := pushLe16Modem out 0xABCD
+  out := pushLe16Modem out fseq
+  out := pushLe16Modem out 0xC000
+  out := pushLe16Modem out flen
+  out := (((out.push ch).push cseq).push 0).push 0
+  -- 12 B RCM REQ header: <BBHHIBB
+  out := (out.push sitMsgTypeReq).push 0
   out := pushLe16Modem out msgId
-  out := pushLe16Modem out token
-  out := (out.push msgType).push 0
-  out := pushLe16Modem out totalLen
-  out := pushLe32Modem out 0
+  out := pushLe16Modem out rcmLen
+  out := pushLe32Modem out token
+  out := (out.push 0).push 0
   for h : i in [:payload.size] do
     out := out.push payload[i]
   return out
 
-/-- Parses a 12-byte Samsung SIT message header -> `(msgId, token, msgType, totalLen, status)`. -/
-def parseSitMsgHdr (pkt : @& ByteArray) : Option (UInt16 × UInt16 × UInt8 × UInt16 × UInt32) :=
-  if pkt.size < 12 then none
-  else
-    let msgId   := readLe16At pkt 0
-    let token   := readLe16At pkt 2
-    let msgType := pkt.get! 4
-    let len16   := readLe16At pkt 6
-    let status  := readLe32At pkt 8
-    if len16.toNat < 12 || len16.toNat > pkt.size then none
-    else some (msgId, token, msgType, len16, status)
-
-/-- Encodes a 4-byte SIPC5 link-layer frame (`0xF0`, `len LE16`, `ch`) + payload. -/
-def buildSipc5Frame (ch : UInt8) (payload : @& ByteArray) : ByteArray := Id.run do
-  let totalLen := 4 + payload.size
-  let mut out := ByteArray.emptyWithCapacity totalLen
-  out := out.push sipc5StartMask
-  out := pushLe16Modem out totalLen.toUInt16
-  out := out.push ch
+/-- Builds an unaligned 12-byte Exynos Link frame (`0xABCD`) wrapping arbitrary raw payload (e.g. UDL / raw IPv4). -/
+def buildExynosLinkFrame (ch : UInt8) (fseq : UInt16) (cseq : UInt8) (payload : @& ByteArray) : ByteArray := Id.run do
+  let flen : UInt16 := (12 + payload.size).toUInt16
+  let mut out := ByteArray.emptyWithCapacity flen.toNat
+  out := pushLe16Modem out 0xABCD
+  out := pushLe16Modem out fseq
+  out := pushLe16Modem out 0xC000
+  out := pushLe16Modem out flen
+  out := (((out.push ch).push cseq).push 0).push 0
   for h : i in [:payload.size] do
     out := out.push payload[i]
   return out
 
-/-- Parses a 4-byte SIPC5 frame -> `(channel, payload)`. -/
-def parseSipc5Frame (frame : @& ByteArray) : Option (UInt8 × ByteArray) :=
-  if frame.size < 4 then none
+/-- Parses a 12-byte Exynos Link frame (`0xABCD`) -> `(ch, payload)`. -/
+def parseExynosLinkFrame (frame : @& ByteArray) : Option (UInt8 × ByteArray) :=
+  if frame.size < 12 then none
   else
-    let cfg := frame.get! 0
-    if (cfg &&& 0xF0) != sipc5StartMask then none
-    else
-      let totalLen := (readLe16At frame 1).toNat
-      let ch := frame.get! 3
-      if totalLen < 4 || totalLen > frame.size then none
-      else some (ch, extractBytes frame 4 totalLen)
+    let sync := readLe16At frame 0
+    let flen := readLe16At frame 6
+    if sync != 0xABCD || flen.toNat < 12 || flen.toNat > frame.size then none
+    else some (frame.get! 8, extractBytes frame 12 flen.toNat)
 
-/-- Parses `SIT_GET_SIM_STATUS` response payload (`card_state`, `app_state`) cleanly distinguishing
-    "no SIM present" vs "PIN locked" vs "SIM ready". -/
+/-- Parses 12-byte Exynos RCM RESP (`type=1`) header -> `(msgId, rcmLen, token, err, payload)`. -/
+def parseExynosRcmResp (rcm : @& ByteArray) : Option (UInt16 × UInt16 × UInt32 × UInt8 × ByteArray) :=
+  if rcm.size < 12 then none
+  else
+    let rtype  := rcm.get! 0
+    let msgId  := readLe16At rcm 2
+    let rcmLen := readLe16At rcm 4
+    let token  := readLe32At rcm 6
+    let err    := rcm.get! 10
+    if rcmLen.toNat < 12 || rcmLen.toNat > rcm.size then none
+    else if rtype != sitMsgTypeRsp then none
+    else some (msgId, rcmLen, token, err, extractBytes rcm 12 rcmLen.toNat)
+
+/-- Classifies `SIT_GET_SIM_STATUS (0x0200)` RESP payload (`rx[24..]`, matches `modem_ctl.py:decode_sim_status`). -/
 def parseSitSimStatusRsp (sitPayload : @& ByteArray) : SimStatus :=
-  if sitPayload.size < 2 then simNoSim
+  if sitPayload.size < 3 then simUnknown
   else
-    let cardState := sitPayload.get! 0 -- 0=ABSENT, 1=PRESENT, 2=ERROR
-    let appState  := sitPayload.get! 1 -- 0=UNKNOWN, 1=DETECTED, 2=PIN, 3=PUK, 5=READY
+    let rawCs := sitPayload.get! 0
+    let numApps := sitPayload.get! 2
+    let cardState : UInt8 := if rawCs == 3 then 1 else rawCs
+    let effApps : UInt8 := if rawCs == 3 then 0 else numApps
     if cardState == 0 || cardState == 2 then simNoSim
-    else if appState == 2 || appState == 3 then simPinLocked
-    else if cardState == 1 && appState == 5 then simReady
-    else simNoSim
+    else if (cardState == 1 || cardState == 4) && effApps >= 1 && sitPayload.size >= 66 then
+      let appState := sitPayload.get! 4
+      let pin1St   := sitPayload.get! 60
+      if appState == 5 || pin1St == 3 || pin1St == 2 then simReady
+      else if appState == 2 || pin1St == 1 || pin1St == 4 then simPinLocked
+      else simReady
+    else if cardState == 1 || cardState == 4 then
+      if effApps == 0 then simNoSim else simReady
+    else simUnknown
 
-/-- Parses `SIT_SETUP_DATA_CALL` response (`cid`, `status`, `ipv4Be`, `dnsBe`). -/
-def parseSitDataCallRsp (sitPayload : @& ByteArray) : Option (UInt8 × UInt32 × UInt32) :=
-  if sitPayload.size < 10 then none
+def classifyHardwareSimDet (simDetWord : UInt64) (sitSimRsp : Option ByteArray) : SimStatus :=
+  match sitSimRsp with
+  | some p => parseSitSimStatusRsp p
+  | none =>
+    let eseEn := (simDetWord &&& 0x3) == 0x3
+    if eseEn then simEseReady else simNoSim
+
+/-- Parses `SIT_SETUP_DATA_CALL (0x0600)` RESP payload (`sit_pdp_data_call_item` at `+24`) -> `(cid, ipv4Be, dnsBe)`.
+    Layout: `+0 status(u16LE), +2 cid(u8), +3 active(u8), +4 pdpType(u8), +5..8 ipv4(BE),
+    +25 dnsType(u8), +26..29 dns_v4[0](BE)`. Falls back to `1.1.1.1` if carrier omits DNSv4. -/
+def parseSitDataCallRsp (p : @& ByteArray) : Option (UInt8 × UInt32 × UInt32) :=
+  if p.size < 67 then none
   else
-    let cid := sitPayload.get! 0
-    let active := sitPayload.get! 1
-    let ipBe :=
-      ((sitPayload.get! 2).toUInt32 <<< 24) ||| ((sitPayload.get! 3).toUInt32 <<< 16) |||
-      ((sitPayload.get! 4).toUInt32 <<< 8)  ||| (sitPayload.get! 5).toUInt32
-    let dnsBe :=
-      ((sitPayload.get! 6).toUInt32 <<< 24) ||| ((sitPayload.get! 7).toUInt32 <<< 16) |||
-      ((sitPayload.get! 8).toUInt32 <<< 8)  ||| (sitPayload.get! 9).toUInt32
-    if active == 0 || ipBe == 0 then none
+    let status  := readLe16At p 0
+    let cid     := p.get! 2
+    let pdpType := p.get! 4
+    let ipBe    := readBe32At p 5
+    let dnsType := p.get! 25
+    let dnsRaw  := if dnsType == 1 || dnsType == 3 then readBe32At p 26 else 0
+    let dnsBe   := if dnsRaw != 0 then dnsRaw else 0x01010101
+    if status != 0 || (pdpType != 1 && pdpType != 3) || ipBe == 0 then none
     else some (cid, ipBe, dnsBe)
 
 /-- Strips 14-byte Ethernet II (`0x0800` IPv4) header for raw-IP `rmnet0` TX. -/
@@ -245,7 +397,10 @@ def rmnetStripEthToIpv4 (eth : @& ByteArray) : Option ByteArray :=
   if eth.size < 34 then none
   else if eth.get! 12 != 0x08 || eth.get! 13 != 0x00 then none
   else if (eth.get! 14 &&& 0xF0) != 0x40 then none
-  else some (extractBytes eth 14 eth.size)
+  else
+    let ipTot := ((eth.get! 16).toNat <<< 8) ||| (eth.get! 17).toNat
+    if ipTot < 20 || ipTot > 1500 || 14 + ipTot > eth.size then none
+    else some (extractBytes eth 14 (14 + ipTot))
 
 /-- Wraps a raw IPv4 packet from `rmnet0` into a synthetic 802.3 frame so `Beeper`/`VoiceCall`/`Tls13`
     can consume cellular IP traffic uniformly without touching Wi-Fi driver paths. -/
@@ -268,7 +423,9 @@ def rmnetWrapIpv4ToEth (ipv4 : @& ByteArray) (dstMacHi dstMacLo srcMacHi srcMacL
 def isRmnetReady : BaseIO Bool := do
   let m ← modemRef.get
   let r ← rmnetRef.get
-  return m.cellEn && m.pcieUp && m.fwStage >= 3 && r.up && r.simStatus == simReady && r.ipv4Be != 0
+  return m.cellEn && m.pcieUp && m.fwStage >= 4 && r.up && r.simStatus == simReady && r.ipv4Be != 0
+
+/-! ## Hardware `PKTPROC` UL TX & `PKTPROC` DL / `RAW_RXQ` RX -/
 
 def rmnetTxIpPacket (isQemuVirt : Bool) (ipv4 : @& ByteArray) : BaseIO Bool := do
   if ipv4.size < 20 || ipv4.size > 1500 then return false
@@ -276,30 +433,146 @@ def rmnetTxIpPacket (isQemuVirt : Bool) (ipv4 : @& ByteArray) : BaseIO Bool := d
   let r ← rmnetRef.get
   if !m.cellEn || !m.pcieUp || m.fwStage < 3 || !r.up || r.simStatus != simReady then
     return false
-  let sipcFrame := buildSipc5Frame (sipc5RawChBase + r.cid) ipv4
   if isQemuVirt then
     rmnetRef.set { r with txPkts := r.txPkts + 1, txSeq := r.txSeq + 1 }
     return true
-  -- Stage raw SIPC5/RMNET frame into SHMEM_IPC `raw_txq` (`0xEA403000`) & ring AP2CP doorbell
-  let htPa := modemIpcShmemBase + shmemRawHtOff
-  let head ← Hal.rd32LeMem htPa
-  let tail ← Hal.rd32LeMem (htPa + 4)
-  let qBase := modemIpcShmemBase + shmemRawTxBaseOff
-  let hOff := head.toUInt64 % shmemRawTxQSize
-  if hOff + sipcFrame.size.toUInt64 <= shmemRawTxQSize && head != tail + shmemRawTxQSize.toUInt32 then
-    Hal.writeBytes (qBase + hOff) sipcFrame 0 sipcFrame.size.toUInt32
-    Hal.dcacheCivac (qBase + hOff) ((sipcFrame.size.toUInt64 + 63) &&& (~~~(63 : UInt64)))
-    Hal.wr32LeMem htPa ((hOff + sipcFrame.size.toUInt64).toUInt32)
-    Hal.dcacheCivac htPa 64
-    ModemPcie.modemWriteBar0 ModemPcie.modemBar0DbOff.toUInt32 ModemPcie.ap2cpIntMsg
-    rmnetRef.set { r with txPkts := r.txPkts + 1, txSeq := r.txSeq + 1 }
-    return true
-  return false
+  let ipcMagic ← Hal.rd32LeMem modemIpcShmemBase
+  if ipcMagic != 0x000000AA then return false
+  let chId : UInt32 := exynosPdpChBase.toUInt32 + r.cid.toUInt32
+  let qIdx : UInt32 := if ipv4.size <= 948 then 0 else 1
+  let ulInfoPa := modemPktprocUlBase
+  Hal.dcacheCivac ulInfoPa 0x1000
+  let info0 ← Hal.rd32LeMem ulInfoPa
+  let endOwner := (info0 >>> 24) &&& 1
+  let qBase : UInt64 := if qIdx == 0 then 2 else 7
+  let numDesc ← Hal.rd32LeMem (ulInfoPa + (qBase + 1) * 4)
+  let fore    ← Hal.rd32LeMem (ulInfoPa + (qBase + 3) * 4)
+  let rear    ← Hal.rd32LeMem (ulInfoPa + (qBase + 4) * 4)
+  let expNd : UInt32 := if qIdx == 0 then 1760 else 880
+  if numDesc != expNd || fore >= numDesc || rear >= numDesc then return false
+  let nextFore := (fore + 1) % numDesc
+  if nextFore == rear then return false
+  let slotSz : UInt64 := if qIdx == 0 then 1024 else 2048
+  let buffBaseAp : UInt64 := ulInfoPa + (if qIdx == 0 then 0x00090000 else 0x00248000)
+  let buffAp := buffBaseAp + fore.toUInt64 * slotSz
+  let buffCp : UInt32 := (if qIdx == 0 then 0x21C90000 else 0x21E48000) + fore * slotSz.toUInt32
+  let plen := ipv4.size.toUInt32
+  Hal.writeBytes buffAp ipv4 0 plen
+  Hal.memzero (buffAp + plen.toUInt64) 76
+  let bCbase := buffAp &&& (~~~(63 : UInt64))
+  let bCend := (buffAp + plen.toUInt64 + 76 + 63) &&& (~~~(63 : UInt64))
+  Hal.dcacheClean bCbase (bCend - bCbase)
+  let descBaseAp : UInt64 := ulInfoPa + (if qIdx == 0 then 0x1000 else 0xEC00)
+  let descAp := descBaseAp + fore.toUInt64 * 32
+  let w0 := (plen + 76) &&& 0xFFFFF
+  let w4 : UInt32 := if endOwner == 0 then 1 else 0
+  let w5 : UInt32 := (chId &&& 0xFF) <<< 8
+  Hal.wr32LeMem (descAp + 0) w0
+  Hal.wr32LeMem (descAp + 4) w0
+  Hal.wr32LeMem (descAp + 8) buffCp
+  Hal.wr32LeMem (descAp + 12) 0
+  Hal.wr32LeMem (descAp + 16) w4
+  Hal.wr32LeMem (descAp + 20) w5
+  Hal.wr32LeMem (descAp + 24) 0
+  Hal.wr32LeMem (descAp + 28) 0
+  let dCbase := descAp &&& (~~~(63 : UInt64))
+  let dCend := (descAp + 32 + 63) &&& (~~~(63 : UInt64))
+  Hal.dcacheClean dCbase (dCend - dCbase)
+  Hal.wr32LeMem (ulInfoPa + (qBase + 3) * 4) nextFore
+  Hal.dcacheClean ulInfoPa 0x1000
+  Hal.wr32LeMem (modemIpcShmemBase + 0x0800) 0x0081
+  Hal.dcacheCivac (modemIpcShmemBase + 0x0800) 64
+  ModemPcie.modemWriteBar0 0 0x00010000
+  let _ ← ModemPcie.modemReadBar0 0
+  rmnetRef.set { r with txPkts := r.txPkts + 1, txSeq := r.txSeq + 1 }
+  return true
 
 def rmnetTxEthBridged (isQemuVirt : Bool) (eth : @& ByteArray) : BaseIO Bool := do
   match rmnetStripEthToIpv4 eth with
   | some ipv4 => rmnetTxIpPacket isQemuVirt ipv4
   | none => return false
+
+private def getDlDone (st : IpcSeqState) (q : UInt32) : UInt32 :=
+  if q == 0 then st.dlDone0 else if q == 1 then st.dlDone1 else if q == 2 then st.dlDone2 else st.dlDone3
+
+private def setDlDone (st : IpcSeqState) (q v : UInt32) : IpcSeqState :=
+  if q == 0 then { st with dlDone0 := v }
+  else if q == 1 then { st with dlDone1 := v }
+  else if q == 2 then { st with dlDone2 := v }
+  else { st with dlDone3 := v }
+
+private def ringCopyOut (qBase : UInt64) (qSize tail : UInt32) (dstPa : UInt64) (len : UInt32) : BaseIO Unit := do
+  let mut first := qSize - tail
+  if first > len then first := len
+  let second := len - first
+  Hal.dcacheCivac (qBase + tail.toUInt64) first.toUInt64
+  Hal.memmove dstPa (qBase + tail.toUInt64) first.toUInt64
+  if second > 0 then
+    Hal.dcacheCivac qBase second.toUInt64
+    Hal.memmove (dstPa + first.toUInt64) qBase second.toUInt64
+
+private def ringCopyIn (qBase : UInt64) (qSize head : UInt32) (srcPa : UInt64) (len : UInt32) : BaseIO Unit := do
+  let mut first := qSize - head
+  if first > len then first := len
+  let second := len - first
+  Hal.memmove (qBase + head.toUInt64) srcPa first.toUInt64
+  Hal.dcacheClean (qBase + head.toUInt64) first.toUInt64
+  if second > 0 then
+    Hal.memmove qBase (srcPa + first.toUInt64) second.toUInt64
+    Hal.dcacheClean qBase second.toUInt64
+
+private partial def pollPktprocDlOnce (r : RmnetState) : BaseIO (Option ByteArray) := do
+  let dlInfoPa := modemShmemGb3Base
+  Hal.dcacheCivac dlInfoPa 0x1000
+  let st ← ipcSeqRef.get
+  for q in [:4] do
+    let qU := q.toUInt32
+    let qOff : UInt64 := (1 + q * 5).toUInt64 * 4
+    let numDesc ← Hal.rd32LeMem (dlInfoPa + qOff + 4)
+    let fore    ← Hal.rd32LeMem (dlInfoPa + qOff + 12)
+    let rear    ← Hal.rd32LeMem (dlInfoPa + qOff + 16)
+    let done := getDlDone st qU
+    if numDesc == 2048 && rear < 2048 && done != rear then
+      let idx := done &&& 2047
+      let descAp := dlInfoPa + 0x1000 + q.toUInt64 * 0x8000 + idx.toUInt64 * 16
+      Hal.dcacheCivac (descAp &&& (~~~(63 : UInt64))) 64
+      let w0 ← Hal.rd32LeMem (descAp + 0)
+      let w1 ← Hal.rd32LeMem (descAp + 4)
+      let w2 ← Hal.rd32LeMem (descAp + 8)
+      let cpPaddr := w0.toUInt64 ||| ((w1.toUInt64 &&& 0x0F) <<< 32)
+      let dlStatus := (w1 >>> 16) &&& 0xFF
+      let pktLen   := w2 &&& 0xFFFF
+      let cpBuffBase : UInt64 := 0x20100000 + q.toUInt64 * 0x006C0000
+      let mut retPkt : Option ByteArray := none
+      if (dlStatus &&& 1) != 0 && (dlStatus &&& 2) == 0 && pktLen >= 20 && pktLen <= 1500 && cpPaddr >= cpBuffBase then
+        let buffOff := cpPaddr - cpBuffBase
+        if buffOff + pktLen.toUInt64 <= 0x006C0000 then
+          let pktAp := dlInfoPa + 0x100000 + q.toUInt64 * 0x006C0000 + buffOff
+          let pcbase := pktAp &&& (~~~(63 : UInt64))
+          let pclen := ((pktAp + pktLen.toUInt64 + 63) &&& (~~~(63 : UInt64))) - pcbase
+          Hal.dcacheCivac pcbase pclen
+          let v ← Hal.rd8 pktAp
+          if (v &&& 0xF0) == 0x40 then
+            retPkt := some (← Hal.readBytes pktAp pktLen)
+      -- Recycle 16B DL descriptor
+      let newCp := cpBuffBase + (idx.toUInt64 <<< 11)
+      let ctlHi : UInt32 := (if idx == 0 then 0x00008000 else 0) ||| (if idx == 2047 then 0x00000800 else 0)
+      Hal.wr32LeMem (descAp + 0) newCp.toUInt32
+      Hal.wr32LeMem (descAp + 4) ctlHi
+      Hal.wr32LeMem (descAp + 8) 0
+      Hal.wr32LeMem (descAp + 12) 0
+      Hal.dcacheClean (descAp &&& (~~~(63 : UInt64))) 64
+      ipcSeqRef.set (setDlDone st qU ((idx + 1) &&& 2047))
+      Hal.wr32LeMem (dlInfoPa + qOff + 12) ((fore + 1) &&& 2047)
+      Hal.dcacheClean dlInfoPa 0x1000
+      match retPkt with
+      | some pkt =>
+        rmnetRef.set { r with rxPkts := r.rxPkts + 1, rxSeq := r.rxSeq + 1 }
+        return some pkt
+      | none =>
+        -- Continue if packet was invalid/non-IPv4 after recycling descriptor
+        return ← pollPktprocDlOnce r
+  return none
 
 def rmnetPollRxIpPacket (isQemuVirt : Bool) : BaseIO (Option ByteArray) := do
   let m ← modemRef.get
@@ -307,127 +580,153 @@ def rmnetPollRxIpPacket (isQemuVirt : Bool) : BaseIO (Option ByteArray) := do
   if !m.cellEn || !m.pcieUp || m.fwStage < 3 || !r.up || r.simStatus != simReady then
     return none
   if isQemuVirt then return none
-  let htPa := modemIpcShmemBase + shmemRawHtOff + 8 -- rx head/tail
-  Hal.dcacheCivac htPa 64
-  let head ← Hal.rd32LeMem htPa
-  let tail ← Hal.rd32LeMem (htPa + 4)
-  if head == tail then return none
-  let tOff := tail.toUInt64 % shmemRawRxQSize
-  let rxPa := modemIpcShmemBase + shmemRawRxBaseOff + tOff
-  Hal.dcacheCivac rxPa 64
-  let b0 ← Hal.rd8 rxPa
-  if (b0 &&& 0xF0) != sipc5StartMask then return none
-  let len16 ← Hal.rd16LeMem (rxPa + 1)
-  let tot := len16.toUInt64
-  if tot < 24 || tot > 1520 || tOff + tot > shmemRawRxQSize then return none
-  Hal.dcacheCivac rxPa ((tot + 63) &&& (~~~(63 : UInt64)))
-  let frame ← Hal.readBytes rxPa tot.toUInt32
-  Hal.wr32LeMem (htPa + 4) ((tOff + tot).toUInt32)
-  Hal.dcacheCivac htPa 64
-  match parseSipc5Frame frame with
-  | some (ch, pay) =>
-    if ch >= sipc5RawChBase then
-      rmnetRef.set { r with rxPkts := r.rxPkts + 1, rxSeq := r.rxSeq + 1 }
-      return some pay
-    else
-      return none
-  | none => return none
+  match ← pollPktprocDlOnce r with
+  | some pkt => return some pkt
+  | none =>
+    -- Fallback drain of `RAW_RXQ` (`0xEA600000`) for Exynos `0xABCD` link frames
+    let htPa := modemIpcShmemBase + shmemRawHtOff + 8
+    Hal.dcacheCivac modemIpcShmemBase 64
+    let head ← Hal.rd32LeMem htPa
+    let tail ← Hal.rd32LeMem (htPa + 4)
+    if head == tail then return none
+    let qSz := shmemRawRxQSize.toUInt32
+    let qBase := modemIpcShmemBase + shmemRawRxBaseOff
+    let usage := circUsage qSz head tail
+    if usage < 12 then return none
+    ringCopyOut qBase qSz tail udlFramePa 12
+    let sync ← Hal.rd16LeMem udlFramePa
+    let flen := (← Hal.rd16LeMem (udlFramePa + 6)).toUInt32
+    if sync != 0xABCD || flen < 12 || flen > 1600 then return none
+    let tot := flen + exynosPad8 flen
+    if usage < tot then return none
+    ringCopyOut qBase qSz tail udlFramePa flen
+    Hal.wr32LeMem (htPa + 4) (circAdvance qSz tail tot)
+    Hal.dcacheCivac modemIpcShmemBase 64
+    let ch ← Hal.rd8 (udlFramePa + 8)
+    if ch >= 180 && flen >= 32 then
+      let pkt ← Hal.readBytes (udlFramePa + 12) (flen - 12)
+      if (pkt.get! 0 &&& 0xF0) == 0x40 then
+        rmnetRef.set { r with rxPkts := r.rxPkts + 1, rxSeq := r.rxSeq + 1 }
+        return some pkt
+    return none
 
-def rmnetPrepareOnSimActivation (isQemuVirt : Bool) (cid : UInt8 := 1) : BaseIO String := do
-  let m ← modemRef.get
-  if !m.cellEn || !m.pcieUp then
-    return "RMNET: ERR modem_offline\n"
-  if m.simStatus != simReady then
-    rmnetRef.set { (← rmnetRef.get) with up := false, simStatus := m.simStatus, cid := cid }
-    return "RMNET: standby sim=" ++ simStatusStr m.simStatus ++ " (insert SIM/eSIM to activate)\n"
-  let r0 ← rmnetRef.get
-  let reqRadio := buildSipc5Frame sipc5FmtChannel (buildSitMsg sitSetRadioPower r0.txSeq sitMsgTypeReq (ByteArray.mk #[1]))
-  let reqData  := buildSipc5Frame sipc5FmtChannel (buildSitMsg sitSetupDataCall (r0.txSeq + 1) sitMsgTypeReq (ByteArray.mk #[cid, 1]))
-  if !isQemuVirt then
-    let qBase := modemIpcShmemBase + shmemFmtTxBaseOff
-    Hal.writeBytes qBase reqRadio 0 reqRadio.size.toUInt32
-    Hal.writeBytes (qBase + reqRadio.size.toUInt64) reqData 0 reqData.size.toUInt32
-    Hal.dcacheCivac qBase 256
-    ModemPcie.modemWriteBar0 ModemPcie.modemBar0DbOff.toUInt32 ModemPcie.ap2cpIntMsg
-  rmnetRef.set { r0 with up := true, radioOn := true, cid := cid, simStatus := simReady, txSeq := r0.txSeq + 2, lastSitCmd := sitSetupDataCall }
-  return "RMNET: armed cid=" ++ Nat.repr cid.toNat ++ "\n"
+/-! ## Unified Wi-Fi -> LTE (`rmnet0`) Network Routing Helpers -/
 
-def probeSafe (isQemuVirt : Bool) : BaseIO UInt64 := do
-  if isQemuVirt then return 0x5400
-  ModemPcie.modemProbeSafe
+def isNetReady (wRef : @& IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
+  let w ← wRef.get
+  if w.active && w.dhcpIp != 0 then return true
+  isRmnetReady
 
-private def populateSmptTables : BaseIO Unit := do
-  for i in [:2048] do
-    let w0 := ModemPcie.exportBuildCageSmptWord 2 i.toUInt64 modemDmaBase 0x200000
-    Hal.wr32 (modemSmpt0Pa + i.toUInt64 * 4) w0.toUInt32
-    let w1 := ModemPcie.exportBuildGb3SmptWord i.toUInt64
-    Hal.wr32 (modemSmpt1Pa + i.toUInt64 * 4) w1.toUInt32
-  Hal.dcacheCivac modemSmpt0Pa 8192
-  Hal.dcacheCivac modemSmpt1Pa 8192
+/-- Returns `(myIp, myMacHi, myMacLo, subnetMask, dnsIp)` preferring Wi-Fi if active, else `rmnet0`. -/
+def netCfg (wRef : @& IO.Ref WifiKexec.WdevState) : BaseIO (Option (UInt32 × UInt32 × UInt32 × UInt32 × UInt32)) := do
+  let w ← wRef.get
+  if w.active && w.dhcpIp != 0 then
+    let dns := if w.dnsIp != 0 then w.dnsIp else 0x01010101
+    return some (w.dhcpIp, w.myMacHi, w.myMacLo, w.dhcpMask, dns)
+  if ← isRmnetReady then
+    let r ← rmnetRef.get
+    let dns := if r.dnsBe != 0 then r.dnsBe else 0x01010101
+    return some (r.ipv4Be, 0x0200, 0x00000002, 0xFFFFFFFF, dns)
+  return none
+
+def netMaybeReplyArp (wRef : @& IO.Ref WifiKexec.WdevState) (eth : @& ByteArray) : BaseIO Unit := do
+  let w ← wRef.get
+  if w.active && w.dhcpIp != 0 then
+    WifiKexec.maybeReplyArp wRef eth
+
+def netTxEth (wRef : @& IO.Ref WifiKexec.WdevState) (eth : @& ByteArray) : BaseIO Bool := do
+  let w ← wRef.get
+  if w.active && w.dhcpIp != 0 then
+    WifiKexec.txEthFrame wRef eth
+  else
+    rmnetTxEthBridged false eth
+
+def netDrainTxCmpl (wRef : @& IO.Ref WifiKexec.WdevState) : BaseIO Unit := do
+  let w ← wRef.get
+  if w.active && w.dhcpIp != 0 then
+    let _ ← WifiKexec.drainTxCmpl wRef
+
+def netPollRxEth (wRef : @& IO.Ref WifiKexec.WdevState) : BaseIO (Option ByteArray) := do
+  let w ← wRef.get
+  if w.active && w.dhcpIp != 0 then
+    WifiKexec.pollRxEth wRef
+  else if ← isRmnetReady then
+    match ← rmnetPollRxIpPacket false with
+    | some ipv4 => pure (rmnetWrapIpv4ToEth ipv4 0x0200 0x00000001 0x0200 0x00000002)
+    | none => pure none
+  else
+    return none
+
+def netResolveNextHopMac (wRef : @& IO.Ref WifiKexec.WdevState) (dstIp : UInt32)
+    (wifiArpFn : (@& IO.Ref WifiKexec.WdevState) → UInt32 → BaseIO (Option (UInt32 × UInt32))) : BaseIO (Option (UInt32 × UInt32)) := do
+  let w ← wRef.get
+  if w.active && w.dhcpIp != 0 then
+    wifiArpFn wRef dstIp
+  else if ← isRmnetReady then
+    return some (0x0200, 0x00000001)
+  else
+    return none
+
+/-! ## `modem_a` / `efs` / `modem_userdata` / `persist` Discovery & Samsung TOC -/
 
 private def readAsciiName (pa : UInt64) (maxBytes : Nat) : BaseIO String := do
-  let mut cs : List Char := []
+  let mut out : List Char := []
   for i in [:maxBytes] do
     let b ← Hal.rd8 (pa + i.toUInt64)
     if b == 0 then break
-    if b >= 32 && b < 127 then cs := Char.ofNat b.toNat :: cs
-  return String.ofList cs.reverse
-
-private def classifyHardwareSimDet (simDetWord : UInt64) (sitSimPresent : Option Bool := none) : SimStatus :=
-  match sitSimPresent with
-  | some true  => simReady
-  | some false =>
-    if (simDetWord &&& 1) != 0 then simEseReady else simNoSim
-  | none =>
-    if (simDetWord &&& 1) != 0 then simEseReady else simNoSim
+    out := Char.ofNat b.toNat :: out
+  return String.ofList out.reverse
 
 private def findModemBinInode
-    (ufsArena : @& Hal.UfsDmaArena) (modemALba0 workAreaPa : UInt64) :
-    BaseIO (Option (Ext4.SuperInfo × UInt64 × UInt64)) := do
+    (ufsArena : @& Hal.UfsDmaArena) (modemALba0 workAreaPa : UInt64) : BaseIO (Option (Ext4.SuperInfo × UInt64 × UInt64 × String)) := do
   let workBlkPa := workAreaPa + 0x0000
   let fInoPa    := workAreaPa + 0x6000
   if !(← Ext4.readPartitionBlock false ufsArena 0 modemALba0 0 workBlkPa) then
     return none
   let sb ← Ext4.parseSuperInfo workBlkPa
   if !sb.isValid then return none
-  -- Fast path: follow `/images/default` symlink -> `/images/<dir>/modem.bin`
   match ← Ext4.resolvePathInode false ufsArena 0 modemALba0 "images/default" workAreaPa with
   | some (ft, linkIno) =>
     let info ← Ext4.loadInode false ufsArena 0 modemALba0 sb linkIno workBlkPa fInoPa
     let fSz := info &&& 0xFFFFFFFF
     if (ft == 7 || (info >>> 63) == 0) && fSz > 0 && fSz <= 60 then
       let target ← readAsciiName fInoPa fSz.toNat
-      let path := "images/" ++ target ++ "/modem.bin"
-      match ← Ext4.resolvePathInode false ufsArena 0 modemALba0 path workAreaPa with
+      let dirPath := "images/" ++ target
+      match ← Ext4.resolvePathInode false ufsArena 0 modemALba0 (dirPath ++ "/modem.bin") workAreaPa with
       | some (_, binIno) =>
         let bInfo ← Ext4.loadInode false ufsArena 0 modemALba0 sb binIno workBlkPa fInoPa
         if (bInfo >>> 63) == 0 && (bInfo &&& 0xFFFFFFFF) > 0 then
-          return some (sb, binIno, bInfo &&& 0xFFFFFFFF)
+          return some (sb, binIno, bInfo &&& 0xFFFFFFFF, dirPath)
       | none => pure ()
   | none => pure ()
-  -- Fallback: check `/modem.bin` or `/images/modem.bin`
   for p in ["modem.bin", "images/modem.bin"] do
     match ← Ext4.resolvePathInode false ufsArena 0 modemALba0 p workAreaPa with
     | some (_, binIno) =>
       let bInfo ← Ext4.loadInode false ufsArena 0 modemALba0 sb binIno workBlkPa fInoPa
       if (bInfo >>> 63) == 0 && (bInfo &&& 0xFFFFFFFF) > 0 then
-        return some (sb, binIno, bInfo &&& 0xFFFFFFFF)
+        let dirPath := if p == "images/modem.bin" then "images" else ""
+        return some (sb, binIno, bInfo &&& 0xFFFFFFFF, dirPath)
     | none => pure ()
   return none
 
 private def parseModemTocFromExt4
     (ufsArena : @& Hal.UfsDmaArena) (modemALba0 : UInt64) (sb : @& Ext4.SuperInfo)
     (binIno binSz workAreaPa tocBufPa : UInt64) : BaseIO ModemToc := do
-  if binSz < 512 then return {}
-  let nRead ← Ext4.readFileRange false ufsArena 0 modemALba0 sb binIno 0 512 tocBufPa workAreaPa
-  if nRead < 128 then return {}
+  let rdLen := if binSz < 512 then binSz else 512
+  let n ← Ext4.readFileRange false ufsArena 0 modemALba0 sb binIno 0 rdLen tocBufPa workAreaPa
+  if n < 64 then return {}
   let mut toc : ModemToc := {}
   let mut sawToc := false
+  let mut ents : List TocEntry := []
   for i in [:16] do
     let entPa := tocBufPa + i.toUInt64 * 32
-    let nm    ← readAsciiName entPa 12
+    let nm ← readAsciiName entPa 12
     let eOff  ← Hal.rd32LeMem (entPa + 12)
+    let eMOff ← Hal.rd32LeMem (entPa + 16)
     let eSize ← Hal.rd32LeMem (entPa + 20)
+    let eCrc  ← Hal.rd32LeMem (entPa + 24)
+    if nm != "" then
+      ents := { name := nm, bOff := eOff, mOff := eMOff, size := eSize, crc := eCrc } :: ents
     if nm == "TOC" then
       sawToc := true
     else if nm == "BOOT" then
@@ -440,7 +739,7 @@ private def parseModemTocFromExt4
       toc := { toc with vssOff := eOff, vssSize := eSize }
     else if nm == "INFO" then
       toc := { toc with infoOff := eOff, infoSize := eSize }
-  return { toc with valid := sawToc && toc.bootSize > 0 }
+  return { toc with valid := sawToc && toc.bootSize > 0, entries := ents.reverse }
 
 private def stageExt4SliceToDma
     (ufsArena : @& Hal.UfsDmaArena) (modemALba0 : UInt64) (sb : @& Ext4.SuperInfo)
@@ -454,7 +753,7 @@ private def stageExt4SliceToDma
 private def findModemAPartitionLba (scratchBase : UInt64) : BaseIO UInt64 := do
   if scratchBase != 0 then
     let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
-      (Hal.mkS2mpuWindow 0x84400000 0x00010000) (scratchBase + 0x4400) 0
+      (Hal.mkS2mpuWindow 0x84400000 0x00080000) (scratchBase + 0x4400) 0
   let ufsArena := Hal.mkUfsDmaArena 0x84400000
   let _ ← Ufs.ufsWakeAndLinkup false
   let _ ← Ufs.nopPing false ufsArena
@@ -463,36 +762,1110 @@ private def findModemAPartitionLba (scratchBase : UInt64) : BaseIO UInt64 := do
   | some (lba, _) => return lba
   | none => return 0
 
-def bringUpModem (isQemuVirt : Bool) (scratchBase : UInt64 := 0) : BaseIO String := do
+/-! ## Exynos 5400 `SHMEM_IPC` + `PKTPROC` Init + Handover Block -/
+
+private def initPktprocDl : BaseIO Unit := do
+  let st ← ipcSeqRef.get
+  ipcSeqRef.set { st with dlDone0 := 0, dlDone1 := 0, dlDone2 := 0, dlDone3 := 0 }
+  let dlInfoPa := modemShmemGb3Base
+  Hal.memzero dlInfoPa 0x1000
+  Hal.wr32LeMem dlInfoPa 0x00063054
+  for q in [:4] do
+    let cpDesc : UInt32 := 0x20001000 + q.toUInt32 * 0x00008000
+    let cpBuff : UInt32 := 0x20100000 + q.toUInt32 * 0x006C0000
+    let descBase := dlInfoPa + 0x1000 + q.toUInt64 * 0x8000
+    for i in [:2048] do
+      let ctlHi : UInt32 := (if i == 0 then 0x00008000 else 0) ||| (if i == 2047 then 0x00000800 else 0)
+      let d := descBase + i.toUInt64 * 16
+      Hal.wr32LeMem (d + 0) (cpBuff + i.toUInt32 * 2048)
+      Hal.wr32LeMem (d + 4) ctlHi
+      Hal.wr32LeMem (d + 8) 0
+      Hal.wr32LeMem (d + 12) 0
+    let baseOff := (1 + q * 5).toUInt64 * 4
+    Hal.wr32LeMem (dlInfoPa + baseOff + 0) cpDesc
+    Hal.wr32LeMem (dlInfoPa + baseOff + 4) 2048
+    Hal.wr32LeMem (dlInfoPa + baseOff + 8) cpBuff
+    Hal.wr32LeMem (dlInfoPa + baseOff + 12) 2047
+    Hal.wr32LeMem (dlInfoPa + baseOff + 16) 0
+  Hal.dcacheClean dlInfoPa 0x21000
+
+private def initPktprocUl (preserveCpHdr : Bool) : BaseIO Unit := do
+  let ulInfoPa := modemPktprocUlBase
+  if !preserveCpHdr then
+    Hal.memzero ulInfoPa 0x1000
+    Hal.memzero (ulInfoPa + 0x1000) 0x14A00
+    Hal.wr32LeMem (ulInfoPa + 0) 2
+    Hal.wr32LeMem (ulInfoPa + 4) 0
+  else
+    Hal.dcacheCivac ulInfoPa 0x1000
+    let w0 ← Hal.rd32LeMem ulInfoPa
+    Hal.wr32LeMem ulInfoPa ((w0 &&& 0xFFFFFFF0) ||| 2)
+  -- Q0: HIPRIO (1760 * 1024 B)
+  Hal.wr32LeMem (ulInfoPa + 8)  0x21C01000
+  Hal.wr32LeMem (ulInfoPa + 12) 1760
+  Hal.wr32LeMem (ulInfoPa + 16) 0x21C90000
+  Hal.wr32LeMem (ulInfoPa + 20) 0
+  Hal.wr32LeMem (ulInfoPa + 24) 0
+  -- Q1: NORM (880 * 2048 B)
+  Hal.wr32LeMem (ulInfoPa + 28) 0x21C0EC00
+  Hal.wr32LeMem (ulInfoPa + 32) 880
+  Hal.wr32LeMem (ulInfoPa + 36) 0x21E48000
+  Hal.wr32LeMem (ulInfoPa + 40) 0
+  Hal.wr32LeMem (ulInfoPa + 44) 0
+  Hal.dcacheClean ulInfoPa (if preserveCpHdr then 0x1000 else 0x15A00)
+
+private def writeHandoverBlock (cpsig : @& ByteArray) : BaseIO Unit := do
+  let fdt ← fdtInfoRef.get
+  let plat  : UInt32 := if fdt.cdtValid then fdt.cdtPlatform else 6
+  let prod  : UInt32 := if fdt.cdtValid then fdt.cdtProduct  else 8
+  let stage : UInt32 := if fdt.cdtValid then fdt.cdtStage    else 6
+  let maj   : UInt32 := if fdt.cdtValid then fdt.cdtMajor    else 1
+  let minr  : UInt32 := if fdt.cdtValid then fdt.cdtMinor    else 0
+  let var   : UInt32 := if fdt.cdtValid then fdt.cdtVariant  else 0
+  let sku   : UInt32 := if fdt.cdtValid then fdt.cdtRfSku    else 0
+  let mhw   : UInt32 := if fdt.cdtValid then fdt.cdtModemHw  else 0
+  let rfsub : UInt32 := if fdt.cdtValid then fdt.cdtRfSub    else 0
+  let m := ModemFs.resolveHwCfgMatch plat prod sku rfsub
+  let rfid : UInt32 := if fdt.platRfidValid && fdt.platRfid != 0 then fdt.platRfid else m.rfid
+  let hbPa := modemIpcShmemBase + 0x082C
+  Hal.memzero hbPa 164
+  Hal.wr32LeMem (hbPa + 0x00) 1
+  Hal.wr32LeMem (hbPa + 0x04) plat
+  Hal.wr32LeMem (hbPa + 0x08) m.hwinfo
+  Hal.wr32LeMem (hbPa + 0x0C) maj
+  Hal.wr32LeMem (hbPa + 0x10) minr
+  Hal.wr32LeMem (hbPa + 0x14) sku
+  Hal.wr32LeMem (hbPa + 0x18) mhw
+  Hal.wr32LeMem (hbPa + 0x1C) 0
+  Hal.wr32LeMem (hbPa + 0x20) 0
+  Hal.wr32LeMem (hbPa + 0x24) (if fdt.modemFlagValid then fdt.modemFlag else 0)
+  Hal.wr32LeMem (hbPa + 0x28) rfsub
+  Hal.wr32LeMem (hbPa + 0x2C) rfid
+  Hal.wr32LeMem (hbPa + 0x30) prod
+  Hal.wr32LeMem (hbPa + 0x34) stage
+  Hal.wr32LeMem (hbPa + 0x38) var
+  Hal.wr32LeMem (hbPa + 0x3C) 0
+  let n1 := if fdt.imei1.size <= 15 then fdt.imei1.size else 15
+  for i in [:n1] do Hal.wr8 (hbPa + 0x40 + i.toUInt64) (fdt.imei1.get! i)
+  let n2 := if fdt.imei2.size <= 15 then fdt.imei2.size else 15
+  for i in [:n2] do Hal.wr8 (hbPa + 0x50 + i.toUInt64) (fdt.imei2.get! i)
+  let ns := if cpsig.size <= 64 then cpsig.size else 64
+  for i in [:ns] do Hal.wr8 (hbPa + 0x60 + i.toUInt64) (cpsig.get! i)
+
+private def initShmemIpc (cpsig : @& ByteArray) : BaseIO Unit := do
+  ipcSeqRef.set {}
+  Hal.memzero modemShmemGb3Base 0x1000
+  Hal.memzero modemPktprocUlBase 0x1000
+  Hal.memzero modemMsiRmemBase 0x1000
+  Hal.dcacheClean modemShmemGb3Base 0x1000
+  Hal.dcacheClean modemPktprocUlBase 0x1000
+  Hal.dcacheClean modemMsiRmemBase 0x1000
+  initPktprocUl false
+  Hal.memzero modemIpcShmemBase 0x4000
+  Hal.wr32LeMem (modemIpcShmemBase + 0x0000) 0x0000BDBD
+  Hal.wr32LeMem (modemIpcShmemBase + 0x0004) 1
+  Hal.wr32LeMem (modemIpcShmemBase + 0x0064) 0x00400000
+  Hal.wr32LeMem (modemIpcShmemBase + 0x0070) 0x000000A0
+  Hal.wr32LeMem (modemIpcShmemBase + 0x0808) 0x00004020
+  writeHandoverBlock cpsig
+  Hal.dcacheClean modemIpcShmemBase 0x4000
+
+/-! ## Exynos 5400 `STD_UDL` Firmware Upload & Online Handshake -/
+
+private def checkUdlVolDownAbort : BaseIO Bool := do
+  if ((← Power.readButtons false) &&& Power.btnVolDown) != 0 then
+    let _ ← Usb.rebootToFastboot false
+    return true
+  return false
+
+private def udlTxFrame (payLen timeoutMs : UInt32) : BaseIO Bool := do
+  let st ← ipcSeqRef.get
+  let fseq := st.udlFrameSeq + 1
+  let cseq := st.udlChSeq + 1
+  ipcSeqRef.set { st with udlFrameSeq := fseq, udlChSeq := cseq }
+  let flen := 12 + payLen
+  let pad := exynosPad8 flen
+  let total := flen + pad
+  Hal.wr16LeMem (udlFramePa + 0) 0xABCD
+  Hal.wr16LeMem (udlFramePa + 2) fseq
+  Hal.wr16LeMem (udlFramePa + 4) 0xC000
+  Hal.wr16LeMem (udlFramePa + 6) flen.toUInt16
+  Hal.wr8 (udlFramePa + 8) exynosBootCh
+  Hal.wr8 (udlFramePa + 9) cseq
+  Hal.wr8 (udlFramePa + 10) 0
+  Hal.wr8 (udlFramePa + 11) 0
+  if pad > 0 then Hal.memzero (udlFramePa + flen.toUInt64) pad.toUInt64
+  let qSz := shmemRawTxQSize.toUInt32
+  let htPa := modemIpcShmemBase + shmemRawHtOff
+  let frq ← Hal.cntfrq
+  let ticks := (frq / 1000) * (if timeoutMs != 0 then timeoutMs.toUInt64 else 3000)
+  let btnStep := frq / 10
+  let t0 ← Hal.cntpct
+  let mut nextBtn := t0 + btnStep
+  let mut txH : UInt32 := 0
+  let mut ok := false
+  while !ok do
+    Hal.dcacheCivac modemIpcShmemBase 64
+    txH ← Hal.rd32LeMem htPa
+    let txT ← Hal.rd32LeMem (htPa + 4)
+    if circSpace qSz txH txT >= total then
+      ok := true
+    else
+      let now ← Hal.cntpct
+      if now >= nextBtn then
+        if ← checkUdlVolDownAbort then return false
+        nextBtn := now + btnStep
+      if now - t0 >= ticks then return false
+  ringCopyIn (modemIpcShmemBase + shmemRawTxBaseOff) qSz txH udlFramePa total
+  Hal.wr32LeMem htPa (circAdvance qSz txH total)
+  Hal.dcacheCivac modemIpcShmemBase 64
+  return true
+
+private def udlRxU32 (timeoutMs : UInt32) : BaseIO (Option UInt32) := do
+  let qSz := shmemRawRxQSize.toUInt32
+  let htPa := modemIpcShmemBase + shmemRawHtOff + 8
+  let qBase := modemIpcShmemBase + shmemRawRxBaseOff
+  let frq ← Hal.cntfrq
+  let ticks := (frq / 1000) * (if timeoutMs != 0 then timeoutMs.toUInt64 else 3000)
+  let btnStep := frq / 10
+  let t0 ← Hal.cntpct
+  let mut nextBtn := t0 + btnStep
+  let mut rxT : UInt32 := 0
+  let mut usage : UInt32 := 0
+  while usage < 16 do
+    Hal.dcacheCivac modemIpcShmemBase 64
+    let rxH ← Hal.rd32LeMem htPa
+    rxT ← Hal.rd32LeMem (htPa + 4)
+    usage := circUsage qSz rxH rxT
+    if usage < 16 then
+      let now ← Hal.cntpct
+      if now >= nextBtn then
+        if ← checkUdlVolDownAbort then return none
+        nextBtn := now + btnStep
+      if now - t0 >= ticks then return none
+  ringCopyOut qBase qSz rxT (udlFramePa + 0xF000) 16
+  let sync ← Hal.rd16LeMem (udlFramePa + 0xF000)
+  let flen := (← Hal.rd16LeMem (udlFramePa + 0xF006)).toUInt32
+  if sync != 0xABCD || flen < 16 || flen > 0x1000 then return none
+  let total := flen + exynosPad8 flen
+  while usage < total do
+    let now ← Hal.cntpct
+    if now >= nextBtn then
+      if ← checkUdlVolDownAbort then return none
+      nextBtn := now + btnStep
+    if now - t0 >= ticks then return none
+    Hal.dcacheCivac modemIpcShmemBase 64
+    let rxH ← Hal.rd32LeMem htPa
+    rxT ← Hal.rd32LeMem (htPa + 4)
+    usage := circUsage qSz rxH rxT
+  let resp ← Hal.rd32LeMem (udlFramePa + 0xF00C)
+  Hal.wr32LeMem (htPa + 4) (circAdvance qSz rxT total)
+  Hal.dcacheCivac modemIpcShmemBase 64
+  return some resp
+
+private def udlSendCtrlStep (opKind stageId isBoot : UInt32) (hasArg : Bool) (argU32 timeoutMs : UInt32) : BaseIO Bool := do
+  let pair := udlCmdPair opKind stageId isBoot
+  let req := pair.toUInt32
+  let exp := (pair >>> 32).toUInt32
+  Hal.wr32LeMem (udlFramePa + 12) req
+  let plen : UInt32 := if hasArg then 8 else 4
+  if hasArg then Hal.wr32LeMem (udlFramePa + 16) argU32
+  if !(← udlTxFrame plen timeoutMs) then return false
+  match ← udlRxU32 timeoutMs with
+  | some rx => return rx == exp
+  | none => return false
+
+private inductive UdlSrc
+  | none
+  | ext4Preloaded (baseOff : UInt64)
+  | mem (basePa : UInt64) (lim : UInt32)
+  | f2fs (fs : ModemFs.F2fsCtx) (f : ModemFs.F2fsFile) (lim : UInt32)
+
+private def findTocEntryAt : List TocEntry → Nat → Option TocEntry
+  | [], _ => none
+  | e :: _, 0 => some e
+  | _ :: rest, n + 1 => findTocEntryAt rest n
+
+private def udlRunStage (ufsArena : @& Hal.UfsDmaArena) (modemALba0 : UInt64) (toc : @& ModemToc)
+    (stageId flags srcKind timeoutMs : UInt32) (rfRawSz : UInt32)
+    (efsOpt : Option (ModemFs.F2fsCtx × ModemFs.F2fsFile × ModemFs.F2fsFile))
+    (udataOpt : Option (ModemFs.F2fsCtx × ModemFs.F2fsFile))
+    (scratchBase : UInt64) (logStep : String → BaseIO Unit) : BaseIO Bool := do
+  let emit := fun (msg : String) => do
+    if scratchBase != 0 then Console.println scratchBase msg
+    logStep msg
+  let tocIdx : Nat := if stageId == 1 then 0 else if stageId == 0 then 1 else stageId.toNat
+  let mut boff : UInt32 := 0
+  let mut totalSz : UInt32 := 0
+  let mut crc : UInt32 := 0
+  if (flags &&& 0x06) != 0 then
+    let some ent := findTocEntryAt toc.entries tocIdx | return false
+    boff := ent.bOff
+    totalSz := ent.size
+    crc := ent.crc
+    if (flags &&& 0x02) != 0 && totalSz == 0 then return false
+  let verbose := stageId == 3 || totalSz >= 0x100000
+  if verbose then
+    emit ("[CELL] udl_st=" ++ Nat.repr stageId.toNat ++ " sz=" ++ Nat.repr totalSz.toNat ++ " ctrl_start")
+  if (flags &&& 0x01) != 0 then
+    if !(← udlSendCtrlStep 0 stageId 0 false 0 timeoutMs) then
+      if verbose then emit ("[CELL] udl_st=" ++ Nat.repr stageId.toNat ++ " ctrl_fail")
+      return false
+  if (flags &&& 0x02) != 0 then
+    let cpair := udlCmdPair 1 stageId 0
+    let creq := cpair.toUInt32
+    let cexp := (cpair >>> 32).toUInt32
+    let mss : UInt32 := if (flags &&& 0x20) != 0 then 0x7D00 else 0xC000
+    let mut srcLim := totalSz
+    let mut src : UdlSrc := UdlSrc.none
+    if srcKind == 0 then
+      src := UdlSrc.ext4Preloaded boff.toUInt64
+    else if srcKind == 2 && rfRawSz > 0 then
+      let lim := if rfRawSz <= totalSz then rfRawSz else totalSz
+      srcLim := lim
+      src := UdlSrc.mem rfCfgRawPa lim
+    else if srcKind == 3 then
+      if let some (fs, nvN, _) := efsOpt then
+        let lim := if nvN.size < srcLim.toUInt64 then nvN.size.toUInt32 else srcLim
+        srcLim := lim
+        src := UdlSrc.f2fs fs nvN lim
+    else if srcKind == 4 then
+      if let some (fs, _, nvP) := efsOpt then
+        let lim := if nvP.size < srcLim.toUInt64 then nvP.size.toUInt32 else srcLim
+        srcLim := lim
+        src := UdlSrc.f2fs fs nvP lim
+    else if srcKind == 5 then
+      if let some (fs, rpl) := udataOpt then
+        let lim := if rpl.size < srcLim.toUInt64 then rpl.size.toUInt32 else srcLim
+        srcLim := lim
+        src := UdlSrc.f2fs fs rpl lim
+    if srcKind == 2 && rfRawSz > 0 && rfRawSz <= totalSz then
+      totalSz := rfRawSz
+    let frq ← Hal.cntfrq
+    let maxMs : UInt64 := if totalSz >= 0x1000000 then 180000 else 30000
+    let stageTicks := (frq / 1000) * maxMs
+    let stageT0 ← Hal.cntpct
+    let mut cacheBase : UInt64 := 0xFFFFFFFFFFFFFFFF
+    let mut cacheLen : UInt64 := 0
+    let mut off : UInt32 := 0
+    let mut chunkIdx : UInt32 := 0
+    while off < totalSz do
+      if (chunkIdx &&& 31) == 0 then
+        if ← checkUdlVolDownAbort then return false
+        let now ← Hal.cntpct
+        if now - stageT0 >= stageTicks then
+          emit ("[CELL] udl_st=" ++ Nat.repr stageId.toNat ++ " timeout off=" ++ Nat.repr off.toNat)
+          return false
+      if verbose && (chunkIdx &&& 255) == 0 then
+        emit ("[CELL] udl_st=" ++ Nat.repr stageId.toNat ++ " tx=" ++ Nat.repr off.toNat ++ "/" ++ Nat.repr totalSz.toNat)
+      let rem := totalSz - off
+      let chunk := if rem > mss then mss else rem
+      Hal.wr16LeMem (udlFramePa + 12) creq.toUInt16
+      Hal.wr16LeMem (udlFramePa + 14) (chunk + 8).toUInt16
+      Hal.wr32LeMem (udlFramePa + 16) totalSz
+      Hal.wr32LeMem (udlFramePa + 20) off
+      let dstPay := udlFramePa + 24
+      match src with
+      | .ext4Preloaded baseOff =>
+        let absOff := baseOff + off.toUInt64
+        let needEnd := absOff + chunk.toUInt64
+        if absOff < cacheBase || needEnd > cacheBase + cacheLen then
+          let alignedOff := absOff &&& (~~~(4095 : UInt64))
+          let totFileRem := (baseOff + totalSz.toUInt64) - alignedOff
+          let fetchSz := if totFileRem < fwStreamChunkSz then totFileRem else fwStreamChunkSz
+          let got ← Ext4.readLoadedInodeSliceFast false ufsArena 0 modemALba0 modemExt4WorkPa modemUfsStagePa fwStreamPa alignedOff fetchSz
+          if got < (absOff - alignedOff) + chunk.toUInt64 then
+            emit ("[CELL] udl_st=" ++ Nat.repr stageId.toNat ++ " ufs_short off=" ++ Nat.repr off.toNat ++ " got=" ++ Nat.repr got.toNat)
+            return false
+          cacheBase := alignedOff
+          cacheLen := got
+        Hal.memmove dstPay (fwStreamPa + (absOff - cacheBase)) chunk.toUInt64
+      | .mem basePa lim =>
+        if off < lim then
+          let rdLen := if lim - off < chunk then lim - off else chunk
+          Hal.memmove dstPay (basePa + off.toUInt64) rdLen.toUInt64
+          if rdLen < chunk then Hal.memzero (dstPay + rdLen.toUInt64) (chunk - rdLen).toUInt64
+        else
+          Hal.memzero dstPay chunk.toUInt64
+      | .f2fs fs f lim =>
+        if off < lim then
+          let rdLen := if lim - off < chunk then lim - off else chunk
+          let got ← ModemFs.f2fsReadBytesToPhys false ufsArena fs f off.toUInt64 dstPay rdLen.toUInt64
+          if got < chunk.toUInt64 then Hal.memzero (dstPay + got) (chunk.toUInt64 - got)
+        else
+          Hal.memzero dstPay chunk.toUInt64
+      | .none =>
+        Hal.memzero dstPay chunk.toUInt64
+      if !(← udlTxFrame (12 + chunk) timeoutMs) then
+        emit ("[CELL] udl_st=" ++ Nat.repr stageId.toNat ++ " tx_fail off=" ++ Nat.repr off.toNat)
+        return false
+      match ← udlRxU32 timeoutMs with
+      | some rx =>
+        if rx != cexp then
+          emit ("[CELL] udl_st=" ++ Nat.repr stageId.toNat ++ " rx_mismatch off=" ++ Nat.repr off.toNat)
+          return false
+      | none =>
+        emit ("[CELL] udl_st=" ++ Nat.repr stageId.toNat ++ " rx_tmo off=" ++ Nat.repr off.toNat)
+        return false
+      off := off + chunk
+      chunkIdx := chunkIdx + 1
+    if verbose then
+      emit ("[CELL] udl_st=" ++ Nat.repr stageId.toNat ++ " tx_done sz=" ++ Nat.repr totalSz.toNat)
+  if (flags &&& 0x04) != 0 then
+    if verbose then
+      emit ("[CELL] udl_st=" ++ Nat.repr stageId.toNat ++ " crc_wait")
+    let crcTmo := if timeoutMs < 15000 then 15000 else timeoutMs
+    if !(← udlSendCtrlStep 2 stageId 0 true crc crcTmo) then
+      emit ("[CELL] udl_st=" ++ Nat.repr stageId.toNat ++ " crc_fail")
+      return false
+  if (flags &&& 0x08) != 0 then
+    if verbose then
+      emit ("[CELL] udl_st=" ++ Nat.repr stageId.toNat ++ " done_wait")
+    if !(← udlSendCtrlStep 3 stageId 0 false 0 timeoutMs) then
+      emit ("[CELL] udl_st=" ++ Nat.repr stageId.toNat ++ " done_fail")
+      return false
+  return true
+
+private def kerneltimeWord (frq : UInt64) : BaseIO UInt32 := do
+  let ticks ← Hal.cntpct
+  let sec := ticks / frq
+  let usec := ((ticks % frq) * 1000000) / frq
+  return (((sec &&& 0xFFF).toUInt32) <<< 20) ||| ((usec &&& 0xFFFFF).toUInt32)
+
+private def modemOnlineHandshake (timeoutMs : UInt32) : BaseIO Bool := do
+  let frq ← Hal.cntfrq
+  let ticks := (frq / 1000) * (if timeoutMs != 0 then timeoutMs.toUInt64 else 15000)
+  let t0 ← Hal.cntpct
+  let mut cp2apMsg : UInt32 := 0
+  while cp2apMsg != 0x00C1 && cp2apMsg != 0x00C8 do
+    Hal.dcacheCivac modemIpcShmemBase 0x1000
+    let magic ← Hal.rd32LeMem (modemIpcShmemBase + 0x0000)
+    cp2apMsg ← Hal.rd32LeMem (modemIpcShmemBase + 0x0804)
+    if magic == 0xDEADDEAD then return false
+    if cp2apMsg != 0x00C1 && cp2apMsg != 0x00C8 then
+      let now ← Hal.cntpct
+      if now - t0 >= ticks then return false
+      Hal.delayMs 1
+  if cp2apMsg == 0x00C1 then
+    initPktprocDl
+    initPktprocUl false
+    Hal.wr32LeMem (modemIpcShmemBase + 0x00A0) 0x00000003
+    Hal.wr32LeMem (modemIpcShmemBase + 0x00A8) 0
+    Hal.wr32LeMem (modemIpcShmemBase + 0x0824) (← kerneltimeWord frq)
+    Hal.wr32LeMem (modemIpcShmemBase + 0x0800) 0x00CD
+    Hal.dcacheClean modemIpcShmemBase 0x1000
+    ModemPcie.modemWriteBar0 0 0x00010000
+    let _ ← ModemPcie.modemReadBar0 0
+    let t1 ← Hal.cntpct
+    while cp2apMsg != 0x00C8 do
+      Hal.dcacheCivac modemIpcShmemBase 0x1000
+      let magic ← Hal.rd32LeMem (modemIpcShmemBase + 0x0000)
+      cp2apMsg ← Hal.rd32LeMem (modemIpcShmemBase + 0x0804)
+      if magic == 0xDEADDEAD then return false
+      if cp2apMsg != 0x00C8 then
+        let now ← Hal.cntpct
+        if now - t1 >= ticks then return false
+        Hal.delayMs 1
+  if cp2apMsg == 0x00C8 then
+    initPktprocUl true
+    for off in [0, 4, 8, 12, 16, 20, 24, 28, 32, 36] do
+      Hal.wr32LeMem (modemIpcShmemBase + off.toUInt64) 0
+    let st ← ipcSeqRef.get
+    ipcSeqRef.set { st with udlFrameSeq := 0, udlChSeq := 0, fmtFrameSeq := 0, fmtChSeq := 0 }
+    Hal.dcacheClean modemIpcShmemBase 0x1000
+    Hal.wr32LeMem (modemIpcShmemBase + 0x0000) 0x000000AA
+    Hal.wr32LeMem (modemIpcShmemBase + 0x0004) 1
+    Hal.wr32LeMem (modemIpcShmemBase + 0x0808) 0x00004020
+    Hal.wr32LeMem (modemIpcShmemBase + 0x0824) (← kerneltimeWord frq)
+    Hal.wr32LeMem (modemIpcShmemBase + 0x0800) 0x00C2
+    Hal.dcacheClean modemIpcShmemBase 0x1000
+    ModemPcie.modemWriteBar0 0 0x00010000
+    let _ ← ModemPcie.modemReadBar0 0
+    let t2 ← Hal.cntpct
+    let settleTicks := (frq / 1000) * 200
+    let actTicks := (frq / 1000) * 1000
+    while true do
+      Hal.dcacheCivac modemIpcShmemBase 0x1000
+      let magic ← Hal.rd32LeMem (modemIpcShmemBase + 0x0000)
+      if magic == 0xDEADDEAD then return false
+      let gpa5 := ((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x7
+      let dt := (← Hal.cntpct) - t2
+      if (gpa5 &&& 0x4) != 0 && dt >= settleTicks then break
+      if dt >= actTicks then break
+      Hal.delayMs 1
+  Hal.dcacheCivac modemIpcShmemBase 0x1000
+  return (← Hal.rd32LeMem modemIpcShmemBase) == 0x000000AA
+
+/-! ## Exynos 5400 `FMT` Control (`24B SIT` over `FMT_TXQ`/`FMT_RXQ`) & Live SIM/Attach/PDP -/
+
+private def parseSitStrAt (p : @& ByteArray) (off maxLen : Nat) : String := Id.run do
+  let mut out := ByteArray.emptyWithCapacity maxLen
+  for i in [:maxLen] do
+    if off + i >= p.size then break
+    let b := p.get! (off + i)
+    if b == 0 then break
+    if b >= 32 && b < 127 then
+      out := out.push b
+  return match String.fromUTF8? out with | some s => s | none => ""
+
+private def parseSitDigitsAt (p : @& ByteArray) (off len : Nat) : String := Id.run do
+  let mut out := ByteArray.emptyWithCapacity len
+  for i in [:len] do
+    if off + i >= p.size then break
+    let b := p.get! (off + i)
+    if b >= 0x30 && b <= 0x39 then
+      out := out.push b
+    else
+      break
+  return match String.fromUTF8? out with | some s => s | none => ""
+
+/-- Privacy-safe `0x4602` carrier summary: extracts ONLY public MCC+MNC, SPN, and PNN (never reads `p[0..24]`). -/
+private def parseSitCarrierInfoSafe (p : @& ByteArray) : String := Id.run do
+  if p.size < 138 then return "sz=" ++ Nat.repr p.size
+  let mncLen := (p.get! 57).toNat
+  let mccmnc :=
+    if mncLen == 2 || mncLen == 3 then
+      let m1 := parseSitDigitsAt p 25 (3 + mncLen)
+      if m1.length >= 5 then m1 else parseSitDigitsAt p 41 (3 + mncLen)
+    else ""
+  let spn := parseSitStrAt p 58 16
+  let pnn := parseSitStrAt p 74 64
+  let s1 := if mccmnc == "" then "?" else mccmnc
+  let s2 := if spn == "" then "-" else spn
+  let s3 := if pnn == "" then "-" else pnn
+  return s1 ++ "/" ++ s2 ++ "/" ++ s3
+
+private def recordSitInd (fch rtype : UInt8) (rmid : UInt16) (rlen : UInt32) : BaseIO Bool := do
+  if rtype != 2 then return false
+  if rmid == sitOemInd4601 then
+    let bit : UInt8 := if fch == exynosFmtCh0 then 1 else if fch == exynosFmtCh1 then 2 else 4
+    seen4601MaskRef.set ((← seen4601MaskRef.get) ||| bit)
+    return true
+  if rmid == sitOemInd4602 && rlen >= 20 then
+    let pay ← Hal.readBytes (udlFramePa + 20) (rlen - 20)
+    let info := parseSitCarrierInfoSafe pay
+    if fch == exynosFmtCh0 then
+      simCarrier0Ref.set info
+    else if fch == exynosFmtCh1 then
+      simCarrier1Ref.set info
+  return false
+
+private def fmtDrainInd (waitMs quietMs : UInt32) : BaseIO Bool := do
+  let frq ← Hal.cntfrq
+  let t0 ← Hal.cntpct
+  let totalTicks := (frq / 1000) * waitMs.toUInt64
+  let quietTicks := (frq / 1000) * quietMs.toUInt64
+  let mut lastRxT := t0
+  let mut seen4601 := false
+  let qSz := shmemFmtQSize.toUInt32
+  let htPa := modemIpcShmemBase + shmemFmtHtOff + 8
+  let rxBase := modemIpcShmemBase + shmemFmtRxBaseOff
+  while true do
+    let now0 ← Hal.cntpct
+    if now0 - t0 >= totalTicks || now0 - lastRxT >= quietTicks then break
+    Hal.dcacheCivac modemIpcShmemBase 64
+    let rxH ← Hal.rd32LeMem htPa
+    let rxT ← Hal.rd32LeMem (htPa + 4)
+    let usage := circUsage qSz rxH rxT
+    if usage >= 12 then
+      ringCopyOut rxBase qSz rxT udlFramePa 12
+      let sync ← Hal.rd16LeMem udlFramePa
+      let rlen := (← Hal.rd16LeMem (udlFramePa + 6)).toUInt32
+      if sync != 0xABCD || rlen < 12 || rlen > qSz then break
+      let rtot := rlen + exynosPad8 rlen
+      if usage < rtot then
+        Hal.delayMs 1
+        continue
+      if rlen >= 20 then
+        ringCopyOut rxBase qSz (circAdvance qSz rxT 12) (udlFramePa + 12) 8
+        let fch ← Hal.rd8 (udlFramePa + 8)
+        let rtype ← Hal.rd8 (udlFramePa + 12)
+        let rmid ← Hal.rd16LeMem (udlFramePa + 14)
+        if rtype == 2 && rmid == sitOemInd4602 && rlen >= 20 && rlen <= 2048 then
+          ringCopyOut rxBase qSz rxT udlFramePa rlen
+        if ← recordSitInd fch rtype rmid rlen then
+          seen4601 := true
+      Hal.wr32LeMem (htPa + 4) (circAdvance qSz rxT rtot)
+      Hal.dcacheCivac modemIpcShmemBase 64
+      lastRxT ← Hal.cntpct
+    else
+      Hal.delayMs 5
+  return seen4601
+
+private def fmtSendAndWait (ch : UInt8) (msgId : UInt16) (token : UInt32)
+    (payload : @& ByteArray) (timeoutMs : UInt32) : BaseIO (UInt32 × Option ByteArray) := do
+  let st ← ipcSeqRef.get
+  let fseq := st.fmtFrameSeq + 1
+  let cseq := st.fmtChSeq + 1
+  ipcSeqRef.set { st with fmtFrameSeq := fseq, fmtChSeq := cseq }
+  let frm := buildExynosSitReq ch fseq cseq msgId token payload
+  let flen := frm.size.toUInt32
+  let pad := exynosPad8 flen
+  let tot := flen + pad
+  Hal.writeBytes udlFramePa frm 0 flen
+  if pad > 0 then Hal.memzero (udlFramePa + flen.toUInt64) pad.toUInt64
+  let frq ← Hal.cntfrq
+  let ticks := (frq / 1000) * (if timeoutMs != 0 then timeoutMs.toUInt64 else 5000)
+  let t0 ← Hal.cntpct
+  let qSz := shmemFmtQSize.toUInt32
+  let txHtPa := modemIpcShmemBase + shmemFmtHtOff
+  let rxHtPa := modemIpcShmemBase + shmemFmtHtOff + 8
+  let mut txH : UInt32 := 0
+  let btnStep := frq / 10
+  let mut nextBtn := t0 + btnStep
+  while true do
+    Hal.dcacheCivac modemIpcShmemBase 64
+    if (← Hal.rd32LeMem modemIpcShmemBase) == 0xDEADDEAD then return (7, none)
+    txH ← Hal.rd32LeMem txHtPa
+    let txT ← Hal.rd32LeMem (txHtPa + 4)
+    if circSpace qSz txH txT >= tot then break
+    let now ← Hal.cntpct
+    if now >= nextBtn then
+      if ← checkUdlVolDownAbort then return (3, none)
+      nextBtn := now + btnStep
+    if now - t0 >= ticks then return (4, none)
+    Hal.delayMs 1
+  if (((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x4) == 0 then return (8, none)
+  ringCopyIn (modemIpcShmemBase + shmemFmtTxBaseOff) qSz txH udlFramePa tot
+  Hal.wr32LeMem txHtPa (circAdvance qSz txH tot)
+  Hal.dcacheCivac modemIpcShmemBase 64
+  Hal.wr32LeMem (modemIpcShmemBase + 0x0800) 0x0082
+  Hal.dcacheCivac (modemIpcShmemBase + 0x0800) 64
+  ModemPcie.modemWriteBar0 0 0x00010000
+  let _ ← ModemPcie.modemReadBar0 0
+  let rxBase := modemIpcShmemBase + shmemFmtRxBaseOff
+  for _ in [:2048] do
+    if (← Hal.cntpct) - t0 >= ticks then return (1, none)
+    let mut rxT : UInt32 := 0
+    let mut usage : UInt32 := 0
+    while usage < 12 do
+      Hal.dcacheCivac modemIpcShmemBase 64
+      if (← Hal.rd32LeMem modemIpcShmemBase) == 0xDEADDEAD then return (7, none)
+      let rxH ← Hal.rd32LeMem rxHtPa
+      rxT ← Hal.rd32LeMem (rxHtPa + 4)
+      usage := circUsage qSz rxH rxT
+      if usage < 12 then
+        let now ← Hal.cntpct
+        if now >= nextBtn then
+          if ← checkUdlVolDownAbort then return (3, none)
+          nextBtn := now + btnStep
+        if now - t0 >= ticks then return (1, none)
+        Hal.delayMs 2
+    ringCopyOut rxBase qSz rxT udlFramePa 12
+    let sync ← Hal.rd16LeMem udlFramePa
+    let rlen := (← Hal.rd16LeMem (udlFramePa + 6)).toUInt32
+    if sync != 0xABCD || rlen < 12 || rlen > qSz then return (5, none)
+    let rtot := rlen + exynosPad8 rlen
+    while usage < rtot do
+      let now ← Hal.cntpct
+      if now >= nextBtn then
+        if ← checkUdlVolDownAbort then return (3, none)
+        nextBtn := now + btnStep
+      if now - t0 >= ticks then return (1, none)
+      Hal.delayMs 1
+      Hal.dcacheCivac modemIpcShmemBase 64
+      let rxH ← Hal.rd32LeMem rxHtPa
+      rxT ← Hal.rd32LeMem (rxHtPa + 4)
+      usage := circUsage qSz rxH rxT
+    let mut matched : Option ByteArray := none
+    if rlen >= 20 then
+      let fch ← Hal.rd8 (udlFramePa + 8)
+      ringCopyOut rxBase qSz rxT udlFramePa rlen
+      let rtype ← Hal.rd8 (udlFramePa + 12)
+      let rmid  ← Hal.rd16LeMem (udlFramePa + 14)
+      let rtok  ← if rlen >= 24 then Hal.rd32LeMem (udlFramePa + 18) else pure 0
+      let _ ← recordSitInd fch rtype rmid rlen
+      if rlen >= 24 && fch == ch && rtype == sitMsgTypeRsp && rmid == msgId && rtok == token then
+        matched := some (← Hal.readBytes (udlFramePa + 12) (rlen - 12))
+    Hal.wr32LeMem (rxHtPa + 4) (circAdvance qSz rxT rtot)
+    Hal.dcacheCivac modemIpcShmemBase 64
+    match matched with
+    | some rcm =>
+      Hal.delayMs 60
+      return (0, some rcm)
+    | none => pure ()
+  return (1, none)
+
+-- Live PMIC S2MPG14 RTC reader (`ch=0, slaveType=0x02`, strictly read-only) for `0x0949`
+private def bcdToBin (b : UInt64) : UInt64 :=
+  let hi := (b >>> 4) &&& 0xF
+  let lo := b &&& 0xF
+  if hi <= 9 && lo <= 9 then hi * 10 + lo else 0xFF
+
+private def readLiveRtcYmdHms : BaseIO (Option (UInt8 × UInt8 × UInt8 × UInt8 × UInt8 × UInt8)) := do
+  let rCtrl ← Touch.acpmMfdRead 0 0x02 0x00
+  let rSec  ← Touch.acpmMfdRead 0 0x02 0x06
+  let rMin  ← Touch.acpmMfdRead 0 0x02 0x07
+  let rHour ← Touch.acpmMfdRead 0 0x02 0x08
+  let rDay  ← Touch.acpmMfdRead 0 0x02 0x0A
+  let rMon  ← Touch.acpmMfdRead 0 0x02 0x0B
+  let rYear ← Touch.acpmMfdRead 0 0x02 0x0C
+  if (rCtrl >>> 32) != 1 || (rYear >>> 32) != 1 || (rSec >>> 32) != 1 then return none
+  let isBcd := (rCtrl &&& 0x01) != 0
+  let is24h := (rCtrl &&& 0x02) != 0
+  let dec (v : UInt64) := if isBcd then bcdToBin v else v
+  let sec  := dec (rSec &&& 0x7F)
+  let min  := dec (rMin &&& 0x7F)
+  let hour :=
+    if is24h then dec (rHour &&& 0x3F)
+    else
+      let h12 := dec (rHour &&& 0x1F)
+      if h12 >= 1 && h12 <= 12 then
+        if (rHour &&& 0x40) != 0 then (if h12 == 12 then 12 else h12 + 12)
+        else (if h12 == 12 then 0 else h12)
+      else 0xFF
+  let day  := dec (rDay &&& 0x3F)
+  let mon  := dec (rMon &&& 0x1F)
+  let yOff := dec (rYear &&& 0x7F)
+  if sec > 59 || min > 59 || hour > 23 || day < 1 || day > 31 || mon < 1 || mon > 12 || yOff < 20 || yOff > 99 then
+    return none
+  return some ((100 + yOff).toUInt8, (mon - 1).toUInt8, day.toUInt8, hour.toUInt8, min.toUInt8, sec.toUInt8)
+
+-- Exynos RIL payload builders
+private def payLe32 (v : UInt32) : ByteArray := pushLe32Modem (ByteArray.emptyWithCapacity 4) v
+
+private def payDevInfo (_ : Unit) : ByteArray :=
+  "CellInfo=5,CellIdentity=5,SignalStrength=5\x00".toUTF8
+
+private def hexNibByte (b : UInt8) : Option UInt8 :=
+  if b >= 48 && b <= 57 then some (b - 48)
+  else if b >= 65 && b <= 70 then some (b - 55)
+  else if b >= 97 && b <= 102 then some (b - 87)
+  else none
+
+private def readVendorCarrierSha (ufsArena : @& Hal.UfsDmaArena) : BaseIO ByteArray := do
+  let empty := ByteArray.emptyWithCapacity 0
+  let some (sup0, _) ← Ufs.findGptPartition false ufsArena "super" | return empty
+  let some (va0, _) ← Ufs.lpFindPartition false ufsArena sup0 "vendor_a" | return empty
+  if !(← Ext4.readPartitionBlock false ufsArena 0 va0 0 modemExt4WorkPa) then return empty
+  let sbVa ← Ext4.parseSuperInfo modemExt4WorkPa
+  if !sbVa.isValid then return empty
+  let some (_, fIno) ← Ext4.resolvePathInode false ufsArena 0 va0 "firmware/carrierconfig/cfg.sha2" modemExt4WorkPa | return empty
+  let n ← Ext4.readFileRange false ufsArena 0 va0 sbVa fIno 0 128 modemStageBufPa modemExt4WorkPa
+  let bs ← Hal.readBytes modemStageBufPa n.toUInt32
+  let mut out := ByteArray.emptyWithCapacity 32
+  let mut i : Nat := 0
+  while i + 1 < bs.size && out.size < 32 do
+    match hexNibByte (bs.get! i), hexNibByte (bs.get! (i + 1)) with
+    | some hi, some lo => out := out.push ((hi <<< 4) ||| lo); i := i + 2
+    | _, _ => break
+  return out
+
+private def payCarrierManifestFi (hash : @& ByteArray := ByteArray.emptyWithCapacity 0) : ByteArray := Id.run do
+  let mut b := ByteArray.emptyWithCapacity 520
+  b := pushLe32Modem b 30
+  let p := "/vendor/firmware/carrierconfig".toUTF8
+  for i in [:p.size] do b := b.push (p.get! i)
+  while b.size < 260 do b := b.push 0
+  if hash.size > 0 && hash.size <= 64 then
+    b := pushLe32Modem b hash.size.toUInt32
+    for i in [:hash.size] do b := b.push (hash.get! i)
+  else
+    b := pushLe32Modem b 20
+    b := b.push 0xB4 |>.push 0x19 |>.push 0x49 |>.push 0x48 |>.push 0xD0
+           |>.push 0xC3 |>.push 0xE1 |>.push 0xAE |>.push 0xD4 |>.push 0x8C
+           |>.push 0x91 |>.push 0xC2 |>.push 0x69 |>.push 0x1F |>.push 0x83
+           |>.push 0xF7 |>.push 0x5B |>.push 0x5F |>.push 0xDE |>.push 0x8D
+  while b.size < 520 do b := b.push 0
+  return b
+
+private def payDataProfile (apn : String) (profileId : UInt32) (pdpType roamPdpType : UInt8) : ByteArray := Id.run do
+  let mut b := ByteArray.emptyWithCapacity 234
+  for _ in [:234] do b := b.push 0
+  let p0 := pushLe32Modem (ByteArray.emptyWithCapacity 4) profileId
+  for i in [:4] do b := b.set! i (p0.get! i)
+  let ab := apn.toUTF8
+  let take := if ab.size > 99 then 99 else ab.size
+  for i in [:take] do b := b.set! (4 + i) (ab.get! i)
+  b := b.set! 105 pdpType
+  b := b.set! 106 roamPdpType
+  b := b.set! 107 0
+  b := b.set! 209 1
+  b := b.set! 221 1
+  b := b.set! 222 0x11
+  return b
+
+private def payIaApn (cid pdpType roamPdpType : UInt8) (apn : String) : ByteArray := Id.run do
+  let mut b := ByteArray.emptyWithCapacity 239
+  for _ in [:239] do b := b.push 0
+  let protoRat : UInt8 := if pdpType == 5 || roamPdpType == 5 then 0x16 else 0x0E
+  b := b.set! 0 cid
+  b := b.set! 1 protoRat
+  b := b.set! 3 0
+  let ab := apn.toUTF8
+  let take := if ab.size > 64 then 64 else ab.size
+  for i in [:take] do b := b.set! (4 + i) (ab.get! i)
+  b := b.set! 206 pdpType
+  b := b.set! 236 roamPdpType
+  return b
+
+private def paySetupDataCall (cid rat pdpType apnType : UInt8) (apn : String) : ByteArray := Id.run do
+  let mut b := ByteArray.emptyWithCapacity 234
+  for _ in [:234] do b := b.push 0
+  b := b.set! 0 cid
+  b := b.set! 1 rat
+  b := b.set! 3 apnType
+  let ab := apn.toUTF8
+  let take := if ab.size > 64 then 64 else ab.size
+  for i in [:take] do b := b.set! (4 + i) (ab.get! i)
+  b := b.set! 206 pdpType
+  return b
+
+private def parsePsRegPay (p : @& ByteArray) : Option (UInt8 × UInt8 × UInt8) :=
+  if p.size < 4 then none
+  else some (p.get! 0, p.get! 1, p.get! 3) -- (rawReg, rejCause, sitRat)
+
+private def sitStep (ch : UInt8) (msgId : UInt16) (token : UInt32) (pay : @& ByteArray) (tmo : UInt32 := 6000) : BaseIO (UInt32 × Option ByteArray) := do
+  let (rc, rcmOpt) ← fmtSendAndWait ch msgId token pay tmo
+  if rc != 0 then return (rc, none)
+  match rcmOpt with
+  | none => return (1, none)
+  | some rcm =>
+    match parseExynosRcmResp rcm with
+    | some (_, _, _, err, rspPay) =>
+      if err != 0 then return (6, some rspPay)
+      return (0, some rspPay)
+    | none => return (5, none)
+
+private partial def pollAttachLoop (dataCh : UInt8) (tokBase : UInt32) (pollsLeft : Nat)
+    (lastReg lastRej lastRat : UInt8) : BaseIO (UInt8 × UInt8 × UInt8) := do
+  if pollsLeft == 0 then return (lastReg, lastRej, lastRat)
+  let (rc, payOpt) ← sitStep dataCh sitGetPsRegState tokBase (ByteArray.emptyWithCapacity 0) 5000
+  let mut reg := lastReg
+  let mut rej := lastRej
+  let mut rat := lastRat
+  if rc == 0 then
+    match payOpt with
+    | some p =>
+      match parsePsRegPay p with
+      | some (rg, rj, rt) =>
+        reg := rg; rej := rj; rat := rt
+        if reg == 1 || reg == 5 then return (reg, rej, rat)
+      | none => pure ()
+    | none => pure ()
+  else if rc == 3 then
+    return (reg, rej, rat)
+  Hal.delayMs 1000
+  pollAttachLoop dataCh (tokBase + 1) (pollsLeft - 1) reg rej rat
+
+private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt32)
+    : BaseIO (UInt8 × SimStatus × RmnetState × String) := do
+  seen4601MaskRef.set 0
+  simCarrier0Ref.set ""
+  simCarrier1Ref.set ""
+  let _ ← fmtDrainInd 1500 400
+  let simTag := fun (rc : UInt32) (pOpt : Option ByteArray) =>
+    match pOpt with
+    | none => "rc=" ++ Nat.repr rc.toNat ++ "(none)"
+    | some p => "rc=" ++ Nat.repr rc.toNat ++ "/sz=" ++ Nat.repr p.size ++
+        "/b0=" ++ Nat.repr (if p.size > 0 then (p.get! 0).toNat else 255) ++
+        "/n=" ++ Nat.repr (if p.size > 2 then (p.get! 2).toNat else 255) ++
+        "/a=" ++ Nat.repr (if p.size > 4 then (p.get! 4).toNat else 255)
+  -- 7. Exact interleaved DSDS init on Slot 0 (ch=245) + Slot 1 (ch=246 eSIM) + Carrier Config
+  let rtcOpt ← readLiveRtcYmdHms
+  let (r0_0, r1_0) ← match rtcOpt with
+    | some (yOff, mon0, dy, hr, mi, sc) =>
+      let tp := ByteArray.mk #[yOff, mon0, dy, hr, mi, sc]
+      let (a0, _) ← sitStep exynosFmtCh0 sitSetApSystemTime 0x0401 tp 8000
+      let a ← if a0 == 0 then pure a0 else do
+        Hal.delayMs 300
+        let (a1, _) ← sitStep exynosFmtCh0 sitSetApSystemTime 0x0408 tp 6000
+        pure a1
+      let (b, _) ← sitStep exynosFmtCh1 sitSetApSystemTime 0x0411 tp 8000
+      pure (a, b)
+    | none => pure (99, 99)
+  let (r0_1, _) ← sitStep exynosFmtCh0 sitSetDevInfo 0x0402 (payDevInfo ()) 5000
+  let (r1_1, _) ← sitStep exynosFmtCh1 sitSetDevInfo 0x0412 (payDevInfo ()) 5000
+  let (r0_2, _) ← sitStep exynosFmtCh0 sitSetModemsConfig 0x0403 (ByteArray.mk #[1]) 5000
+  let (r0_3, _) ← sitStep exynosFmtCh0 sitSetUnsolFilter 0x0404 (payLe32 0x1E) 5000
+  let (r1_2, _) ← sitStep exynosFmtCh1 sitSetUnsolFilter 0x0413 (payLe32 0x1E) 5000
+  let (r0_4, _) ← sitStep exynosFmtCh0 sitSetScreenState 0x0405 (payLe32 1) 5000
+  let (r1_3, _) ← sitStep exynosFmtCh1 sitSetScreenState 0x0414 (payLe32 1) 8000
+  let (r0_5, _) ← sitStep exynosFmtCh0 sitSetPrefData 0x0406 (ByteArray.mk #[1]) 5000
+  let _ ← sitStep exynosFmtCh0 sitSetUiccSub 0x0407 (ByteArray.mk #[0]) 5000
+  let _ ← sitStep exynosFmtCh0 sitSetSimCardPower 0x040B (ByteArray.mk #[0]) 5000
+  let _ ← sitStep exynosFmtCh0 sitSetPsService 0x0409 (ByteArray.mk #[0]) 5000
+  let _ ← sitStep exynosFmtCh0 sitSetStackStatus 0x040A (ByteArray.mk #[0]) 5000
+  let (uiccRc, _) ← sitStep exynosFmtCh1 sitSetUiccSub 0x0415 (ByteArray.mk #[1]) 8000
+  let (r1_5, _) ← sitStep exynosFmtCh1 sitSetPsService 0x0416 (ByteArray.mk #[1]) 5000
+  let (r1_6, _) ← sitStep exynosFmtCh1 sitSetMobileData 0x0417 (ByteArray.mk #[1, 1]) 5000
+  let _ ← sitStep exynosFmtCh1 sitSetStackStatus 0x041D (ByteArray.mk #[1]) 5000
+  let _ ← sitStep exynosFmtCh1 sitSetDataProfile 0x041E (payDataProfile "h2g2" 0 3 3) 6000
+  let _ ← sitStep exynosFmtCh1 sitSetIaApn 0x041F (payIaApn 17 3 3 "h2g2") 6000
+  let (rpRc, _) ← sitStep exynosFmtCh1 sitSetRadioPower 0x0418 (ByteArray.mk #[2, 0, 0, 0, 0, 0]) 25000
+  let (sgcRc, _) ← sitStep exynosFmtCh1 sitOemSetSgcVal 0x0419 ("01".toUTF8) 10000
+  let ccHash ← carrierShaRef.get
+  let (ccRc, ccPay) ← sitStep exynosFmtCh1 sitOemSetCarrierCfg 0x041A (payCarrierManifestFi ccHash) 10000
+  let s4601a ← fmtDrainInd 400 400
+  let s4601b ← fmtDrainInd 400 400
+  let s4601c ← fmtDrainInd 400 400
+  let seen4601 := s4601a || s4601b || s4601c
+  let ccHead := match ccPay with | some p => if p.size > 0 then (p.get! 0).toNat else 255 | none => 255
+  let r0Tag := Nat.repr r0_0.toNat ++ "/" ++ Nat.repr r0_1.toNat ++ "/" ++ Nat.repr r0_2.toNat ++ "/" ++ Nat.repr r0_3.toNat ++ "/" ++ Nat.repr r0_4.toNat ++ "/" ++ Nat.repr r0_5.toNat
+  let r1Tag := Nat.repr r1_0.toNat ++ "/" ++ Nat.repr r1_1.toNat ++ "/" ++ Nat.repr r1_2.toNat ++ "/" ++ Nat.repr r1_3.toNat ++ "/" ++ Nat.repr uiccRc.toNat ++ "/" ++ Nat.repr r1_5.toNat ++ "/" ++ Nat.repr r1_6.toNat ++ "/" ++ Nat.repr rpRc.toNat ++ "/" ++ Nat.repr sgcRc.toNat ++ "/" ++ Nat.repr ccRc.toNat
+  logStep ("[CELL] cc rtc=" ++ (if rtcOpt.isSome then "1" else "0") ++ " cc_sha=" ++ Nat.repr ccHash.size ++ " r0=" ++ r0Tag ++ " r1=" ++ r1Tag ++ " m=" ++ Nat.repr ccHead ++ " 4601=" ++ (if seen4601 then "1" else "0") ++ "/" ++ Nat.repr (← seen4601MaskRef.get).toNat)
+  -- 8. Allowed Network Type (`0x00000080` LTE) + Auto Network Mode (`0x0704`), then probe SIM status
+  let (ntwRc, _) ← sitStep exynosFmtCh1 sitSetAllowedNtw 0x041B (payLe32 0x00000080) 8000
+  let (nwAutoRc, _) ← sitStep exynosFmtCh1 0x0704 0x041C (ByteArray.emptyWithCapacity 0) 10000
+  let _ ← fmtDrainInd 400 200
+  let (s1Rc0, sim1Pay0) ← sitStep exynosFmtCh1 sitGetSimStatus 0x0201 (ByteArray.emptyWithCapacity 0) 5000
+  let (s1Rc, sim1PayOpt) ← if s1Rc0 == 0 then pure (s1Rc0, sim1Pay0) else do
+    Hal.delayMs 300
+    sitStep exynosFmtCh1 sitGetSimStatus 0x0204 (ByteArray.emptyWithCapacity 0) 5000
+  let sim1St := match sim1PayOpt with | some p => parseSitSimStatusRsp p | none => simUnknown
+  let (s0Rc, sim0PayOpt) ← sitStep exynosFmtCh0 sitGetSimStatus 0x0202 (ByteArray.emptyWithCapacity 0) 5000
+  let sim0St := match sim0PayOpt with | some p => parseSitSimStatusRsp p | none => simUnknown
+  if sim1St != simReady && (← simCarrier1Ref.get) == "" then
+    let _ ← sitStep exynosFmtCh1 sitSetSimCardPower 0x0210 (ByteArray.mk #[0]) 6000
+    let _ ← sitStep exynosFmtCh1 sitSetSimCardPower 0x0211 (ByteArray.mk #[1]) 6000
+    let _ ← fmtDrainInd 2500 400
+    if (← simCarrier1Ref.get) == "" then
+      let _ ← sitStep exynosFmtCh1 sitSetUiccSub 0x0212 (ByteArray.mk #[0]) 6000
+      let _ ← sitStep exynosFmtCh1 sitSetUiccSub 0x0213 (ByteArray.mk #[1]) 6000
+      let _ ← fmtDrainInd 2500 400
+  if (← simCarrier0Ref.get) == "" && sim0St != simNoSim then
+    let _ ← sitStep exynosFmtCh0 sitSetSimCardPower 0x0214 (ByteArray.mk #[0]) 6000
+    let _ ← sitStep exynosFmtCh0 sitSetSimCardPower 0x0215 (ByteArray.mk #[1]) 6000
+    let _ ← fmtDrainInd 2500 400
+    if (← simCarrier0Ref.get) == "" then
+      let _ ← sitStep exynosFmtCh0 sitSetUiccSub 0x0216 (ByteArray.mk #[0]) 6000
+      let _ ← sitStep exynosFmtCh0 sitSetUiccSub 0x0217 (ByteArray.mk #[1]) 6000
+      let _ ← fmtDrainInd 2500 400
+  let c1Tag ← simCarrier1Ref.get
+  let c0Tag ← simCarrier0Ref.get
+  logStep ("[CELL] sim1=" ++ simStatusStr sim1St ++ "(" ++ simTag s1Rc sim1PayOpt ++ ") sim0=" ++ simStatusStr sim0St ++ "(" ++ simTag s0Rc sim0PayOpt ++ ") ntw=" ++ Nat.repr ntwRc.toNat ++ "/" ++ Nat.repr nwAutoRc.toNat ++ " m4601=" ++ Nat.repr (← seen4601MaskRef.get).toNat ++ " car1=" ++ (if c1Tag == "" then "none" else c1Tag) ++ " car0=" ++ (if c0Tag == "" then "none" else c0Tag))
+  let useSlot0 := sim1St == simNoSim && sim0St == simReady
+  let mut activeSlot : UInt8 := if useSlot0 then 0 else 1
+  let mut dataCh     : UInt8 := if useSlot0 then exynosFmtCh0 else exynosFmtCh1
+  let mut dataCid    : UInt8 := if useSlot0 then 1 else 17
+  let mut simSt      : SimStatus := if useSlot0 then sim0St else (if sim1St != simUnknown then sim1St else sim0St)
+  if useSlot0 then
+    let _ ← sitStep exynosFmtCh0 sitSetPrefData 0x0407 (ByteArray.mk #[0]) 4000
+    let _ ← sitStep exynosFmtCh0 sitSetUiccSub 0x0415 (ByteArray.mk #[1]) 6000
+    let _ ← sitStep exynosFmtCh0 sitSetPsService 0x0416 (ByteArray.mk #[1]) 5000
+    let _ ← sitStep exynosFmtCh0 sitSetMobileData 0x0417 (ByteArray.mk #[1, 1]) 5000
+    let _ ← sitStep exynosFmtCh0 sitSetRadioPower 0x0418 (ByteArray.mk #[2, 0, 0, 0, 0, 0]) 25000
+    let _ ← sitStep exynosFmtCh0 sitOemSetSgcVal 0x0419 ("01".toUTF8) 10000
+    let _ ← sitStep exynosFmtCh0 sitOemSetCarrierCfg 0x041A (payCarrierManifestFi ccHash) 10000
+    let _ ← sitStep exynosFmtCh0 sitSetAllowedNtw 0x041B (payLe32 0x00000080) 6000
+    let _ ← sitStep exynosFmtCh0 0x0704 0x041C (ByteArray.emptyWithCapacity 0) 10000
+  -- 9. PS Reg poll + Radio cycle (`cyc1` LTE `0x00000080` + `cyc2` all-RAT `0x000403FE`)
+  let (reg0, rej0, rat0) ← pollAttachLoop dataCh 0x0420 5 0 0 0
+  logStep ("[CELL] pre_cyc reg=" ++ Nat.repr reg0.toNat ++ " rej=" ++ Nat.repr rej0.toNat ++ " rat=" ++ Nat.repr rat0.toNat ++ " m4601=" ++ Nat.repr (← seen4601MaskRef.get).toNat)
+  let mut reg := reg0
+  let mut rej := rej0
+  let mut rat := rat0
+  let iaApn := if useSlot0 then "fast.t-mobile.com" else "h2g2"
+  if reg != 1 && reg != 5 then
+    let (cy0, _) ← sitStep dataCh sitSetRadioPower 0x0428 (ByteArray.mk #[1, 0, 0, 0, 0, 0]) 20000
+    Hal.delayMs (if cy0 == 0 then 500 else 1500)
+    let (cy1, _) ← sitStep dataCh sitSetAllowedNtw 0x0429 (payLe32 0x00000080) 12000
+    let (cy2, _) ← sitStep dataCh sitSetIaApn 0x042A (payIaApn dataCid 1 1 iaApn) 12000
+    let (cy3, _) ← sitStep dataCh sitSetRadioPower 0x042B (ByteArray.mk #[2, 0, 0, 0, 0, 0]) 25000
+    Hal.delayMs 500
+    let (cy4, _) ← sitStep dataCh sitSetPsService 0x042C (ByteArray.mk #[1]) 8000
+    logStep ("[CELL] cyc1=" ++ Nat.repr cy0.toNat ++ "/" ++ Nat.repr cy1.toNat ++ "/" ++ Nat.repr cy2.toNat ++ "/" ++ Nat.repr cy3.toNat ++ "/" ++ Nat.repr cy4.toNat)
+    let (r', rj', rt') ← pollAttachLoop dataCh 0x0430 25 reg rej rat
+    reg := r'; rej := rj'; rat := rt'
+    if reg != 1 && reg != 5 then
+      let (d0, _) ← sitStep dataCh sitSetRadioPower 0x0440 (ByteArray.mk #[1, 0, 0, 0, 0, 0]) 15000
+      Hal.delayMs (if d0 == 0 then 500 else 1500)
+      let _ ← sitStep dataCh sitSetAllowedNtw 0x0441 (payLe32 0x000403FE) 12000
+      let _ ← sitStep dataCh sitSetDataProfile 0x044F (payDataProfile iaApn 0 3 3) 8000
+      let _ ← sitStep dataCh sitSetIaApn 0x0442 (payIaApn dataCid 3 3 iaApn) 12000
+      let _ ← sitStep dataCh sitSetRadioPower 0x0443 (ByteArray.mk #[2, 0, 0, 0, 0, 0]) 25000
+      Hal.delayMs 500
+      let _ ← sitStep dataCh sitSetPsService 0x0444 (ByteArray.mk #[1]) 8000
+      let (r2, rj2, rt2) ← pollAttachLoop dataCh 0x0445 15 reg rej rat
+      reg := r2; rej := rj2; rat := rt2
+  -- 10. Activate PDP Call (`0x0600`) -> real carrier IPv4 + DNS
+  logStep ("[CELL] attach reg=" ++ Nat.repr reg.toNat ++ " rej=" ++ Nat.repr rej.toNat ++ " rat=" ++ Nat.repr rat.toNat)
+  let callRat : UInt8 := if rat == 14 || rat == 20 || rat == 21 then rat else 14
+  let mut dataCidOut : UInt8 := dataCid
+  let mut ipBe : UInt32 := 0
+  let mut dnsBe : UInt32 := 0
+  let mut dataUp := false
+  for (apn, pdpT, apnIdx) in [("h2g2", (1 : UInt8), (0 : UInt32)), ("h2g2", 3, 1), ("fast.t-mobile.com", 3, 2), ("wholesale", 3, 3), ("reseller", 3, 4), ("", 3, 5)] do
+    if !dataUp then
+      let (dcRc, dcPayOpt) ← sitStep dataCh sitSetupDataCall (0x0450 + apnIdx) (paySetupDataCall dataCid callRat pdpT 1 apn) 15000
+      if dcRc == 0 then
+        match dcPayOpt with
+        | some p =>
+          match parseSitDataCallRsp p with
+          | some (c, ip, dns) =>
+            dataCidOut := c; ipBe := ip; dnsBe := dns; dataUp := true
+            logStep ("[CELL] pdp UP apn=" ++ (if apn == "" then "<empty>" else apn) ++ " cid=" ++ Nat.repr c.toNat)
+          | none =>
+            let st16 := if p.size >= 2 then (readLe16At p 0).toNat else 999
+            let act8 := if p.size >= 4 then (p.get! 3).toNat else 999
+            let pt8  := if p.size >= 5 then (p.get! 4).toNat else 999
+            logStep ("[CELL] pdp FAIL apn=" ++ (if apn == "" then "<empty>" else apn) ++ " sz=" ++ Nat.repr p.size ++ " st=" ++ Nat.repr st16 ++ " act=" ++ Nat.repr act8 ++ " pt=" ++ Nat.repr pt8)
+        | none =>
+          logStep ("[CELL] pdp none apn=" ++ (if apn == "" then "<empty>" else apn))
+      else
+        logStep ("[CELL] pdp rc=" ++ Nat.repr dcRc.toNat ++ " apn=" ++ (if apn == "" then "<empty>" else apn))
+  let rmState : RmnetState := {
+    up := dataUp, radioOn := true, cid := dataCidOut, slot := activeSlot,
+    regState := reg, rat := rat, ipv4Be := ipBe, dnsBe := dnsBe, simStatus := if dataUp then simReady else simSt
+  }
+  let diag := "rf=" ++ Nat.repr rfRawSz.toNat ++
+    " slot=" ++ Nat.repr rmState.slot.toNat ++
+    " reg=" ++ Nat.repr reg.toNat ++
+    " rat=" ++ Nat.repr rat.toNat ++
+    " cid=" ++ Nat.repr dataCidOut.toNat ++
+    " pdp=" ++ (if dataUp then "up" else "down")
+  return (4, rmState.simStatus, rmState, diag)
+
+private def bringUpKomodoLte (ufsArena : @& Hal.UfsDmaArena) (modemALba0 : UInt64)
+    (sb : @& Ext4.SuperInfo) (binIno : UInt64) (dirPath : String) (toc : @& ModemToc)
+    (scratchBase : UInt64) (logStep : String → BaseIO Unit)
+    : BaseIO (UInt8 × SimStatus × RmnetState × String) := do
+  -- 1. Re-arm BAR0 after Stage-2a relink & promote UFS HS gear
+  let _ ← ModemPcie.modemPcie0EnumBars
+  let hg ← Ufs.promoteHsGear false ufsArena modemUfsStagePa
+  logStep ("[CELL] hsgear=" ++ Console.hex64Str hg)
+  -- 2. Resolve & gunzip matching carrier RF_CFG from modem_a
+  let fdt ← fdtInfoRef.get
+  let plat  : UInt32 := if fdt.cdtValid then fdt.cdtPlatform else 6
+  let prod  : UInt32 := if fdt.cdtValid then fdt.cdtProduct  else 8
+  let sku   : UInt32 := if fdt.cdtValid then fdt.cdtRfSku    else 0
+  let rfsub : UInt32 := if fdt.cdtValid then fdt.cdtRfSub    else 0
+  let hwCfg := ModemFs.resolveHwCfgMatch plat prod sku rfsub
+  let mut rfRawSz : UInt32 := 0
+  let rfPath := if dirPath == "" then hwCfg.rfCfgName else dirPath ++ "/" ++ hwCfg.rfCfgName
+  for cand in [rfPath, rfPath ++ ".gz"] do
+    if rfRawSz == 0 then
+      match ← Ext4.resolvePathInode false ufsArena 0 modemALba0 cand modemExt4WorkPa with
+      | some (_, rfIno) =>
+        match ← Ext4.prepareInodeFast false ufsArena 0 modemALba0 sb rfIno modemExt4WorkPa with
+        | some rfSz =>
+          if rfSz >= 18 && rfSz <= rfCfgGzMax then
+            let got ← Ext4.readLoadedInodeSliceFast false ufsArena 0 modemALba0 modemExt4WorkPa modemUfsStagePa rfCfgGzPa 0 rfSz
+            if got == rfSz then
+              let (gErr, gLen, _) ← ModemFs.gunzipMem rfCfgGzPa rfSz rfCfgRawPa rfCfgRawMax
+              if gErr == 0 && gLen > 0 then rfRawSz := gLen
+        | none => pure ()
+      | none => pure ()
+  logStep ("[CELL] rfcfg_raw=" ++ Nat.repr rfRawSz.toNat)
+  -- 3. Mount F2FS efs / modem_userdata / persist for NV_NORM, NV_PROT, REPLAY, and handover cpsha
+  let mut efsOpt : Option (ModemFs.F2fsCtx × ModemFs.F2fsFile × ModemFs.F2fsFile) := none
+  let mut udataOpt : Option (ModemFs.F2fsCtx × ModemFs.F2fsFile) := none
+  let mut cpsig := ByteArray.emptyWithCapacity 0
+  match ← Ufs.findGptPartition false ufsArena "efs" with
+  | some (efsLba, _) =>
+    match ← ModemFs.f2fsMount false ufsArena efsLba with
+    | some fs =>
+      let nOpt ← ModemFs.f2fsFindInDir false ufsArena fs fs.rootIno "nv_normal.bin"
+      let pOpt ← ModemFs.f2fsFindInDir false ufsArena fs fs.rootIno "nv_protected.bin"
+      match nOpt, pOpt with
+      | some nf, some pf => efsOpt := some (fs, nf, pf)
+      | _, _ => pure ()
+    | none => pure ()
+  | none => pure ()
+  match ← Ufs.findGptPartition false ufsArena "modem_userdata" with
+  | some (udLba, _) =>
+    match ← ModemFs.f2fsMount false ufsArena udLba with
+    | some fs =>
+      match ← ModemFs.f2fsFindInDir false ufsArena fs fs.rootIno "replay_region.bin" with
+      | some rf => udataOpt := some (fs, rf)
+      | none => pure ()
+    | none => pure ()
+  | none => pure ()
+  match ← Ufs.findGptPartition false ufsArena "persist" with
+  | some (pLba, _) =>
+    match ← ModemFs.f2fsMount false ufsArena pLba with
+    | some fs =>
+      match ← ModemFs.f2fsFindInDir false ufsArena fs fs.rootIno "modem" true with
+      | some md =>
+        match ← ModemFs.f2fsFindInDir false ufsArena fs md.ino "cpsha" false with
+        | some cf =>
+          let raw ← ModemFs.f2fsReadBytes false ufsArena fs cf 0 64
+          let mut n := raw.size
+          while n > 0 && (raw.get! (n - 1) == 10 || raw.get! (n - 1) == 13) do n := n - 1
+          cpsig := extractBytes raw 0 n
+        | none => pure ()
+      | none => pure ()
+    | none => pure ()
+  | none => pure ()
+  if cpsig.size > 0 then
+    writeHandoverBlock cpsig
+    Hal.dcacheClean modemIpcShmemBase 0x4000
+  let rplSz := match udataOpt with | some (_, rf) => rf.size | none => 0
+  logStep ("[CELL] f2fs cpsig=" ++ Nat.repr cpsig.size ++ " efs=" ++ (if efsOpt.isSome then "1" else "0") ++ " udata=" ++ Nat.repr rplSz.toNat)
+  let ccHash ← readVendorCarrierSha ufsArena
+  carrierShaRef.set ccHash
+  logStep ("[CELL] cc_sha=" ++ Nat.repr ccHash.size)
+  -- 4. Pre-load modem.bin inode & stream UDL stages [1..10, 15]
+  if (← Ext4.prepareInodeFast false ufsArena 0 modemALba0 sb binIno modemExt4WorkPa).isNone then
+    return (3, simEseReady, {}, "udl=no_bin_inode")
+  let udlStages : List (UInt32 × UInt32 × UInt32 × UInt32) := [
+    (1, 0x0B, 0, 3000), (2, 0x0B, 0, 3000), (3, 0x0F, 0, 12000), (4, 0x0F, 0, 3000),
+    (5, 0x0F, 0, 3000), (6, 0x0F, 0, 3000), (7, 0x0B, 2, 3000), (8, 0x0B, 3, 3000),
+    (9, 0x0B, 4, 3000), (10, 0x0B, 5, 3000), (15, 0x01, 0, 3000)
+  ]
+  for (stId, fl, sk, tmo) in udlStages do
+    logStep ("[CELL] udl_st=" ++ Nat.repr stId.toNat)
+    if !(← udlRunStage ufsArena modemALba0 toc stId fl sk tmo rfRawSz efsOpt udataOpt scratchBase logStep) then
+      return (3, simEseReady, {}, "udl_fail_st=" ++ Nat.repr stId.toNat)
+  -- 5. Online Handshake (`0x00C1 -> PKTPROC -> 0x00CD -> 0x00C8 -> 0x00C2`) -> fwStage = 4
+  logStep "[CELL] online_hs"
+  if !(← modemOnlineHandshake 15000) then
+    return (3, simEseReady, {}, "online_hs_fail")
+  -- 6. Settle 13s for boot carrier-config & drain initial IND messages
+  logStep "[CELL] settle_13s"
+  Hal.delayMs 6500
+  Hal.delayMs 6500
+  let magicAfterSettle ← Hal.rd32LeMem modemIpcShmemBase
+  let cpAct := ((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x4
+  if magicAfterSettle == 0xDEADDEAD || cpAct == 0 then
+    return (4, simEseReady, {}, "cp_drop_after_settle")
+  sitBringUpKomodo logStep rfRawSz
+
+def bringUpModem (isQemuVirt : Bool) (scratchBase : UInt64 := 0)
+    (logStep : String → BaseIO Unit := fun _ => pure ()) : BaseIO String := do
   if isQemuVirt then
     return "MODEM UP: QEMU skipped\n"
+  let isStallion ← isStallionRef.get
+  let mPrev ← modemRef.get
+  if !isStallion && mPrev.fwStage >= 4 then
+    Hal.dcacheCivac modemIpcShmemBase 64
+    let magic ← Hal.rd32LeMem modemIpcShmemBase
+    let cpAct := ((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x4
+    if magic == 0x000000AA && cpAct != 0 then
+      logStep "[CELL] already_online"
+      let (fwSt, simSt, rmState, lteDiag) ← sitBringUpKomodo logStep 3309444
+      modemRef.set { mPrev with simStatus := simSt, fwStage := fwSt }
+      rmnetRef.set rmState
+      return "MODEM UP: OK already_online fw=" ++ Nat.repr fwSt.toNat ++
+        " sim=" ++ simStatusStr simSt ++ " " ++ lteDiag ++ "\n"
+  logStep "[CELL] s2mpu_deny"
   let _ ← ModemPcie.modemS2mpuCage modemDmaBase 0x200000 0
+  if !isStallion then
+    Hal.memzero modemDmaBase 0x1000
+    Hal.dcacheClean modemDmaBase 0x1000
+    logStep "[CELL] shmem_init"
+    initShmemIpc (ByteArray.emptyWithCapacity 0)
+  logStep "[CELL] pcie_bringup"
   let pcieW ← ModemPcie.modemPcie0Bringup 1
   let epW ← ModemPcie.modemPcie0ProbeEp
   let vidDid ← ModemPcie.modemPcie0ReadCfg 0
   let simW ← ModemPcie.modemProbeSimDet
-  let simSt := classifyHardwareSimDet simW none
+  let simSt0 := classifyHardwareSimDet simW none
+  logStep ("[CELL] pcie=" ++ Console.hex64Str pcieW ++ " vid=" ++ Console.hex64Str vidDid.toUInt64)
   let epUp := vidDid == 0xA5A5144D || (epW &&& 0xFFFF) == 0x144D || (pcieW &&& 0xFFFF) == 0x144D
   if !epUp then
     let _ ← ModemPcie.modemS2mpuCage modemDmaBase 0x200000 0
     let m0 ← modemRef.get
     modemRef.set { m0 with
-      cellEn := false
-      powered := false
-      pcieUp := false
-      s2mpuMode := 1
-      simStatus := simSt
-      pcieWord := pcieW
-      epWord := epW
-      vidDid := vidDid
-      simDetWord := simW
-      fwStage := 0
-    }
+      cellEn := false, powered := false, pcieUp := false, s2mpuMode := 1,
+      simStatus := simSt0, pcieWord := pcieW, epWord := epW, vidDid := vidDid,
+      simDetWord := simW, fwStage := 0 }
     return "MODEM UP: ERR pcie=" ++ Console.hex64Str pcieW ++
       " ep=" ++ Console.hex64Str epW ++
       " vid=" ++ Console.hex64Str vidDid.toUInt64 ++
-      " sim=" ++ simStatusStr simSt ++ "(" ++ Console.hex64Str simW ++ ")\n"
+      " sim=" ++ simStatusStr simSt0 ++ "(" ++ Console.hex64Str simW ++ ")\n"
 
+  logStep "[CELL] smpt_cage"
   populateSmptTables
   let cageW ← ModemPcie.modemS2mpuCageDual modemDmaBase 0x200000 modemSmpt0Pa modemShmemGb3Base 0x3000000 modemSmpt1Pa
   let barW ← ModemPcie.modemPcie0EnumBars
@@ -500,8 +1873,8 @@ def bringUpModem (isQemuVirt : Bool) (scratchBase : UInt64 := 0) : BaseIO String
   Hal.dcacheCivac modemDmaBase 0x10000
   let shmW ← ModemPcie.modemSetupInboundShmem modemDmaBase modemDmaBase 0x200000
   let brW ← ModemPcie.modemProbeBootrom
+  logStep ("[CELL] cage=" ++ Console.hex64Str cageW ++ " bar=" ++ Console.hex64Str barW)
 
-  -- Locate `modem_a` GPT + Ext4 `modem.bin` + Samsung TOC + execute Stage-1 BL1 & Stage-2a Bootloader
   let lba ← findModemAPartitionLba scratchBase
   let ufsArena := Hal.mkUfsDmaArena 0x84400000
   let mut binIno : UInt64 := 0
@@ -509,29 +1882,39 @@ def bringUpModem (isQemuVirt : Bool) (scratchBase : UInt64 := 0) : BaseIO String
   let mut toc    : ModemToc := {}
   let mut st1W   : UInt64 := 0
   let mut st2W   : UInt64 := 0
-  let mut fwSt   : UInt8 := 1 -- ROM
+  let mut fwSt   : UInt8 := 1
+  let mut simSt  : SimStatus := simSt0
+  let mut rmState : RmnetState := { up := false, simStatus := simSt0, cid := 1 }
+  let mut lteDiag := ""
   if lba != 0 then
     match ← findModemBinInode ufsArena lba modemExt4WorkPa with
-    | some (sb, ino, sz) =>
+    | some (sb, ino, sz, dirPath) =>
       binIno := ino
       binSz  := sz
       toc ← parseModemTocFromExt4 ufsArena lba sb ino sz modemExt4WorkPa (modemExt4WorkPa + 0x7000)
       if toc.valid && toc.bootSize >= 4 then
-        let st1Len : UInt32 := if toc.bootSize > modemStage1Bl1Len then modemStage1Bl1Len else toc.bootSize
+        let hasPsp := toc.entries.any (·.name == "PSP")
+        let st1Len : UInt32 := if hasPsp && toc.bootSize > modemStage1Bl1Len then modemStage1Bl1Len else toc.bootSize
         let n1 ← stageExt4SliceToDma ufsArena lba sb ino toc.bootOff.toUInt64 st1Len.toUInt64 modemStageBufPa modemExt4WorkPa
         if n1 == st1Len.toUInt64 then
+          logStep "[CELL] st1_start"
           st1W ← ModemPcie.modemPcie0BootStage1 modemStageBufPa st1Len
+          logStep ("[CELL] st1=" ++ Console.hex64Str st1W)
           let st1Code := st1W >>> 48
           if st1Code == 0x5401 || st1Code == 0x5402 then
-            fwSt := 2 -- BL1
-            if toc.bootSize > modemStage1Bl1Len then
-              let st2aLen := toc.bootSize - modemStage1Bl1Len
-              let st2aOff := toc.bootOff.toUInt64 + modemStage1Bl1Len.toUInt64
-              let n2 ← stageExt4SliceToDma ufsArena lba sb ino st2aOff st2aLen.toUInt64 modemStageBufPa modemExt4WorkPa
-              if n2 == st2aLen.toUInt64 then
-                st2W ← ModemPcie.modemPcie0BootStage2Psp modemStageBufPa (0x80000000 ||| st2aLen)
-                if (st2W >>> 48) == 0x5420 then
-                  fwSt := 3 -- STAGE2 BOOTLOADER RELINKED
+            fwSt := 2
+            let st2aLen := if hasPsp && toc.bootSize > modemStage1Bl1Len then toc.bootSize - modemStage1Bl1Len else toc.bootSize
+            let st2aOff := if hasPsp && toc.bootSize > modemStage1Bl1Len then toc.bootOff.toUInt64 + modemStage1Bl1Len.toUInt64 else toc.bootOff.toUInt64
+            let n2 ← stageExt4SliceToDma ufsArena lba sb ino st2aOff st2aLen.toUInt64 modemStageBufPa modemExt4WorkPa
+            if n2 == st2aLen.toUInt64 then
+              logStep "[CELL] st2_start"
+              st2W ← ModemPcie.modemPcie0BootStage2Psp modemStageBufPa (0x80000000 ||| st2aLen)
+              logStep ("[CELL] st2=" ++ Console.hex64Str st2W)
+              if (st2W >>> 48) == 0x5420 then
+                fwSt := 3
+                if !isStallion then
+                  let (fw', ss', rm', dg') ← bringUpKomodoLte ufsArena lba sb ino dirPath toc scratchBase logStep
+                  fwSt := fw'; simSt := ss'; rmState := rm'; lteDiag := dg'
     | none => pure ()
 
   let flt ← Hal.rd32 0x12092000
@@ -540,42 +1923,32 @@ def bringUpModem (isQemuVirt : Bool) (scratchBase : UInt64 := 0) : BaseIO String
   let errSt ← Hal.rd32 (modemDmaBase + ModemPcie.msiRegOffErrReport)
   let m0 ← modemRef.get
   modemRef.set { m0 with
-    cellEn := true
-    powered := true
-    pcieUp := true
-    s2mpuMode := 2
-    simStatus := simSt
-    pcieWord := pcieW
-    epWord := epW
-    vidDid := vidDid
-    barWord := barW
-    cageWord := cageW
-    shmemWord := shmW
-    bootromWord := brW
-    stage1Word := st1W
-    stage2Word := st2W
-    simDetWord := simW
-    modemALba := lba
-    modemBinIno := binIno
-    modemBinSz := binSz
-    toc := toc
-    fwStage := fwSt
-  }
-  rmnetRef.set { (← rmnetRef.get) with up := false, simStatus := simSt, cid := 1 }
+    cellEn := true, powered := true, pcieUp := true, s2mpuMode := 2, simStatus := simSt,
+    pcieWord := pcieW, epWord := epW, vidDid := vidDid, barWord := barW, cageWord := cageW,
+    shmemWord := shmW, bootromWord := brW, stage1Word := st1W, stage2Word := st2W,
+    simDetWord := simW, modemALba := lba, modemBinIno := binIno, modemBinSz := binSz,
+    toc := toc, fwStage := fwSt }
+  rmnetRef.set rmState
   return "MODEM UP: OK vid=" ++ Console.hex64Str vidDid.toUInt64 ++
     " pcie=" ++ Console.hex64Str pcieW ++
     " bar=" ++ Console.hex64Str barW ++
-    " cage=" ++ Console.hex64Str cageW ++
-    " shmem=" ++ Console.hex64Str shmW ++
-    " bootrom=" ++ Console.hex64Str brW ++
     " st1=" ++ Console.hex64Str st1W ++
     " st2=" ++ Console.hex64Str st2W ++
     " sub=" ++ Console.hex64Str subSt.toUInt64 ++
     " err=" ++ Console.hex64Str errSt.toUInt64 ++
     " fw=" ++ Nat.repr fwSt.toNat ++
-    " sim=" ++ simStatusStr simSt ++ "(" ++ Console.hex64Str simW ++ ")" ++
-    " modem_a=" ++ Console.hex64Str lba ++
+    " sim=" ++ simStatusStr simSt ++
+    (if lteDiag != "" then " " ++ lteDiag else "") ++
     " flt=" ++ Console.hex64Str flt.toUInt64 ++ "\n"
+where
+  populateSmptTables : BaseIO Unit := do
+    for w in [:2048] do
+      let w0 := ModemPcie.exportBuildCageSmptWord (modemDmaBase >>> 30) w.toUInt64 modemDmaBase 0x200000
+      let w1 := ModemPcie.exportBuildGb3SmptWord w.toUInt64
+      Hal.wr32LeMem (modemSmpt0Pa + w.toUInt64 * 4) w0.toUInt32
+      Hal.wr32LeMem (modemSmpt1Pa + w.toUInt64 * 4) w1.toUInt32
+    Hal.dcacheClean modemSmpt0Pa 8192
+    Hal.dcacheClean modemSmpt1Pa 8192
 
 def lockAndPowerOff (isQemuVirt : Bool) : BaseIO String := do
   if !isQemuVirt then
@@ -584,13 +1957,8 @@ def lockAndPowerOff (isQemuVirt : Bool) : BaseIO String := do
     ModemPcie.powerOffS5400
   let m0 ← modemRef.get
   modemRef.set { m0 with
-    cellEn := false
-    powered := false
-    pcieUp := false
-    s2mpuMode := 1
-    simStatus := simUnknown
-    fwStage := 0
-  }
+    cellEn := false, powered := false, pcieUp := false, s2mpuMode := 1,
+    simStatus := simUnknown, fwStage := 0 }
   rmnetRef.set {}
   return "MODEM LOCK: OK s2mpu_hsi1=DENY_ALL\n"
 
@@ -601,7 +1969,8 @@ def toggleCellular (isQemuVirt : Bool) (scratchBase : UInt64 := 0) : BaseIO Stri
 
 def getUiStatus : BaseIO (Bool × Bool × UInt8) := do
   let m ← modemRef.get
-  return (m.cellEn, m.pcieUp, m.s2mpuMode)
+  let r ← rmnetRef.get
+  return (m.cellEn, m.pcieUp && r.up, m.s2mpuMode)
 
 def statusString : BaseIO String := do
   let m ← modemRef.get
@@ -612,6 +1981,10 @@ def statusString : BaseIO String := do
     " fw=" ++ Nat.repr m.fwStage.toNat ++
     " sim=" ++ simStatusStr m.simStatus ++
     " rmnet=" ++ (if r.up then "up" else "standby") ++
+    " cid=" ++ Nat.repr r.cid.toNat ++
+    " slot=" ++ Nat.repr r.slot.toNat ++
+    " reg=" ++ Nat.repr r.regState.toNat ++
+    " rat=" ++ Nat.repr r.rat.toNat ++
     " tx=" ++ Nat.repr r.txPkts.toNat ++
     " rx=" ++ Nat.repr r.rxPkts.toNat ++ "\n"
 
@@ -620,42 +1993,68 @@ def selfTestModem (scratchBase : UInt64) : BaseIO Bool := do
   let w0 := ModemPcie.exportBuildCageSmptWord 2 0 0x84200000 0x200000 == 0x11111111
   let wGb3 := ModemPcie.exportBuildGb3SmptWord 2047 == 0x11111111
   let bsOk := ModemPcie.decodeBootStage5400 0x0041 != 0
-  -- SIT & SIPC5 round-trip + SIM absent/ready classification + RMNET IPv4/Eth separation checks
-  let sitReq := buildSitMsg sitGetSimStatus 7 sitMsgTypeReq (ByteArray.mk #[0])
-  let sipc := buildSipc5Frame sipc5FmtChannel sitReq
-  let sipcOk := match parseSipc5Frame sipc with
+  -- 24B Exynos Link + RCM SIT round-trip + SIM status decode + PDP data call decode + RMNET L2/L3
+  let sitReq := buildExynosSitReq exynosFmtCh1 1 1 sitGetSimStatus 7 (ByteArray.emptyWithCapacity 0)
+  let exOk := match parseExynosLinkFrame sitReq with
     | some (ch, pay) =>
-      ch == sipc5FmtChannel &&
-      match parseSitMsgHdr pay with
-      | some (mid, tok, mty, len16, _) =>
-        mid == sitGetSimStatus && tok == 7 && mty == sitMsgTypeReq && len16 == 13
-      | none => false
+      ch == exynosFmtCh1 && pay.size == 12 && readLe16At pay 2 == sitGetSimStatus && readLe32At pay 6 == 7
     | none => false
-  let simAbsentOk := parseSitSimStatusRsp (ByteArray.mk #[0, 0]) == simNoSim
-  let simPinOk    := parseSitSimStatusRsp (ByteArray.mk #[1, 2]) == simPinLocked
-  let simReadyOk  := parseSitSimStatusRsp (ByteArray.mk #[1, 5]) == simReady
+  let mut simReadyPay := ByteArray.emptyWithCapacity 66
+  for _ in [:66] do simReadyPay := simReadyPay.push 0
+  simReadyPay := (simReadyPay.set! 0 1).set! 2 2 |>.set! 4 5 |>.set! 60 3
+  let simAbsentOk := parseSitSimStatusRsp (ByteArray.mk #[0, 0, 0]) == simNoSim &&
+                     parseSitSimStatusRsp (ByteArray.mk #[3, 0, 2]) == simNoSim
+  let simReadyOk  := parseSitSimStatusRsp simReadyPay == simReady
   let hwSimOk     := classifyHardwareSimDet 0x5101000a00611003 none == simEseReady &&
                      classifyHardwareSimDet 0x5101000a00611000 none == simNoSim
   let routeOk     := selectActiveRoute true true == routeWifi &&
                      selectActiveRoute false true == routeRmnet &&
                      selectActiveRoute false false == routeNone
-  let fakeIp := ByteArray.mk #[0x45, 0x00, 0x00, 0x14, 0, 1, 0, 0, 64, 17, 0, 0, 10, 0, 0, 2, 1, 1, 1, 1]
+  let mut fakeIp := ByteArray.emptyWithCapacity 20
+  for _ in [:20] do fakeIp := fakeIp.push 0
+  fakeIp := (fakeIp.set! 0 0x45).set! 3 20 |>.set! 8 64 |>.set! 9 17
+    |>.set! 12 10 |>.set! 15 2 |>.set! 16 1 |>.set! 17 1 |>.set! 18 1 |>.set! 19 1
   let rmnetBridgeOk := match rmnetWrapIpv4ToEth fakeIp 0x0200 0x00000001 0x0200 0x00000002 with
     | some eth =>
       match rmnetStripEthToIpv4 eth with
       | some ip2 => ip2.size == 20 && ip2.get! 0 == 0x45 && ip2.get! 19 == 1
       | none => false
     | none => false
-  let dcOk := match parseSitDataCallRsp (ByteArray.mk #[1, 1, 10, 20, 30, 40, 8, 8, 8, 8]) with
-    | some (cid, ipBe, dnsBe) => cid == 1 && ipBe == 0x0A141E28 && dnsBe == 0x08080808
+  let mut dcPay := ByteArray.emptyWithCapacity 67
+  for _ in [:67] do dcPay := dcPay.push 0
+  dcPay := (dcPay.set! 2 17).set! 3 1 |>.set! 4 1
+    |>.set! 5 10 |>.set! 6 20 |>.set! 7 30 |>.set! 8 40
+    |>.set! 25 1 |>.set! 26 8 |>.set! 27 8 |>.set! 28 8 |>.set! 29 8
+  let dcOk := match parseSitDataCallRsp dcPay with
+    | some (cid, ipBe, dnsBe) => cid == 17 && ipBe == 0x0A141E28 && dnsBe == 0x08080808
     | none => false
-  let ok := w132 && w0 && wGb3 && bsOk && sipcOk && simAbsentOk && simPinOk && simReadyOk &&
-            hwSimOk && routeOk && rmnetBridgeOk && dcOk
+  let udlOk := udlCmdPair 0 3 0 == 0xC1300000A130 && udlCmdPair 1 3 0 == 0xC13B0000A13B &&
+               udlCmdPair 2 3 0 == 0xC3300000A331 && udlCmdPair 3 1 1 == 0xC01B0000A01B &&
+               udlCmdPair 0 15 0 == 0xC4000000A400
+  let fsOk ← ModemFs.selfTestModemFs scratchBase
+  let ok := w132 && w0 && wGb3 && bsOk && exOk && simAbsentOk && simReadyOk &&
+            hwSimOk && routeOk && rmnetBridgeOk && dcOk && udlOk && fsOk
   Console.puts scratchBase "QEMU Modem      : "
   Console.println scratchBase (if ok then "PASS" else "FAIL")
   return ok
 
-/-- 100% SError-safe read-only Pixel 10a (`stallion`) modem silicon, SIM/eSIM, RMNET & `modem_a` TOC probe. -/
+private def probePartitionMagic (ufsArena : @& Hal.UfsDmaArena) (name : String) (workPa : UInt64) : BaseIO String := do
+  match ← Ufs.findGptPartition false ufsArena name with
+  | none => return name ++ "=none"
+  | some (pLba, _) =>
+    if !(← Ext4.readPartitionBlock false ufsArena 0 pLba 0 workPa) then
+      return name ++ "=rd_err"
+    let ext4M ← Hal.rd16LeMem (workPa + 0x438)
+    let f2fsM ← Hal.rd32LeMem (workPa + 0x400)
+    if ext4M == 0xEF53 then
+      let ls ← Ext4.listDirSummary false ufsArena 0 pLba workPa "" 24 ""
+      return name ++ "=ext4(" ++ ls ++ ")"
+    else if f2fsM == 0xF2F52010 then
+      return name ++ "=f2fs@" ++ Console.hex64Str pLba
+    else
+      return name ++ "=magic(" ++ Console.hex64Str f2fsM.toUInt64 ++ ")"
+
+/-- 100% SError-safe read-only Pixel (`komodo` / `stallion`) modem silicon, SIM/eSIM, RMNET & `modem_a` TOC probe. -/
 def probeStallionLayout (_fdtPa scratchBase : UInt64) : BaseIO String := do
   let safeW ← ModemPcie.modemProbeSafe
   let simW  ← ModemPcie.modemProbeSimDet
@@ -663,21 +2062,73 @@ def probeStallionLayout (_fdtPa scratchBase : UInt64) : BaseIO String := do
   let lba ← findModemAPartitionLba scratchBase
   let ufsArena := Hal.mkUfsDmaArena 0x84400000
   let mut tocStr := "none"
+  let mut tocAllStr := ""
+  let mut dirStr := ""
   if lba != 0 then
     match ← findModemBinInode ufsArena lba modemExt4WorkPa with
-    | some (sb, ino, sz) =>
+    | some (sb, ino, sz, dirPath) =>
       let toc ← parseModemTocFromExt4 ufsArena lba sb ino sz modemExt4WorkPa (modemExt4WorkPa + 0x7000)
       tocStr := "ino=" ++ Nat.repr ino.toNat ++ " sz=" ++ Console.hex64Str sz ++
         " boot=" ++ Console.hex64Str toc.bootOff.toUInt64 ++ "+" ++ Console.hex64Str toc.bootSize.toUInt64 ++
         " psp=" ++ Console.hex64Str toc.pspOff.toUInt64 ++ "+" ++ Console.hex64Str toc.pspSize.toUInt64 ++
         " main=" ++ Console.hex64Str toc.mainOff.toUInt64 ++ "+" ++ Console.hex64Str toc.mainSize.toUInt64
+      let mut items : List String := []
+      for ent in toc.entries do
+        items := (ent.name ++ "@" ++ Console.hex64Str ent.bOff.toUInt64 ++ "+" ++ Console.hex64Str ent.size.toUInt64) :: items
+      tocAllStr := String.intercalate " " items.reverse
+      dirStr ← Ext4.listDirSummary false ufsArena 0 lba modemExt4WorkPa dirPath 32 ""
     | none => tocStr := "no_modem_bin"
+  let fdt ← fdtInfoRef.get
+  let plat  : UInt32 := if fdt.cdtValid then fdt.cdtPlatform else 6
+  let prod  : UInt32 := if fdt.cdtValid then fdt.cdtProduct  else 8
+  let sku   : UInt32 := if fdt.cdtValid then fdt.cdtRfSku    else 0
+  let rfsub : UInt32 := if fdt.cdtValid then fdt.cdtRfSub    else 0
+  let hwCfg := ModemFs.resolveHwCfgMatch plat prod sku rfsub
+  let cdtTag := "valid=" ++ (if fdt.cdtValid then "1" else "0") ++
+    " plat=" ++ Nat.repr fdt.cdtPlatform.toNat ++
+    " prod=" ++ Nat.repr fdt.cdtProduct.toNat ++
+    " stg=" ++ Nat.repr fdt.cdtStage.toNat ++
+    " var=" ++ Nat.repr fdt.cdtVariant.toNat ++
+    " sku=" ++ Nat.repr fdt.cdtRfSku.toNat ++
+    " mhw=" ++ Nat.repr fdt.cdtModemHw.toNat ++
+    " rfsub=" ++ Nat.repr fdt.cdtRfSub.toNat ++
+    " rfid=" ++ Nat.repr fdt.platRfid.toNat ++
+    " -> " ++ hwCfg.rfCfgName
+  let mut efsDiag := "efs=none"
+  match ← Ufs.findGptPartition false ufsArena "efs" with
+  | some (efsLba, _) =>
+    match ← ModemFs.f2fsMount false ufsArena efsLba with
+    | some fs =>
+      let nOpt ← ModemFs.f2fsFindInDir false ufsArena fs fs.rootIno "nv_normal.bin"
+      let pOpt ← ModemFs.f2fsFindInDir false ufsArena fs fs.rootIno "nv_protected.bin"
+      let chk := fun (lbl : String) (fo : Option ModemFs.F2fsFile) => do
+        match fo with
+        | none => pure (lbl ++ "=none")
+        | some f =>
+          let got ← ModemFs.f2fsReadBytesToPhys false ufsArena fs f 0 modemStageBufPa 4096
+          let mut nz := false
+          for i in [:got.toNat] do
+            if (← Hal.rd8 (modemStageBufPa + i.toUInt64)) != 0 then
+              nz := true; break
+          let h ← Hal.fnv1a64Mem modemStageBufPa got.toNat
+          pure (lbl ++ "=" ++ Nat.repr f.size.toNat ++ "/rd=" ++ Nat.repr got.toNat ++ "/" ++ (if nz then "nz" else "zero") ++ "/" ++ Console.hex64Str h)
+      efsDiag := (← chk "nvN" nOpt) ++ " " ++ (← chk "nvP" pOpt)
+    | none => efsDiag := "efs=mount_fail"
+  | none => pure ()
+  let efsInfo ← probePartitionMagic ufsArena "efs" modemExt4WorkPa
+  let udataInfo ← probePartitionMagic ufsArena "modem_userdata" modemExt4WorkPa
+  let prstInfo ← probePartitionMagic ufsArena "persist" modemExt4WorkPa
   let stStr ← statusString
   return stStr ++
     "MODEM PROBE: safe=" ++ Console.hex64Str safeW ++
     " sim=" ++ simStatusStr simSt ++ "(" ++ Console.hex64Str simW ++ ")" ++
     " modem_a=" ++ Console.hex64Str lba ++
-    " toc=[" ++ tocStr ++ "]\n"
+    " toc=[" ++ tocStr ++ "]\n" ++
+    "CDT_RFCFG: " ++ cdtTag ++ "\n" ++
+    "EFS_NV: " ++ efsDiag ++ "\n" ++
+    "TOC_ALL: " ++ tocAllStr ++ "\n" ++
+    "MODEM_DIR: " ++ dirStr ++ "\n" ++
+    "PART_PROBE: " ++ efsInfo ++ " | " ++ udataInfo ++ " | " ++ prstInfo ++ "\n"
 
 end Modem
 

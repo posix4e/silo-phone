@@ -196,7 +196,7 @@ def delayMs (ms : UInt64) : BaseIO Unit := do
   let frq ← cntfrq
   let start ← cntpct
   let ticks := (frq * ms) / 1000
-  for _ in [:20000000] do
+  for _ in [:2000000000] do
     let now ← cntpct
     if now - start >= ticks then return ()
 

@@ -707,7 +707,7 @@ private def handlePowerSleepToggle (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouch
   return "SLEEP=" ++ (if sleeping then "1" else "0") ++ " idle=evnt_wfe\n"
 
 private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
-    (touchCrcMode : UInt64) (touchOnline : Bool) (c : UInt8) : BaseIO String := do
+    (usbArena : @& Hal.UsbDmaArena) (touchCrcMode : UInt64) (touchOnline : Bool) (c : UInt8) : BaseIO String := do
   if c == 0x4D then -- 'M'
     let curLen ← ctx.stagedLenRef.get
     let line ← runStagedEl1 ctx.scratchBase ctx.sharedBase ctx.guestBase curLen
@@ -735,7 +735,9 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
   else if c == 0x62 then -- 'b'
     Beeper.statusString
   else if c == 0x63 then -- 'c'
-    let msg ← Modem.bringUpModem false ctx.scratchBase
+    let logCell : String → BaseIO Unit := fun s =>
+      Usb.usbTxChunked usbArena false (s ++ "\n").toUTF8
+    let msg ← Modem.bringUpModem false ctx.scratchBase logCell
     if ← ctx.el1FbViewRef.get then
       let _ ← runEl1FbInteractiveStep ctx 0 0 0
     return msg
@@ -927,7 +929,7 @@ private partial def runHwInteractiveLoop
       | none => pure ()
     | none => pure ()
   let (vcDirty, vcAutoSw) ← VoiceCall.tick ctx.wRef ctx.isStallion
-  let canBeeperBg := wNow.active && wNow.dhcpIp != 0 &&
+  let canBeeperBg := ((wNow.active && wNow.dhcpIp != 0) || (← Modem.isRmnetReady)) &&
     (← VoiceCall.getCallState) == 0 && !(← ctx.lastTouchDownRef.get) && !(← Camera.isViewfinderOpen)
   let (bpDirty, bpNewNotif, bpClearNotif) ← Beeper.tick ctx.sharedBase ctx.wRef canBeeperBg
   let nowMs ← Hal.timeMs
@@ -956,7 +958,8 @@ private partial def runHwInteractiveLoop
     else
       if touchOnline then
         Touch.wakeTouch false ctx.isStallion touchBus touchCrcMode
-      Oled.drawTrustedTopBar ctx.fb ctx.boardTag (wNow.active && wNow.dhcpIp != 0) true stNow.faultTotal batPctNow chgNow
+      let netReady := (wNow.active && wNow.dhcpIp != 0) || (← Modem.isRmnetReady)
+      Oled.drawTrustedTopBar ctx.fb ctx.boardTag netReady true stNow.faultTotal batPctNow chgNow
       if ← ctx.el1FbViewRef.get then
         let _ ← runEl1FbInteractiveStep ctx 0 0 0
       else
@@ -965,7 +968,8 @@ private partial def runHwInteractiveLoop
     if ← Camera.isViewfinderOpen then
       Camera.stopPipeline
       Camera.viewOpenRef.set false
-    Oled.drawTrustedTopBar ctx.fb ctx.boardTag (wNow.active && wNow.dhcpIp != 0) true stNow.faultTotal batPctNow chgNow
+    let netReady := (wNow.active && wNow.dhcpIp != 0) || (← Modem.isRmnetReady)
+    Oled.drawTrustedTopBar ctx.fb ctx.boardTag netReady true stNow.faultTotal batPctNow chgNow
     if ← ctx.el1FbViewRef.get then
       let _ ← runEl1FbInteractiveStep ctx 3 0 0
   let mut wokeByAlert := false
@@ -985,7 +989,8 @@ private partial def runHwInteractiveLoop
     Oled.drawBeeperNotifBar ctx.fb ctx.boardTag nTitle nPrev nUnread
     VoiceCall.pulseMsgNotif ctx.isStallion
   else if (bpClearNotif || batChanged || wokeByAlert) && !sleepingNow && !(← Camera.isViewfinderOpen) then
-    Oled.drawTrustedTopBar ctx.fb ctx.boardTag (wNow.active && wNow.dhcpIp != 0) true stNow.faultTotal batPctNow chgNow
+    let netReady := (wNow.active && wNow.dhcpIp != 0) || (← Modem.isRmnetReady)
+    Oled.drawTrustedTopBar ctx.fb ctx.boardTag netReady true stNow.faultTotal batPctNow chgNow
     if wokeByAlert && !(← ctx.el1FbViewRef.get) then
       Oled.drawBootDashboard ctx.fb ctx.boardTag ctx.pinGateOk true ctx.ufsCap ctx.pcieWord ctx.touchWord ctx.usbProbe "SILO EL2 WAKE"
   if !sleepingNow && (← Camera.isViewfinderOpen) then
@@ -1122,6 +1127,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
 
   let fb ← Oled.probeSplash fdt.isQemuVirt fdt.isStallion
   let isStallion := fdt.isStallion || (!fdt.isQemuVirt && fb.width == 1080 && fb.height == 2424)
+  Modem.setBoardContext isStallion fdt
   wRef.set { (← wRef.get) with isStallion := isStallion }
   let boardTag := if fdt.isQemuVirt then "QEMU-VIRT" else if isStallion then "STALLION" else "KOMODO"
   CrashDump.setBootContext fdt.isQemuVirt isStallion boardTag scratchBase runtimeBase t0
@@ -1336,7 +1342,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     if bootEl1FbOk then
       let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
     let onExtraCmd : UInt8 → BaseIO String :=
-      handleExtraConsoleCmd dashCtx touchBus touchCrcMode touchOnline
+      handleExtraConsoleCmd dashCtx touchBus usbArena touchCrcMode touchOnline
     let onEl1Loaded : UInt64 → UInt64 → BaseIO String := handleHotLoadedEl1 dashCtx
     let onEl1Tap : UInt32 → UInt32 → BaseIO String := handleEl1Tap dashCtx
     let onEl1Scroll : UInt64 → BaseIO String := handleEl1Scroll dashCtx

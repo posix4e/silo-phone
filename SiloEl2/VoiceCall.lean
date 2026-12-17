@@ -4,6 +4,7 @@ import SiloEl2.Console
 import SiloEl2.WifiWpa
 import SiloEl2.WifiKexec
 import SiloEl2.Tls13
+import SiloEl2.Modem
 import SiloEl2.Beeper
 import SiloEl2.SipPhone
 import SiloEl2.Aoc
@@ -156,19 +157,20 @@ private def resolveGwMac (wRef : IO.Ref WifiKexec.WdevState) (targetIp : UInt32)
   let mhi ← gwMacHiRef.get
   let mlo ← gwMacLoRef.get
   if mhi != 0 || mlo != 0 then return some (mhi, mlo)
-  let w ← wRef.get
-  if !w.active || w.dhcpIp == 0 || targetIp == 0 then return none
-  let nextHop :=
-    if w.dhcpMask != 0 && (targetIp &&& w.dhcpMask) == (w.dhcpIp &&& w.dhcpMask) then targetIp
-    else if w.gwIp != 0 then w.gwIp
-    else targetIp
-  if nextHop == w.gwIp && (w.gwMacHi != 0 || w.gwMacLo != 0) then
-    gwMacHiRef.set w.gwMacHi
-    gwMacLoRef.set w.gwMacLo
-    return some (w.gwMacHi, w.gwMacLo)
-  let req := buildArpRequestFrame w.myMacHi w.myMacLo w.dhcpIp nextHop
-  let t0 ← Hal.timeMs
-  arpWaitLoop wRef req nextHop t0 t0 150
+  Modem.netResolveNextHopMac wRef targetIp fun wRef' ip => do
+    let w ← wRef'.get
+    if !w.active || w.dhcpIp == 0 || ip == 0 then return none
+    let nextHop :=
+      if w.dhcpMask != 0 && (ip &&& w.dhcpMask) == (w.dhcpIp &&& w.dhcpMask) then ip
+      else if w.gwIp != 0 then w.gwIp
+      else ip
+    if nextHop == w.gwIp && (w.gwMacHi != 0 || w.gwMacLo != 0) then
+      gwMacHiRef.set w.gwMacHi
+      gwMacLoRef.set w.gwMacLo
+      return some (w.gwMacHi, w.gwMacLo)
+    let req := buildArpRequestFrame w.myMacHi w.myMacLo w.dhcpIp nextHop
+    let t0 ← Hal.timeMs
+    arpWaitLoop wRef' req nextHop t0 t0 150
 
 private def nextSipTlsPort : BaseIO UInt16 := do
   let p ← sipTlsNextPortRef.get
@@ -179,10 +181,10 @@ private def nextSipTlsPort : BaseIO UInt16 := do
 private def txBuiltFrame (wRef : IO.Ref WifiKexec.WdevState) (len : UInt64) : BaseIO Bool := do
   if len < 42 || len > 1518 then return false
   let frame ← SipPhone.readTxFrame len.toUInt32
-  WifiKexec.txEthFrame wRef frame
+  Modem.netTxEth wRef frame
 
 private def sendTcpChunkOnSipTls (wRef : IO.Ref WifiKexec.WdevState) (bytes : @& ByteArray) : BaseIO Unit := do
-  let w ← wRef.get
+  let some (_, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return ()
   let dstMacHi ← sipTlsDstMacHiRef.get
   let dstMacLo ← sipTlsDstMacLoRef.get
   let myIp ← sipTlsMyIpRef.get
@@ -198,9 +200,9 @@ private def sendTcpChunkOnSipTls (wRef : IO.Ref WifiKexec.WdevState) (bytes : @&
     let mut sub := ByteArray.emptyWithCapacity chunk
     for i in [:chunk] do
       sub := sub.push (bytes.get! (off + i))
-    let frm := Beeper.buildIpv4TcpFrame dstMacHi dstMacLo w.myMacHi w.myMacLo myIp dstIp
+    let frm := Beeper.buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
       sport dport seq srvSeq 0x18 32768 sub
-    let _ ← WifiKexec.txEthFrame wRef frm
+    let _ ← Modem.netTxEth wRef frm
     seq := seq + chunk.toUInt32
     off := off + chunk
   sipTlsMySeqRef.set seq
@@ -261,8 +263,7 @@ private def sendBuiltSip (wRef : IO.Ref WifiKexec.WdevState) (flen : UInt64) : B
     txBuiltFrame wRef flen
 
 private def sendIncomingReply (wRef : IO.Ref WifiKexec.WdevState) (replyCode : UInt32) : BaseIO Bool := do
-  let w ← wRef.get
-  if !w.active || w.dhcpIp == 0 then return false
+  let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return false
   let txBase ← SipPhone.txBufBaseRef.get
   Hal.memmove (txBase + SipPhone.sipIncCtxOff) SipPhone.incCtxPa 400
   let pIp ← peerIpRef.get
@@ -270,13 +271,12 @@ private def sendIncomingReply (wRef : IO.Ref WifiKexec.WdevState) (replyCode : U
   let dMacHi ← peerMacHiRef.get
   let dMacLo ← peerMacLoRef.get
   let tag ← incToTagRef.get
-  let flen ← SipPhone.buildSipIncomingReply replyCode w.myMacHi w.myMacLo dMacHi dMacLo
-    w.dhcpIp pIp (if pPort != 0 then pPort else 5060) tag
+  let flen ← SipPhone.buildSipIncomingReply replyCode myMacHi myMacLo dMacHi dMacLo
+    myIp pIp (if pPort != 0 then pPort else 5060) tag
   sendBuiltSip wRef flen
 
 private def sendIncomingBye (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
-  let w ← wRef.get
-  if !w.active || w.dhcpIp == 0 then return false
+  let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return false
   let txBase ← SipPhone.txBufBaseRef.get
   Hal.memmove (txBase + SipPhone.sipIncCtxOff) SipPhone.incCtxPa 400
   let pIp ← peerIpRef.get
@@ -287,8 +287,8 @@ private def sendIncomingBye (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool :=
   let curCseq ← callCseqRef.get
   let cseq := curCseq + 1
   callCseqRef.set cseq
-  let flen ← SipPhone.buildSipIncomingBye w.myMacHi w.myMacLo dMacHi dMacLo
-    w.dhcpIp pIp (if pPort != 0 then pPort else 5060) tag cseq
+  let flen ← SipPhone.buildSipIncomingBye myMacHi myMacLo dMacHi dMacLo
+    myIp pIp (if pPort != 0 then pPort else 5060) tag cseq
   sendBuiltSip wRef flen
 
 def initSafeHaptics : BaseIO UInt64 := do
@@ -377,7 +377,8 @@ def sendRegister (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
   let gwPort ← gwPortRef.get
   let mode ← sipModeRef.get
   let w ← wRef.get
-  if !w.active || w.dhcpIp == 0 || gwIp == 0 then return false
+  let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return false
+  if gwIp == 0 then return false
   if mode == 2 && (← sipTlsPhaseRef.get) != 3 then return false
   let some (dMacHi, dMacLo) ← resolveGwMac wRef gwIp | return false
   let cid ← regCidRef.get
@@ -395,7 +396,7 @@ def sendRegister (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Bool := do
   let isProxy ← sipIsProxyAuthRef.get
   let doAuth := sipPass.size > 0 && rlm.size > 0 && nnc.size > 0
   let lens ← SipPhone.stageAuthFields (ByteArray.emptyWithCapacity 0) sipUser sipDom sipPass rlm nnc isProxy doAuth
-  let flen ← SipPhone.buildSipRegister w.myMacHi w.myMacLo dMacHi dMacLo w.dhcpIp gwIp port32 cid cseq 120 lens
+  let flen ← SipPhone.buildSipRegister myMacHi myMacLo dMacHi dMacLo myIp gwIp port32 cid cseq 120 lens
   SipPhone.zeroStageRx
   if !(← sendBuiltSip wRef flen) then return false
   if (← regStateRef.get) != 2 then
@@ -487,8 +488,8 @@ def startOutgoingCall (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (d
   if (← callStateRef.get) != 0 && (← callStateRef.get) != 4 then return false
   let gwIp ← gwIpRef.get
   let gwPort ← gwPortRef.get
-  let w ← wRef.get
-  if !w.active || w.dhcpIp == 0 || gwIp == 0 || dialLen == 0 then return false
+  let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return false
+  if gwIp == 0 || dialLen == 0 then return false
   let some (dMacHi, dMacLo) ← resolveGwMac wRef gwIp | return false
   let ascii := bcdToAsciiBytes dialBcd dialLen
   if ascii.size == 0 then return false
@@ -510,13 +511,13 @@ def startOutgoingCall (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (d
       let nnc ← sipNonceRef.get
       let doAuth := sipPass.size > 0 && rlm.size > 0 && nnc.size > 0
       let lens ← SipPhone.stageAuthFields ascii cfgUser sipDom sipPass rlm nnc (← sipIsProxyAuthRef.get) doAuth
-      let f ← SipPhone.buildSipInviteAuth w.myMacHi w.myMacLo dMacHi dMacLo w.dhcpIp gwIp port32 cid 1 lens
+      let f ← SipPhone.buildSipInviteAuth myMacHi myMacLo dMacHi dMacLo myIp gwIp port32 cid 1 lens
       SipPhone.zeroStageRx
       pure f
     else
       let nLen ← stageDialAsciiToRx ascii
       if nLen == 0 then pure 0
-      else SipPhone.buildSipInvitePort w.myMacHi w.myMacLo dMacHi dMacLo w.dhcpIp gwIp port32 cid 1 nLen
+      else SipPhone.buildSipInvitePort myMacHi myMacLo dMacHi dMacLo myIp gwIp port32 cid 1 nLen
   if !(← sendBuiltSip wRef flen) then return false
   incActiveRef.set false
   peerIpRef.set gwIp
@@ -568,8 +569,7 @@ def hangupOrDecline (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : Ba
   else if cs == 3 && inc then
     sent ← sendIncomingBye wRef
   else if cs == 1 || cs == 2 || cs == 3 then
-    let w ← wRef.get
-    if w.active && w.dhcpIp != 0 then
+    if let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef then
       let ascii ← dialAsciiRef.get
       let nLen ← stageDialAsciiToRx ascii
       let pIp ← peerIpRef.get
@@ -580,8 +580,8 @@ def hangupOrDecline (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : Ba
       let curCseq ← callCseqRef.get
       let cseq := curCseq + 1
       callCseqRef.set cseq
-      let flen ← SipPhone.buildSipAckOrByePort 1 w.myMacHi w.myMacLo dMacHi dMacLo
-        w.dhcpIp pIp (if pPort != 0 then pPort else 5060) cid cseq nLen
+      let flen ← SipPhone.buildSipAckOrByePort 1 myMacHi myMacLo dMacHi dMacLo
+        myIp pIp (if pPort != 0 then pPort else 5060) cid cseq nLen
       sent ← sendBuiltSip wRef flen
   resetCallToIdle isStallion
   pulseClick isStallion
@@ -596,8 +596,7 @@ private def retryInviteWithChallenge (wRef : IO.Ref WifiKexec.WdevState) (ethLen
   sipNonceRef.set nnc
   sipIsProxyAuthRef.set isProxy
   sipCallAuthTryRef.set ((← sipCallAuthTryRef.get) + 1)
-  let w ← wRef.get
-  if !w.active || w.dhcpIp == 0 then return false
+  let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return false
   let pIp ← peerIpRef.get
   let pPort ← peerPortRef.get
   let effPort := if pPort != 0 then pPort else 5060
@@ -607,8 +606,8 @@ private def retryInviteWithChallenge (wRef : IO.Ref WifiKexec.WdevState) (ethLen
   let cid ← callIdRef.get
   let curCseq ← callCseqRef.get
   let nLen ← stageDialAsciiToRx ascii
-  let ackLen ← SipPhone.buildSipAckOrByePort 0 w.myMacHi w.myMacLo dMacHi dMacLo
-    w.dhcpIp pIp effPort cid curCseq nLen
+  let ackLen ← SipPhone.buildSipAckOrByePort 0 myMacHi myMacLo dMacHi dMacLo
+    myIp pIp effPort cid curCseq nLen
   let _ ← sendBuiltSip wRef ackLen
   let nextCseq := curCseq + 1
   callCseqRef.set nextCseq
@@ -616,7 +615,7 @@ private def retryInviteWithChallenge (wRef : IO.Ref WifiKexec.WdevState) (ethLen
   let sipDom ← sipDomainRef.get
   let sipPass ← sipPassRef.get
   let lens ← SipPhone.stageAuthFields ascii cfgUser sipDom sipPass rlm nnc isProxy true
-  let invLen ← SipPhone.buildSipInviteAuth w.myMacHi w.myMacLo dMacHi dMacLo w.dhcpIp pIp effPort cid nextCseq lens
+  let invLen ← SipPhone.buildSipInviteAuth myMacHi myMacLo dMacHi dMacLo myIp pIp effPort cid nextCseq lens
   SipPhone.zeroStageRx
   sendBuiltSip wRef invLen
 
@@ -680,16 +679,15 @@ private def handleSipPacketInRxBuf (wRef : IO.Ref WifiKexec.WdevState) (isStalli
           lastElapsedTickMsRef.set now
           enterCallAudio isStallion
           pulseClick isStallion
-        let w ← wRef.get
-        if w.active && w.dhcpIp != 0 then
+        if let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef then
           let ascii ← dialAsciiRef.get
           let nLen ← stageDialAsciiToRx ascii
           let pIp ← peerIpRef.get
           let pPort ← peerPortRef.get
           let dMacHi ← peerMacHiRef.get
           let dMacLo ← peerMacLoRef.get
-          let flen ← SipPhone.buildSipAckOrByePort 0 w.myMacHi w.myMacLo dMacHi dMacLo
-            w.dhcpIp pIp (if pPort != 0 then pPort else 5060) (← callIdRef.get) (← callCseqRef.get) nLen
+          let flen ← SipPhone.buildSipAckOrByePort 0 myMacHi myMacLo dMacHi dMacLo
+            myIp pIp (if pPort != 0 then pPort else 5060) (← callIdRef.get) (← callCseqRef.get) nLen
           let _ ← sendBuiltSip wRef flen
         uiDirtyRef.set true
       return ()
@@ -734,32 +732,29 @@ private def handleSipPacketInRxBuf (wRef : IO.Ref WifiKexec.WdevState) (isStalli
       uiDirtyRef.set true
       autoSwitchPhoneRef.set true
     else
-      let w ← wRef.get
-      if w.active && w.dhcpIp != 0 then
-        let flen ← SipPhone.buildSipIncomingReply 486 w.myMacHi w.myMacLo srcMacHi srcMacLo
-          w.dhcpIp srcIp (if srcPort != 0 then srcPort else 5060) (((← incToTagRef.get) + 7) &&& 0xFFFF)
+      if let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef then
+        let flen ← SipPhone.buildSipIncomingReply 486 myMacHi myMacLo srcMacHi srcMacLo
+          myIp srcIp (if srcPort != 0 then srcPort else 5060) (((← incToTagRef.get) + 7) &&& 0xFFFF)
         let _ ← sendBuiltSip wRef flen
       if ← incActiveRef.get then
         Hal.memmove (txBase + SipPhone.sipIncCtxOff) SipPhone.incCtxPa 400
   else if mk == 2 && (← callStateRef.get) == 5 then -- CANCEL
-    let w ← wRef.get
     let tag ← incToTagRef.get
-    if w.active && w.dhcpIp != 0 then
-      let f200 ← SipPhone.buildSipIncomingReply 200 w.myMacHi w.myMacLo srcMacHi srcMacLo
-        w.dhcpIp srcIp (if srcPort != 0 then srcPort else 5060) tag
+    if let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef then
+      let f200 ← SipPhone.buildSipIncomingReply 200 myMacHi myMacLo srcMacHi srcMacLo
+        myIp srcIp (if srcPort != 0 then srcPort else 5060) tag
       let _ ← sendBuiltSip wRef f200
       if ← incActiveRef.get then
         Hal.memmove (txBase + SipPhone.sipIncCtxOff) SipPhone.incCtxPa 400
-      let f487 ← SipPhone.buildSipIncomingReply 487 w.myMacHi w.myMacLo srcMacHi srcMacLo
-        w.dhcpIp srcIp (if srcPort != 0 then srcPort else 5060) tag
+      let f487 ← SipPhone.buildSipIncomingReply 487 myMacHi myMacLo srcMacHi srcMacLo
+        myIp srcIp (if srcPort != 0 then srcPort else 5060) tag
       let _ ← sendBuiltSip wRef f487
     resetCallToIdle isStallion
     pulseClick isStallion
   else if mk == 3 then -- BYE
-    let w ← wRef.get
-    if w.active && w.dhcpIp != 0 then
-      let f200 ← SipPhone.buildSipIncomingReply 200 w.myMacHi w.myMacLo srcMacHi srcMacLo
-        w.dhcpIp srcIp (if srcPort != 0 then srcPort else 5060) (← incToTagRef.get)
+    if let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef then
+      let f200 ← SipPhone.buildSipIncomingReply 200 myMacHi myMacLo srcMacHi srcMacLo
+        myIp srcIp (if srcPort != 0 then srcPort else 5060) (← incToTagRef.get)
       let _ ← sendBuiltSip wRef f200
     resetCallToIdle isStallion
     pulseClick isStallion
@@ -880,11 +875,12 @@ private def handleSipTlsEth (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bo
     let mySeq0 ← sipTlsMySeqRef.get
     if (segFlags &&& 0x12) == 0x12 && segAck == mySeq0 then
       let w ← wRef.get
+      let some (_, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return ()
       let srvSeq0 := segSeq + 1
       sipTlsSrvSeqRef.set srvSeq0
       let ackFrm := Beeper.buildIpv4TcpFrame (← sipTlsDstMacHiRef.get) (← sipTlsDstMacLoRef.get)
-        w.myMacHi w.myMacLo myIp dstIp sport dstPort mySeq0 srvSeq0 0x10 32768 (ByteArray.emptyWithCapacity 0)
-      let _ ← WifiKexec.txEthFrame wRef ackFrm
+        myMacHi myMacLo myIp dstIp sport dstPort mySeq0 srvSeq0 0x10 32768 (ByteArray.emptyWithCapacity 0)
+      let _ ← Modem.netTxEth wRef ackFrm
       let sipHost ← sipHostRef.get
       let spkiPin ← sipSpkiPinRef.get
       Tls13.setBufBases sipTlsArenaPa sipTlsRxPa sipTlsTxPa
@@ -917,10 +913,10 @@ private def handleSipTlsEth (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bo
       if segSeq == srvSeq then
         let srvSeq' := srvSeq + segLen.toUInt32
         sipTlsSrvSeqRef.set srvSeq'
-        let w ← wRef.get
+        let some (_, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return ()
         let ackFrm := Beeper.buildIpv4TcpFrame (← sipTlsDstMacHiRef.get) (← sipTlsDstMacLoRef.get)
-          w.myMacHi w.myMacLo myIp dstIp sport dstPort (← sipTlsMySeqRef.get) srvSeq' 0x10 32768 (ByteArray.emptyWithCapacity 0)
-        let _ ← WifiKexec.txEthFrame wRef ackFrm
+          myMacHi myMacLo myIp dstIp sport dstPort (← sipTlsMySeqRef.get) srvSeq' 0x10 32768 (ByteArray.emptyWithCapacity 0)
+        let _ ← Modem.netTxEth wRef ackFrm
         Tls13.setBufBases sipTlsArenaPa sipTlsRxPa sipTlsTxPa
         let closed ← feedSipTlsLoop wRef eth segTOff segLen 0 ph
         Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
@@ -930,10 +926,10 @@ private def handleSipTlsEth (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bo
           closeSipTlsSess wRef false
           sipTlsNextTryRef.set ((← Hal.timeMs) + 3000)
       else
-        let w ← wRef.get
+        let some (_, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return ()
         let ackFrm := Beeper.buildIpv4TcpFrame (← sipTlsDstMacHiRef.get) (← sipTlsDstMacLoRef.get)
-          w.myMacHi w.myMacLo myIp dstIp sport dstPort (← sipTlsMySeqRef.get) srvSeq 0x10 32768 (ByteArray.emptyWithCapacity 0)
-        let _ ← WifiKexec.txEthFrame wRef ackFrm
+          myMacHi myMacLo myIp dstIp sport dstPort (← sipTlsMySeqRef.get) srvSeq 0x10 32768 (ByteArray.emptyWithCapacity 0)
+        let _ ← Modem.netTxEth wRef ackFrm
     if (segFlags &&& 0x01) != 0 then
       closeSipTlsSess wRef false
       sipTlsNextTryRef.set ((← Hal.timeMs) + 3000)
@@ -985,29 +981,29 @@ def onRxEth (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (eth : @& By
   handleSipPacketInRxBuf wRef isStallion eth.size.toUInt32 srcMacHi srcMacLo srcIp
 
 def tick (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO (Bool × Bool) := do
-  let w ← wRef.get
   let now ← Hal.timeMs
   let mode ← sipModeRef.get
-  if w.active && w.dhcpIp != 0 && (← gwIpRef.get) == 0 && (← sipHostRef.get).size > 0 && now >= (← sipNextDnsMsRef.get) then
+  if (← Modem.isNetReady wRef) && (← gwIpRef.get) == 0 && (← sipHostRef.get).size > 0 && now >= (← sipNextDnsMsRef.get) then
     sipNextDnsMsRef.set (now + 5000)
     match ← Beeper.resolveDnsA wRef (← sipHostRef.get) with
     | some ip => gwIpRef.set ip
     | none => pure ()
   let gwIp ← gwIpRef.get
-  if w.active && w.dhcpIp != 0 && gwIp != 0 then
+  if let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef then
+   if gwIp != 0 then
     if mode == 2 && (← sipTlsPhaseRef.get) == 0 && now >= (← sipTlsNextTryRef.get) then
       match ← resolveGwMac wRef gwIp with
       | some (dMacHi, dMacLo) =>
         let sport ← nextSipTlsPort
         let dport := let p := (← gwPortRef.get); if p == 0 then 5061 else p
         let iss : UInt32 := 0x53540000 + ((← Hal.cntpct) &&& 0xFFFF).toUInt32
-        let synFrm := Beeper.buildIpv4TcpFrame dMacHi dMacLo w.myMacHi w.myMacLo w.dhcpIp gwIp
+        let synFrm := Beeper.buildIpv4TcpFrame dMacHi dMacLo myMacHi myMacLo myIp gwIp
           sport dport iss 0 0x02 32768 (ByteArray.emptyWithCapacity 0)
-        let _ ← WifiKexec.txEthFrame wRef synFrm
+        let _ ← Modem.netTxEth wRef synFrm
         sipTlsDstMacHiRef.set dMacHi
         sipTlsDstMacLoRef.set dMacLo
         sipTlsDstIpRef.set gwIp
-        sipTlsMyIpRef.set w.dhcpIp
+        sipTlsMyIpRef.set myIp
         sipTlsSportRef.set sport
         sipTlsPortRef.set dport
         sipTlsMySeqRef.set (iss + 1)
@@ -1031,8 +1027,8 @@ def tick (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO (Bool 
         match ← resolveGwMac wRef gwIp with
         | some (dMacHi, dMacLo) =>
           let dport := let p := (← gwPortRef.get); if p == 0 then 5060 else p
-          let kaFrm := Beeper.buildIpv4UdpFrame dMacHi dMacLo w.myMacHi w.myMacLo w.dhcpIp gwIp 5060 dport ka
-          let _ ← WifiKexec.txEthFrame wRef kaFrm
+          let kaFrm := Beeper.buildIpv4UdpFrame dMacHi dMacLo myMacHi myMacLo myIp gwIp 5060 dport ka
+          let _ ← Modem.netTxEth wRef kaFrm
         | none => pure ()
 
     let cs ← callStateRef.get
@@ -1057,11 +1053,11 @@ def tick (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO (Bool 
             let ur ← Aoc.readVoipUplinkFrame 160
             let cnt := (ur &&& 0xFFFF).toUInt32
             if (ur >>> 63) != 0 && cnt > 0 then
-              SipPhone.buildRtpPcmBuf w.myMacHi w.myMacLo dMacHi dMacLo w.dhcpIp pIp dPort seq ts 0x5110C411 cnt
+              SipPhone.buildRtpPcmBuf myMacHi myMacLo dMacHi dMacLo myIp pIp dPort seq ts 0x5110C411 cnt
             else
-              SipPhone.buildRtpPcmu w.myMacHi w.myMacLo dMacHi dMacLo w.dhcpIp pIp dPort seq ts 0x5110C411 0
+              SipPhone.buildRtpPcmu myMacHi myMacLo dMacHi dMacLo myIp pIp dPort seq ts 0x5110C411 0
           else
-            SipPhone.buildRtpPcmu w.myMacHi w.myMacLo dMacHi dMacLo w.dhcpIp pIp dPort seq ts 0x5110C411 0
+            SipPhone.buildRtpPcmu myMacHi myMacLo dMacHi dMacLo myIp pIp dPort seq ts 0x5110C411 0
         if ← txBuiltFrame wRef flen then
           rtpSeqRef.set ((seq + 1) &&& 0xFFFF)
           rtpTsRef.set (ts + 160)

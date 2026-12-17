@@ -4,6 +4,7 @@ import SiloEl2.Console
 import SiloEl2.WifiWpa
 import SiloEl2.WifiKexec
 import SiloEl2.Tls13
+import SiloEl2.Modem
 
 /-! Pure Lean 4 Beeper Client API v5 (`LAN TCP HTTP/1.0 + Cloudflare WAN/DNS TLS 1.3 HTTPS +
     Zero-Heap Physical RX + JSON Parser`) and `el1_beeper_shm` / `el1_beeper_req` SHM sync. -/
@@ -254,20 +255,21 @@ private partial def arpWaitLoop
     arpWaitLoop wRef req nextHop t0 nextTx' (rem - 1)
 
 def resolveNextHopMac (wRef : IO.Ref WifiKexec.WdevState) (dstIp : UInt32) : BaseIO (Option (UInt32 × UInt32)) := do
-  let w ← wRef.get
-  if !w.active || w.dhcpIp == 0 then return none
-  let nextHop :=
-    if w.dhcpMask != 0 && (dstIp &&& w.dhcpMask) == (w.dhcpIp &&& w.dhcpMask) then dstIp
-    else if w.gwIp != 0 then w.gwIp
-    else dstIp
-  let b ← beeperRef.get
-  if b.hostMacIp == nextHop && (b.hostMacHi != 0 || b.hostMacLo != 0) then
-    return some (b.hostMacHi, b.hostMacLo)
-  if nextHop == w.gwIp && (w.gwMacHi != 0 || w.gwMacLo != 0) then
-    return some (w.gwMacHi, w.gwMacLo)
-  let req := buildArpRequestFrame w.myMacHi w.myMacLo w.dhcpIp nextHop
-  let t0 ← Hal.timeMs
-  arpWaitLoop wRef req nextHop t0 t0 600
+  Modem.netResolveNextHopMac wRef dstIp fun wRef' ip => do
+    let w ← wRef'.get
+    if !w.active || w.dhcpIp == 0 then return none
+    let nextHop :=
+      if w.dhcpMask != 0 && (ip &&& w.dhcpMask) == (w.dhcpIp &&& w.dhcpMask) then ip
+      else if w.gwIp != 0 then w.gwIp
+      else ip
+    let b ← beeperRef.get
+    if b.hostMacIp == nextHop && (b.hostMacHi != 0 || b.hostMacLo != 0) then
+      return some (b.hostMacHi, b.hostMacLo)
+    if nextHop == w.gwIp && (w.gwMacHi != 0 || w.gwMacLo != 0) then
+      return some (w.gwMacHi, w.gwMacLo)
+    let req := buildArpRequestFrame w.myMacHi w.myMacLo w.dhcpIp nextHop
+    let t0 ← Hal.timeMs
+    arpWaitLoop wRef' req nextHop t0 t0 600
 
 private def pushBe16B (b : ByteArray) (v : UInt16) : ByteArray :=
   (b.push (v >>> 8).toUInt8).push v.toUInt8
@@ -421,7 +423,7 @@ private def handleHttpRxSegment
     (sport dstPort : UInt16) (mySeq : UInt32)
     (rxBufPa : UInt64) (rxCap : Nat) (acc0 : TcpRxAcc)
     (seg : ParsedTcp) (eth : @& ByteArray) : BaseIO (Bool × TcpRxAcc) := do
-  let w ← wRef.get
+  let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return (false, acc0)
   let mut acc := acc0
   let mut rxHappened := false
   if seg.len > 0 then
@@ -446,9 +448,9 @@ private def handleHttpRxSegment
       if he > 0 then
         acc := { acc with hdrEnd := he, status := st, hasCl := hcl, clVal := cl }
     let empty := ByteArray.emptyWithCapacity 0
-    let ackFrm := buildIpv4TcpFrame dstMacHi dstMacLo w.myMacHi w.myMacLo w.dhcpIp dstIp
+    let ackFrm := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
       sport dstPort mySeq acc.srvSeq 0x10 32768 empty
-    let _ ← WifiKexec.txEthFrame wRef ackFrm
+    let _ ← Modem.netTxEth wRef ackFrm
   if acc.hdrEnd > 0 && acc.hasCl && acc.rxLen >= acc.hdrEnd + acc.clVal then
     acc := { acc with done := true }
   else if (seg.flags &&& 0x04) != 0 then
@@ -456,9 +458,9 @@ private def handleHttpRxSegment
   else if (seg.flags &&& 0x01) != 0 then
     let srv' := acc.srvSeq + 1
     let empty := ByteArray.emptyWithCapacity 0
-    let finAck := buildIpv4TcpFrame dstMacHi dstMacLo w.myMacHi w.myMacLo w.dhcpIp dstIp
+    let finAck := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
       sport dstPort mySeq srv' 0x11 32768 empty
-    let _ ← WifiKexec.txEthFrame wRef finAck
+    let _ ← Modem.netTxEth wRef finAck
     acc := { acc with srvSeq := srv', done := true }
   return (rxHappened, acc)
 
@@ -471,11 +473,11 @@ private partial def synWaitLoop
   if now - t0 >= 2500 then return none
   let nextSyn' := if now >= nextSyn then now + 300 else nextSyn
   if now >= nextSyn then
-    let _ ← WifiKexec.txEthFrame wRef synFrm
-  let _ ← WifiKexec.drainTxCmpl wRef
-  match ← WifiKexec.pollRxEth wRef with
+    let _ ← Modem.netTxEth wRef synFrm
+  Modem.netDrainTxCmpl wRef
+  match ← Modem.netPollRxEth wRef with
   | some eth =>
-    WifiKexec.maybeReplyArp wRef eth
+    Modem.netMaybeReplyArp wRef eth
     match parseTcpSegmentMeta eth dstIp myIp dstPort sport with
     | some seg =>
       if (seg.flags &&& 0x12) == 0x12 && seg.ack == mySeq0 then
@@ -495,10 +497,10 @@ private partial def rxHttpLoop
   let now ← Hal.timeMs
   if now - t0 >= 4500 then return acc
   if acc.rxLen > 0 && now - lastRxMs >= 900 then return acc
-  let _ ← WifiKexec.drainTxCmpl wRef
-  match ← WifiKexec.pollRxEth wRef with
+  Modem.netDrainTxCmpl wRef
+  match ← Modem.netPollRxEth wRef with
   | some eth =>
-    WifiKexec.maybeReplyArp wRef eth
+    Modem.netMaybeReplyArp wRef eth
     match parseTcpSegmentMeta eth dstIp myIp dstPort sport with
     | some seg =>
       let (rxOk, acc') ← handleHttpRxSegment wRef dstMacHi dstMacLo dstIp sport dstPort mySeq
@@ -515,26 +517,27 @@ private def httpRequestAfterSyn
     (wRef : IO.Ref WifiKexec.WdevState) (dstMacHi dstMacLo dstIp myIp : UInt32)
     (sport dstPort : UInt16) (mySeq0 srvSeq0 : UInt32)
     (reqBytes : @& ByteArray) (rxBufPa : UInt64) (rxCap : Nat) : BaseIO (UInt16 × Nat × Nat) := do
-  let w1 ← wRef.get
+  let some (_, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return (0, 0, 0)
   let empty := ByteArray.emptyWithCapacity 0
-  let ackFrm := buildIpv4TcpFrame dstMacHi dstMacLo w1.myMacHi w1.myMacLo myIp dstIp
+  let ackFrm := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
     sport dstPort mySeq0 srvSeq0 0x10 32768 empty
-  let _ ← WifiKexec.txEthFrame wRef ackFrm
+  let _ ← Modem.netTxEth wRef ackFrm
   let wReq ← wRef.get
   let reqTxSlot := wReq.txSlot &&& 63
   let reqTxPa := WifiKexec.txDataPoolPa + reqTxSlot.toUInt64 * 2048
-  let reqFrm := buildIpv4TcpFrame dstMacHi dstMacLo wReq.myMacHi wReq.myMacLo myIp dstIp
+  let reqFrm := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
     sport dstPort mySeq0 srvSeq0 0x18 32768 reqBytes
-  let _ ← WifiKexec.txEthFrame wRef reqFrm
+  let _ ← Modem.netTxEth wRef reqFrm
   let mySeq := mySeq0 + reqBytes.size.toUInt32
 
   let tRx0 ← Hal.timeMs
   let acc ← rxHttpLoop wRef dstMacHi dstMacLo dstIp myIp sport dstPort mySeq rxBufPa rxCap
     tRx0 tRx0 { srvSeq := srvSeq0 } 2400
 
-  let _ ← WifiKexec.drainTxCmpl wRef
-  Hal.memzero reqTxPa 2048
-  Hal.dcacheCivac reqTxPa 2048
+  Modem.netDrainTxCmpl wRef
+  if wReq.active then
+    Hal.memzero reqTxPa 2048
+    Hal.dcacheCivac reqTxPa 2048
 
   if acc.hdrEnd == 0 || acc.rxLen <= acc.hdrEnd then
     return (acc.status, 0, 0)
@@ -547,14 +550,13 @@ def httpRequestToPhysBufOnce
   match ← resolveNextHopMac wRef dstIp with
   | none => return (0, 0, 0)
   | some (dstMacHi, dstMacLo) =>
-    let w0 ← wRef.get
-    let myIp := w0.dhcpIp
+    let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return (0, 0, 0)
     let sport ← nextEphemPort
     let ticks ← Hal.cntpct
     let iss : UInt32 := 0x42450000 + (ticks &&& 0xFFFF).toUInt32
     let mySeq0 : UInt32 := iss + 1
     let empty := ByteArray.emptyWithCapacity 0
-    let synFrm := buildIpv4TcpFrame dstMacHi dstMacLo w0.myMacHi w0.myMacLo myIp dstIp
+    let synFrm := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
       sport dstPort iss 0 0x02 32768 empty
     let tSyn0 ← Hal.timeMs
     match ← synWaitLoop wRef synFrm dstIp myIp dstPort sport mySeq0 tSyn0 tSyn0 900 with
@@ -735,11 +737,11 @@ private partial def dnsWaitLoop
   if now - t0 >= 1800 then return none
   let nextTx' := if now >= nextTx then now + 450 else nextTx
   if now >= nextTx then
-    let _ ← WifiKexec.txEthFrame wRef frm
-  let _ ← WifiKexec.drainTxCmpl wRef
-  match ← WifiKexec.pollRxEth wRef with
+    let _ ← Modem.netTxEth wRef frm
+  Modem.netDrainTxCmpl wRef
+  match ← Modem.netPollRxEth wRef with
   | some eth =>
-    WifiKexec.maybeReplyArp wRef eth
+    Modem.netMaybeReplyArp wRef eth
     match parseUdpDnsReplyFor eth dnsIp myIp sport txId with
     | some ip => return some ip
     | none => dnsWaitLoop wRef frm dnsIp myIp sport txId t0 nextTx' (rem - 1)
@@ -750,9 +752,12 @@ private partial def dnsWaitLoop
 def resolveDnsA (wRef : IO.Ref WifiKexec.WdevState) (host : @& ByteArray) : BaseIO (Option UInt32) := do
   if let some lit := parseIpv4Literal? host then
     return some lit
+  let some (myIp, myMacHi, myMacLo, _, cfgDns) ← Modem.netCfg wRef | return none
   let w ← wRef.get
-  if !w.active || w.dhcpIp == 0 then return none
-  let dnsIp : UInt32 := if w.dnsIp != 0 then w.dnsIp else 0x01010101
+  let dnsIp : UInt32 :=
+    if w.active && w.dhcpIp != 0 then (if w.dnsIp != 0 then w.dnsIp else 0x01010101)
+    else if cfgDns != 0 then cfgDns
+    else 0x01010101
   let some (dstMacHi, dstMacLo) ← resolveNextHopMac wRef dnsIp
     | return none
   let ticks ← Hal.cntpct
@@ -760,10 +765,9 @@ def resolveDnsA (wRef : IO.Ref WifiKexec.WdevState) (host : @& ByteArray) : Base
   let some q := buildDnsQueryA txId host
     | return none
   let sport ← nextEphemPort
-  let wNow ← wRef.get
-  let frm := buildIpv4UdpFrame dstMacHi dstMacLo wNow.myMacHi wNow.myMacLo wNow.dhcpIp dnsIp sport 53 q
+  let frm := buildIpv4UdpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dnsIp sport 53 q
   let t0 ← Hal.timeMs
-  dnsWaitLoop wRef frm dnsIp wNow.dhcpIp sport txId t0 t0 700
+  dnsWaitLoop wRef frm dnsIp myIp sport txId t0 t0 700
 
 private structure TlsRxAcc where
   mySeq   : UInt32
@@ -790,7 +794,7 @@ private def sendTcpDataChunked
     let chunk := if rem <= 1400 then rem else 1400
     let sub := sliceBytes bytes off (off + chunk)
     let frm := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp sport dstPort seq srvSeq 0x18 32768 sub
-    let _ ← WifiKexec.txEthFrame wRef frm
+    let _ ← Modem.netTxEth wRef frm
     seq := seq + chunk.toUInt32
     off := off + chunk
   return seq
@@ -808,7 +812,7 @@ private def flushTlsPendingTx
     let chunkBytes ← Tls13.readTxBytes got
     Tls13.zeroTx got
     let frm := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp sport dstPort seq srvSeq 0x18 32768 chunkBytes
-    let _ ← WifiKexec.txEthFrame wRef frm
+    let _ ← Modem.netTxEth wRef frm
     seq := seq + got.toUInt32
     off := off + got
   return seq
@@ -830,7 +834,7 @@ private def handleTlsRxSegment
     (sport dstPort : UInt16) (reqBytes : @& ByteArray)
     (rxBufPa : UInt64) (rxCap : Nat) (acc0 : TlsRxAcc)
     (seg : ParsedTcp) (eth : @& ByteArray) : BaseIO (Bool × TlsRxAcc) := do
-  let w ← wRef.get
+  let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return (false, acc0)
   let mut acc := acc0
   let mut rxHappened := false
   if seg.len > 0 then
@@ -838,9 +842,9 @@ private def handleTlsRxSegment
       acc := { acc with srvSeq := acc.srvSeq + seg.len.toUInt32 }
       rxHappened := true
       let empty := ByteArray.emptyWithCapacity 0
-      let ackFrm := buildIpv4TcpFrame dstMacHi dstMacLo w.myMacHi w.myMacLo w.dhcpIp dstIp
+      let ackFrm := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
         sport dstPort acc.mySeq acc.srvSeq 0x10 32768 empty
-      let _ ← WifiKexec.txEthFrame wRef ackFrm
+      let _ ← Modem.netTxEth wRef ackFrm
       let mut pos : Nat := 0
       while pos < seg.len && !acc.done do
         let rem := seg.len - pos
@@ -857,7 +861,7 @@ private def handleTlsRxSegment
         let mut ptAv := ((fr >>> 16) &&& 0xFFFF).toNat
         let cons := (fr &&& 0xFFFF).toNat
         if txPend > 0 then
-          let seq' ← flushTlsPendingTx wRef dstMacHi dstMacLo w.myMacHi w.myMacLo w.dhcpIp dstIp
+          let seq' ← flushTlsPendingTx wRef dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
             sport dstPort acc.mySeq acc.srvSeq txPend
           acc := { acc with mySeq := seq' }
         while ptAv > 0 do
@@ -885,7 +889,7 @@ private def handleTlsRxSegment
             break
           let encBytes ← Tls13.readTxBytes rsz
           Tls13.zeroTx rsz
-          let seq' ← sendTcpDataChunked wRef dstMacHi dstMacLo w.myMacHi w.myMacLo w.dhcpIp dstIp
+          let seq' ← sendTcpDataChunked wRef dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
             sport dstPort acc.mySeq acc.srvSeq encBytes
           acc := { acc with mySeq := seq', sentReq := true }
         if st == Tls13.stClosed then
@@ -896,9 +900,9 @@ private def handleTlsRxSegment
     else
       -- Re-ACK current expected sequence on duplicate/out-of-order segment
       let empty := ByteArray.emptyWithCapacity 0
-      let ackFrm := buildIpv4TcpFrame dstMacHi dstMacLo w.myMacHi w.myMacLo w.dhcpIp dstIp
+      let ackFrm := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
         sport dstPort acc.mySeq acc.srvSeq 0x10 32768 empty
-      let _ ← WifiKexec.txEthFrame wRef ackFrm
+      let _ ← Modem.netTxEth wRef ackFrm
   if acc.hdrEnd > 0 && acc.hasCl && acc.rxLen >= acc.hdrEnd + acc.clVal then
     acc := { acc with done := true }
   else if (seg.flags &&& 0x04) != 0 then
@@ -906,9 +910,9 @@ private def handleTlsRxSegment
   else if (seg.flags &&& 0x01) != 0 && (seg.seq + seg.len.toUInt32 == acc.srvSeq) then
     let srv' := acc.srvSeq + 1
     let empty := ByteArray.emptyWithCapacity 0
-    let finAck := buildIpv4TcpFrame dstMacHi dstMacLo w.myMacHi w.myMacLo w.dhcpIp dstIp
+    let finAck := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
       sport dstPort acc.mySeq srv' 0x11 32768 empty
-    let _ ← WifiKexec.txEthFrame wRef finAck
+    let _ ← Modem.netTxEth wRef finAck
     acc := { acc with srvSeq := srv', mySeq := acc.mySeq + 1, done := true }
   return (rxHappened, acc)
 
@@ -920,10 +924,10 @@ private partial def rxTlsHttpLoop
   let now ← Hal.timeMs
   if now - t0 >= 8000 then return acc
   if acc.sentReq && acc.rxLen > 0 && now - lastRxMs >= 1100 then return acc
-  let _ ← WifiKexec.drainTxCmpl wRef
-  match ← WifiKexec.pollRxEth wRef with
+  Modem.netDrainTxCmpl wRef
+  match ← Modem.netPollRxEth wRef with
   | some eth =>
-    WifiKexec.maybeReplyArp wRef eth
+    Modem.netMaybeReplyArp wRef eth
     match parseTcpSegmentMeta eth dstIp myIp dstPort sport with
     | some seg =>
       let (rxOk, acc') ← handleTlsRxSegment wRef dstMacHi dstMacLo dstIp sport dstPort reqBytes
@@ -952,14 +956,15 @@ def httpsRequestToPhysBufOnce
     tlsErrRef.set 91 -- ARP fail
     return (0, 0, 0)
   | some (dstMacHi, dstMacLo) =>
+    let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef
+      | do tlsErrRef.set 91; return (0, 0, 0)
     let w0 ← wRef.get
-    let myIp := w0.dhcpIp
     let sport ← nextEphemPort
     let ticks ← Hal.cntpct
     let iss : UInt32 := 0x544C0000 + (ticks &&& 0xFFFF).toUInt32
     let mySeq0 : UInt32 := iss + 1
     let empty := ByteArray.emptyWithCapacity 0
-    let synFrm := buildIpv4TcpFrame dstMacHi dstMacLo w0.myMacHi w0.myMacLo myIp dstIp
+    let synFrm := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
       sport dstPort iss 0 0x02 32768 empty
     let tSyn0 ← Hal.timeMs
     match ← synWaitLoop wRef synFrm dstIp myIp dstPort sport mySeq0 tSyn0 tSyn0 1200 with
@@ -967,10 +972,9 @@ def httpsRequestToPhysBufOnce
       tlsErrRef.set 92 -- TCP SYN fail
       return (0, 0, 0)
     | some srvSeq0 =>
-      let w1 ← wRef.get
-      let ackFrm := buildIpv4TcpFrame dstMacHi dstMacLo w1.myMacHi w1.myMacLo myIp dstIp
+      let ackFrm := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
         sport dstPort mySeq0 srvSeq0 0x10 32768 empty
-      let _ ← WifiKexec.txEthFrame wRef ackFrm
+      let _ ← Modem.netTxEth wRef ackFrm
 
       Tls13.setBufBases Tls13.hwArenaBase Tls13.hwRxBase Tls13.hwTxBase
       let _ ← Tls13.tlsInit 0
@@ -984,7 +988,7 @@ def httpsRequestToPhysBufOnce
 
       Tls13.zeroRx 192
       Tls13.writeRxBytes 0 pubHost
-      fillTlsEntropy sport.toUInt32 iss w1.devKey
+      fillTlsEntropy sport.toUInt32 iss w0.devKey
       let chLen := (← Tls13.tlsBuildClientHelloRx pubHost.size.toUInt32).toNat
       Tls13.zeroRx 192
       if chLen == 0 then
@@ -994,7 +998,7 @@ def httpsRequestToPhysBufOnce
 
       let chBytes ← Tls13.readTxBytes chLen
       Tls13.zeroTx chLen
-      let mySeq1 ← sendTcpDataChunked wRef dstMacHi dstMacLo w1.myMacHi w1.myMacLo myIp dstIp
+      let mySeq1 ← sendTcpDataChunked wRef dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
         sport dstPort mySeq0 srvSeq0 chBytes
 
       let tRx0 ← Hal.timeMs
@@ -1006,14 +1010,13 @@ def httpsRequestToPhysBufOnce
         if cnl > 0 then
           let cnBytes ← Tls13.readTxBytes cnl
           Tls13.zeroTx cnl
-          let w2 ← wRef.get
-          let seqF ← sendTcpDataChunked wRef dstMacHi dstMacLo w2.myMacHi w2.myMacLo myIp dstIp
+          let seqF ← sendTcpDataChunked wRef dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
             sport dstPort acc.mySeq acc.srvSeq cnBytes
-          let finFrm := buildIpv4TcpFrame dstMacHi dstMacLo w2.myMacHi w2.myMacLo myIp dstIp
+          let finFrm := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
             sport dstPort seqF acc.srvSeq 0x11 32768 empty
-          let _ ← WifiKexec.txEthFrame wRef finFrm
+          let _ ← Modem.netTxEth wRef finFrm
 
-      let _ ← WifiKexec.drainTxCmpl wRef
+      Modem.netDrainTxCmpl wRef
       let _ ← Tls13.tlsWipe
       Tls13.zeroRx 1536
       Tls13.zeroTx 1536
@@ -1519,17 +1522,16 @@ private def errStatusText (st : UInt16) (tlsMode : Bool) : BaseIO String := do
 mutual
 def syncChats (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO String := do
   let b0 ← beeperRef.get
-  let w ← wRef.get
   let readyCfg := b0.configured && b0.token.size > 0 &&
     (if b0.tlsMode then (b0.pubHost.size > 0 && b0.spkiPin.size == 32) else b0.hostIp != 0)
   if !readyCfg then
     beeperRef.set { b0 with state := 3, statusMsg := "Provision Beeper via USB", gen := b0.gen + 1 }
     syncEl1BeeperShm sharedBase
     return "BEEPER SYNC: ERR not_configured\n"
-  if !w.active || w.dhcpIp == 0 then
-    beeperRef.set { b0 with state := 3, statusMsg := "Join Wi-Fi first", gen := b0.gen + 1 }
+  if !(← Modem.isNetReady wRef) then
+    beeperRef.set { b0 with state := 3, statusMsg := "Join Wi-Fi/LTE first", gen := b0.gen + 1 }
     syncEl1BeeperShm sharedBase
-    return "BEEPER SYNC: ERR wifi_down\n"
+    return "BEEPER SYNC: ERR net_down\n"
 
   let tlsMode := b0.tlsMode
   let hostIp := b0.hostIp
@@ -1605,13 +1607,12 @@ def syncChats (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO
 
 def syncMessages (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) (chatIdx : UInt8) : BaseIO String := do
   let b0 ← beeperRef.get
-  let w ← wRef.get
   let readyCfg := b0.configured && b0.token.size > 0 &&
     (if b0.tlsMode then (b0.pubHost.size > 0 && b0.spkiPin.size == 32) else b0.hostIp != 0)
   if !readyCfg then
     return "BEEPER MSGS: ERR not_configured\n"
-  if !w.active || w.dhcpIp == 0 then
-    return "BEEPER MSGS: ERR wifi_down\n"
+  if !(← Modem.isNetReady wRef) then
+    return "BEEPER MSGS: ERR net_down\n"
   let idx := chatIdx.toNat
   let some chat := getListAt b0.chats idx
     | return "BEEPER MSGS: ERR bad_chat_idx\n"
@@ -1666,8 +1667,7 @@ def sendReplyFromEl1Shm (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState
   if text.size == 0 then
     return "BEEPER SEND: ERR empty_msg\n"
   let b0 ← beeperRef.get
-  let w ← wRef.get
-  if !b0.configured || !w.active || w.dhcpIp == 0 then
+  if !b0.configured || !(← Modem.isNetReady wRef) then
     return "BEEPER SEND: ERR offline\n"
   let idx := chatIdx.toNat
   let some chat := getListAt b0.chats idx
@@ -1756,8 +1756,7 @@ def startChatFromEl1Shm (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState
   if recip.size == 0 || text.size == 0 then
     return "BEEPER START: ERR empty_args\n"
   let b0 ← beeperRef.get
-  let w ← wRef.get
-  if !b0.configured || !w.active || w.dhcpIp == 0 then
+  if !b0.configured || !(← Modem.isNetReady wRef) then
     return "BEEPER START: ERR offline\n"
   let tokCopy := copyBytes b0.token
   let tlsMode := b0.tlsMode
@@ -1815,11 +1814,10 @@ def provision
   hasBaselineRef.set false
   lastTopSigRef.set 0
   syncEl1BeeperShm sharedBase
-  let w ← wRef.get
-  if w.active && w.dhcpIp != 0 then
+  if ← Modem.isNetReady wRef then
     let sMsg ← syncChats sharedBase wRef
     return "BEEPER CFG: OK port=" ++ Nat.repr hostPort.toNat ++ " -> " ++ sMsg
-  return "BEEPER CFG: OK port=" ++ Nat.repr hostPort.toNat ++ " waiting_wifi=1\n"
+  return "BEEPER CFG: OK port=" ++ Nat.repr hostPort.toNat ++ " waiting_net=1\n"
 
 def provisionPublic
     (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState)
@@ -1850,11 +1848,10 @@ def provisionPublic
   hasBaselineRef.set false
   lastTopSigRef.set 0
   syncEl1BeeperShm sharedBase
-  let w ← wRef.get
-  if w.active && w.dhcpIp != 0 then
+  if ← Modem.isNetReady wRef then
     let sMsg ← syncChats sharedBase wRef
     return "BEEPER PUB: OK host=" ++ hostStr ++ " port=" ++ Nat.repr hostPort.toNat ++ " -> " ++ sMsg
-  return "BEEPER PUB: OK host=" ++ hostStr ++ " port=" ++ Nat.repr hostPort.toNat ++ " waiting_wifi=1\n"
+  return "BEEPER PUB: OK host=" ++ hostStr ++ " port=" ++ Nat.repr hostPort.toNat ++ " waiting_net=1\n"
 
 -- ============================================================================
 -- Push Notification (`SBPN` UDP/5113 + Background CF TLS 1.3 Diff Sync)
@@ -1973,15 +1970,15 @@ private def closeWanPushSess (wRef : IO.Ref WifiKexec.WdevState) (sendCloseNotif
       if cnl > 0 then
         let cnBytes ← Tls13.readTxBytes cnl
         Tls13.zeroTx cnl
-        let w ← wRef.get
-        let acc ← wanPushAccRef.get
-        let seqF ← sendTcpDataChunked wRef (← wanPushDstMacHiRef.get) (← wanPushDstMacLoRef.get)
-          w.myMacHi w.myMacLo (← wanPushMyIpRef.get) (← wanPushDstIpRef.get)
-          (← wanPushSportRef.get) (← wanPushPortRef.get) acc.mySeq acc.srvSeq cnBytes
-        let finFrm := buildIpv4TcpFrame (← wanPushDstMacHiRef.get) (← wanPushDstMacLoRef.get)
-          w.myMacHi w.myMacLo (← wanPushMyIpRef.get) (← wanPushDstIpRef.get)
-          (← wanPushSportRef.get) (← wanPushPortRef.get) seqF acc.srvSeq 0x11 32768 (ByteArray.emptyWithCapacity 0)
-        let _ ← WifiKexec.txEthFrame wRef finFrm
+        if let some (_, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef then
+          let acc ← wanPushAccRef.get
+          let seqF ← sendTcpDataChunked wRef (← wanPushDstMacHiRef.get) (← wanPushDstMacLoRef.get)
+            myMacHi myMacLo (← wanPushMyIpRef.get) (← wanPushDstIpRef.get)
+            (← wanPushSportRef.get) (← wanPushPortRef.get) acc.mySeq acc.srvSeq cnBytes
+          let finFrm := buildIpv4TcpFrame (← wanPushDstMacHiRef.get) (← wanPushDstMacLoRef.get)
+            myMacHi myMacLo (← wanPushMyIpRef.get) (← wanPushDstIpRef.get)
+            (← wanPushSportRef.get) (← wanPushPortRef.get) seqF acc.srvSeq 0x11 32768 (ByteArray.emptyWithCapacity 0)
+          let _ ← Modem.netTxEth wRef finFrm
     let _ ← Tls13.tlsWipe
     Tls13.zeroRx 1536
     Tls13.zeroTx 1536
@@ -1990,8 +1987,8 @@ private def closeWanPushSess (wRef : IO.Ref WifiKexec.WdevState) (sendCloseNotif
 
 private def startWanPushSess (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Unit := do
   let b0 ← beeperRef.get
-  let w0 ← wRef.get
-  if !b0.configured || !b0.tlsMode || !w0.active || w0.dhcpIp == 0 || b0.pubHost.size == 0 || b0.spkiPin.size != 32 then
+  let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return ()
+  if !b0.configured || !b0.tlsMode || b0.pubHost.size == 0 || b0.spkiPin.size != 32 then
     return ()
   let dstIp0 :=
     if b0.hostIp != 0 then b0.hostIp
@@ -2016,14 +2013,14 @@ private def startWanPushSess (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Unit :
   let sport ← nextEphemPort
   let ticks ← Hal.cntpct
   let iss : UInt32 := 0x57500000 + (ticks &&& 0xFFFF).toUInt32
-  let synFrm := buildIpv4TcpFrame dstMacHi dstMacLo w0.myMacHi w0.myMacLo w0.dhcpIp dstIp
+  let synFrm := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
     sport b0.hostPort iss 0 0x02 32768 (ByteArray.emptyWithCapacity 0)
-  let _ ← WifiKexec.txEthFrame wRef synFrm
+  let _ ← Modem.netTxEth wRef synFrm
   let now ← Hal.timeMs
   wanPushDstMacHiRef.set dstMacHi
   wanPushDstMacLoRef.set dstMacLo
   wanPushDstIpRef.set dstIp
-  wanPushMyIpRef.set w0.dhcpIp
+  wanPushMyIpRef.set myIp
   wanPushSportRef.set sport
   wanPushPortRef.set b0.hostPort
   wanPushMySeq0Ref.set (iss + 1)
@@ -2048,12 +2045,13 @@ private def handleWanPushEth (wRef : IO.Ref WifiKexec.WdevState) (eth : @& ByteA
     if (seg.flags &&& 0x12) == 0x12 && seg.ack == mySeq0 then
       let b0 ← beeperRef.get
       let w1 ← wRef.get
+      let some (_, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return ()
       let dstMacHi ← wanPushDstMacHiRef.get
       let dstMacLo ← wanPushDstMacLoRef.get
       let srvSeq0 := seg.seq + 1
-      let ackFrm := buildIpv4TcpFrame dstMacHi dstMacLo w1.myMacHi w1.myMacLo myIp dstIp
+      let ackFrm := buildIpv4TcpFrame dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
         sport dstPort mySeq0 srvSeq0 0x10 32768 (ByteArray.emptyWithCapacity 0)
-      let _ ← WifiKexec.txEthFrame wRef ackFrm
+      let _ ← Modem.netTxEth wRef ackFrm
       Tls13.setBufBases pushTlsArenaPa pushTlsRxPa pushTlsTxPa
       let _ ← Tls13.tlsInit 0
       Tls13.writeRxBytes 0 b0.spkiPin
@@ -2078,7 +2076,7 @@ private def handleWanPushEth (wRef : IO.Ref WifiKexec.WdevState) (eth : @& ByteA
         return ()
       let chBytes ← Tls13.readTxBytes chLen
       Tls13.zeroTx chLen
-      let mySeq1 ← sendTcpDataChunked wRef dstMacHi dstMacLo w1.myMacHi w1.myMacLo myIp dstIp
+      let mySeq1 ← sendTcpDataChunked wRef dstMacHi dstMacLo myMacHi myMacLo myIp dstIp
         sport dstPort mySeq0 srvSeq0 chBytes
       Hal.memzero pushHttpBufPa pushHttpCap.toUInt64
       wanPushAccRef.set { mySeq := mySeq1, srvSeq := srvSeq0 }

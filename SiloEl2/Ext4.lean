@@ -996,6 +996,24 @@ def readPathSliceFast (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     let n ← readRangeFastLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa stage256kPa false dstPa fileOff want 0
     return some (fileSize, n)
 
+/-- Pre-loads `ino` into `workAreaPa + 0x3000` so subsequent `readLoadedInodeSliceFast` calls stream
+    large files (e.g. `modem.bin` 82 MiB `MAIN`) without re-walking directories or re-reading the inode. -/
+def prepareInodeFast (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (ramImgBase partStartLba : UInt64) (sb : SuperInfo) (ino workAreaPa : UInt64) : BaseIO (Option UInt64) := do
+  let workBlkPa  := workAreaPa + 0x0000
+  let inoBlockPa := workAreaPa + 0x3000
+  let info ← loadInode isQemuVirt arena ramImgBase partStartLba sb ino workBlkPa inoBlockPa
+  if info == 0 || (info >>> 63) != 0 then return none
+  return some (info &&& 0xFFFFFFFF)
+
+/-- Streams `[fileOff .. fileOff + maxBytes)` from an inode pre-loaded by `prepareInodeFast`. -/
+def readLoadedInodeSliceFast (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (ramImgBase partStartLba workAreaPa stage256kPa dstPa fileOff maxBytes : UInt64) : BaseIO UInt64 :=
+  let extWorkPa  := workAreaPa + 0x1000
+  let inoBlockPa := workAreaPa + 0x3000
+  let tmpBlkPa   := workAreaPa + 0x4000
+  readRangeFastLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa stage256kPa false dstPa fileOff maxBytes 0
+
 /-- Single-walk split reader for large firmware files (e.g. `aoc.bin` 4 KiB header + body):
     resolves `path` once, reads `[0..hdrLen)` to `hdrDstPa`, and if `fileSize` passes `maxTotalSize`
     reads `[hdrLen..fileSize)` into `bodyDstPa` via direct 128-block (512 KiB) UFS DMA (with

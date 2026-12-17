@@ -376,7 +376,9 @@ def applyToRuntime (scratchBase sharedBase : UInt64) (isStallion : Bool)
   CapBroker.importWinnowPersistCfg cfg.signetMnemonic cfg.signetRecvIdx cfg.signetHost cfg.signetSpki
   WifiBoot.setSavedCreds cfg.wifiAutoJoin cfg.wifiDevKey cfg.wifiSsid cfg.wifiPsk
   if cfg.wifiAutoJoin && cfg.wifiSsid.size > 0 && cfg.wifiEn && !cfg.airplane then
-    let _ ← WifiBoot.joinWifiAndDhcp scratchBase isStallion wRef stRef cfg.wifiDevKey cfg.wifiSsid cfg.wifiPsk sharedBase
+    let joinMsg ← WifiBoot.joinWifiAndDhcp scratchBase isStallion wRef stRef cfg.wifiDevKey cfg.wifiSsid cfg.wifiPsk sharedBase
+    Console.puts scratchBase "HW NV1 WIFI JOIN  : "
+    Console.puts scratchBase joinMsg
   let gate : Vault.VaultRevealGate := {
     attemptsRemaining := cfg.vaultAttempts
     lockedOut := cfg.vaultLocked

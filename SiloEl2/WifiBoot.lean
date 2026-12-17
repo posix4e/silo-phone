@@ -1287,8 +1287,8 @@ def joinWifiAndDhcp
   let _ ← setIovarStr32 w "arp_ol" 0 300
   let _ ← setIovarStr32 w "allmulti" 1 300
   let _ ← setIovarStr32 w "eap_restrict" 0 300
-  let promiscVal : UInt32 := if ← promiscFallbackRef.get then 1 else 0
-  let _ ← setIoctl32 w 10 promiscVal 300 -- WLC_SET_PROMISC (default 0; configurable fallback)
+  let promiscVal : UInt32 := if !isStallion || (← promiscFallbackRef.get) then 1 else 0
+  let _ ← setIoctl32 w 10 promiscVal 300 -- WLC_SET_PROMISC (BCM4390 uses 1; BCM4383 defaults to 0)
 
   let (flOk, flSt) ← createTxFlowring2 wRef bhi blo c1.macHi c1.macLo
   if !flOk then

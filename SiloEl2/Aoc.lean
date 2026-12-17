@@ -910,33 +910,47 @@ def bootAocFromUfs (scratchBase : UInt64) (isStallion : Bool) : BaseIO String :=
   let st0 ← aocStateRef.get
   if st0.ready && st0.bootSummary != "" then
     return st0.bootSummary
+  let t0 ← Hal.timeMs
   let pdSt ← Hal.probeRd32 pmuPdAocStatus
   if pdSt == faultSentinel || (pdSt &&& 1) == 0 then
     return "AOC BOOT: ERR pd_aoc=" ++ Console.hex64Str pdSt.toUInt64 ++ "\n"
   let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
     (Hal.mkS2mpuWindow 0x84400000 0x00080000) (scratchBase + 0x4400) 0
   let ufsArena := Hal.mkUfsDmaArena 0x84400000
-  let _ ← Ufs.ufsWakeAndLinkup false
-  let _ ← Ufs.nopPing false ufsArena
-  let _ ← Ufs.deviceInit false ufsArena
-  let _ ← Ufs.readGpt false ufsArena
+  let extWorkPa : UInt64 := 0x84420000
+  let stage256kPa : UInt64 := 0x84440000
+  let hdrPa : UInt64 := 0x84E10000
+  let linkUp ←
+    if (← Ufs.linkState false) == 3 then
+      pure (((← Ufs.nopPing false ufsArena) >>> 32) == 1)
+    else pure false
+  if !linkUp then
+    let _ ← Ufs.ufsWakeAndLinkup false
+    let _ ← Ufs.nopPing false ufsArena
+    let _ ← Ufs.deviceInit false ufsArena
+  let gearR ← Ufs.promoteHsGear false ufsArena stage256kPa
+  let spdTag :=
+    if (gearR >>> 63) == 1 then
+      let pwr := (gearR >>> 16) &&& 0xFF
+      let txG := (gearR >>> 8) &&& 0xFF
+      let lanes := (gearR >>> 40) &&& 0xFF
+      (if pwr == 0x11 then "hs" else "pwm") ++ Nat.repr txG.toNat ++ "x" ++ Nat.repr lanes.toNat
+    else "pwm1x1"
   let sup ← Ufs.findGptPartition false ufsArena "super"
   let lpVa ← match sup with
     | some (sup0, _) => Ufs.lpFindPartition false ufsArena sup0 "vendor_a"
     | none => pure none
   let some (va0, _) := lpVa | return "AOC BOOT: ERR no_vendor_a\n"
-  let extWorkPa : UInt64 := 0x84420000
-  let stage256kPa : UInt64 := 0x84440000
-  let hdrPa : UInt64 := 0x84E10000
-  let some (imgSz, hRead) ← Ext4.readPathSliceFast false ufsArena 0 va0 extWorkPa 0 hdrPa 0 0x1000 "firmware/aoc.bin"
+  let tUfs ← Hal.timeMs
+  let some (imgSz, hRead, bRead) ← Ext4.readPathPairFast false ufsArena 0 va0
+      extWorkPa stage256kPa hdrPa 0x1000 aocReserveBase aocReserveSize "firmware/aoc.bin"
     | return "AOC BOOT: ERR no_aoc_bin\n"
-  if hRead < 0x1000 || imgSz < aocMinFwSize || imgSz > aocReserveSize then
+  if imgSz < aocMinFwSize || imgSz > aocReserveSize || hRead < 0x1000 then
     return "AOC BOOT: ERR bad_hdr=" ++ Nat.repr imgSz.toNat ++ "/" ++ Nat.repr hRead.toNat ++ "\n"
   let bodySz := imgSz - 0x1000
-  let some (_, bRead) ← Ext4.readPathSliceFast false ufsArena 0 va0 extWorkPa stage256kPa aocReserveBase 0x1000 bodySz "firmware/aoc.bin"
-    | return "AOC BOOT: ERR read_body\n"
   if bRead < bodySz then
     return "AOC BOOT: ERR short_body=" ++ Nat.repr bRead.toNat ++ "/" ++ Nat.repr bodySz.toNat ++ "\n"
+  let tRead ← Hal.timeMs
   let mSup ← Hal.probeRd32 aocReserveBase
   if mSup != aocSuperbinMagic then
     return "AOC BOOT: ERR sup=" ++ Console.hex64Str mSup.toUInt64 ++ "\n"
@@ -947,10 +961,11 @@ def bootAocFromUfs (scratchBase : UInt64) (isStallion : Bool) : BaseIO String :=
   if (tlvR &&& okBit) == 0 then
     return "AOC BOOT: ERR tlv=" ++ Console.hex64Str tlvR ++ "\n"
   Hal.dcacheCivac hdrPa 0x1000
-  Hal.dcacheCivac aocReserveBase bodySz
+  Hal.dcacheClean aocReserveBase bodySz
   let gsaR ← gsaLoadFwSplit hdrPa aocReserveBase bodySz.toUInt32
   if (gsaR &&& okBit) == 0 then
     return "AOC BOOT: ERR gsa=" ++ Console.hex64Str gsaR ++ "\n"
+  let tGsa ← Hal.timeMs
   let _ ← Hal.probeWr32 aocReqBase 1
   let hwmgrMsg := aocBuildHwmgrMsgPure aocCmdStart.toUInt32
   let _ ← Hal.probeWr32 (TrustyTipc.shmDefaultPa + TrustyTipc.shmCallerOff + 0) (hwmgrMsg &&& 0xFFFFFFFF).toUInt32
@@ -960,6 +975,7 @@ def bootAocFromUfs (scratchBase : UInt64) (isStallion : Bool) : BaseIO String :=
     TrustyTipc.shmCallerOff 8 (TrustyTipc.shmCallerOff + 0x200) 12
   if (trR &&& okBit) == 0 then
     return "AOC BOOT: ERR trusty=" ++ Console.hex64Str trR ++ "\n"
+  let tTrusty ← Hal.timeMs
   let ctrlR ← waitCtrlReadyLoop ctrlPa 3000 0
   let _ ← Hal.probeWr32 aocReqBase 0
   if (ctrlR &&& okBit) == 0 then
@@ -975,6 +991,7 @@ def bootAocFromUfs (scratchBase : UInt64) (isStallion : Bool) : BaseIO String :=
     svcSize := sSz
     svcOff := sOff
   }
+  let tDone ← Hal.timeMs
   let summary :=
     "AOC BOOT: OK ctrl=" ++ Console.hex64Str ctrlPa ++
     " svcs=" ++ Nat.repr sCnt.toNat ++
@@ -982,7 +999,14 @@ def bootAocFromUfs (scratchBase : UInt64) (isStallion : Bool) : BaseIO String :=
     " in=" ++ Nat.repr st1.idxInCtrl.toNat ++
     " voip=" ++ Nat.repr st1.idxVoipRx.toNat ++ "/" ++ Nat.repr st1.idxVoipTx.toNat ++
     " pb0=" ++ Nat.repr st1.idxPlayback0.toNat ++
-    " cap0=" ++ Nat.repr st1.idxCapture0.toNat ++ "\n"
+    " cap0=" ++ Nat.repr st1.idxCapture0.toNat ++
+    " spd=" ++ spdTag ++
+    " ms=" ++ Nat.repr (tDone - t0).toNat ++
+    "(u=" ++ Nat.repr (tUfs - t0).toNat ++
+    ",r=" ++ Nat.repr (tRead - tUfs).toNat ++
+    ",g=" ++ Nat.repr (tGsa - tRead).toNat ++
+    ",t=" ++ Nat.repr (tTrusty - tGsa).toNat ++
+    ",s=" ++ Nat.repr (tDone - tTrusty).toNat ++ ")\n"
   aocStateRef.set { st1 with bootSummary := summary }
   return summary
 

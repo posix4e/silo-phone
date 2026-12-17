@@ -114,20 +114,23 @@ LEAN_EXPORT lean_object * el2_hal_write_bytes(uint64_t pa, b_lean_obj_arg ba, ui
 }
 
 LEAN_EXPORT lean_object * el2_hal_memzero(uint64_t pa, uint64_t len) {
-    volatile uint8_t * p = (volatile uint8_t *)(uintptr_t)pa;
-    for (uint64_t i = 0ULL; i < len; i++) {
-        p[i] = 0u;
-    }
+    uint64_t i = 0ULL;
+    if ((pa & 7ULL) == 0ULL)
+        for (; i + 8ULL <= len; i += 8ULL) *(volatile uint64_t *)(uintptr_t)(pa + i) = 0ULL;
+    for (; i < len; i++) *(volatile uint8_t *)(uintptr_t)(pa + i) = 0u;
     return lean_box(0);
 }
 
 LEAN_EXPORT lean_object * el2_hal_memmove(uint64_t dst, uint64_t src, uint64_t len) {
-    uint8_t * d = (uint8_t *)(uintptr_t)dst;
-    const uint8_t * s = (const uint8_t *)(uintptr_t)src;
-    if (d < s) {
-        for (uint64_t i = 0ULL; i < len; i++) d[i] = s[i];
-    } else if (d > s) {
-        for (uint64_t i = len; i > 0ULL; i--) d[i - 1ULL] = s[i - 1ULL];
+    uint64_t i = 0ULL;
+    if (dst == src || len == 0ULL) return lean_box(0);
+    if (dst < src || (dst - src >= len)) {
+        if ((((dst | src) & 7ULL) == 0ULL) && (dst > src || src - dst >= 8ULL))
+            for (; i + 8ULL <= len; i += 8ULL)
+                *(uint64_t *)(uintptr_t)(dst + i) = *(const uint64_t *)(uintptr_t)(src + i);
+        for (; i < len; i++) ((uint8_t *)(uintptr_t)dst)[i] = ((const uint8_t *)(uintptr_t)src)[i];
+    } else {
+        for (i = len; i > 0ULL; i--) ((uint8_t *)(uintptr_t)dst)[i - 1ULL] = ((const uint8_t *)(uintptr_t)src)[i - 1ULL];
     }
     return lean_box(0);
 }

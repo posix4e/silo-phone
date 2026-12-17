@@ -906,10 +906,39 @@ def readPathHead (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     let n ← readFileRange isQemuVirt arena ramImgBase partStartLba sb ino 0 maxBytes dstPa workAreaPa
     return some (fileSize, n)
 
+private def isSafeDirectDmaSpan (pa bytes : UInt64) : Bool :=
+  let noWrap := pa != 0 && (pa &&& 0xFFF) == 0 && pa + bytes > pa
+  let disjEl2 := (pa + bytes <= 0x80000000) || (pa >= 0x82000000)
+  let disjFb  := (pa + bytes <= 0xFA000000) || (pa >= 0xFC000000)
+  noWrap && disjEl2 && disjFb
+
+private partial def readContigRunLoop
+    (arena : @& Hal.UfsDmaArena) (partStartLba stage256kPa : UInt64) (directDma : Bool)
+    (dstPa done curPblk remRun : UInt64) : BaseIO (UInt64 × Bool) := do
+  if remRun == 0 then return (done, true)
+  let targetPa := dstPa + done
+  if directDma && remRun >= 2 then
+    let want128 := if remRun > 128 then (128 : UInt64) else remRun
+    let bytes := want128 <<< 12
+    if isSafeDirectDmaSpan targetPa bytes then
+      let res ← Ufs.readBlocks false arena targetPa 0 (partStartLba + curPblk) want128
+      if (res >>> 32) == 1 && ((res >>> 8) &&& 0xFF) == 0 && ((res >>> 16) &&& 0xFF) == 0 then
+        return ← readContigRunLoop arena partStartLba stage256kPa true dstPa (done + bytes) (curPblk + want128) (remRun - want128)
+      if stage256kPa == 0 then return (done, false)
+  if stage256kPa != 0 && remRun >= 2 then
+    let want64 := if remRun > 64 then (64 : UInt64) else remRun
+    let bytes := want64 <<< 12
+    let res ← Ufs.readBlocks false arena stage256kPa 0 (partStartLba + curPblk) want64
+    if (res >>> 32) == 1 && ((res >>> 8) &&& 0xFF) == 0 && ((res >>> 16) &&& 0xFF) == 0 then
+      Hal.memmove targetPa stage256kPa bytes
+      return ← readContigRunLoop arena partStartLba stage256kPa false dstPa (done + bytes) (curPblk + want64) (remRun - want64)
+    return (done, false)
+  return (done, true)
+
 private partial def readRangeFastLoop
     (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
-    (ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa stage256kPa dstPa fileOff totalLen done : UInt64) :
-    BaseIO UInt64 := do
+    (ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa stage256kPa : UInt64) (directDma : Bool)
+    (dstPa fileOff totalLen done : UInt64) : BaseIO UInt64 := do
   if done >= totalLen then return done
   let curOff := fileOff + done
   let lblk := curOff >>> 12
@@ -918,27 +947,28 @@ private partial def readRangeFastLoop
   let rem := totalLen - done
   match ← lookupExtentRun isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa lblk with
   | some (pblk, runLen, false) =>
-    let maxBlocks := rem >>> 12
-    if !isQemuVirt && ramImgBase == 0 && stage256kPa != 0 && blkOff == 0 && maxBlocks >= 2 && runLen >= 2 then
-      let c1 := if runLen < maxBlocks then runLen else maxBlocks
-      let wantBlocks := if c1 > 64 then (64 : UInt64) else c1
-      let res ← Ufs.readBlocks false arena stage256kPa 0 (partStartLba + pblk) wantBlocks
-      if (res >>> 32) == 1 && ((res >>> 8) &&& 0xFF) == 0 && ((res >>> 16) &&& 0xFF) == 0 then
-        let bytes := wantBlocks <<< 12
-        Hal.memmove (dstPa + done) stage256kPa bytes
-        readRangeFastLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa stage256kPa dstPa fileOff totalLen (done + bytes)
-      else
-        return done
+    if ramImgBase != 0 && blkOff == 0 then
+      let runBytes := runLen <<< 12
+      let take := if runBytes < rem then runBytes else rem
+      Hal.memmove (dstPa + done) (ramImgBase + (pblk <<< 12)) take
+      readRangeFastLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa stage256kPa directDma dstPa fileOff totalLen (done + take)
     else
+      let maxBlocks := rem >>> 12
+      if !isQemuVirt && ramImgBase == 0 && (directDma || stage256kPa != 0) && blkOff == 0 && maxBlocks >= 2 && runLen >= 2 then
+        let runBlocks := if runLen < maxBlocks then runLen else maxBlocks
+        let (done', ok) ← readContigRunLoop arena partStartLba stage256kPa directDma dstPa done pblk runBlocks
+        if !ok then return done'
+        if done' > done then
+          return ← readRangeFastLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa stage256kPa directDma dstPa fileOff totalLen done'
       let take := if avail < rem then avail else rem
       if !(← readPartitionBlock isQemuVirt arena ramImgBase partStartLba pblk tmpBlkPa) then
         return done
       Hal.memmove (dstPa + done) (tmpBlkPa + blkOff) take
-      readRangeFastLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa stage256kPa dstPa fileOff totalLen (done + take)
+      readRangeFastLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa stage256kPa directDma dstPa fileOff totalLen (done + take)
   | _ =>
     let take := if avail < rem then avail else rem
     Hal.memzero (dstPa + done) take
-    readRangeFastLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa stage256kPa dstPa fileOff totalLen (done + take)
+    readRangeFastLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa stage256kPa directDma dstPa fileOff totalLen (done + take)
 
 /-- Reads up to `maxBytes` starting at `fileOff` from `path` into `dstPa`.
     When `stage256kPa != 0` (must be 4 KiB-aligned inside the S2MPU UFS window, >= 256 KiB),
@@ -963,8 +993,40 @@ def readPathSliceFast (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     if fileOff >= fileSize || maxBytes == 0 then return some (fileSize, 0)
     let avail := fileSize - fileOff
     let want := if maxBytes < avail then maxBytes else avail
-    let n ← readRangeFastLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa stage256kPa dstPa fileOff want 0
+    let n ← readRangeFastLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa stage256kPa false dstPa fileOff want 0
     return some (fileSize, n)
+
+/-- Single-walk split reader for large firmware files (e.g. `aoc.bin` 4 KiB header + body):
+    resolves `path` once, reads `[0..hdrLen)` to `hdrDstPa`, and if `fileSize` passes `maxTotalSize`
+    reads `[hdrLen..fileSize)` into `bodyDstPa` via direct 128-block (512 KiB) UFS DMA (with
+    `stage256kPa` fallback for unaligned/partial tails). Returns `some (fileSize, hdrRead, bodyRead)`. -/
+def readPathPairFast (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (ramImgBase partStartLba workAreaPa stage256kPa hdrDstPa hdrLen bodyDstPa maxTotalSize : UInt64)
+    (path : String) : BaseIO (Option (UInt64 × UInt64 × UInt64)) := do
+  let workBlkPa := workAreaPa + 0x0000
+  if !(← readPartitionBlock isQemuVirt arena ramImgBase partStartLba 0 workBlkPa) then
+    return none
+  let sb ← parseSuperInfo workBlkPa
+  if !sb.isValid then return none
+  match ← resolveComponentsLoop isQemuVirt arena ramImgBase partStartLba sb workAreaPa 2 2 (splitSlashBytes path) with
+  | none => return none
+  | some (_, ino) =>
+    let extWorkPa  := workAreaPa + 0x1000
+    let inoBlockPa := workAreaPa + 0x3000
+    let tmpBlkPa   := workAreaPa + 0x4000
+    let info ← loadInode isQemuVirt arena ramImgBase partStartLba sb ino workBlkPa inoBlockPa
+    if info == 0 || (info >>> 63) != 0 then return none
+    let fileSize := info &&& 0xFFFFFFFF
+    if fileSize < hdrLen || fileSize > maxTotalSize then
+      return some (fileSize, 0, 0)
+    let hRead ← readRangeFastLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa stage256kPa false hdrDstPa 0 hdrLen 0
+    if hRead < hdrLen then
+      return some (fileSize, hRead, 0)
+    let bodySz := fileSize - hdrLen
+    if bodySz == 0 then
+      return some (fileSize, hRead, 0)
+    let bRead ← readRangeFastLoop isQemuVirt arena ramImgBase partStartLba inoBlockPa extWorkPa tmpBlkPa stage256kPa true bodyDstPa hdrLen bodySz 0
+    return some (fileSize, hRead, bRead)
 
 /-! ## 5. QEMU & Hardware Self-Test (`Ext4.selfTestUfsExt4`) -/
 
@@ -1199,6 +1261,15 @@ def selfTestUfsExt4 (scratchBase : UInt64) : BaseIO Bool := do
   let entNameLen := (entAt >>> 48) &&& 0xFF
   let entName ← dirReadEntryName blk5 entNameOff entNameLen
 
+  let pairHdrPa  := scratchBase + 0x00144000
+  let pairBodyPa := scratchBase + 0x00146000
+  Hal.memzero pairHdrPa 4096
+  Hal.memzero pairBodyPa 4096
+  let pairRes ← readPathPairFast true arena ext4ImgBase 0 workAreaPa 0 pairHdrPa 4096 pairBodyPa 8192 "etc/firmware/fw_bcmdhd_4390.bin"
+  let pHdrW0  ← Hal.rd32LeMem (pairHdrPa + 0)
+  let pBodyW0 ← Hal.rd32LeMem (pairBodyPa + 0)
+  let pBodyW1 ← Hal.rd32LeMem (pairBodyPa + 4)
+
   let ext4Ok :=
     sbOk &&
     resolved == some (1, 5) &&
@@ -1207,6 +1278,8 @@ def selfTestUfsExt4 (scratchBase : UInt64) : BaseIO Bool := do
     fwW0 == 0xEA000018 && fwW1 == 0x4390BEEF &&
     fwEndBlk0 == 0xCAFE0001 &&
     fwBlk1W0 == 0x30524448 && fwBlk1W1 == 0xDEADBEEF &&
+    pairRes == some (4104, 4096, 8) &&
+    pHdrW0 == 0xEA000018 && pBodyW0 == 0x30524448 && pBodyW1 == 0xDEADBEEF &&
     (entAt >>> 63) == 1 && entName == some "fw_bcmdhd_4390.bin"
 
   let ok := nopOk && attrOk && read10Ok && mmioGateOk && gptOk && ext4Ok

@@ -1026,6 +1026,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let haptCold ←
       if (← Hal.probeRd32 0x10C90000) != 0xDEADFA17 then VoiceCall.initSafeHaptics
       else pure 0
+    VoiceCall.setScratchBase scratchBase
     Console.puts scratchBase "HW Safe Haptics   : "; Console.putHex64 scratchBase haptCold; Console.println scratchBase ""
     let el1FbReadyRef ← IO.mkRef bootEl1FbOk
     let el1FbViewRef ← IO.mkRef bootEl1FbOk

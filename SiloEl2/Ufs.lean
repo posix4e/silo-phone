@@ -1517,6 +1517,77 @@ def setHsGear (isQemuVirt : Bool) (targetGear hsSeries pwrMode : UInt64) : BaseI
   let adaptType : UInt64 := if targetGear >= 4 then 1 else 3
   setHsGearEx isQemuVirt targetGear hsSeries pwrMode adaptType
 
+private def enablePwm2Lane (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
+    (refBufPa refHash : UInt64) : BaseIO UInt64 := do
+  if isQemuVirt then return 0
+  let r1 ← dmeGet false 0x1520 0
+  let r2 ← dmeGet false 0x1540 0
+  let r3 ← dmeGet false 0x1561 0
+  let r4 ← dmeGet false 0x1581 0
+  let minL := fun a b => if a < b then a else b
+  let lanes := minL (minL (r1 &&& 0xFF) (r2 &&& 0xFF)) (minL (r3 &&& 0xFF) (r4 &&& 0xFF))
+  if lanes < 2 then return 0
+  let fh ← vsRd32 false vsForceHcs
+  vsWr32 false vsForceHcs (fh &&& 0xFFFFFBDF)
+  let _ ← dmeSetRaw false 0x1568 0 1
+  let _ ← dmeSetRaw false 0x1583 0 1
+  let _ ← dmeSetRaw false 0x1569 0 0
+  let _ ← dmeSetRaw false 0x1584 0 0
+  let _ ← dmeSetRaw false 0x1560 0 2
+  let _ ← dmeSetRaw false 0x1580 0 2
+  hciWr32 false regIs 0x00000014
+  let ep ← dmeSetRaw false 0x1571 0 0x55
+  let upmsOk ← pollIsBits false 0x00000010 400000
+  let hcs ← hciRd32 false regHcs
+  hciWr32 false regIs 0x00000014
+  let upmcrs := (hcs.toUInt64 >>> 8) &&& 0x7
+  if ep == 0 && upmsOk && upmcrs == 1 && ((← nopPing false arena) >>> 32) == 1 then
+    Hal.memzero refBufPa (4 * ufsBlockSize)
+    let rd ← readBlocks false arena refBufPa 0 1 4
+    if (rd >>> 32) == 1 && ((rd >>> 8) &&& 0xFF) == 0 && ((rd >>> 16) &&& 0xFF) == 0 then
+      if (← Hal.fnv1a64Mem refBufPa (4 * ufsBlockSize).toNat) == refHash then
+        return ((1 : UInt64) <<< 63) ||| (upmcrs <<< 48) ||| ((2 : UInt64) <<< 40) |||
+               ((2 : UInt64) <<< 32) ||| ((0x55 : UInt64) <<< 16) ||| 0x0101
+  let _ ← ufsWakeAndLinkup false
+  let _ ← nopPing false arena
+  let _ ← deviceInit false arena
+  return 0
+
+/-- Promotes an active UFS link to the highest verified HS Gear (HS-G4 -> G3 -> G1, 2-lane)
+    or PWM-G1 2-lane fallback, verifying multi-block `readBlocks` integrity against pre-shift LBA 1..4.
+    `refBufPa` must be 4 KiB-aligned with at least 16 KiB inside the UFS DMA window. -/
+def promoteHsGear (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (refBufPa : UInt64) : BaseIO UInt64 := do
+  if isQemuVirt || refBufPa == 0 || (refBufPa &&& 0xFFF) != 0 then return 0
+  let curPwr ← dmeGet false 0x1571 0
+  let curTxG ← dmeGet false 0x1568 0
+  if (curPwr >>> 32) == 1 && (curPwr &&& 0xFF) == 0x11 &&
+     (curTxG >>> 32) == 1 && (curTxG &&& 0xFF) >= 1 then
+    if ((← nopPing false arena) >>> 32) == 1 then
+      let g := curTxG &&& 0xFF
+      return ((1 : UInt64) <<< 63) ||| ((1 : UInt64) <<< 48) ||| ((2 : UInt64) <<< 40) |||
+             ((2 : UInt64) <<< 32) ||| ((0x11 : UInt64) <<< 16) ||| (g <<< 8) ||| g
+  let refRd ← readBlocks false arena refBufPa 0 1 4
+  if (refRd >>> 32) != 1 || ((refRd >>> 8) &&& 0xFF) != 0 || ((refRd >>> 16) &&& 0xFF) != 0 then
+    return 0
+  let refHash ← Hal.fnv1a64Mem refBufPa (4 * ufsBlockSize).toNat
+  let maxRxR ← dmeGet false 0x1587 0
+  let maxG := if (maxRxR >>> 32) == 1 then maxRxR &&& 0xFF else 0
+  let cands : List (UInt64 × UInt64 × UInt64 × UInt64) :=
+    [(4, 2, 0x11, 1), (3, 2, 0x11, 3), (1, 2, 0x11, 3), (1, 1, 0x11, 3)]
+  for (gear, ser, pwr, adapt) in cands do
+    if gear <= maxG then
+      let gr ← setHsGearEx false gear ser pwr adapt
+      if (gr >>> 63) == 1 && ((← nopPing false arena) >>> 32) == 1 then
+        Hal.memzero refBufPa (4 * ufsBlockSize)
+        let rd ← readBlocks false arena refBufPa 0 1 4
+        if (rd >>> 32) == 1 && ((rd >>> 8) &&& 0xFF) == 0 && ((rd >>> 16) &&& 0xFF) == 0 then
+          if (← Hal.fnv1a64Mem refBufPa (4 * ufsBlockSize).toNat) == refHash then
+            return gr
+      let _ ← ufsWakeAndLinkup false
+      let _ ← nopPing false arena
+      let _ ← deviceInit false arena
+  enablePwm2Lane false arena refBufPa refHash
+
 end Ufs
 
 end SiloEl2

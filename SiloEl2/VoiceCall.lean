@@ -92,11 +92,16 @@ initialize lastRingMsRef        : IO.Ref UInt64 ← IO.mkRef 0
 initialize lastElapsedTickMsRef : IO.Ref UInt64 ← IO.mkRef 0
 
 -- UI / Audio flags
-initialize uiDirtyRef         : IO.Ref Bool   ← IO.mkRef false
-initialize autoSwitchPhoneRef : IO.Ref Bool   ← IO.mkRef false
-initialize audioInitDoneRef   : IO.Ref Bool   ← IO.mkRef false
-initialize audioMaskRef       : IO.Ref UInt64 ← IO.mkRef 0
-initialize hapticsEnabledRef  : IO.Ref Bool   ← IO.mkRef false
+initialize uiDirtyRef           : IO.Ref Bool   ← IO.mkRef false
+initialize autoSwitchPhoneRef   : IO.Ref Bool   ← IO.mkRef false
+initialize audioInitDoneRef     : IO.Ref Bool   ← IO.mkRef false
+initialize audioMaskRef         : IO.Ref UInt64 ← IO.mkRef 0
+initialize hapticsEnabledRef    : IO.Ref Bool   ← IO.mkRef false
+initialize scratchBaseRef       : IO.Ref UInt64 ← IO.mkRef 0
+initialize callAudioPrepPendRef : IO.Ref Bool   ← IO.mkRef false
+
+def setScratchBase (scratchBase : UInt64) : BaseIO Unit :=
+  scratchBaseRef.set scratchBase
 
 private def buildArpRequestFrame (myMacHi myMacLo myIp targetIp : UInt32) : ByteArray := Id.run do
   let mut f := ByteArray.emptyWithCapacity 42
@@ -294,7 +299,38 @@ def initSafeHaptics : BaseIO UInt64 := do
     hapticsEnabledRef.set false
   return haptR
 
+def ensureCallAudioReady (isStallion : Bool) (scratchBase : UInt64 := 0) : BaseIO Bool := do
+  let sc ← if scratchBase != 0 then pure scratchBase else scratchBaseRef.get
+  if sc != 0 then
+    scratchBaseRef.set sc
+  if isStallion then
+    if (← Audio.tas25xxOnlineMaskRef.get) == 0 then
+      let tasR ← Audio.tas25xxInitStallion
+      audioMaskRef.set tasR
+    if !(← Aoc.aocStateRef.get).ready then
+      let effSc ← if sc != 0 then pure sc else Hal.scratchPa
+      let _ ← Aoc.bootAocFromUfs effSc true
+    if (← Aoc.aocStateRef.get).ready && !(← Aoc.aocStateRef.get).voipPrepared then
+      let _ ← Aoc.prepareVoipAudio
+    let ok := (← Aoc.aocStateRef.get).ready && (← Audio.tas25xxOnlineMaskRef.get) != 0
+    if ok && !(← audioInitDoneRef.get) then
+      audioInitDoneRef.set true
+      uiDirtyRef.set true
+    return ok
+  else
+    if !(← audioInitDoneRef.get) then
+      let initWord ← Audio.audioInit
+      audioMaskRef.set initWord
+      if (initWord >>> 32) != 0 then
+        audioInitDoneRef.set true
+        uiDirtyRef.set true
+        return true
+      return false
+    return true
+
 def probeAudio (isStallion : Bool) (scratchBase : UInt64 := 0) : BaseIO String := do
+  if scratchBase != 0 then
+    scratchBaseRef.set scratchBase
   let haptR ← initSafeHaptics
   if isStallion then
     let tasR ← Audio.tas25xxInitStallion
@@ -327,6 +363,7 @@ def pulseMsgNotif (_isStallion : Bool) : BaseIO Unit := do
   let _ ← Audio.audioRingtone 1
 
 private def enterCallAudio (isStallion : Bool) : BaseIO Unit := do
+  let _ ← ensureCallAudioReady isStallion
   if (← Aoc.aocStateRef.get).ready then
     let _ ← Aoc.prepareVoipAudio
   let _ ← Audio.setVoicePlaybackEnable isStallion true
@@ -492,6 +529,8 @@ def startOutgoingCall (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (d
   rtpRxPktsRef.set 0
   rtpTxPktsRef.set 0
   callStateRef.set 1
+  if !(← audioInitDoneRef.get) then
+    callAudioPrepPendRef.set true
   uiDirtyRef.set true
   pulseClick isStallion
   return true
@@ -513,6 +552,7 @@ def answerIncomingCall (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) :
   return true
 
 private def resetCallToIdle (isStallion : Bool) : BaseIO Unit := do
+  callAudioPrepPendRef.set false
   leaveCallAudio isStallion
   callStateRef.set 0
   incActiveRef.set false
@@ -687,6 +727,8 @@ private def handleSipPacketInRxBuf (wRef : IO.Ref WifiKexec.WdevState) (isStalli
       let now ← Hal.timeMs
       lastRingMsRef.set now
       callStateRef.set 5
+      if !(← audioInitDoneRef.get) then
+        callAudioPrepPendRef.set true
       let _ ← sendIncomingReply wRef 180
       pulseRing isStallion
       uiDirtyRef.set true
@@ -1029,6 +1071,11 @@ def tick (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO (Bool 
         let el := ((now - (← callStartMsRef.get)) / 1000).toUInt32
         callElapsedRef.set el
         uiDirtyRef.set true
+
+  let csNow ← callStateRef.get
+  if (csNow == 1 || csNow == 2 || csNow == 5) && !(← uiDirtyRef.get) && !(← autoSwitchPhoneRef.get) && (← callAudioPrepPendRef.get) then
+    callAudioPrepPendRef.set false
+    let _ ← ensureCallAudioReady isStallion
 
   let dirty ← uiDirtyRef.get
   let autoSw ← autoSwitchPhoneRef.get

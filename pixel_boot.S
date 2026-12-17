@@ -904,6 +904,18 @@ el2_hal_embed_winnow_end:
     add  x0, x0, :lo12:silo_embedded_winnow_end
     ret
 
+.globl el2_hal_embed_mailvault_start
+el2_hal_embed_mailvault_start:
+    adrp x0, silo_embedded_mailvault_start
+    add  x0, x0, :lo12:silo_embedded_mailvault_start
+    ret
+
+.globl el2_hal_embed_mailvault_end
+el2_hal_embed_mailvault_end:
+    adrp x0, silo_embedded_mailvault_end
+    add  x0, x0, :lo12:silo_embedded_mailvault_end
+    ret
+
 .section .rodata, "a"
 .balign 64
 .globl silo_embedded_el1_start
@@ -922,3 +934,12 @@ silo_embedded_winnow_start:
     .incbin SILO_EMBED_WINNOW_IMG
 #endif
 silo_embedded_winnow_end:
+
+.balign 64
+.globl silo_embedded_mailvault_start
+.globl silo_embedded_mailvault_end
+silo_embedded_mailvault_start:
+#ifdef SILO_EMBED_MAILVAULT_IMG
+    .incbin SILO_EMBED_MAILVAULT_IMG
+#endif
+silo_embedded_mailvault_end:

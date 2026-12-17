@@ -58,6 +58,9 @@ fi
 if [ -f "build/winnow_el1.img" ]; then
   EMBED_EL1_FLAG+=("-DSILO_EMBED_WINNOW_IMG=\"build/winnow_el1.img\"")
 fi
+if [ -f "build/mailvault_el1.img" ]; then
+  EMBED_EL1_FLAG+=("-DSILO_EMBED_MAILVAULT_IMG=\"build/mailvault_el1.img\"")
+fi
 "$CC" -c "${EL2_COMMON_CFLAGS[@]}" ${EMBED_EL1_FLAG[@]+"${EMBED_EL1_FLAG[@]}"} -Oz -o build/el2/pixel_boot.o pixel_boot.S
 "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -Wall -Wextra -Werror -o build/el2/el2_hal.o el2/el2_hal.c
 "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -Wall -Wextra -Werror -o build/el2/ln_unikernel_rt.o "$LN_UK_DIR/ln_unikernel_rt.c"

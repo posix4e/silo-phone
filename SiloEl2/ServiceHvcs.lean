@@ -4,6 +4,7 @@ import SiloEl2.Stage2
 import SiloEl2.Scheduler
 import SiloEl2.Vault
 import SiloEl2.VaultStore
+import SiloEl2.SecElem
 import SiloEl2.KeyBackend
 import SiloEl2.Ufs
 import SiloEl2.WifiPcie
@@ -40,7 +41,7 @@ namespace ServiceHvcs
 
 -- Shared-memory layout constants matching `SiloGuests/Common/ln_service_abi.h` and `el1_guests/silo_guest_abi.h`
 def vsvcShmOff       : UInt64 := 0x00110000
-def vsvcMagic        : UInt32 := 0x43565356 -- "VSVC"
+def vsvcMagic        : UInt32 := 0x56535643 -- "VSVC" (matches LN_SVC_VAULT_MAGIC)
 def vsvcOpSign       : UInt32 := 0
 def vsvcOpUnseal     : UInt32 := 1
 def vsvcOpAttest     : UInt32 := 2
@@ -177,6 +178,13 @@ private def ensureStoreAndCtr (st : ServiceState) : BaseIO (IO.Ref VaultStore.St
       let r ← VaultStore.init be
       if st.isQemuVirt then
         let _ ← VaultStore.unlock r 0x11223344 0x55667788 0x0102030405060708 0x1112131415161718
+      else
+        let (_, seed32) ← SecElem.seedBlake3Drbg false (← Hal.cntpct)
+        let w0 := (SiloPlatform.read32Le seed32 0).toUInt64
+        let w1 := (SiloPlatform.read32Le seed32 4).toUInt64
+        let g0 := SiloPlatform.read64Le seed32 8
+        let g1 := SiloPlatform.read64Le seed32 16
+        let _ ← VaultStore.unlock r w0 w1 g0 g1
       let st' ← svcStateRef.get
       svcStateRef.set { st' with storeRef? := some r }
       pure r
@@ -247,10 +255,10 @@ private def handleVaultVsvc (st : ServiceState) (vmid shmPa : UInt64) : BaseIO U
       svcStateRef.set { st' with vaultDenyCount := st'.vaultDenyCount + 1 }
       return 0
     let dig ← readCBytes (shmPa + 288) 32
-    -- Ensure scoped P-256 key exists in EL2 VaultStore without ever returning its private scalar
+    -- Ensure scoped P-256 SIGN key exists in EL2 VaultStore / KeyMint without ever returning its private scalar
     match ← KeyBackend.info kbCfg appId keyId with
     | .error .notFound =>
-      let _ ← KeyBackend.create kbCfg appId keyId .unlocked .preferred
+      let _ ← KeyBackend.create kbCfg appId keyId .unlocked .preferred .sign
     | _ => pure ()
     match ← KeyBackend.sign kbCfg appId keyId (.digest32 dig) with
     | .ok sig64 =>
@@ -319,7 +327,7 @@ private def handleVaultVsvc (st : ServiceState) (vmid shmPa : UInt64) : BaseIO U
     -- Return public key (65 bytes) of (appId, keyId) — never private key!
     match ← KeyBackend.info kbCfg appId keyId with
     | .error .notFound =>
-      let _ ← KeyBackend.create kbCfg appId keyId .unlocked .preferred
+      let _ ← KeyBackend.create kbCfg appId keyId .unlocked .preferred .sign
     | _ => pure ()
     match ← KeyBackend.info kbCfg appId keyId with
     | .ok ki =>

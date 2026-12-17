@@ -4,6 +4,18 @@
 extern lean_object * initialize_silo__guests__radiomedia_RadioGuest_WifiCtrlGuest(uint8_t builtin);
 extern uint64_t      silo_guest_wifi_main(uint64_t shared_base, uint64_t guest_base, uint64_t guest_limit);
 
+static uint64_t g_wifi_live_hw = 0ULL;
+
+static inline int wifi_is_live_hw(void) {
+    if (g_wifi_live_hw == 0ULL || g_guest_shared_base == 0u) return 0;
+    return guest_rd32((uint64_t)g_guest_shared_base + 0x00118000ULL) == 0x444D4357u;
+}
+
+LEAN_EXPORT lean_object * wifi_guest_yield(void) {
+    (void)silo_hvc4(SILO_HVC_YIELD, 0ULL, 0ULL, 0ULL);
+    return lean_box(0);
+}
+
 LEAN_EXPORT uint8_t  wifi_guest_rd8(uint64_t pa)  { return guest_rd8(pa); }
 LEAN_EXPORT uint16_t wifi_guest_rd16(uint64_t pa) { return guest_rd16(pa); }
 LEAN_EXPORT uint32_t wifi_guest_rd32(uint64_t pa) { return guest_rd32(pa); }
@@ -84,6 +96,9 @@ LEAN_EXPORT lean_object * wifi_guest_vault_unseal(uint32_t slot_id, b_lean_obj_a
         }
         silo_memzero_explicit(req, sizeof(*req));
         silo_memzero_explicit(resp, sizeof(*resp));
+        if (wifi_is_live_hw()) {
+            return lean_alloc_sarray(1u, 0u, 0u);
+        }
     }
 
     /* Standalone EL1 self-test fallback when EL2 returns 0 for unimplemented HVC 0x0202:
@@ -97,6 +112,7 @@ LEAN_EXPORT lean_object * wifi_guest_vault_unseal(uint32_t slot_id, b_lean_obj_a
 LEAN_EXPORT uint64_t wifi_guest_blk_read(uint64_t lba, uint64_t cnt, uint64_t dst_pa) {
     uint64_t rc = guest_blk_read(lba, cnt, dst_pa);
     if (rc != 0ULL) return rc;
+    if (wifi_is_live_hw()) return 0ULL;
     /* Self-test loopback fallback if no UFS EL2 backend is wired */
     if (dst_pa != 0ULL && cnt > 0ULL && cnt <= 16ULL) {
         (void)guest_memzero(dst_pa, cnt * 4096ULL);
@@ -122,7 +138,7 @@ LEAN_EXPORT uint8_t wifi_guest_l2_tx_push(uint64_t shared_base, b_lean_obj_arg f
 }
 
 void wifi_guest_boot(uint64_t secret_addr, uint64_t shared_base, uint64_t guest_base, uint64_t guest_limit) {
-    (void)secret_addr;
+    g_wifi_live_hw = (secret_addr == 0ULL) ? 1ULL : 0ULL;
     guest_init_heap_from_sp(shared_base, guest_base, guest_limit);
     lean_object * init_res = initialize_silo__guests__radiomedia_RadioGuest_WifiCtrlGuest(1u);
     if (init_res) lean_dec(init_res);

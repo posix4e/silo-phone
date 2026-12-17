@@ -647,9 +647,130 @@ def selfTestModemGuest (sharedBase guestBase guestLimit : UInt64) : BaseIO Bool 
                else "MODEM_GUEST: FAIL\n")
   return allOk
 
+def mcmdShmOff : UInt64 := 0x00119000
+def mcmdMagic  : UInt32 := 0x444D434D -- "MCMD"
+def mrspMagic  : UInt32 := 0x5053524D -- "MRSP"
+def mrspOff    : UInt64 := 0x00000200
+
+private def writeModemMrsp (mboxPa : UInt64) (seq status cmd val0 val1 flags : UInt32) (msg : String) : BaseIO Unit := do
+  let rp := mboxPa + mrspOff
+  let mb := msg.toUTF8
+  let mlen := if mb.size > 512 then (512 : UInt32) else mb.size.toUInt32
+  memzero rp 576
+  wr32LeMem (rp + 0)  mrspMagic
+  wr32LeMem (rp + 4)  seq
+  wr32LeMem (rp + 8)  status
+  wr32LeMem (rp + 12) cmd
+  wr32LeMem (rp + 16) val0
+  wr32LeMem (rp + 20) val1
+  wr32LeMem (rp + 24) mlen
+  wr32LeMem (rp + 28) flags
+  if mlen > 0 then writeBytes (rp + 32) mb 0 mlen
+  dmb
+  dcacheCivac rp 576
+
+private partial def runModemCommandLoop (sharedBase : UInt64)
+    (lastSeqRef cmdsRef : IO.Ref UInt32) : BaseIO UInt64 := do
+  let mbox := sharedBase + mcmdShmOff
+  dcacheCivac mbox 512
+  let mag  ← rd32LeMem (mbox + 0)
+  let cmd  ← rd32LeMem (mbox + 4)
+  let seq  ← rd32LeMem (mbox + 8)
+  let arg0 ← rd32LeMem (mbox + 12) -- hsi1_armed (0 or 1)
+  let arg1 ← rd32LeMem (mbox + 16) -- modem_a start LBA
+  let lastSeq ← lastSeqRef.get
+
+  if mag == mcmdMagic && seq != lastSeq then
+    lastSeqRef.set seq
+    let cmds := (← cmdsRef.get) + 1
+    cmdsRef.set cmds
+    if cmd == 0xFF then
+      writeModemMrsp mbox seq 0 cmd cmds 0 1 "modem_shutdown"
+      return 0
+
+    let mut val0 : UInt32 := 0
+    let mut val1 : UInt32 := 0
+    let mut msg := ""
+
+    if cmd == 1 then -- bringup ('c'): HVC_BLK_READ(modem_a TOC) + HVC_DOORBELL(PCIe0) + L2 bridge
+      let tocLba : UInt64 := if arg1 >= 34 then arg1.toUInt64 else 2000
+      let toc ← parseModemTocFromBlk tocLba
+      let dbRc ← if arg0 != 0 then hvcDoorbell dbDevModemPcie0 0 0x00010000 else pure 0
+      let fmtOk ← if arg0 != 0 then fmtTxSitReq exynosFmtCh1 sitGetSimStatus seq (ByteArray.emptyWithCapacity 0) else pure false
+      let (txN, rxN) ← pumpModemL2BridgeOnce
+      val0 := if toc.valid then toc.bootSize else 0
+      val1 := if dbRc != 0 then 1 else 0
+      msg := "modem_bringup lba=" ++ Nat.repr tocLba.toNat ++
+        " toc=" ++ (if toc.valid then "1" else "0") ++
+        " boot=" ++ Nat.repr toc.bootSize.toNat ++
+        " db=" ++ Nat.repr val1.toNat ++
+        " fmt=" ++ (if fmtOk then "1" else "0") ++
+        " l2=" ++ Nat.repr txN.toNat ++ "/" ++ Nat.repr rxN.toNat ++
+        " cmds=" ++ Nat.repr cmds.toNat
+    else -- rmnet poll / status
+      let _ ← fmtRxPollOnce
+      let (txN, rxN) ← pumpModemL2BridgeOnce
+      let stNow ← modemGuestRef.get
+      val0 := stNow.txPkts + txN
+      val1 := stNow.rxPkts + rxN
+      msg := "modem_poll tx=" ++ Nat.repr val0.toNat ++ " rx=" ++ Nat.repr val1.toNat ++
+        " cmds=" ++ Nat.repr cmds.toNat
+
+    writeModemMrsp mbox seq 0 cmd val0 val1 3 msg
+    consolePuts ("[MODEM_GUEST] " ++ msg ++ "\n")
+
+  hvcYield
+  runModemCommandLoop sharedBase lastSeqRef cmdsRef
+
 @[export silo_guest_modem_main]
 def guestModemMain (sharedBase guestBase guestLimit : UInt64) : BaseIO UInt64 := do
+  if sharedBase != 0 then
+    let mbox := sharedBase + mcmdShmOff
+    dcacheCivac mbox 64
+    if (← rd32LeMem (mbox + 0)) == mcmdMagic then
+      let guestSpan := if guestLimit > guestBase then guestLimit - guestBase else 0
+      let arenaBase :=
+        if guestBase != 0 && guestSpan >= 0x00600000 then guestBase + 0x00200000
+        else modemDmaBaseDefault
+      let ipcBase  := arenaBase + 0x120000
+      let pktUl    := arenaBase + 0x150000
+      let gb3Base  := arenaBase + 0x200000
+      let f2fsDisk := arenaBase + 0x0E0000
+      memzero arenaBase 0x220000
+      -- Seed synthetic TOC block in guest arena for QEMU loopback LBA 2000 mirror
+      let tocBlk := f2fsDisk + 0x10000
+      writeBytes (tocBlk + 0) ("TOC".toUTF8) 0 3
+      writeBytes (tocBlk + 32) ("BOOT".toUTF8) 0 4
+      wr32LeMem (tocBlk + 32 + 12) 0x200
+      wr32LeMem (tocBlk + 32 + 20) 0xB400
+      writeBytes (tocBlk + 64) ("MAIN".toUTF8) 0 4
+      wr32LeMem (tocBlk + 64 + 12) 0x10000
+      wr32LeMem (tocBlk + 64 + 20) 0x400000
+      dcacheCivac tocBlk 4096
+      wr32LeMem ipcBase 0x000000AA
+      ModemFsGuest.setArenaBase arenaBase
+      modemGuestRef.set {
+        arenaBase := arenaBase
+        shmemGb3Base := gb3Base
+        pktprocUlBase := pktUl
+        ipcShmemBase := ipcBase
+        sharedBase := sharedBase
+        rawTxQSize := 0x10000
+        rawRxQSize := 0x10000
+        rawRxBaseOff := 0x13000
+        cellEn := true
+        pcieUp := true
+        fwStage := 4
+        simStatus := simReady
+        up := true
+        cid := 1
+      }
+      let lastSeqRef ← IO.mkRef (0 : UInt32)
+      let cmdsRef ← IO.mkRef (0 : UInt32)
+      return ← runModemCommandLoop sharedBase lastSeqRef cmdsRef
   let ok ← selfTestModemGuest sharedBase guestBase guestLimit
+  if sharedBase != 0 then
+    writeModemMrsp (sharedBase + mcmdShmOff) 0 (if ok then 0 else 1) 0 1 0 0 "modem_loopback"
   return if ok then 0 else 1
 
 end ModemCtrlGuest

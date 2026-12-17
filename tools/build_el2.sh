@@ -1100,7 +1100,7 @@ p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 buf = bytearray()
 t0 = time.time()
 try:
-    while time.time() - t0 < 20.0:
+    while time.time() - t0 < 40.0:
         if select.select([p.stdout], [], [], 0.25)[0]:
             chunk = p.stdout.read1(4096)
             if not chunk:
@@ -1135,6 +1135,7 @@ for req in [
     "QEMU CapBroker  : PASS (TLV/8-caps/Key/Vault/CF-Access/Date/Flip)",
     "QEMU ServiceHvcs: PASS (Vault/BlkRO/DB-KillSw/CamI2C/IPC)",
     "QEMU ServiceMgr : PASS (5-guests W^X/0-RWX + SPSC + SMP)",
+    "QEMU LiveMbox   : PASS (WCMD/NCMD/VCMD/MCMD/CCMD + HVC_YIELD resume + 0-RWX)",
     "QEMU M2B ColdBoot : PASS",
     "STATUS: ALL CHECKS PASSED!",
 ]:

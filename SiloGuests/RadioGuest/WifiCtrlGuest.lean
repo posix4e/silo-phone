@@ -498,9 +498,133 @@ def selfTestWifiGuest (sharedBase guestBase guestLimit : UInt64) : BaseIO Bool :
     consolePuts s!"WIFI_GUEST: FAIL mask={failBits}\n"
   return allOk
 
+def wcmdShmOff : UInt64 := 0x00118000
+def wcmdMagic  : UInt32 := 0x444D4357 -- "WCMD"
+def mrspMagic  : UInt32 := 0x5053524D -- "MRSP"
+def mrspOff    : UInt64 := 0x00000200
+
+private def writeWifiMrsp (mboxPa : UInt64) (seq status cmd val0 val1 flags : UInt32) (msg : String) : BaseIO Unit := do
+  let rp := mboxPa + mrspOff
+  let mb := msg.toUTF8
+  let mlen := if mb.size > 512 then (512 : UInt32) else mb.size.toUInt32
+  memzero rp 576
+  wr32LeMem (rp + 0)  mrspMagic
+  wr32LeMem (rp + 4)  seq
+  wr32LeMem (rp + 8)  status
+  wr32LeMem (rp + 12) cmd
+  wr32LeMem (rp + 16) val0
+  wr32LeMem (rp + 20) val1
+  wr32LeMem (rp + 24) mlen
+  wr32LeMem (rp + 28) flags
+  if mlen > 0 then writeBytes (rp + 32) mb 0 mlen
+  dmb
+  dcacheCivac rp 576
+
+private def phaseName : WifiJoinPhase → String
+  | .idle        => "idle"
+  | .fwLoading   => "fw"
+  | .scanning    => "scan"
+  | .associating => "assoc"
+  | .eapol4Way   => "4way"
+  | .connected   => "up"
+  | .failed      => "fail"
+
+private def dispatchWifiOneCmd (mbox : UInt64) (cmd seq arg0 arg1 len0 len1 cmds : UInt32) :
+    BaseIO (UInt32 × UInt32 × String) := do
+  if cmd == 1 then
+    let slen := if len0 > 32 then (32 : UInt32) else len0
+    let ssid ← if slen > 0 then readBytes (mbox + 32) slen else pure "silo".toUTF8
+    let bssid := ByteArray.mk #[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]
+    let joinOk ← joinWpa2ViaVault 0 ssid bssid
+    let (txN, rxN) ← pumpL2BridgeOnce
+    let _ ← hvcIpcNotify 2 1 seq.toUInt64
+    let stNow ← stateRef.get
+    let ssidStr := String.fromUTF8? ssid |>.getD "ssid"
+    let val0 : UInt32 := if joinOk then 1 else 0
+    let val1 : UInt32 := txN + rxN
+    let _ := (arg0, arg1, len1)
+    let msg := "wifi_join ssid=" ++ ssidStr ++ " pmk=" ++ (if joinOk then "1" else "0") ++
+      " phase=" ++ phaseName stNow.phase ++ " l2=" ++ Nat.repr txN.toNat ++ "/" ++ Nat.repr rxN.toNat ++
+      " cmds=" ++ Nat.repr cmds.toNat
+    return (val0, val1, msg)
+  else if cmd == 2 then
+    let lba : UInt64 := if arg0 >= 34 then arg0.toUInt64 else 34
+    stateRef.modify fun s => { s with phase := .fwLoading, booted := true }
+    let blkOk ← readFwBlocksViaHvc lba 1
+    let dbRc ← hvcDoorbell dbDevWifiPcie1 0 1
+    postEventBuf 0
+    let (txN, rxN) ← pumpL2BridgeOnce
+    let val0 : UInt32 := if blkOk then 1 else 0
+    let val1 : UInt32 := if dbRc != 0 then 1 else 0
+    let msg := "wifi_boot lba=" ++ Nat.repr lba.toNat ++ " blk=" ++ Nat.repr val0.toNat ++
+      " db=" ++ Nat.repr val1.toNat ++ " l2=" ++ Nat.repr txN.toNat ++ "/" ++ Nat.repr rxN.toNat ++
+      " cmds=" ++ Nat.repr cmds.toNat
+    return (val0, val1, msg)
+  else if cmd == 3 then
+    stateRef.modify fun s => { s with phase := .scanning }
+    let tidOpt ← submitIoctlPayload wlcUp (ByteArray.emptyWithCapacity 0) 0
+    let _ ← pollCtrlCmplOnce (tidOpt.getD 0)
+    let (txN, rxN) ← pumpL2BridgeOnce
+    let stNow ← stateRef.get
+    let val0 : UInt32 := if tidOpt.isSome then 1 else 0
+    let val1 : UInt32 := stNow.txFrames + stNow.rxFrames
+    let msg := "wifi_escan phase=" ++ phaseName stNow.phase ++
+      " ioctl=" ++ Nat.repr val0.toNat ++ " l2=" ++ Nat.repr txN.toNat ++ "/" ++ Nat.repr rxN.toNat ++
+      " cmds=" ++ Nat.repr cmds.toNat
+    return (val0, val1, msg)
+  else
+    let (txN, rxN) ← pumpL2BridgeOnce
+    let stNow ← stateRef.get
+    let val1 : UInt32 := stNow.txFrames + stNow.rxFrames
+    let msg := "wifi_status phase=" ++ phaseName stNow.phase ++
+      " l2=" ++ Nat.repr txN.toNat ++ "/" ++ Nat.repr rxN.toNat
+    return (cmds, val1, msg)
+
+private partial def runWifiCommandLoop (sharedBase : UInt64)
+    (lastSeqRef cmdsRef : IO.Ref UInt32) : BaseIO UInt64 := do
+  let mbox := sharedBase + wcmdShmOff
+  dcacheCivac mbox 512
+  let mag  ← rd32LeMem (mbox + 0)
+  let cmd  ← rd32LeMem (mbox + 4)
+  let seq  ← rd32LeMem (mbox + 8)
+  let arg0 ← rd32LeMem (mbox + 12)
+  let arg1 ← rd32LeMem (mbox + 16)
+  let len0 ← rd32LeMem (mbox + 20)
+  let len1 ← rd32LeMem (mbox + 24)
+  let lastSeq ← lastSeqRef.get
+
+  if mag == wcmdMagic && seq != lastSeq then
+    lastSeqRef.set seq
+    let cmds := (← cmdsRef.get) + 1
+    cmdsRef.set cmds
+    if cmd == 0xFF then
+      writeWifiMrsp mbox seq 0 cmd cmds 0 1 "wifi_shutdown"
+      return 0
+    let (val0, val1, msg) ← dispatchWifiOneCmd mbox cmd seq arg0 arg1 len0 len1 cmds
+    writeWifiMrsp mbox seq 0 cmd val0 val1 3 msg
+    consolePuts ("[WIFI_GUEST] " ++ msg ++ "\n")
+
+  hvcYield
+  runWifiCommandLoop sharedBase lastSeqRef cmdsRef
+
 @[export silo_guest_wifi_main]
 def guestWifiMain (sharedBase guestBase guestLimit : UInt64) : BaseIO UInt64 := do
+  if sharedBase != 0 then
+    let mbox := sharedBase + wcmdShmOff
+    dcacheCivac mbox 64
+    if (← rd32LeMem (mbox + 0)) == wcmdMagic then
+      let guestSpan := if guestLimit > guestBase then guestLimit - guestBase else 0
+      let arenaBase :=
+        if guestBase != 0 && guestSpan >= 0x00400000 then guestBase + 0x00200000
+        else wifiDmaBaseDefault
+      memzero arenaBase 0x200000
+      stateRef.set { dmaBase := arenaBase, sharedBase := sharedBase, booted := true, active := true }
+      let lastSeqRef ← IO.mkRef (0 : UInt32)
+      let cmdsRef ← IO.mkRef (0 : UInt32)
+      return ← runWifiCommandLoop sharedBase lastSeqRef cmdsRef
   let ok ← selfTestWifiGuest sharedBase guestBase guestLimit
+  if sharedBase != 0 then
+    writeWifiMrsp (sharedBase + wcmdShmOff) 0 (if ok then 0 else 1) 0 1 0 0 "wifi_loopback"
   return if ok then 0 else 1
 
 end WifiCtrlGuest

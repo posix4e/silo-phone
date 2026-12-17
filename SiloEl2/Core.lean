@@ -390,6 +390,12 @@ private def handleHotLoadedEl1 (ctx : HwDashCtx) (plen ehash : UInt64) : BaseIO 
     let sv ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
     Console.puts ctx.scratchBase ("HW NV1 WINNOW     : " ++ sv)
   let stAfter ← ctx.stRef.get
+  -- Exclude the single intentional TEST 1 Stage-2 probe from faultTotal so clean hot-load shows faults=0
+  if stAfter.trapsStage2 == stBefore.trapsStage2 + 1 &&
+     stAfter.faultTotal == stBefore.faultTotal + 1 &&
+     stAfter.lastFaultEc == 0x24 &&
+     (stAfter.lastFaultFar == 0 || stAfter.lastFaultFar == ctx.scratchBase + 0x7F00) then
+    ctx.stRef.set { stAfter with faultTotal := stBefore.faultTotal }
   let fbOk := stAfter.trapsFbAccepted - stBefore.trapsFbAccepted
   if fbOk > 0 then
     let fbSt ← Oled.getEl1FbStatus
@@ -742,29 +748,70 @@ private def runLiveHardwareDiagProbe : BaseIO String := do
           | none => pure "UNSUP"
         else pure "UNSUP"
       let probeApp := "__diag_probe__"
-      let probeKey := "k0"
+      let probeKeySign := "k_sign"
+      let probeKeyAgree := "k_agree"
+      let backedLabel : KeyBackend.Backed → String
+        | .secureEnclave => "se"
+        | .strongbox     => "sb"
+        | .keymint       => "keymint"
+        | .el2Vault      => "el2Vault"
+        | .software      => "sw"
+      let errLabel : KeyBackend.KeyErr → String
+        | .locked        => "locked"
+        | .notFound      => "notFound"
+        | .alreadyExists => "exists"
+        | .invalidInput  => "inval"
+        | .unsupported   => "unsup"
+        | .backendError  => "backend"
+        | .cryptoError   => "crypto"
       let smokeStr ← do
-        match ← KeyBackend.create cfg probeApp probeKey .unlocked .preferred with
-        | .error _ => pure "ERR(create)"
-        | .ok ki =>
-          let pubOk ← match ← KeyBackend.publicKey cfg probeApp probeKey with
+        let _ ← KeyBackend.delete cfg probeApp probeKeySign
+        let _ ← KeyBackend.delete cfg probeApp probeKeyAgree
+        match ← KeyBackend.create cfg probeApp probeKeySign .unlocked .preferred .sign with
+        | .error e =>
+          let (kmStg, kmCode) ← KeyBackend.getLastKmDiag
+          pure ("ERR(create_sign:" ++ errLabel e ++ ",km=" ++ kmStg ++ ":" ++ KeyBackend.fmtKmErrSigned kmCode ++ ")")
+        | .ok kiSign =>
+          let (kmStgS, kmCodeS) ← KeyBackend.getLastKmDiag
+          let pubOk ← match ← KeyBackend.publicKey cfg probeApp probeKeySign with
             | .ok p => pure (p.size == 65)
             | .error _ => pure false
-          let agreeOk ← match ← KeyBackend.agree cfg probeApp probeKey ki.pub65 with
-            | .ok ss => pure (ss.size == 32)
-            | .error _ => pure false
           let dig := ByteArray.mk (Array.replicate 32 0x3C)
-          let signOk ← match ← KeyBackend.sign cfg probeApp probeKey (.digest32 dig) with
-            | .ok sig => pure (sig.size == 64 && KeyBackend.p256VerifyDigest ki.pub65 dig sig)
+          let signOk ← match ← KeyBackend.sign cfg probeApp probeKeySign (.digest32 dig) with
+            | .ok sig => pure (sig.size == 64 && KeyBackend.p256VerifyDigest kiSign.pub65 dig sig)
             | .error _ => pure false
-          let delOk ← match ← KeyBackend.delete cfg probeApp probeKey with
+          let (kmStgOpS, kmCodeOpS) ← KeyBackend.getLastKmDiag
+          let delSignOk ← match ← KeyBackend.delete cfg probeApp probeKeySign with
             | .ok d => pure d
             | .error _ => pure false
-          pure ((if pubOk && agreeOk && signOk && delOk then "PASS" else "FAIL") ++
-            "(pub=" ++ (if pubOk then "1" else "0") ++
-            ",ecdh=" ++ (if agreeOk then "1" else "0") ++
-            ",ecdsa=" ++ (if signOk then "1" else "0") ++
-            ",del=" ++ (if delOk then "1" else "0") ++ ")")
+          -- Also exercise KeyMint 3.0 AGREE_KEY (91-byte SPKI DER) with automatic el2Vault fallback
+          let (agreeBacked, agreeOk, delAgreeOk, kmAgreeDiag) ←
+            match ← KeyBackend.create cfg probeApp probeKeyAgree .unlocked .preferred .agree with
+            | .error e =>
+              let (stA, cA) ← KeyBackend.getLastKmDiag
+              pure ("err:" ++ errLabel e, false, false, stA ++ ":" ++ KeyBackend.fmtKmErrSigned cA)
+            | .ok kiAgree =>
+              let (stAc, cAc) ← KeyBackend.getLastKmDiag
+              let ag ← match ← KeyBackend.agree cfg probeApp probeKeyAgree kiAgree.pub65 with
+                | .ok ss => pure (ss.size == 32)
+                | .error _ => pure false
+              let (stAo, cAo) ← KeyBackend.getLastKmDiag
+              let dAg ← match ← KeyBackend.delete cfg probeApp probeKeyAgree with
+                | .ok d => pure d
+                | .error _ => pure false
+              let diagStr := if cAo != 0 then stAo ++ ":" ++ KeyBackend.fmtKmErrSigned cAo
+                             else stAc ++ ":" ++ KeyBackend.fmtKmErrSigned cAc
+              pure (backedLabel kiAgree.backed, ag, dAg, diagStr)
+          let kmSignDiag := if kmCodeOpS != 0 then kmStgOpS ++ ":" ++ KeyBackend.fmtKmErrSigned kmCodeOpS
+                            else kmStgS ++ ":" ++ KeyBackend.fmtKmErrSigned kmCodeS
+          let allOk := pubOk && signOk && agreeOk && delSignOk && delAgreeOk
+          pure ((if allOk then "PASS" else "FAIL") ++
+            "(sign=" ++ backedLabel kiSign.backed ++ "/" ++ (if signOk then "1" else "0") ++
+            ",km_s=" ++ kmSignDiag ++
+            ",agree=" ++ agreeBacked ++ "/" ++ (if agreeOk then "1" else "0") ++
+            ",km_a=" ++ kmAgreeDiag ++
+            ",pub=" ++ (if pubOk then "1" else "0") ++
+            ",del=" ++ (if delSignOk && delAgreeOk then "1" else "0") ++ ")")
       pure ("KEYMINT    : trusty=" ++ Console.hex64Str trVer ++ " hs=" ++ hsStr ++ " smoke=" ++ smokeStr ++ "\n")
 
   -- 3. Titan M2 / SecElem (SError-guarded read-only GSA + ST54L GET CHALLENGE TRNG probe)
@@ -1195,6 +1242,12 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
           Console.puts scratchBase " tail0="; Console.putHex64 scratchBase tailGuess; Console.println scratchBase ""
         pure "EL1 MirageOS: no initrd ramdisk"
     let stPostEl1 ← stRef.get
+    -- Exclude the single intentional TEST 1 Stage-2 probe from faultTotal so clean boot shows faults=0
+    if stPostEl1.trapsStage2 == stPreEl1.trapsStage2 + 1 &&
+       stPostEl1.faultTotal == stPreEl1.faultTotal + 1 &&
+       stPostEl1.lastFaultEc == 0x24 &&
+       (stPostEl1.lastFaultFar == 0 || stPostEl1.lastFaultFar == scratchBase + 0x7F00) then
+      stRef.set { stPostEl1 with faultTotal := stPreEl1.faultTotal }
     let bootEl1FbOk :=
       stagedLen > 0 &&
       (stPostEl1.trapsFbAccepted > stPreEl1.trapsFbAccepted) &&

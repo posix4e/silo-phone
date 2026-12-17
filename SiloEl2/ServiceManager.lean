@@ -5,11 +5,13 @@ import SiloEl2.Stage2
 import SiloEl2.Gicv3
 import SiloEl2.Scheduler
 import SiloEl2.VaultStore
+import SiloEl2.Ufs
 import SiloEl2.WifiS2mpu
 import SiloEl2.WifiPcie
 import SiloEl2.WifiKexec
 import SiloEl2.ModemPcie
 import SiloEl2.CameraHw
+import SiloEl2.CameraCsis
 import SiloEl2.CameraRing
 import SiloEl2.CapBroker
 import SiloEl2.ServiceHvcs
@@ -60,6 +62,8 @@ def vcmdMagic : UInt32 := 0x444D4356 -- "VCMD"
 def wcmdMagic : UInt32 := 0x444D4357 -- "WCMD"
 def mcmdMagic : UInt32 := 0x444D434D -- "MCMD"
 def ccmdMagic : UInt32 := 0x444D4343 -- "CCMD"
+def mrspMagic : UInt32 := 0x5053524D -- "MRSP" LE (structured guest response at mbox + 0x200)
+def mrspOff   : UInt64 := 0x200
 
 -- S2MPU-caged hardware DMA windows
 def wifiDmaBase  : UInt64 := 0x84000000
@@ -135,6 +139,7 @@ structure StagedService where
   rwEnd      : UInt64 := 0
   appId      : String := ""
   staged     : Bool   := false
+  started    : Bool   := false
   enableNeon : Bool   := false
   runs       : UInt64 := 0
   lastRc     : UInt64 := 0
@@ -153,6 +158,8 @@ structure ManagerState where
   fbHeight    : UInt32 := 2424
   fbStride    : UInt32 := 4320
   cmdSeq      : UInt32 := 1
+  vendorALba  : UInt64 := 34
+  modemALba   : UInt64 := 2000
   netTls      : StagedService := {}
   voice       : StagedService := {}
   wifi        : StagedService := {}
@@ -360,6 +367,26 @@ private def configureServiceHvcsForLive (isQemuVirt isStallion : Bool)
   if !isQemuVirt then
     ServiceHvcs.addVmidRamRange vmidWifi wifiDmaBase (wifiDmaBase + wifiDmaSize)
     ServiceHvcs.addVmidRamRange vmidModem modemDmaBase (modemDmaBase + modemDmaSize)
+    -- If UFS link is already up from cold-boot probe / NV1 load, wire real GPT allow/deny slices
+    if (← Ufs.linkState false) == 3 then
+      let ufsArena := Hal.mkUfsDmaArena WifiS2mpu.defaultUfsDmaBase
+      if let some (kLo, kHi) ← Ufs.findGptPartition false ufsArena "klog" then
+        if kHi > kLo then ServiceHvcs.setKlogDenySlice kLo (kHi - kLo + 1)
+      let mut mLba := st.modemALba
+      let mut vLba := st.vendorALba
+      if let some (mLo, mHi) ← Ufs.findGptPartition false ufsArena "modem_a" then
+        if mHi > mLo then
+          ServiceHvcs.addUfsAllowSlice mLo (mHi - mLo + 1)
+          mLba := mLo
+      if let some (sLo, sHi) ← Ufs.findGptPartition false ufsArena "super" then
+        if let some (vaLo, vaHi) ← Ufs.lpFindPartition false ufsArena sLo "vendor_a" then
+          if vaHi > vaLo then
+            ServiceHvcs.addUfsAllowSlice vaLo (vaHi - vaLo + 1)
+            vLba := vaLo
+        else if sHi > sLo then
+          ServiceHvcs.addUfsAllowSlice sLo (sHi - sLo + 1)
+          vLba := sLo
+      mgrStateRef.modify fun cur => { cur with vendorALba := vLba, modemALba := mLba }
   else
     -- QEMU loopback mirrors for ModemDriverGuest synthetic F2FS (1000..1015) & TOC (2000)
     ServiceHvcs.addUfsAllowSlice 34 4096
@@ -432,8 +459,10 @@ private def trimCtrl (s : String) : String :=
       chars := Char.ofNat b.toNat :: chars
     return String.ofList chars.reverse
 
-/-- Wakes/steps an isolated EL1 service guest's vCPU under its own strict W^X VMID (`2..6`),
-    returning `(ok, exitCode, capturedConsoleOutput)`, then immediately restores VMID 0. -/
+/-- Wakes/resumes an isolated EL1 service guest's persistent vCPU under its own strict W^X
+    VMID (`2..6`), allowing it to process the posted command mailbox and yield cleanly via
+    `HVC_YIELD` (preserving heap + Lean `IO.Ref` state across commands) or exit via `HVC_EXIT`.
+    Always restores active `VTTBR_EL2` to VMID 0 before returning. -/
 def stepServiceVcpu (k : ServiceKind) : BaseIO (Bool × UInt64 × String) := do
   let st ← mgrStateRef.get
   let svc := getSvcSlot st k
@@ -442,37 +471,59 @@ def stepServiceVcpu (k : ServiceKind) : BaseIO (Bool × UInt64 × String) := do
   if ← Stage2.hasAnyRwxPte svc.vmid then
     return (false, 0xFFFFFFFFFFFFFFFE, s!"{k.name} W^X violation")
 
-  -- Notify scheduler if SMP batch is active, and re-arm the vCPU for a clean deterministic step
+  -- Notify scheduler if SMP batch is active; only create fresh vCPU on first entry or after HVC_EXIT
   let _ ← ServiceHvcs.onIpcNotifyHvc 0 svc.vmid 0 1 0
-  let rearmed ← Scheduler.createVcpu svc.vmid {
-    vmid := svc.vmid
-    entry := svc.basePa
-    spEl1 := svc.basePa + 0x001F0000
-    a0 := 0
-    a1 := st.sharedBase
-    a2 := svc.basePa
-    a3 := svc.basePa + svc.spanBytes
-    enableNeon := svc.enableNeon
-    unmaskIrq := false
-  }
-  if !rearmed then
-    return (false, 0xFFFFFFFFFFFFFFFD, s!"{k.name} vCPU create failed")
+  if !svc.started then
+    let rearmed ← Scheduler.createVcpu svc.vmid {
+      vmid := svc.vmid
+      entry := svc.basePa
+      spEl1 := svc.basePa + 0x001F0000
+      a0 := if st.isQemuVirt then 1 else 0
+      a1 := st.sharedBase
+      a2 := svc.basePa
+      a3 := svc.basePa + svc.spanBytes
+      enableNeon := svc.enableNeon
+      unmaskIrq := false
+    }
+    if !rearmed then
+      return (false, 0xFFFFFFFFFFFFFFFD, s!"{k.name} vCPU create failed")
+
+  let exitedRef ← IO.mkRef false
+  let yieldedRef ← IO.mkRef false
+  Stage2.setSchedTrapHook (some fun tfPa op a0 => do
+    if op == Stage2.hvcYield then
+      Hal.wr64 tfPa 1
+      Scheduler.saveVcpuFromTf svc.vmid tfPa
+      yieldedRef.set true
+      Hal.returnVcpu 0
+      return true
+    else if op == Stage2.hvcExit then
+      Scheduler.saveVcpuFromTf svc.vmid tfPa
+      exitedRef.set true
+      Hal.returnVcpu a0
+      return true
+    else
+      return false)
 
   Console.clearEl1Capture st.scratchBase
   Stage2.installStage2Vmid svc.vmid
   let rc ← Hal.callVcpu svc.vmid
+  Stage2.setSchedTrapHook none
   Stage2.installStage2Vmid 0
 
   let cap ← Console.readEl1Capture st.scratchBase
   let out := match String.fromUTF8? cap with
     | some s => trimCtrl s
     | none   => ""
-  let svc' := { svc with runs := svc.runs + 1, lastRc := rc }
+  let didExit ← exitedRef.get
+  let didYield ← yieldedRef.get
+  let keepStarted := didYield && !didExit && rc == 0
+  let svc' := { svc with started := keepStarted, runs := svc.runs + 1, lastRc := rc }
   mgrStateRef.set (setSvcSlot (← mgrStateRef.get) k svc')
   return (rc == 0, rc, out)
 
 private def writeMailboxHeader (pa : UInt64) (magic cmd seq arg0 arg1 : UInt32) : BaseIO Unit := do
-  Hal.memzero pa 512
+  Hal.memzero pa 1536
   Hal.wr32LeMem (pa + 0) magic
   Hal.wr32LeMem (pa + 4) cmd
   Hal.wr32LeMem (pa + 8) seq
@@ -483,6 +534,29 @@ private def writeMailboxBytes (pa off maxLen : UInt64) (ba : @& ByteArray) : Bas
   let n := if ba.size.toUInt64 > maxLen then maxLen.toUInt32 else ba.size.toUInt32
   if n > 0 then Hal.writeBytes (pa + off) ba 0 n
   return n
+
+/-- Reads the structured `"MRSP"` response written by a service guest at `mboxPa + 0x200`. -/
+def readMailboxResp (mboxPa : UInt64) (expectedSeq : UInt32) : BaseIO (Bool × UInt32 × UInt32 × UInt32 × String) := do
+  let rp := mboxPa + mrspOff
+  Hal.dcacheCivac rp 1024
+  let mag ← Hal.rd32LeMem (rp + 0)
+  let seq ← Hal.rd32LeMem (rp + 4)
+  let status ← Hal.rd32LeMem (rp + 8)
+  let val0 ← Hal.rd32LeMem (rp + 16)
+  let val1 ← Hal.rd32LeMem (rp + 20)
+  let mlen0 ← Hal.rd32LeMem (rp + 24)
+  if mag != mrspMagic || (expectedSeq != 0 && seq != expectedSeq) then
+    return (false, 0xFFFFFFFF, 0, 0, "")
+  let mlen := if mlen0 > 512 then (512 : Nat) else mlen0.toNat
+  let mut msg := ""
+  if mlen > 0 then
+    let mut ba := ByteArray.emptyWithCapacity mlen
+    for i in [:mlen] do
+      ba := ba.push (← Hal.rd8 (rp + 32 + i.toUInt64))
+    msg := match String.fromUTF8? ba with
+      | some s => trimCtrl s
+      | none => ""
+  return (status == 0, status, val0, val1, msg)
 
 private def sealInVault (appId ns key : String) (val : @& ByteArray) : BaseIO Bool := do
   if val.size == 0 then return true
@@ -499,8 +573,9 @@ private def sealInVault (appId ns key : String) (val : @& ByteArray) : BaseIO Bo
     arms `s2mpu_s0_hsi2` (`enable = 1`), writes `WCMD`, and steps `WifiDriverGuest` (VMID 4) + `NetTls` (VMID 2). -/
 def dispatchWifiJoin (devKey : UInt64) (ssid psk : @& ByteArray) : BaseIO String := do
   let st ← mgrStateRef.get
-  let _ ← WifiS2mpu.cageHsi2 st.isQemuVirt (WifiS2mpu.mkDefaultWifiWindow ())
-    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
+  if !st.isQemuVirt then
+    let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
+      (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
   let s2p ← WifiS2mpu.probeHsi2S2mpu st.isQemuVirt
   let sealed ← sealInVault "silo.wifi" "wifi" "wifi_slot_0" psk
   let seq ← nextCmdSeq
@@ -508,31 +583,43 @@ def dispatchWifiJoin (devKey : UInt64) (ssid psk : @& ByteArray) : BaseIO String
   writeMailboxHeader mbox wcmdMagic 1 seq devKey.toUInt32 (if sealed then 1 else 0)
   let slen ← writeMailboxBytes mbox 32 32 ssid
   Hal.wr32LeMem (mbox + 20) slen
-  Hal.dcacheCivac mbox 512
+  Hal.wr32LeMem (mbox + 24) st.vendorALba.toUInt32
+  Hal.dcacheCivac mbox 1536
   let (wOk, wRc, wOut) ← stepServiceVcpu .wifi
+  let (rOk, _, _, _, rMsg) ← readMailboxResp mbox seq
+  let nmbox := st.sharedBase + ncmdShmOff
+  let nseq ← nextCmdSeq
+  writeMailboxHeader nmbox ncmdMagic 3 nseq 0 0
+  Hal.dcacheCivac nmbox 1536
   let (nOk, nRc, _) ← stepServiceVcpu .netTls
+  let (_, _, _, _, nMsg) ← readMailboxResp nmbox nseq
+  let detail := if rMsg != "" then rMsg else wOut
   return "WIFI_GUEST[vmid=4] join seq=" ++ Nat.repr seq.toNat ++
     " sealed=" ++ (if sealed then "1" else "0") ++
     " s2hsi2=" ++ Console.hex64Str s2p ++
-    " wifi_rc=" ++ Nat.repr wRc.toNat ++ (if wOk then "(OK)" else "(ERR)") ++
+    " wifi_rc=" ++ Nat.repr wRc.toNat ++ (if wOk && rOk then "(OK)" else "(ERR)") ++
     " net_rc=" ++ Nat.repr nRc.toNat ++ (if nOk then "(OK)" else "(ERR)") ++
-    (if wOut == "" then "" else " out=" ++ wOut) ++ "\n"
+    (if detail == "" then "" else " | " ++ detail) ++
+    (if nMsg == "" then "" else " | net:" ++ nMsg) ++ "\n"
 
 /-- Routes `'W'` (boot) or `'S'` (escan/status) into `WifiDriverGuest` (VMID 4). -/
 def dispatchWifiCmd (cmdCode : UInt32) (tag : String) : BaseIO String := do
   let st ← mgrStateRef.get
-  let _ ← WifiS2mpu.cageHsi2 st.isQemuVirt (WifiS2mpu.mkDefaultWifiWindow ())
-    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
+  if !st.isQemuVirt then
+    let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
+      (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
   let s2p ← WifiS2mpu.probeHsi2S2mpu st.isQemuVirt
   let seq ← nextCmdSeq
   let mbox := st.sharedBase + wcmdShmOff
-  writeMailboxHeader mbox wcmdMagic cmdCode seq 0 0
-  Hal.dcacheCivac mbox 512
+  writeMailboxHeader mbox wcmdMagic cmdCode seq st.vendorALba.toUInt32 (if st.isQemuVirt then 1 else 0)
+  Hal.dcacheCivac mbox 1536
   let (ok, rc, out) ← stepServiceVcpu .wifi
+  let (rOk, _, _, _, rMsg) ← readMailboxResp mbox seq
+  let detail := if rMsg != "" then rMsg else out
   return "WIFI_GUEST[vmid=4] " ++ tag ++ " seq=" ++ Nat.repr seq.toNat ++
     " s2hsi2=" ++ Console.hex64Str s2p ++
-    " rc=" ++ Nat.repr rc.toNat ++ (if ok then " OK" else " ERR") ++
-    (if out == "" then "" else " | " ++ out) ++ "\n"
+    " rc=" ++ Nat.repr rc.toNat ++ (if ok && rOk then " OK" else " ERR") ++
+    (if detail == "" then "" else " | " ++ detail) ++ "\n"
 
 /-- Routes `handleBeeperCfg` (`GB`) into EL2 `VaultStore` + `CapBroker` origin policy + `NetTls` (VMID 2). -/
 def dispatchBeeperCfg (hostIp : UInt32) (port : UInt16) (tok : @& ByteArray) : BaseIO String := do
@@ -544,13 +631,15 @@ def dispatchBeeperCfg (hostIp : UInt32) (port : UInt16) (tok : @& ByteArray) : B
   let seq ← nextCmdSeq
   let mbox := st.sharedBase + ncmdShmOff
   writeMailboxHeader mbox ncmdMagic 1 seq hostIp port.toUInt32
-  Hal.dcacheCivac mbox 512
+  Hal.dcacheCivac mbox 1536
   let (ok, rc, out) ← stepServiceVcpu .netTls
+  let (rOk, _, _, _, rMsg) ← readMailboxResp mbox seq
+  let detail := if rMsg != "" then rMsg else out
   return "NET_GUEST[vmid=2] beeper_cfg seq=" ++ Nat.repr seq.toNat ++
     " sealed=" ++ (if sealed then "1" else "0") ++
     " port=" ++ Nat.repr port.toNat ++
-    " rc=" ++ Nat.repr rc.toNat ++ (if ok then " OK" else " ERR") ++
-    (if out == "" then "" else " | " ++ out) ++ "\n"
+    " rc=" ++ Nat.repr rc.toNat ++ (if ok && rOk then " OK" else " ERR") ++
+    (if detail == "" then "" else " | " ++ detail) ++ "\n"
 
 /-- Routes `handleBeeperPubCfg` (`GP`) into EL2 `VaultStore` + `CapBroker` SPKI pin policy + `NetTls` (VMID 2). -/
 def dispatchBeeperPubCfg (wanIp : UInt32) (port : UInt16)
@@ -566,12 +655,14 @@ def dispatchBeeperPubCfg (wanIp : UInt32) (port : UInt16)
   writeMailboxHeader mbox ncmdMagic 2 seq wanIp port.toUInt32
   let hlen ← writeMailboxBytes mbox 32 128 pubHost
   Hal.wr32LeMem (mbox + 20) hlen
-  Hal.dcacheCivac mbox 512
+  Hal.dcacheCivac mbox 1536
   let (ok, rc, out) ← stepServiceVcpu .netTls
+  let (rOk, _, _, _, rMsg) ← readMailboxResp mbox seq
+  let detail := if rMsg != "" then rMsg else out
   return "NET_GUEST[vmid=2] beeper_pub seq=" ++ Nat.repr seq.toNat ++
     " host=" ++ hostStr ++ " sealed=" ++ (if sealed then "1" else "0") ++
-    " rc=" ++ Nat.repr rc.toNat ++ (if ok then " OK" else " ERR") ++
-    (if out == "" then "" else " | " ++ out) ++ "\n"
+    " rc=" ++ Nat.repr rc.toNat ++ (if ok && rOk then " OK" else " ERR") ++
+    (if detail == "" then "" else " | " ++ detail) ++ "\n"
 
 /-- Routes `'D'`/`'B'`/`'b'` into `NetTls` (VMID 2) via `NCMD`. -/
 def dispatchNetCmd (cmdCode : UInt32) (tag : String) : BaseIO String := do
@@ -579,14 +670,17 @@ def dispatchNetCmd (cmdCode : UInt32) (tag : String) : BaseIO String := do
   let seq ← nextCmdSeq
   let mbox := st.sharedBase + ncmdShmOff
   writeMailboxHeader mbox ncmdMagic cmdCode seq 0 0
-  Hal.dcacheCivac mbox 512
+  Hal.dcacheCivac mbox 1536
   let (ok, rc, out) ← stepServiceVcpu .netTls
+  let (rOk, _, _, _, rMsg) ← readMailboxResp mbox seq
+  Hal.dcacheCivac (st.sharedBase + 0x00112000) 64
   let nstsMag ← Hal.rd32 (st.sharedBase + 0x00112000)
   let unread ← if nstsMag == 0x4E535453 then Hal.rd32 (st.sharedBase + 0x00112030) else pure 0
+  let detail := if rMsg != "" then rMsg else out
   return "NET_GUEST[vmid=2] " ++ tag ++ " seq=" ++ Nat.repr seq.toNat ++
     " unread=" ++ Nat.repr unread.toNat ++
-    " rc=" ++ Nat.repr rc.toNat ++ (if ok then " OK" else " ERR") ++
-    (if out == "" then "" else " | " ++ out) ++ "\n"
+    " rc=" ++ Nat.repr rc.toNat ++ (if ok && rOk then " OK" else " ERR") ++
+    (if detail == "" then "" else " | " ++ detail) ++ "\n"
 
 /-- Routes `handleSipCfg` (`GS`) into `VoiceGuest` (VMID 3) via `VCMD`. -/
 def dispatchSipCfg (gwIp : UInt32) (gwPort : UInt16) : BaseIO String := do
@@ -594,12 +688,14 @@ def dispatchSipCfg (gwIp : UInt32) (gwPort : UInt16) : BaseIO String := do
   let seq ← nextCmdSeq
   let mbox := st.sharedBase + vcmdShmOff
   writeMailboxHeader mbox vcmdMagic 1 seq gwIp gwPort.toUInt32
-  Hal.dcacheCivac mbox 512
+  Hal.dcacheCivac mbox 1536
   let (ok, rc, out) ← stepServiceVcpu .voice
+  let (rOk, _, _, _, rMsg) ← readMailboxResp mbox seq
+  let detail := if rMsg != "" then rMsg else out
   return "VOICE_GUEST[vmid=3] sip_cfg seq=" ++ Nat.repr seq.toNat ++
     " port=" ++ Nat.repr gwPort.toNat ++
-    " rc=" ++ Nat.repr rc.toNat ++ (if ok then " OK" else " ERR") ++
-    (if out == "" then "" else " | " ++ out) ++ "\n"
+    " rc=" ++ Nat.repr rc.toNat ++ (if ok && rOk then " OK" else " ERR") ++
+    (if detail == "" then "" else " | " ++ detail) ++ "\n"
 
 /-- Routes `handleSipWanCfg` (`GV`) into EL2 `VaultStore` (sealing password!) + `VoiceGuest` (VMID 3) via `VCMD`. -/
 def dispatchSipWanCfg (cfg : Usb.SipWanCfg) : BaseIO String := do
@@ -615,12 +711,14 @@ def dispatchSipWanCfg (cfg : Usb.SipWanCfg) : BaseIO String := do
   Hal.wr32LeMem (mbox + 20) hlen
   Hal.wr32LeMem (mbox + 24) dlen
   Hal.wr32LeMem (mbox + 28) ulen
-  Hal.dcacheCivac mbox 512
+  Hal.dcacheCivac mbox 1536
   let (ok, rc, out) ← stepServiceVcpu .voice
+  let (rOk, _, _, _, rMsg) ← readMailboxResp mbox seq
+  let detail := if rMsg != "" then rMsg else out
   return "VOICE_GUEST[vmid=3] sip_wan seq=" ++ Nat.repr seq.toNat ++
     " host=" ++ hostStr ++ " sealed=" ++ (if sealed then "1" else "0") ++
-    " rc=" ++ Nat.repr rc.toNat ++ (if ok then " OK" else " ERR") ++
-    (if out == "" then "" else " | " ++ out) ++ "\n"
+    " rc=" ++ Nat.repr rc.toNat ++ (if ok && rOk then " OK" else " ERR") ++
+    (if detail == "" then "" else " | " ++ detail) ++ "\n"
 
 /-- Routes `'r'`/`'R'`/`'k'` into `VoiceGuest` (VMID 3) via `VCMD`. -/
 def dispatchVoiceCmd (cmdCode : UInt32) (tag : String) : BaseIO String := do
@@ -628,14 +726,17 @@ def dispatchVoiceCmd (cmdCode : UInt32) (tag : String) : BaseIO String := do
   let seq ← nextCmdSeq
   let mbox := st.sharedBase + vcmdShmOff
   writeMailboxHeader mbox vcmdMagic cmdCode seq 0 0
-  Hal.dcacheCivac mbox 512
+  Hal.dcacheCivac mbox 1536
   let (ok, rc, out) ← stepServiceVcpu .voice
+  let (rOk, _, _, _, rMsg) ← readMailboxResp mbox seq
+  Hal.dcacheCivac (st.sharedBase + 0x00113000) 64
   let vstsMag ← Hal.rd32 (st.sharedBase + 0x00113000)
   let regSt ← if vstsMag == 0x56535453 then Hal.rd32 (st.sharedBase + 0x00113004) else pure 0
+  let detail := if rMsg != "" then rMsg else out
   return "VOICE_GUEST[vmid=3] " ++ tag ++ " seq=" ++ Nat.repr seq.toNat ++
     " reg=" ++ Nat.repr regSt.toNat ++
-    " rc=" ++ Nat.repr rc.toNat ++ (if ok then " OK" else " ERR") ++
-    (if out == "" then "" else " | " ++ out) ++ "\n"
+    " rc=" ++ Nat.repr rc.toNat ++ (if ok && rOk then " OK" else " ERR") ++
+    (if detail == "" then "" else " | " ++ detail) ++ "\n"
 
 /-- Routes `'c'` into `ModemDriverGuest` (VMID 5) via `MCMD`. -/
 def dispatchModemCmd (cmdCode : UInt32) (tag : String) : BaseIO String := do
@@ -643,27 +744,45 @@ def dispatchModemCmd (cmdCode : UInt32) (tag : String) : BaseIO String := do
   let armed ← ModemPcie.isModemArmedForDoorbell st.isQemuVirt
   let seq ← nextCmdSeq
   let mbox := st.sharedBase + mcmdShmOff
-  writeMailboxHeader mbox mcmdMagic cmdCode seq (if armed then 1 else 0) 0
-  Hal.dcacheCivac mbox 512
+  writeMailboxHeader mbox mcmdMagic cmdCode seq (if armed then 1 else 0) st.modemALba.toUInt32
+  Hal.dcacheCivac mbox 1536
   let (ok, rc, out) ← stepServiceVcpu .modem
+  let (rOk, _, _, _, rMsg) ← readMailboxResp mbox seq
+  let detail := if rMsg != "" then rMsg else out
   return "MODEM_GUEST[vmid=5] " ++ tag ++ " seq=" ++ Nat.repr seq.toNat ++
     " hsi1_armed=" ++ (if armed then "1" else "0") ++
-    " rc=" ++ Nat.repr rc.toNat ++ (if ok then " OK" else " ERR") ++
-    (if out == "" then "" else " | " ++ out) ++ "\n"
+    " rc=" ++ Nat.repr rc.toNat ++ (if ok && rOk then " OK" else " ERR") ++
+    (if detail == "" then "" else " | " ++ detail) ++ "\n"
 
 /-- Routes `'C'` and `handleCamCap` into `MediaGuest` (VMID 6, `enableNeon := true`) via `CCMD`. -/
 def dispatchMediaCmd (subcmd : UInt8) (tag : String) : BaseIO String := do
   let st ← mgrStateRef.get
+  if !st.isQemuVirt then
+    -- SError-guarded check of ISPFE power domain; arm S2MPU_ISPFE cage when powered on
+    if (← Hal.probeRd32 CameraCsis.pmuIspfeStatus) != 0xDEADFA17 then
+      let pwr ← Hal.rd32 CameraCsis.pmuIspfeStatus
+      if (pwr &&& 1) != 0 then
+        let _ ← CameraCsis.camCsisS2mpuCage camDmaBase camDmaSize 0x84E00000 1
+  let wasDual ← Oled.isDualScanoutEnabled
+  let mut tempDual := false
+  if !wasDual && st.fbFrontPa != 0 && st.fbBackPa != 0 then
+    tempDual ← Oled.initDualScanout vmidMedia st.fbFrontPa st.fbBackPa st.fbWidth st.fbHeight st.fbStride st.sharedBase Stage2.flipScanoutPerms
   let seq ← nextCmdSeq
   let mbox := st.sharedBase + ccmdShmOff
-  writeMailboxHeader mbox ccmdMagic subcmd.toUInt32 seq 0 0
-  Hal.dcacheCivac mbox 512
+  writeMailboxHeader mbox ccmdMagic subcmd.toUInt32 seq (if st.isQemuVirt then 1 else 0) 0
+  Hal.dcacheCivac mbox 1536
   let (ok, rc, out) ← stepServiceVcpu .media
+  let (rOk, _, _, _, rMsg) ← readMailboxResp mbox seq
+  if tempDual then
+    Oled.disableDualScanout
+    Hal.wr64 (st.sharedBase + 704) 0
+    Hal.dcacheCivac (st.sharedBase + 704) 64
   let camSeq ← CameraRing.getFrameSeq
+  let detail := if rMsg != "" then rMsg else out
   return "MEDIA_GUEST[vmid=6,neon=1] " ++ tag ++ " sub=" ++ Nat.repr subcmd.toNat ++
     " seq=" ++ Nat.repr seq.toNat ++ " cam_seq=" ++ Nat.repr camSeq.toNat ++
-    " rc=" ++ Nat.repr rc.toNat ++ (if ok then " OK" else " ERR") ++
-    (if out == "" then "" else " | " ++ out) ++ "\n"
+    " rc=" ++ Nat.repr rc.toNat ++ (if ok && rOk then " OK" else " ERR") ++
+    (if detail == "" then "" else " | " ++ detail) ++ "\n"
 
 /-- Live audit summary for `'T'` diagnostic probe: reports all 5 service guest VMIDs,
     manifest `appId`, `enableNeon`, runs/exit codes, and live `Stage2.hasAnyRwxPte == false` check. -/
@@ -691,6 +810,21 @@ def auditSummary : BaseIO String := do
   return hdr ++ lines
 
 /-! ## QEMU `-smp 2` Self-Test (Stages & Co-Executes All 5 Embedded Guests, 0 RWX PTEs) -/
+
+private def containsSub (hay needle : String) : Bool :=
+  let hb := hay.toUTF8
+  let nb := needle.toUTF8
+  if nb.size == 0 then true
+  else if nb.size > hb.size then false
+  else Id.run do
+    for i in [:hb.size - nb.size + 1] do
+      let mut eq := true
+      for j in [:nb.size] do
+        if hb.get! (i + j) != nb.get! j then
+          eq := false
+          break
+      if eq then return true
+    return false
 
 def selfTestServiceManager (isStallion : Bool)
     (scratchBase arenaBase sharedBase : UInt64) (fb : @& Hal.FbSurface) : BaseIO Bool := do
@@ -728,13 +862,50 @@ def selfTestServiceManager (isStallion : Bool)
   Oled.drawTrustedTopBar fb "SVC-MGR" true true 0
   let dualOk ← Oled.initDualScanout vmidMedia fb.fbBase qemuFbBackBase fb.width fb.height fb.stride sharedBase Stage2.flipScanoutPerms
 
-  let smpOk ← Scheduler.runSmpBatch true 10 15000
+  let smpOk ← Scheduler.runSmpBatch true 10 25000
   let v2 ← Scheduler.getVcpuStats vmidNetTls
   let v3 ← Scheduler.getVcpuStats vmidVoice
   let v4 ← Scheduler.getVcpuStats vmidWifi
   let v5 ← Scheduler.getVcpuStats vmidModem
   let v6 ← Scheduler.getVcpuStats vmidMedia
   let dualPost ← Oled.getDualScanoutState
+
+  -- 4. Exercise LIVE persistent mailbox command dispatch across all 5 VMIDs (2+ cmds each -> HVC_YIELD resume!)
+  let wBoot  ← dispatchWifiCmd 2 "boot"
+  let wJoin  ← dispatchWifiJoin 0x1234 "TEST-WIFI".toUTF8 "test-psk-seed".toUTF8
+  let wScan  ← dispatchWifiCmd 3 "escan"
+  let nCfg   ← dispatchBeeperCfg 0xC0000201 23373 "tok-demo".toUTF8
+  let nSync  ← dispatchNetCmd 4 "beeper_sync"
+  let vCfg   ← dispatchSipCfg 0xC0000201 5060
+  let vReg   ← dispatchVoiceCmd 3 "sip_reg"
+  let vAud   ← dispatchVoiceCmd 6 "audio_status"
+  let mBring ← dispatchModemCmd 1 "bringup"
+  let mPoll  ← dispatchModemCmd 2 "poll"
+  let cPrev  ← dispatchMediaCmd 0 "preview"
+  let cCap   ← dispatchMediaCmd 1 "capture"
+
+  let stLive ← mgrStateRef.get
+  let wifiLiveOk :=
+    containsSub wBoot "wifi_boot" && containsSub wBoot "blk=1" && containsSub wBoot "db=1" &&
+    containsSub wJoin "wifi_join" && containsSub wJoin "pmk=1" && containsSub wJoin "cmds=2" &&
+    containsSub wScan "wifi_escan" && containsSub wScan "cmds=3" && stLive.wifi.started
+  let netLiveOk :=
+    containsSub nCfg "beeper_cfg" && containsSub nCfg "unseal=1" &&
+    containsSub nSync "beeper_sync" && containsSub nSync "sign=1" && containsSub nSync "unseal=1" &&
+    stLive.netTls.started
+  let voiceLiveOk :=
+    containsSub vCfg "sip_cfg" && containsSub vCfg "cmds=1" &&
+    containsSub vReg "sip_reg" && containsSub vReg "tx=1" && containsSub vReg "cmds=2" &&
+    containsSub vAud "audio_status" && containsSub vAud "ring=1" && stLive.voice.started
+  let modemLiveOk :=
+    containsSub mBring "modem_bringup" && containsSub mBring "toc=1" && containsSub mBring "db=1" &&
+    containsSub mPoll "modem_poll" && containsSub mPoll "cmds=2" && stLive.modem.started
+  let mediaLiveOk :=
+    containsSub cPrev "front=0x0858" && containsSub cPrev "rear=0x08ef" &&
+    containsSub cPrev "pmic_deny=1" && containsSub cPrev "neon_flip=1" && containsSub cPrev "frames=1" &&
+    containsSub cCap "neon_flip=1" && containsSub cCap "frames=2" && stLive.media.started
+  let liveMboxOk := wifiLiveOk && netLiveOk && voiceLiveOk && modemLiveOk && mediaLiveOk
+
   let noRwxPost :=
     !(← Stage2.hasAnyRwxPte vmidNetTls) &&
     !(← Stage2.hasAnyRwxPte vmidVoice)  &&
@@ -745,7 +916,7 @@ def selfTestServiceManager (isStallion : Bool)
   let ok := stagedAll && noRwx25 && isoOk && dualOk && smpOk &&
             v2.exitCode == 0 && v3.exitCode == 0 && v4.exitCode == 0 &&
             v5.exitCode == 0 && v6.exitCode == 0 &&
-            dualPost.flipCount >= 1 && noRwxPost
+            dualPost.flipCount >= 1 && liveMboxOk && noRwxPost
 
   -- Restore VMID 0 cleanly so subsequent App Guest (`pixel_el1_fb`/`cap_test_el1`) runs unaffected
   if !savedDual.enabled then Oled.disableDualScanout
@@ -758,12 +929,19 @@ def selfTestServiceManager (isStallion : Bool)
   Console.puts scratchBase "QEMU ServiceMgr : "
   if ok then
     Console.println scratchBase "PASS (5-guests W^X/0-RWX + SPSC + SMP)"
+    Console.println scratchBase "QEMU LiveMbox   : PASS (WCMD/NCMD/VCMD/MCMD/CCMD + HVC_YIELD resume + 0-RWX)"
   else do
     Console.puts scratchBase "FAIL stg="; Console.putDec scratchBase (if stagedAll then 1 else 0)
     Console.puts scratchBase " rwx="; Console.putDec scratchBase (if noRwx25 && noRwxPost then 1 else 0)
     Console.puts scratchBase " iso="; Console.putDec scratchBase (if isoOk then 1 else 0)
     Console.puts scratchBase " dual="; Console.putDec scratchBase (if dualOk then 1 else 0)
     Console.puts scratchBase " smp="; Console.putDec scratchBase (if smpOk then 1 else 0)
+    Console.puts scratchBase " mbox="
+    Console.putDec scratchBase (if wifiLiveOk then 1 else 0)
+    Console.putDec scratchBase (if netLiveOk then 1 else 0)
+    Console.putDec scratchBase (if voiceLiveOk then 1 else 0)
+    Console.putDec scratchBase (if modemLiveOk then 1 else 0)
+    Console.putDec scratchBase (if mediaLiveOk then 1 else 0)
     Console.puts scratchBase " rc="; Console.putDec scratchBase v2.exitCode
     Console.puts scratchBase ","; Console.putDec scratchBase v3.exitCode
     Console.puts scratchBase ","; Console.putDec scratchBase v4.exitCode
@@ -771,6 +949,11 @@ def selfTestServiceManager (isStallion : Bool)
     Console.puts scratchBase ","; Console.putDec scratchBase v6.exitCode
     Console.puts scratchBase " flip="; Console.putDec scratchBase dualPost.flipCount
     Console.println scratchBase ""
+    if !wifiLiveOk then Console.puts scratchBase ("  W: " ++ wBoot ++ wJoin ++ wScan)
+    if !netLiveOk then Console.puts scratchBase ("  N: " ++ nCfg ++ nSync)
+    if !voiceLiveOk then Console.puts scratchBase ("  V: " ++ vCfg ++ vReg ++ vAud)
+    if !modemLiveOk then Console.puts scratchBase ("  M: " ++ mBring ++ mPoll)
+    if !mediaLiveOk then Console.puts scratchBase ("  C: " ++ cPrev ++ cCap)
   return ok
 
 end ServiceManager

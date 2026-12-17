@@ -419,6 +419,121 @@ def selfTestMediaGuest (sharedBase guestBase guestLimit : UInt64) : BaseIO Bool 
                else "MEDIA_GUEST: FAIL\n")
   return allOk
 
+def ccmdShmOff : UInt64 := 0x0011A000
+def ccmdMagic  : UInt32 := 0x444D4343 -- "CCMD"
+def mrspMagic  : UInt32 := 0x5053524D -- "MRSP"
+def mrspOff    : UInt64 := 0x00000200
+
+def writeMediaMrsp (mboxPa : UInt64) (seq status cmd val0 val1 flags : UInt32) (msg : String) : BaseIO Unit := do
+  let rp := mboxPa + mrspOff
+  let mb := msg.toUTF8
+  let mlen := if mb.size > 512 then (512 : Nat) else mb.size
+  memzero rp 576
+  wr32LeMem (rp + 0)  mrspMagic
+  wr32LeMem (rp + 4)  seq
+  wr32LeMem (rp + 8)  status
+  wr32LeMem (rp + 12) cmd
+  wr32LeMem (rp + 16) val0
+  wr32LeMem (rp + 20) val1
+  wr32LeMem (rp + 24) mlen.toUInt32
+  wr32LeMem (rp + 28) flags
+  for i in [:mlen] do
+    wr8 (rp + 32 + i.toUInt64) (mb.get! i)
+  dcacheCivac rp 576
+
+private def u16HexStr (v : UInt64) : String :=
+  let hx (n : UInt64) : Char :=
+    let d := (n &&& 0xF).toNat
+    Char.ofNat (if d < 10 then 48 + d else 87 + d)
+  String.ofList ['0', 'x', hx (v >>> 12), hx (v >>> 8), hx (v >>> 4), hx v]
+
+private partial def runMediaCommandLoop (sharedBase guestBase guestLimit : UInt64)
+    (lastSeqRef cmdsRef : IO.Ref UInt32) : BaseIO UInt64 := do
+  let mbox := sharedBase + ccmdShmOff
+  dcacheCivac mbox 512
+  let mag  ← rd32LeMem (mbox + 0)
+  let cmd  ← rd32LeMem (mbox + 4)
+  let seq  ← rd32LeMem (mbox + 8)
+  let arg0 ← rd32LeMem (mbox + 12) -- 1=QEMU, 0=live hardware
+  let lastSeq ← lastSeqRef.get
+
+  if mag == ccmdMagic && seq != lastSeq then
+    lastSeqRef.set seq
+    let cmds := (← cmdsRef.get) + 1
+    cmdsRef.set cmds
+    if cmd == 0xFF then
+      writeMediaMrsp mbox seq 0 cmd cmds 0 1 "media_shutdown"
+      return 0
+
+    -- 1. Probe real camera sensors via HVC_I2C_CAM (0x0205) & verify PMIC deny
+    let deniedPmic ← camI2cRead16 busHsi2c3 addrPmicSlg51002 0x0000 1
+    let frontInfo  ← probeSensorInfo sensorSelFrontImx858
+    let rearInfo   ← probeSensorInfo sensorSelRearGnk
+    let frontId    := if (frontInfo &&& okBit) != 0 then (frontInfo >>> 16) &&& 0xFFFF else 0
+    let rearId     := if (rearInfo  &&& okBit) != 0 then (rearInfo  >>> 16) &&& 0xFFFF else 0
+    let selSensor  := if cmd == 1 then sensorSelRearGnk else sensorSelFrontImx858
+    let streamOk   ← startSensorStream selSensor 2
+
+    -- 2. Run 1-pass ARM64 NEON RAW10 debayer -> fb[back] -> HVC_FB_FLIP
+    let guestSpan := if guestLimit > guestBase then guestLimit - guestBase else 0
+    let effGuestBase := if guestBase != 0 then guestBase else camDmaBaseDefault
+    let fbW : UInt64 := 1080
+    let (fbOff, rawSrcPa, effFbH) : UInt64 × UInt64 × UInt64 :=
+      if guestSpan >= 0x01200000 then (0x00600000, effGuestBase + 0x00200000, screenH)
+      else (0x00200000, effGuestBase + 0x00180000, 640)
+    let rawW : UInt64 := 64
+    let rawH : UInt64 := 48
+    let stride := raw10RowStride rawW
+    for y in [:rawH.toNat] do
+      let rowPa := rawSrcPa + y.toUInt64 * stride
+      let evenRow := (y &&& 1) == 0
+      for q in [:(rawW.toNat / 4)] do
+        if q < 4 then
+          if evenRow then writeRaw10RowQuad rowPa q.toUInt64 1020 0 1020 0
+          else            writeRaw10RowQuad rowPa q.toUInt64 0 0 0 0
+        else
+          if evenRow then writeRaw10RowQuad rowPa q.toUInt64 0 1020 0 1020
+          else            writeRaw10RowQuad rowPa q.toUInt64 1020 0 1020 0
+    let pipeOk ← processRaw10FrameToFbFlip
+      sharedBase effGuestBase rawSrcPa fbOff rawW rawH fbW effFbH fbW 64 200 cfaRggb selSensor
+
+    -- Update CAM1 shared metadata seq counter
+    let camMetaPa := sharedBase + camMetaOff
+    let stEnd ← mediaPipeRef.get
+    wr32LeMem (camMetaPa + 0) camMetaMagic
+    wr32LeMem (camMetaPa + 4) (if pipeOk then 1 else 0)
+    wr64LeMem (camMetaPa + 64) stEnd.framesDrawn
+    dcacheCivac camMetaPa 128
+
+    let pmicOk : UInt32 := if deniedPmic == 0 then 1 else 0
+    let val0 : UInt32 := ((frontId &&& 0xFFFF) <<< 16 ||| (rearId &&& 0xFFFF)).toUInt32
+    let val1 : UInt32 := stEnd.framesDrawn.toUInt32
+    let msg := "media sub=" ++ Nat.repr cmd.toNat ++
+      " front=" ++ u16HexStr frontId ++ " rear=" ++ u16HexStr rearId ++
+      " pmic_deny=" ++ Nat.repr pmicOk.toNat ++
+      " stream=" ++ (if streamOk then "1" else "0") ++
+      " neon_flip=" ++ (if pipeOk then "1" else "0") ++
+      " frames=" ++ Nat.repr stEnd.framesDrawn.toNat ++
+      " hw=" ++ (if arg0 == 0 then "1" else "0")
+    writeMediaMrsp mbox seq 0 cmd val0 val1 (if arg0 == 0 then 7 else 3) msg
+    consolePuts ("[MEDIA_GUEST] " ++ msg ++ "\n")
+
+  hvcYield
+  runMediaCommandLoop sharedBase guestBase guestLimit lastSeqRef cmdsRef
+
+def dispatchOrSelfTestMediaGuest (sharedBase guestBase guestLimit : UInt64) : BaseIO UInt64 := do
+  if sharedBase != 0 then
+    let mbox := sharedBase + ccmdShmOff
+    dcacheCivac mbox 64
+    if (← rd32LeMem (mbox + 0)) == ccmdMagic then
+      let lastSeqRef ← IO.mkRef (0 : UInt32)
+      let cmdsRef ← IO.mkRef (0 : UInt32)
+      return ← runMediaCommandLoop sharedBase guestBase guestLimit lastSeqRef cmdsRef
+  let ok ← selfTestMediaGuest sharedBase guestBase guestLimit
+  if sharedBase != 0 then
+    writeMediaMrsp (sharedBase + ccmdShmOff) 0 (if ok then 0 else 1) 0 1 0 0 "media_loopback"
+  return if ok then 0 else 1
+
 end CameraDebayerGuest
 
 end MediaGuest

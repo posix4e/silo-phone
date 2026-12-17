@@ -34,6 +34,7 @@ namespace WifiWpaGuest
 @[extern "wifi_guest_dcache_civac"]  opaque dcacheCivac (pa sz : UInt64) : BaseIO Unit
 @[extern "wifi_guest_delay_ms"]      opaque delayMs     (ms : UInt64) : BaseIO Unit
 @[extern "wifi_guest_time_ms"]       opaque timeMs      : BaseIO UInt64
+@[extern "wifi_guest_yield"]         opaque hvcYield    : BaseIO Unit
 @[extern "wifi_guest_console_puts"]  opaque consolePuts (s : @& String) : BaseIO Unit
 @[extern "wifi_guest_vault_unseal"]  opaque hvcVaultUnseal (slotId : UInt32) (ssid bssid : @& ByteArray) : BaseIO ByteArray
 @[extern "wifi_guest_blk_read"]      opaque hvcBlkRead  (lba cnt dstPa : UInt64) : BaseIO UInt64

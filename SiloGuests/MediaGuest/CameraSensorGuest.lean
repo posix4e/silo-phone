@@ -22,6 +22,7 @@ namespace CameraSensorGuest
 @[extern "media_guest_memzero"]       opaque memzero     (pa len : UInt64) : BaseIO Unit
 @[extern "media_guest_dcache_civac"]  opaque dcacheCivac (pa sz : UInt64) : BaseIO Unit
 @[extern "media_guest_delay_ms"]      opaque delayMs     (ms : UInt64) : BaseIO Unit
+@[extern "media_guest_yield"]         opaque hvcYield    : BaseIO Unit
 @[extern "media_guest_console_puts"]  opaque consolePuts (s : @& String) : BaseIO Unit
 @[extern "media_guest_i2c_cam"]       opaque hvcI2cCam   (busId addr7 isRead widthBytes reg16 val : UInt64) : BaseIO UInt64
 @[extern "media_guest_fb_flip"]       opaque hvcFbFlip   (a0 a1 : UInt64) : BaseIO UInt64

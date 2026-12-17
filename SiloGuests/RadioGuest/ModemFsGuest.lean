@@ -30,6 +30,7 @@ namespace ModemFsGuest
 @[extern "modem_guest_dcache_civac"]  opaque dcacheCivac (pa sz : UInt64) : BaseIO Unit
 @[extern "modem_guest_delay_ms"]      opaque delayMs     (ms : UInt64) : BaseIO Unit
 @[extern "modem_guest_time_ms"]       opaque timeMs      : BaseIO UInt64
+@[extern "modem_guest_yield"]         opaque hvcYield    : BaseIO Unit
 @[extern "modem_guest_console_puts"]  opaque consolePuts (s : @& String) : BaseIO Unit
 @[extern "modem_guest_blk_read"]      opaque hvcBlkRead  (lba cnt dstPa : UInt64) : BaseIO UInt64
 @[extern "modem_guest_doorbell"]      opaque hvcDoorbell (devId ringIdx widx : UInt64) : BaseIO UInt64

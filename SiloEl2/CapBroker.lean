@@ -750,6 +750,14 @@ def initContext (sharedBase guestBase scratchBase : UInt64) (isQemuVirt isStalli
       let r ← VaultStore.init be
       if isQemuVirt then
         let _ ← VaultStore.unlock r 0x11223344 0x55667788 0x0102030405060708 0x1112131415161718
+      else
+        -- Volatile RAM VaultStore on hardware: seed ephemeral wrapping key from TRNG/CNTPCT
+        let (_, seed32) ← SecElem.seedBlake3Drbg false (← Hal.cntpct)
+        let w0 := (SiloPlatform.read32Le seed32 0).toUInt64
+        let w1 := (SiloPlatform.read32Le seed32 4).toUInt64
+        let g0 := SiloPlatform.read64Le seed32 8
+        let g1 := SiloPlatform.read64Le seed32 16
+        let _ ← VaultStore.unlock r w0 w1 g0 g1
       pure r
   let audioStg := if scratchBase != 0 then scratchBase + 0x7400 else 0
   brokerRef.set {
@@ -866,7 +874,12 @@ private def handleKeyCap (appId cap : String) (args : JVal) : BaseIO JVal := do
       match args.fieldStr? "hardware" with
       | some "preferred" => .preferred
       | _ => .required
-    match ← KeyBackend.create cfg appId kid access hw with
+    let purp : KeyBackend.KeyPurpose :=
+      match args.fieldStr? "purpose" with
+      | some "sign"  => .sign
+      | some "agree" => .agree
+      | _            => .both
+    match ← KeyBackend.create cfg appId kid access hw purp with
     | .error e => return mapKeyErr e
     | .ok inf =>
       return .obj [

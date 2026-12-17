@@ -4,6 +4,23 @@
 extern lean_object * initialize_silo__guests__radiomedia_MediaGuest_Main(uint8_t builtin);
 extern uint64_t      silo_guest_media_main(uint64_t shared_base, uint64_t guest_base, uint64_t guest_limit);
 
+LEAN_EXPORT lean_object * media_guest_yield(void) {
+#if defined(__aarch64__)
+    register uint64_t x0 __asm__("x0") = SILO_HVC_YIELD;
+    register uint64_t x1 __asm__("x1") = 0ULL;
+    register uint64_t x2 __asm__("x2") = 0ULL;
+    register uint64_t x3 __asm__("x3") = 0ULL;
+    /* Clobber callee-saved NEON v8..v15 so clang spills them on MediaGuest's stack across yield */
+    __asm__ __volatile__(
+        "hvc #0"
+        : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3)
+        : "memory", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15"
+    );
+#endif
+    return lean_box(0);
+}
+
 LEAN_EXPORT uint8_t  media_guest_rd8(uint64_t pa)  { return guest_rd8(pa); }
 LEAN_EXPORT uint32_t media_guest_rd32(uint64_t pa) { return guest_rd32(pa); }
 LEAN_EXPORT uint64_t media_guest_rd64(uint64_t pa) { return guest_rd64(pa); }
@@ -45,6 +62,13 @@ LEAN_EXPORT uint64_t media_guest_i2c_cam(uint64_t bus_id, uint64_t addr7, uint64
                     ((is_read & 1ULL) << 8) | (width_bytes & 0xFFULL);
     uint64_t rc = silo_hvc4(SILO_HVC_I2C_CAM, meta, reg16 & 0xFFFFULL, val & 0xFFFFULL);
     if (rc != 0ULL) return rc;
+
+    /* On live hardware CCMD (magic=="CCMD" && arg0==0), do NOT fake sensor IDs on real I2C NAK */
+    if (g_guest_shared_base != 0u &&
+        guest_rd32((uint64_t)g_guest_shared_base + 0x0011A000ULL) == 0x444D4343u &&
+        guest_rd32((uint64_t)g_guest_shared_base + 0x0011A00CULL) == 0u) {
+        return 0ULL;
+    }
 
     /* Standalone EL1 self-test loopback response when EL2 returns 0 for unimplemented HVC 0x0205 */
     uint64_t ok_bit = (1ULL << 63);

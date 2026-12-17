@@ -203,6 +203,15 @@ private def contextSaveFromTf (slot tfPa : UInt64) : BaseIO Unit := do
     Hal.wr64 (p + offIchLr0)  (← Hal.rdIchLr0)
     Hal.wr64 (p + offIchVmcr) (← Hal.rdIchVmcr)
 
+/-- Saves a single vCPU's full EL1/EL2 trap frame + system registers into `el2_vcpu_ctx[slot]`
+    so `ServiceManager.stepServiceVcpu` can cleanly resume a yielded service guest. -/
+def saveVcpuFromTf (slot tfPa : UInt64) : BaseIO Unit := do
+  if slot >= maxVcpus.toUInt64 then return ()
+  contextSaveFromTf slot tfPa
+  let p ← ctxBase slot
+  Hal.wr64 (p + offState) stateReady
+  Hal.wr64 (p + offCoreId) invalidSlot
+
 private def contextRestoreToTf (slot tfPa : UInt64) : BaseIO Unit := do
   let p ← ctxBase slot
   for i in [:34] do

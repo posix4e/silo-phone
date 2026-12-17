@@ -146,6 +146,137 @@ def runVoiceLoopbackSuite (shm : MemBus) (sys : GuestSys) : BaseIO UInt64 := do
     sys.consoleWrite "[VOICEGUEST] LOOPBACK FAIL\n"
     return 1
 
+private def readVoiceMboxAscii (shm : MemBus) (off len maxLen : UInt64) : BaseIO String := do
+  let n := if len > maxLen then maxLen else len
+  if n == 0 then return ""
+  let ba ← shm.readBytes off n.toUInt32
+  return (String.fromUTF8? ba |>.getD "")
+
+private def regStateCode : RegState → UInt32
+  | .idle        => 0
+  | .registering => 1
+  | .registered  => 2
+  | .failed      => 3
+
+private def callStateCode : CallState → UInt32
+  | .idle       => 0
+  | .incoming   => 1
+  | .dialing    => 2
+  | .ringingOut => 2
+  | .active     => 3
+  | .ended      => 0
+
+private def stampVoiceStatus (shm : MemBus) (st : VoiceState) : BaseIO Unit := do
+  shm.wr32 (voiceStatusOff + 0)  voiceStatusMagic
+  shm.wr32 (voiceStatusOff + 4)  (regStateCode st.regState)
+  shm.wr32 (voiceStatusOff + 8)  (callStateCode st.callState)
+  shm.wr32 (voiceStatusOff + 12) st.rtpRxPkts
+  shm.wr32 (voiceStatusOff + 16) st.rtpTxPkts
+  shm.wr32 (voiceStatusOff + 20) st.jitter.buffered.toUInt32
+  shm.wr32 (voiceStatusOff + 24) st.jitter.underruns
+  shm.wr32 (voiceStatusOff + 28) st.jitter.dropped
+  shm.wr32 (voiceStatusOff + 32) st.ulFrames
+  shm.wr32 (voiceStatusOff + 36) st.dlFrames
+  shm.wr32 (voiceStatusOff + 40) 0
+  shm.wr32 (voiceStatusOff + 44) 0
+  shm.dmb
+  shm.dcacheCivac voiceStatusOff 64
+
+private partial def runVoiceCommandLoop (shm : MemBus) (sys : GuestSys)
+    (stRef : IO.Ref VoiceState) (lastSeqRef cmdsRef : IO.Ref UInt32) : BaseIO UInt64 := do
+  shm.dcacheCivac vcmdShmOff 512
+  let mag  ← shm.rd32 (vcmdShmOff + 0)
+  let cmd  ← shm.rd32 (vcmdShmOff + 4)
+  let seq  ← shm.rd32 (vcmdShmOff + 8)
+  let arg0 ← shm.rd32 (vcmdShmOff + 12)
+  let arg1 ← shm.rd32 (vcmdShmOff + 16)
+  let len0 ← shm.rd32 (vcmdShmOff + 20)
+  let len1 ← shm.rd32 (vcmdShmOff + 24)
+  let len2 ← shm.rd32 (vcmdShmOff + 28)
+  let lastSeq ← lastSeqRef.get
+
+  if mag == vcmdMagic && seq != lastSeq then
+    lastSeqRef.set seq
+    let cmds := (← cmdsRef.get) + 1
+    cmdsRef.set cmds
+    if cmd == 0xFF then
+      writeMailboxResp shm vcmdShmOff seq 0 cmd cmds 0 1 "voice_shutdown"
+      return 0
+
+    let mut val0 : UInt32 := 0
+    let mut val1 : UInt32 := 0
+    let mut msg := ""
+    if cmd == 1 then -- sip_cfg (GS)
+      let st ← stRef.get
+      let port16 : UInt16 := if arg1 == 0 then 5060 else (arg1 &&& 0xFFFF).toUInt16
+      stRef.set { st with cfg := { st.cfg with gwIpBe := arg0, gwPort := port16 } }
+      val0 := port16.toUInt32
+      val1 := cmds
+      msg := "sip_cfg port=" ++ Nat.repr port16.toNat ++ " cmds=" ++ Nat.repr cmds.toNat
+    else if cmd == 2 then -- sip_wan (GV)
+      let hostStr ← readVoiceMboxAscii shm (vcmdShmOff + 32)  len0.toUInt64 96
+      let domStr  ← readVoiceMboxAscii shm (vcmdShmOff + 128) len1.toUInt64 96
+      let userStr ← readVoiceMboxAscii shm (vcmdShmOff + 224) len2.toUInt64 64
+      let port16 : UInt16 := if (arg1 &&& 0xFFFF) == 0 then 5060 else (arg1 &&& 0xFFFF).toUInt16
+      let mode := (arg1 >>> 16) &&& 0xFF
+      let st ← stRef.get
+      stRef.set {
+        st with
+        cfg := {
+          st.cfg with
+          gwIpBe := arg0
+          gwPort := port16
+          sipDomain := if domStr == "" then hostStr else domStr
+          sipUser := userStr
+        }
+      }
+      val0 := port16.toUInt32
+      val1 := mode
+      msg := "sip_wan dom=" ++ (if domStr == "" then hostStr else domStr) ++
+        " user=" ++ userStr ++ " mode=" ++ Nat.repr mode.toNat
+    else if cmd == 3 then -- sip_reg ('r')
+      let txOk ← startRegister shm sys stRef
+      stepPumpOnce shm sys stRef
+      sys.ipcNotify ipcTargetNetTls 1
+      let st ← stRef.get
+      val0 := regStateCode st.regState
+      val1 := if txOk then 1 else 0
+      msg := "sip_reg state=" ++ Nat.repr val0.toNat ++ " tx=" ++ Nat.repr val1.toNat ++ " cmds=" ++ Nat.repr cmds.toNat
+    else if cmd == 4 then -- sip_call ('R')
+      let txOk ← startOutgoingCall shm sys stRef "100"
+      stepPumpOnce shm sys stRef
+      sys.ipcNotify ipcTargetNetTls 2
+      let st ← stRef.get
+      val0 := callStateCode st.callState
+      val1 := if txOk then 1 else 0
+      msg := "sip_call state=" ++ Nat.repr val0.toNat ++ " tx=" ++ Nat.repr val1.toNat
+    else if cmd == 5 then -- sip_hangup ('k')
+      let _ ← hangupCall shm sys stRef
+      stepPumpOnce shm sys stRef
+      let st ← stRef.get
+      val0 := callStateCode st.callState
+      val1 := st.rtpTxPkts
+      msg := "sip_hangup state=" ++ Nat.repr val0.toNat ++ " rtp_tx=" ++ Nat.repr st.rtpTxPkts.toNat
+    else -- audio_status ('a') / default
+      stepPumpOnce shm sys stRef
+      let st ← stRef.get
+      let ulMag ← shm.rd32 (audioUlRingOff + ringMagicOff)
+      let dlMag ← shm.rd32 (audioDlRingOff + ringMagicOff)
+      let ringOk : UInt32 := if ulMag == audioRingMagic && dlMag == audioRingMagic then 1 else 0
+      val0 := st.ulFrames
+      val1 := st.dlFrames
+      msg := "audio_status ring=" ++ Nat.repr ringOk.toNat ++
+        " ul=" ++ Nat.repr st.ulFrames.toNat ++ " dl=" ++ Nat.repr st.dlFrames.toNat ++
+        " rtp=" ++ Nat.repr st.rtpRxPkts.toNat ++ "/" ++ Nat.repr st.rtpTxPkts.toNat
+
+    let stNow ← stRef.get
+    stampVoiceStatus shm stNow
+    writeMailboxResp shm vcmdShmOff seq 0 cmd val0 val1 3 msg
+    sys.consoleWrite ("[VOICEGUEST] " ++ msg ++ "\n")
+
+  sys.yieldTick
+  runVoiceCommandLoop shm sys stRef lastSeqRef cmdsRef
+
 @[export silo_voice_guest_main]
 def voiceGuestMain : BaseIO UInt64 := do
   let shm := mkShmBus
@@ -159,7 +290,30 @@ def voiceGuestMain : BaseIO UInt64 := do
     vaultSign := fun _ _ _ _ => pure none
     ipcNotify := hvcIpcNotify
   }
-  runVoiceLoopbackSuite shm sys
+  shm.dcacheCivac vcmdShmOff 64
+  if (← shm.rd32 (vcmdShmOff + 0)) == vcmdMagic then
+    if (← shm.rd32 (audioUlRingOff + ringMagicOff)) != audioRingMagic then
+      initAudioRing shm audioUlRingOff
+    if (← shm.rd32 (audioDlRingOff + ringMagicOff)) != audioRingMagic then
+      initAudioRing shm audioDlRingOff
+    if (← shm.rd32 (sockTxRingOff + ringMagicOff)) != sockTxMagic then
+      initSockRing shm sockTxRingOff sockTxMagic
+    if (← shm.rd32 (sockRxRingOff + ringMagicOff)) != sockRxMagic then
+      initSockRing shm sockRxRingOff sockRxMagic
+    let stRef ← IO.mkRef ({
+      cfg := {
+        myIpBe := 0xC000020A, myIpStr := "192.0.2.10",
+        gwIpBe := 0xC0000201, gwPort := 5060,
+        sipDomain := "sip.local", sipUser := "silo", sipPass := ""
+      }
+    } : VoiceState)
+    let lastSeqRef ← IO.mkRef (0 : UInt32)
+    let cmdsRef ← IO.mkRef (0 : UInt32)
+    return ← runVoiceCommandLoop shm sys stRef lastSeqRef cmdsRef
+
+  let rc ← runVoiceLoopbackSuite shm sys
+  writeMailboxResp shm vcmdShmOff 0 rc.toUInt32 0 1 0 0 "voice_loopback"
+  return rc
 
 end Main
 

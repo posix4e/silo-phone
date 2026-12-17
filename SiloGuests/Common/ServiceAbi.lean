@@ -101,6 +101,20 @@ def vaultRespShmOff    : UInt64 := 0x00115000 -- "VLTR" (WifiDriverGuest PMK uns
 def vaultReqMagic      : UInt32 := 0x564C5455 -- "VLTU"
 def vaultRespMagic     : UInt32 := 0x564C5452 -- "VLTR"
 
+-- Disjoint 4 KiB EL2 -> Service Guest command mailboxes + structured "MRSP" response slots
+def ncmdShmOff         : UInt64 := 0x00116000 -- "NCMD" (NetGuest)
+def vcmdShmOff         : UInt64 := 0x00117000 -- "VCMD" (VoiceGuest)
+def wcmdShmOff         : UInt64 := 0x00118000 -- "WCMD" (WifiDriverGuest)
+def mcmdShmOff         : UInt64 := 0x00119000 -- "MCMD" (ModemDriverGuest)
+def ccmdShmOff         : UInt64 := 0x0011A000 -- "CCMD" (MediaGuest)
+def ncmdMagic          : UInt32 := 0x444D434E -- "NCMD"
+def vcmdMagic          : UInt32 := 0x444D4356 -- "VCMD"
+def wcmdMagic          : UInt32 := 0x444D4357 -- "WCMD"
+def mcmdMagic          : UInt32 := 0x444D434D -- "MCMD"
+def ccmdMagic          : UInt32 := 0x444D4343 -- "CCMD"
+def mrspMagic          : UInt32 := 0x5053524D -- "MRSP"
+def mrspOff            : UInt64 := 0x00000200
+
 -- SPSC header field offsets (64B cache-line separated)
 def ringHeadOff        : UInt64 := 0x00
 def ringTailOff        : UInt64 := 0x40
@@ -571,6 +585,25 @@ def strToNatOpt (s : String) : Option Nat := Id.run do
     if c < 0x30 || c > 0x39 then return none
     acc := acc * 10 + (c - 0x30).toNat
   return some acc
+
+/-- Writes a structured `"MRSP"` command response at `mboxOff + 0x200` in Stage-2 shared memory. -/
+def writeMailboxResp (shm : MemBus) (mboxOff : UInt64)
+    (seq status cmd val0 val1 flags : UInt32) (msg : String) : BaseIO Unit := do
+  let rp := mboxOff + mrspOff
+  let mb := msg.toUTF8
+  let mlen := if mb.size > 512 then (512 : UInt32) else mb.size.toUInt32
+  shm.memzero rp 576
+  shm.wr32 (rp + 0) mrspMagic
+  shm.wr32 (rp + 4) seq
+  shm.wr32 (rp + 8) status
+  shm.wr32 (rp + 12) cmd
+  shm.wr32 (rp + 16) val0
+  shm.wr32 (rp + 20) val1
+  shm.wr32 (rp + 24) mlen
+  shm.wr32 (rp + 28) flags
+  if mlen > 0 then shm.writeBytes (rp + 32) mb 0 mlen
+  shm.dmb
+  shm.dcacheCivac rp 576
 
 def listHeadOpt {α : Type} : List α → Option α
   | x :: _ => some x

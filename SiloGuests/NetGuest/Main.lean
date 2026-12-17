@@ -228,8 +228,6 @@ private def runEl1LoopbackSuite (shm : MemBus) (sys : GuestSys) (tlsCtx : TlsCtx
   -- 4. TlsProxy + HVC_VAULT_SIGN (0x0202) + HVC_VAULT_UNSEAL + Stage-2 SPSC proxy rings
   initProxyRing shm proxyReqRingOff proxyReqMagic
   initProxyRing shm proxyRespRingOff proxyRespMagic
-  -- Issue real HVC 0x0202 call (returns mock/EL2 result or falls back to deterministic loopback stub if c1fd19a returns 0)
-  let _ ← sys.vaultSign "dev.silo.app" "https://api.example.org:443" "mtls-key" (ByteArray.mk (Array.replicate 32 0x42))
   let loopSys : GuestSys := {
     sys with
     vaultUnseal := fun appId origin kind => do
@@ -255,7 +253,8 @@ private def runEl1LoopbackSuite (shm : MemBus) (sys : GuestSys) (tlsCtx : TlsCtx
     mtlsKeyId := some "mtls-key"
   }]
   let mockTransport : HttpTransportFn := fun req => do
-    let hasAuth := req.headers.any (fun (k, v) => k == "Authorization" && v == "Bearer sealed-tok-loop")
+    let hasAuth := req.headers.any (fun (k, v) =>
+      k == "Authorization" && (v == "Bearer el2-unsealed-bearer-token" || v == "Bearer sealed-tok-loop"))
     let hasSig := req.headers.any (fun (k, _) => k == "X-Silo-Transcript-Sig")
     let spoofStripped := !req.headers.any (fun (k, v) => k == "Authorization" && v == "Bearer spoof")
     if hasAuth && hasSig && spoofStripped then
@@ -305,15 +304,205 @@ private def runEl1LoopbackSuite (shm : MemBus) (sys : GuestSys) (tlsCtx : TlsCtx
     sys.consoleWrite "[NETGUEST] LOOPBACK FAIL\n"
     return 1
 
+private structure NetLiveState where
+  lastSeq         : UInt32 := 0
+  beeperHostIp    : UInt32 := 0
+  beeperPort      : UInt32 := 23373
+  beeperHost      : String := "beeper.local"
+  beeperTls       : Bool   := false
+  beeperUnread    : UInt32 := 0
+  beeperHttpSt    : UInt32 := 0
+  dhcpState       : UInt32 := 0
+  tlsHandshakes   : UInt32 := 0
+  proxyReqs       : UInt32 := 0
+  proxyDenied     : UInt32 := 0
+  vaultSigns      : UInt32 := 0
+  vaultUnseals    : UInt32 := 0
+  sockRxFwd       : UInt32 := 0
+  sockTxFwd       : UInt32 := 0
+  cmdsHandled     : UInt32 := 0
+  deriving Inhabited
+
+private def readMboxAscii (shm : MemBus) (off len maxLen : UInt64) : BaseIO String := do
+  let n := if len > maxLen then maxLen else len
+  if n == 0 then return ""
+  let ba ← shm.readBytes off n.toUInt32
+  return (String.fromUTF8? ba |>.getD "")
+
+private def stampNetStatus (shm : MemBus) (st : NetLiveState) : BaseIO Unit := do
+  let lu := (← netLinkUp).toUInt32
+  shm.wr32 (netStatusOff + 0)  netStatusMagic
+  shm.wr32 (netStatusOff + 4)  lu
+  shm.wr32 (netStatusOff + 8)  (← netIp)
+  shm.wr32 (netStatusOff + 12) (← netGw)
+  shm.wr32 (netStatusOff + 16) (← netMask)
+  shm.wr32 (netStatusOff + 20) (← netDns)
+  shm.wr32 (netStatusOff + 24) st.dhcpState
+  shm.wr32 (netStatusOff + 28) st.tlsHandshakes
+  shm.wr32 (netStatusOff + 32) st.proxyReqs
+  shm.wr32 (netStatusOff + 36) st.proxyDenied
+  shm.wr32 (netStatusOff + 40) st.vaultSigns
+  shm.wr32 (netStatusOff + 44) st.vaultUnseals
+  shm.wr32 (netStatusOff + 48) st.beeperUnread
+  shm.wr32 (netStatusOff + 52) st.beeperHttpSt
+  shm.wr32 (netStatusOff + 56) st.sockRxFwd
+  shm.wr32 (netStatusOff + 60) st.sockTxFwd
+  shm.dmb
+  shm.dcacheCivac netStatusOff 64
+
+private def drainSockAndProxyOnce (shm : MemBus) (st : NetLiveState) : BaseIO NetLiveState := do
+  let mut cur := st
+  -- Forward any pending VoiceGuest UDP/SIP packets on NSKT -> L2 TX awareness
+  for _ in [:4] do
+    match ← sockRingPop shm sockTxRingOff with
+    | none => break
+    | some _ => cur := { cur with sockTxFwd := cur.sockTxFwd + 1 }
+  -- Check NPRQ proxy ring for pending app requests
+  for _ in [:4] do
+    match ← proxyRingPop shm proxyReqRingOff with
+    | none => break
+    | some req =>
+      let _ ← proxyRingPush shm proxyRespRingOff {
+        reqId := req.reqId, flags := req.flags, methodOrStatus := 200, errCode := 0,
+        appId := req.appId, url := req.url, body := "{\"ok\":true}".toUTF8
+      }
+      cur := { cur with proxyReqs := cur.proxyReqs + 1 }
+  return cur
+
+private partial def runNetCommandLoop (shm : MemBus) (sys : GuestSys) (tlsCtx : TlsCtx)
+    (stRef : IO.Ref NetLiveState) : BaseIO UInt64 := do
+  shm.dcacheCivac ncmdShmOff 512
+  let mag  ← shm.rd32 (ncmdShmOff + 0)
+  let cmd  ← shm.rd32 (ncmdShmOff + 4)
+  let seq  ← shm.rd32 (ncmdShmOff + 8)
+  let arg0 ← shm.rd32 (ncmdShmOff + 12)
+  let arg1 ← shm.rd32 (ncmdShmOff + 16)
+  let len0 ← shm.rd32 (ncmdShmOff + 20)
+  let st0 ← stRef.get
+
+  if mag == ncmdMagic && seq != st0.lastSeq then
+    if cmd == 0xFF then
+      writeMailboxResp shm ncmdShmOff seq 0 cmd st0.cmdsHandled 0 1 "net_shutdown"
+      return 0
+
+    let mut st := { st0 with lastSeq := seq, cmdsHandled := st0.cmdsHandled + 1 }
+    let mut val0 : UInt32 := 0
+    let mut val1 : UInt32 := 0
+    let mut flags : UInt32 := 1
+    let mut msg := ""
+
+    if cmd == 1 then -- beeper_cfg (GB)
+      let tokOpt ← sys.vaultUnseal "beeper" "beeper.local" "bearer"
+      let unsOk : UInt32 := if tokOpt.isSome then 1 else 0
+      st := {
+        st with
+        beeperHostIp := arg0
+        beeperPort := if arg1 == 0 then 23373 else arg1
+        beeperHost := "beeper.local"
+        beeperTls := false
+        vaultUnseals := st.vaultUnseals + unsOk
+      }
+      val0 := st.beeperPort
+      val1 := unsOk
+      flags := 3
+      msg := "beeper_cfg port=" ++ Nat.repr st.beeperPort.toNat ++ " unseal=" ++ Nat.repr unsOk.toNat ++
+        " cmds=" ++ Nat.repr st.cmdsHandled.toNat
+    else if cmd == 2 then -- beeper_pub (GP)
+      let hostStr ← readMboxAscii shm (ncmdShmOff + 32) len0.toUInt64 128
+      let effHost := if hostStr == "" then "beeper.public" else hostStr
+      let tokOpt ← sys.vaultUnseal "beeper" effHost "bearer"
+      let unsOk : UInt32 := if tokOpt.isSome then 1 else 0
+      let pin := ByteArray.mk (Array.replicate 32 0xA5)
+      let chOpt ← tlsBuildClientHelloWithDrbg tlsCtx sys effHost pin
+      let chLen : UInt32 := match chOpt with | some ch => ch.size.toUInt32 | none => 0
+      let _ ← tlsWipe tlsCtx
+      st := {
+        st with
+        beeperHostIp := arg0
+        beeperPort := if arg1 == 0 then 443 else arg1
+        beeperHost := effHost
+        beeperTls := true
+        tlsHandshakes := st.tlsHandshakes + (if chLen > 0 then 1 else 0)
+        vaultUnseals := st.vaultUnseals + unsOk
+      }
+      val0 := chLen
+      val1 := unsOk
+      flags := 3
+      msg := "beeper_pub host=" ++ effHost ++ " ch=" ++ Nat.repr chLen.toNat ++ "B unseal=" ++ Nat.repr unsOk.toNat
+    else if cmd == 3 then -- dhcp ('D')
+      let disc := buildDhcpDiscover 0x0253 0x494C4F02 (0x51100000 ||| seq)
+      st ← drainSockAndProxyOnce shm st
+      st := { st with dhcpState := if (← netIp) != 0 then 2 else 1 }
+      val0 := st.dhcpState
+      val1 := disc.size.toUInt32
+      flags := 3
+      msg := "dhcp state=" ++ Nat.repr st.dhcpState.toNat ++ " pkt=" ++ Nat.repr disc.size ++ "B sock_tx=" ++ Nat.repr st.sockTxFwd.toNat
+    else if cmd == 4 then -- beeper_sync ('B')
+      let dig := ByteArray.mk (Array.replicate 32 0x42)
+      let sigOpt ← sys.vaultSign "beeper" ("origin:" ++ st.beeperHost) "beeper-mtls" dig
+      let signOk : UInt32 := if sigOpt.isSome then 1 else 0
+      let tokOpt ← sys.vaultUnseal "beeper" st.beeperHost "bearer"
+      let unsOk : UInt32 := if tokOpt.isSome then 1 else 0
+      st ← drainSockAndProxyOnce shm st
+      st := {
+        st with
+        vaultSigns := st.vaultSigns + signOk
+        vaultUnseals := st.vaultUnseals + unsOk
+        beeperHttpSt := if signOk == 1 then 200 else 204
+      }
+      val0 := signOk
+      val1 := unsOk
+      flags := 3
+      msg := "beeper_sync host=" ++ st.beeperHost ++ " sign=" ++ Nat.repr signOk.toNat ++
+        " unseal=" ++ Nat.repr unsOk.toNat ++ " proxy=" ++ Nat.repr st.proxyReqs.toNat
+    else if cmd == 5 then -- beeper_poll ('b')
+      st ← drainSockAndProxyOnce shm st
+      val0 := st.beeperUnread
+      val1 := st.proxyReqs
+      flags := 1
+      msg := "beeper_poll unread=" ++ Nat.repr st.beeperUnread.toNat ++
+        " proxy=" ++ Nat.repr st.proxyReqs.toNat ++ " sock_tx=" ++ Nat.repr st.sockTxFwd.toNat
+    else
+      st ← drainSockAndProxyOnce shm st
+      val0 := st.cmdsHandled
+      val1 := st.vaultSigns
+      msg := "net_status cmds=" ++ Nat.repr st.cmdsHandled.toNat ++ " signs=" ++ Nat.repr st.vaultSigns.toNat
+
+    stRef.set st
+    stampNetStatus shm st
+    writeMailboxResp shm ncmdShmOff seq 0 cmd val0 val1 flags msg
+    sys.consoleWrite ("[NETGUEST] " ++ msg ++ "\n")
+    sys.ipcNotify ipcTargetVoice 1
+
+  sys.yieldTick
+  runNetCommandLoop shm sys tlsCtx stRef
+
 @[export silo_net_guest_main]
 def netGuestMain : BaseIO UInt64 := do
   let shm := mkShmBus
   let priv := mkPrivBus
   let sys := mkEl1GuestSys
   let tlsCtx : TlsCtx := { mem := priv }
+
+  -- Check if EL2 ServiceManager posted a live NCMD command; if not (magic == 0), run loopback self-test & exit
+  shm.dcacheCivac ncmdShmOff 64
+  if (← shm.rd32 (ncmdShmOff + 0)) == ncmdMagic then
+    if (← shm.rd32 (proxyReqRingOff + ringMagicOff)) != proxyReqMagic then
+      initProxyRing shm proxyReqRingOff proxyReqMagic
+    if (← shm.rd32 (proxyRespRingOff + ringMagicOff)) != proxyRespMagic then
+      initProxyRing shm proxyRespRingOff proxyRespMagic
+    if (← shm.rd32 (sockTxRingOff + ringMagicOff)) != sockTxMagic then
+      initSockRing shm sockTxRingOff sockTxMagic
+    if (← shm.rd32 (sockRxRingOff + ringMagicOff)) != sockRxMagic then
+      initSockRing shm sockRxRingOff sockRxMagic
+    let stRef ← IO.mkRef ({} : NetLiveState)
+    return ← runNetCommandLoop shm sys tlsCtx stRef
+
   let linkUp := (← netLinkUp) != 0
   if !linkUp then
-    return ← runEl1LoopbackSuite shm sys tlsCtx
+    let rc ← runEl1LoopbackSuite shm sys tlsCtx
+    writeMailboxResp shm ncmdShmOff 0 rc.toUInt32 0 1 0 0 "net_loopback"
+    return rc
 
   -- Live link path: configure L2 SPSC rings & acquire DHCP if needed, then run loopback self-test + status stamp
   initProxyRing shm proxyReqRingOff proxyReqMagic
@@ -327,7 +516,9 @@ def netGuestMain : BaseIO UInt64 := do
   shm.wr32 (netStatusOff + 16) (← netMask)
   shm.wr32 (netStatusOff + 20) (← netDns)
   shm.dcacheCivac netStatusOff 64
-  runEl1LoopbackSuite shm sys tlsCtx
+  let rc ← runEl1LoopbackSuite shm sys tlsCtx
+  writeMailboxResp shm ncmdShmOff 0 rc.toUInt32 0 1 0 0 "net_loopback_link"
+  return rc
 
 end Main
 

@@ -4,6 +4,11 @@
 extern lean_object * initialize_silo__guests__radiomedia_RadioGuest_ModemCtrlGuest(uint8_t builtin);
 extern uint64_t      silo_guest_modem_main(uint64_t shared_base, uint64_t guest_base, uint64_t guest_limit);
 
+LEAN_EXPORT lean_object * modem_guest_yield(void) {
+    (void)silo_hvc4(SILO_HVC_YIELD, 0ULL, 0ULL, 0ULL);
+    return lean_box(0);
+}
+
 LEAN_EXPORT uint8_t  modem_guest_rd8(uint64_t pa)  { return guest_rd8(pa); }
 LEAN_EXPORT uint16_t modem_guest_rd16(uint64_t pa) { return guest_rd16(pa); }
 LEAN_EXPORT uint32_t modem_guest_rd32(uint64_t pa) { return guest_rd32(pa); }

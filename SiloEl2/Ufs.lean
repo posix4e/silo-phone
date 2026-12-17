@@ -1515,17 +1515,21 @@ def setHsGearFlagged (isQemuVirt : Bool) (targetGear hsSeries pwrMode adaptType 
   let skip4844 := (flags &&& 2) != 0
   let skipHsCal := (flags &&& 4) != 0
   let setLccZero := (flags &&& 8) != 0
+  let enableIe := (flags &&& 16) != 0
 
   let f0 ← vsRd32 false vsForceHcs
-  vsWr32 false vsForceHcs (f0 &&& 0xFFFFFBDF)
+  if !skip4844 || !skipHsCal || keepFhcClear then
+    vsWr32 false vsForceHcs (f0 &&& 0xFFFFFBDF)
   if !skip4844 then
     let u0 ← uniproRd32 false 0x4844
     uniproWr32 false 0x4844 (u0 ||| 0x8000)
   if !skipHsCal then
     applyHsCalDirect false adaptType.toUInt32
-  if !keepFhcClear then
-    let f1 ← vsRd32 false vsForceHcs
-    vsWr32 false vsForceHcs (f1 ||| 0x00000400)
+  if !keepFhcClear && (!skip4844 || !skipHsCal) then
+    vsWr32 false vsForceHcs (f0 ||| 0x00000400)
+  if enableIe then
+    let ie0 ← hciRd32 false regIe
+    hciWr32 false regIe (ie0 ||| 0x00000014)
 
   let e1 ← dmeSetRaw false 0x1568 0 g
   let e2 ← dmeSetRaw false 0x1583 0 g
@@ -1682,14 +1686,15 @@ def promoteHsGearDiag (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (refBufPa
   let mut diag := "max=" ++ Nat.repr maxG.toNat ++
     " bref=" ++ Console.hex64Str (bref &&& 0xFFFFFFFF) ++ " " ++ snap
   let cands : List (UInt64 × UInt64 × UInt64 × UInt64 × UInt64) :=
-    [ (4, 2, 0x11, 1, 3)
-    , (4, 2, 0x11, 1, 1)
-    , (3, 2, 0x11, 3, 3)
-    , (3, 2, 0x11, 3, 7)
-    , (1, 2, 0x11, 3, 7)
-    , (1, 1, 0x44, 3, 7)
-    , (3, 2, 0x11, 3, 11)
+    [ (4, 2, 0x11, 1, 6)
+    , (3, 2, 0x11, 3, 6)
+    , (3, 2, 0x11, 3, 2)
+    , (3, 2, 0x11, 3, 14)
+    , (1, 2, 0x11, 3, 6)
+    , (1, 1, 0x44, 3, 6)
+    , (3, 2, 0x11, 3, 22)
     ]
+  let mut didPost := false
   for (gear, ser, pwr, adapt, flags) in cands do
     if gear <= maxG then
       let gr ← setHsGearFlagged false gear ser pwr adapt flags
@@ -1736,6 +1741,27 @@ def promoteHsGearDiag (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (refBufPa
           ",n:" ++ Console.hex64Str uecN.toUInt64 ++
           ",t:" ++ Console.hex64Str uecT.toUInt64 ++
           ",d:" ++ Console.hex64Str uecD.toUInt64 ++ ")"
+        if !didPost then
+          didPost := true
+          Hal.delayMs 10
+          let is2 ← hciRd32 false regIs
+          let hcs2 ← hciRd32 false regHcs
+          let ie ← hciRd32 false regIe
+          let ah8 ← vsRd32 false vsAh8State
+          let r7c ← vsRd32 false 0x07C
+          let r114 ← vsRd32 false 0x114
+          let dPwr ← dmeGet false 0x1571 0
+          let dTxg ← dmeGet false 0x1568 0
+          let pMax ← dmePeerGet false 0x1587 0
+          diag := diag ++ "[is2:" ++ Console.hex64Str is2.toUInt64 ++
+            ",hcs2:" ++ Console.hex64Str hcs2.toUInt64 ++
+            ",ie:" ++ Console.hex64Str ie.toUInt64 ++
+            ",ah8:" ++ Console.hex64Str ah8.toUInt64 ++
+            ",r7c:" ++ Console.hex64Str r7c.toUInt64 ++
+            ",r114:" ++ Console.hex64Str r114.toUInt64 ++
+            ",dpwr:" ++ Console.hex64Str dPwr ++
+            ",dtxg:" ++ Console.hex64Str dTxg ++
+            ",pmax:" ++ Console.hex64Str pMax ++ "]"
       let _ ← ufsWakeAndLinkup false
       let _ ← nopPing false arena
       let _ ← deviceInit false arena

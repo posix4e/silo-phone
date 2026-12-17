@@ -482,13 +482,22 @@ private def fmtOptSpan (opt : Option (UInt64 × UInt64)) : String :=
 
 private def runLiveUfsProbe (scratchBase : UInt64) (isStallion : Bool) : BaseIO String := do
   let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
-    (Hal.mkS2mpuWindow 0x84400000 0x00010000) (scratchBase + 0x4400) 0
+    (Hal.mkS2mpuWindow 0x84400000 0x00080000) (scratchBase + 0x4400) 0
   let ufsArena := Hal.mkUfsDmaArena 0x84400000
   let cap ← Ufs.probeCaps false
   let st ← Ufs.probeStatus false
-  let wake ← Ufs.ufsWakeAndLinkup false
-  let _ ← Ufs.nopPing false ufsArena
-  let _ ← Ufs.deviceInit false ufsArena
+  let ablSnap ← Ufs.snapshotState false
+  let linkUp ←
+    if (← Ufs.linkState false) == 3 then
+      pure (((← Ufs.nopPing false ufsArena) >>> 32) == 1)
+    else pure false
+  let wake ←
+    if linkUp then pure 0xFFFF000000000000
+    else
+      let w ← Ufs.ufsWakeAndLinkup false
+      let _ ← Ufs.nopPing false ufsArena
+      let _ ← Ufs.deviceInit false ufsArena
+      pure w
   let (hsW, hsDiag) ← Ufs.promoteHsGearDiag false ufsArena 0x84440000
   let gpt ← Ufs.readGpt false ufsArena
   let sup ← Ufs.findGptPartition false ufsArena "super"
@@ -499,6 +508,7 @@ private def runLiveUfsProbe (scratchBase : UInt64) (isStallion : Bool) : BaseIO 
     | some (va0, _) => Ext4.findWifiFirmware false ufsArena 0 va0 0x84420000 isStallion
     | none => pure ({} : Ext4.WifiFwInfo)
   return "UFS cap=" ++ Console.hex64Str cap ++ " st=" ++ Console.hex64Str st ++
+    " abl(" ++ ablSnap ++ ")" ++
     " wake=" ++ Console.hex64Str wake ++ " hs=" ++ Console.hex64Str hsW ++ "(" ++ hsDiag ++ ")" ++
     " gpt=" ++ Console.hex64Str gpt ++
     " sup=" ++ fmtOptSpan sup ++ " lp_va=" ++ fmtOptSpan lpVa ++

@@ -929,9 +929,9 @@ def bootAocFromUfs (scratchBase : UInt64) (isStallion : Bool) : BaseIO String :=
     let _ ← Ufs.nopPing false ufsArena
     let _ ← Ufs.deviceInit false ufsArena
   let (gearR, hsDiag) ← Ufs.promoteHsGearDiag false ufsArena stage256kPa
-  let isHs := (gearR >>> 63) == 1 && ((gearR >>> 16) &&& 0xFF) == 0x11
+  let isHs := (gearR >>> 48) == 0x8001 && ((gearR >>> 16) &&& 0xFF) == 0x11
   let spdTag :=
-    if (gearR >>> 63) == 1 then
+    if (gearR >>> 48) == 0x8001 then
       let pwr := (gearR >>> 16) &&& 0xFF
       let txG := (gearR >>> 8) &&& 0xFF
       let lanes := (gearR >>> 40) &&& 0xFF

@@ -354,6 +354,12 @@ private partial def pollHciMaskEq (isQemuVirt : Bool) (off mask target : UInt32)
   if (v &&& mask) == target then return true
   pollHciMaskEq false off mask target (fuel - 1)
 
+private partial def pollHciMaskAny (isQemuVirt : Bool) (off mask : UInt32) (fuel : UInt64) : BaseIO Bool := do
+  if isQemuVirt || fuel == 0 then return false
+  let v ← hciRd32 false off.toUInt64
+  if (v &&& mask) != 0 then return true
+  pollHciMaskAny false off mask (fuel - 1)
+
 private partial def pollIsBits (isQemuVirt : Bool) (mask : UInt32) (fuel : UInt64) : BaseIO Bool :=
   pollHciMaskEq isQemuVirt regIs.toUInt32 mask mask fuel
 
@@ -1439,7 +1445,43 @@ private def applyHsCalDirect (isQemuVirt : Bool) (adaptType : UInt32) : BaseIO U
   uniproWr32 false 0x78BC 0x7D00
   uniproWr32 false 0x78C0 0x3E80
 
-def setHsGearEx (isQemuVirt : Bool) (targetGear hsSeries pwrMode adaptType : UInt64) : BaseIO UInt64 := do
+/-- Compact non-mutating snapshot of live UFS link/VS_HCI/PMA/UniPro state for diagnostics. -/
+def snapshotState (isQemuVirt : Bool) : BaseIO String := do
+  if isQemuVirt then return "qemu"
+  let hce ← hciRd32 false regHce
+  let hcs ← hciRd32 false regHcs
+  let fhc ← vsRd32 false vsForceHcs
+  let clk ← vsRd32 false vsClkstopCtrl
+  let r108 ← vsRd32 false 0x108
+  let r110 ← vsRd32 false 0x110
+  let p14 ← pmaRd32 false 0x014
+  let p58 ← pmaRd32 false 0x058
+  let p140 ← pmaRd32 false 0x140
+  let p19c ← pmaRd32 false 0x19C
+  vsWr32 false vsForceHcs (fhc &&& 0xFFFFFBDF)
+  let u044 ← uniproRd32 false 0x044
+  let u3348 ← uniproRd32 false 0x3348
+  let u3350 ← uniproRd32 false 0x3350
+  let u4844 ← uniproRd32 false 0x4844
+  vsWr32 false vsForceHcs fhc
+  let pwr ← if isLinkAlive hce hcs then dmeGet false 0x1571 0 else pure 0
+  let txg ← if isLinkAlive hce hcs then dmeGet false 0x1568 0 else pure 0
+  return "pwr=" ++ Console.hex64Str (pwr &&& 0xFFFF) ++
+    " txg=" ++ Console.hex64Str (txg &&& 0xFFFF) ++
+    " fhc=" ++ Console.hex64Str fhc.toUInt64 ++
+    " clk=" ++ Console.hex64Str clk.toUInt64 ++
+    " r108=" ++ Console.hex64Str r108.toUInt64 ++
+    " r110=" ++ Console.hex64Str r110.toUInt64 ++
+    " p14=" ++ Console.hex64Str p14.toUInt64 ++
+    " p58=" ++ Console.hex64Str p58.toUInt64 ++
+    " p140=" ++ Console.hex64Str p140.toUInt64 ++
+    " p19c=" ++ Console.hex64Str p19c.toUInt64 ++
+    " u044=" ++ Console.hex64Str u044.toUInt64 ++
+    " u3348=" ++ Console.hex64Str u3348.toUInt64 ++
+    " u3350=" ++ Console.hex64Str u3350.toUInt64 ++
+    " u4844=" ++ Console.hex64Str u4844.toUInt64
+
+def setHsGearFlagged (isQemuVirt : Bool) (targetGear hsSeries pwrMode adaptType flags : UInt64) : BaseIO UInt64 := do
   if isQemuVirt then return 0
   let _ ← ensureLinkAwake false
   let idle ← pollDbrClear false 0xFFFFFFFF 100000
@@ -1469,13 +1511,21 @@ def setHsGearEx (isQemuVirt : Bool) (targetGear hsSeries pwrMode adaptType : UIn
   if g == 0 || txL == 0 || rxL == 0 then
     return ((0xEB02 : UInt64) <<< 48) ||| (g <<< 16) ||| (txL <<< 8) ||| rxL
 
+  let keepFhcClear := (flags &&& 1) != 0
+  let skip4844 := (flags &&& 2) != 0
+  let skipHsCal := (flags &&& 4) != 0
+  let setLccZero := (flags &&& 8) != 0
+
   let f0 ← vsRd32 false vsForceHcs
   vsWr32 false vsForceHcs (f0 &&& 0xFFFFFBDF)
-  let u0 ← uniproRd32 false 0x4844
-  uniproWr32 false 0x4844 (u0 ||| 0x8000)
-  applyHsCalDirect false adaptType.toUInt32
-  let f1 ← vsRd32 false vsForceHcs
-  vsWr32 false vsForceHcs (f1 ||| 0x00000400)
+  if !skip4844 then
+    let u0 ← uniproRd32 false 0x4844
+    uniproWr32 false 0x4844 (u0 ||| 0x8000)
+  if !skipHsCal then
+    applyHsCalDirect false adaptType.toUInt32
+  if !keepFhcClear then
+    let f1 ← vsRd32 false vsForceHcs
+    vsWr32 false vsForceHcs (f1 ||| 0x00000400)
 
   let e1 ← dmeSetRaw false 0x1568 0 g
   let e2 ← dmeSetRaw false 0x1583 0 g
@@ -1491,32 +1541,52 @@ def setHsGearEx (isQemuVirt : Bool) (targetGear hsSeries pwrMode adaptType : UIn
   if e5 != 0 then return ((0xEB03 : UInt64) <<< 48) ||| ((5 : UInt64) <<< 16) ||| e5.toUInt64
   if e6 != 0 then return ((0xEB03 : UInt64) <<< 48) ||| ((6 : UInt64) <<< 16) ||| e6.toUInt64
   if e7 != 0 then return ((0xEB03 : UInt64) <<< 48) ||| ((7 : UInt64) <<< 16) ||| e7.toUInt64
-  let _ ← dmeSetRaw false 0x15D4 0 adaptType
-  let _ ← dmeSetRaw false 0x2041 0 0x1F80
-  let _ ← dmeSetRaw false 0x2042 0 0x6E40
-  let _ ← dmeSetRaw false 0x2043 0 0x4EC0
-  let _ ← dmeSetRaw false 0x15B0 0 0x2EE0
-  let _ ← dmeSetRaw false 0x15B1 0 0x7D00
-  let _ ← dmeSetRaw false 0x15B2 0 0x3E80
+  if setLccZero then
+    let _ ← dmeSetRaw false 0x155E 0 0
+  if !skipHsCal then
+    let e8  ← dmeSetRaw false 0x15D4 0 adaptType
+    let e9  ← dmeSetRaw false 0x2041 0 0x1F80
+    let e10 ← dmeSetRaw false 0x2042 0 0x6E40
+    let e11 ← dmeSetRaw false 0x2043 0 0x4EC0
+    let e12 ← dmeSetRaw false 0x15B0 0 0x2EE0
+    let e13 ← dmeSetRaw false 0x15B1 0 0x7D00
+    let e14 ← dmeSetRaw false 0x15B2 0 0x3E80
+    if e8  != 0 then return ((0xEB07 : UInt64) <<< 48) ||| ((1 : UInt64) <<< 16) ||| e8.toUInt64
+    if e9  != 0 then return ((0xEB07 : UInt64) <<< 48) ||| ((2 : UInt64) <<< 16) ||| e9.toUInt64
+    if e10 != 0 then return ((0xEB07 : UInt64) <<< 48) ||| ((3 : UInt64) <<< 16) ||| e10.toUInt64
+    if e11 != 0 then return ((0xEB07 : UInt64) <<< 48) ||| ((4 : UInt64) <<< 16) ||| e11.toUInt64
+    if e12 != 0 then return ((0xEB07 : UInt64) <<< 48) ||| ((5 : UInt64) <<< 16) ||| e12.toUInt64
+    if e13 != 0 then return ((0xEB07 : UInt64) <<< 48) ||| ((6 : UInt64) <<< 16) ||| e13.toUInt64
+    if e14 != 0 then return ((0xEB07 : UInt64) <<< 48) ||| ((7 : UInt64) <<< 16) ||| e14.toUInt64
+  else if targetGear >= 4 then
+    let e8 ← dmeSetRaw false 0x15D4 0 adaptType
+    if e8 != 0 then return ((0xEB07 : UInt64) <<< 48) ||| ((1 : UInt64) <<< 16) ||| e8.toUInt64
 
+  -- Clear stale UIC error latches before triggering PA_PWRMODE
+  let _ ← hciRd32 false regUecpa
+  let _ ← hciRd32 false regUecdl
+  let _ ← hciRd32 false regUecn
+  let _ ← hciRd32 false regUect
+  let _ ← hciRd32 false regUecdme
   hciWr32 false regIs 0x00000014
   let ep ← dmeSetRaw false 0x1571 0 pwrMode
   if ep != 0 then return ((0xEB04 : UInt64) <<< 48) ||| ep.toUInt64
-  let upmsOk ← pollIsBits false 0x00000010 100000
+  let _ ← pollHciMaskAny false regIs.toUInt32 0x00000014 25000
   let isReg  ← hciRd32 false regIs
   let hcs    ← hciRd32 false regHcs
   hciWr32 false regIs 0x00000014
   let upmcrs : UInt64 := (hcs.toUInt64 >>> 8) &&& 0x7
-  if !upmsOk || upmcrs != 1 then
+  if (isReg &&& 0x10) == 0 || upmcrs != 1 then
     return ((0xEB05 : UInt64) <<< 48) ||| (upmcrs <<< 32) |||
            ((isReg.toUInt64 &&& 0xFFFF) <<< 16) ||| (hcs.toUInt64 &&& 0xFFFF)
 
-  let txAct ← uniproRd32 false 0x3180
-  let rxAct ← uniproRd32 false 0x3200
   let f2 ← vsRd32 false vsForceHcs
   vsWr32 false vsForceHcs (f2 &&& 0xFFFFFBDF)
-  let f3 ← vsRd32 false vsForceHcs
-  vsWr32 false vsForceHcs (f3 ||| 0x00000400)
+  let txAct ← uniproRd32 false 0x3180
+  let rxAct ← uniproRd32 false 0x3200
+  if !keepFhcClear then
+    let f3 ← vsRd32 false vsForceHcs
+    vsWr32 false vsForceHcs (f3 ||| 0x00000400)
   if txAct == 0 || txAct != rxAct then
     return ((0xEB06 : UInt64) <<< 48) ||| ((txAct.toUInt64 &&& 0xFFFF) <<< 16) ||| (rxAct.toUInt64 &&& 0xFFFF)
 
@@ -1525,6 +1595,9 @@ def setHsGearEx (isQemuVirt : Bool) (targetGear hsSeries pwrMode adaptType : UIn
   let curPwr ← dmeGet false 0x1571 0
   return ((1 : UInt64) <<< 63) ||| (upmcrs <<< 48) ||| (txL <<< 40) ||| (rxL <<< 32) |||
          ((curPwr &&& 0xFF) <<< 16) ||| ((curTxG &&& 0xFF) <<< 8) ||| (curRxG &&& 0xFF)
+
+def setHsGearEx (isQemuVirt : Bool) (targetGear hsSeries pwrMode adaptType : UInt64) : BaseIO UInt64 :=
+  setHsGearFlagged isQemuVirt targetGear hsSeries pwrMode adaptType 1
 
 def setHsGear (isQemuVirt : Bool) (targetGear hsSeries pwrMode : UInt64) : BaseIO UInt64 :=
   let adaptType : UInt64 := if targetGear >= 4 then 1 else 3
@@ -1604,21 +1677,25 @@ def promoteHsGearDiag (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (refBufPa
   let refHash ← Hal.fnv1a64Mem refBufPa (4 * ufsBlockSize).toNat
   let maxRxR ← dmeGet false 0x1587 0
   let maxG := if (maxRxR >>> 32) == 1 then maxRxR &&& 0xFF else 0
+  let snap ← snapshotState false
   let bref ← queryReadAttr false arena 0x0A
-  let rsel ← vsRd32 false 0x108
-  let p140 ← pmaRd32 false 0x140
   let mut diag := "max=" ++ Nat.repr maxG.toNat ++
-    " bref=" ++ Console.hex64Str (bref &&& 0xFFFFFFFF) ++
-    " rs=" ++ Console.hex64Str rsel.toUInt64 ++
-    " p140=" ++ Console.hex64Str p140.toUInt64
-  let cands : List (UInt64 × UInt64 × UInt64 × UInt64) :=
-    [(4, 2, 0x11, 1), (3, 2, 0x11, 3), (3, 1, 0x11, 3), (1, 2, 0x11, 3), (1, 1, 0x11, 3), (1, 1, 0x44, 3)]
-  for (gear, ser, pwr, adapt) in cands do
+    " bref=" ++ Console.hex64Str (bref &&& 0xFFFFFFFF) ++ " " ++ snap
+  let cands : List (UInt64 × UInt64 × UInt64 × UInt64 × UInt64) :=
+    [ (4, 2, 0x11, 1, 3)
+    , (4, 2, 0x11, 1, 1)
+    , (3, 2, 0x11, 3, 3)
+    , (3, 2, 0x11, 3, 7)
+    , (1, 2, 0x11, 3, 7)
+    , (1, 1, 0x44, 3, 7)
+    , (3, 2, 0x11, 3, 11)
+    ]
+  for (gear, ser, pwr, adapt, flags) in cands do
     if gear <= maxG then
-      let gr ← setHsGearEx false gear ser pwr adapt
+      let gr ← setHsGearFlagged false gear ser pwr adapt flags
       let tag := " g" ++ Nat.repr gear.toNat ++ "s" ++ Nat.repr ser.toNat ++
-        (if pwr == 0x44 then "a" else "") ++ "="
-      if (gr >>> 63) == 1 then
+        (if pwr == 0x44 then "a" else "") ++ "f" ++ Nat.repr flags.toNat ++ "="
+      if (gr >>> 48) == 0x8001 then
         let nop ← nopPingProbe arena
         if (nop >>> 32) == 1 then
           Hal.memzero refBufPa (4 * ufsBlockSize)
@@ -1650,7 +1727,15 @@ def promoteHsGearDiag (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (refBufPa
       else
         let uecPa ← hciRd32 false regUecpa
         let uecDl ← hciRd32 false regUecdl
-        diag := diag ++ tag ++ Console.hex64Str gr ++ "(pa:" ++ Console.hex64Str uecPa.toUInt64 ++ ",dl:" ++ Console.hex64Str uecDl.toUInt64 ++ ")"
+        let uecN  ← hciRd32 false regUecn
+        let uecT  ← hciRd32 false regUect
+        let uecD  ← hciRd32 false regUecdme
+        diag := diag ++ tag ++ Console.hex64Str gr ++
+          "(pa:" ++ Console.hex64Str uecPa.toUInt64 ++
+          ",dl:" ++ Console.hex64Str uecDl.toUInt64 ++
+          ",n:" ++ Console.hex64Str uecN.toUInt64 ++
+          ",t:" ++ Console.hex64Str uecT.toUInt64 ++
+          ",d:" ++ Console.hex64Str uecD.toUInt64 ++ ")"
       let _ ← ufsWakeAndLinkup false
       let _ ← nopPing false arena
       let _ ← deviceInit false arena

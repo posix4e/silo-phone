@@ -1516,16 +1516,19 @@ def setHsGearFlagged (isQemuVirt : Bool) (targetGear hsSeries pwrMode adaptType 
   let skipHsCal := (flags &&& 4) != 0
   let setLccZero := (flags &&& 8) != 0
   let enableIe := (flags &&& 16) != 0
+  let zeroFhc := (flags &&& 32) != 0
 
   let f0 ← vsRd32 false vsForceHcs
-  if !skip4844 || !skipHsCal || keepFhcClear then
+  if zeroFhc then
+    vsWr32 false vsForceHcs 0
+  else if !skip4844 || !skipHsCal || keepFhcClear then
     vsWr32 false vsForceHcs (f0 &&& 0xFFFFFBDF)
   if !skip4844 then
     let u0 ← uniproRd32 false 0x4844
     uniproWr32 false 0x4844 (u0 ||| 0x8000)
   if !skipHsCal then
     applyHsCalDirect false adaptType.toUInt32
-  if !keepFhcClear && (!skip4844 || !skipHsCal) then
+  if !zeroFhc && !keepFhcClear && (!skip4844 || !skipHsCal) then
     vsWr32 false vsForceHcs (f0 ||| 0x00000400)
   if enableIe then
     let ie0 ← hciRd32 false regIe
@@ -1607,6 +1610,36 @@ def setHsGear (isQemuVirt : Bool) (targetGear hsSeries pwrMode : UInt64) : BaseI
   let adaptType : UInt64 := if targetGear >= 4 then 1 else 3
   setHsGearEx isQemuVirt targetGear hsSeries pwrMode adaptType
 
+private def tryPwmGear (arena : @& Hal.UfsDmaArena)
+    (refBufPa refHash gear pwrMode lanes : UInt64) : BaseIO UInt64 := do
+  let fh ← vsRd32 false vsForceHcs
+  vsWr32 false vsForceHcs (fh &&& 0xFFFFFBDF)
+  let _ ← dmeSetRaw false 0x1568 0 gear
+  let _ ← dmeSetRaw false 0x1583 0 gear
+  let _ ← dmeSetRaw false 0x1569 0 0
+  let _ ← dmeSetRaw false 0x1584 0 0
+  let _ ← dmeSetRaw false 0x1560 0 lanes
+  let _ ← dmeSetRaw false 0x1580 0 lanes
+  hciWr32 false regIs 0x00000014
+  let ep ← dmeSetRaw false 0x1571 0 pwrMode
+  let upmsOk ← pollIsBits false 0x00000010 200000
+  let hcs ← hciRd32 false regHcs
+  hciWr32 false regIs 0x00000014
+  let upmcrs := (hcs.toUInt64 >>> 8) &&& 0x7
+  if ep == 0 && upmsOk && upmcrs == 1 && ((← nopPing false arena) >>> 32) == 1 then
+    Hal.memzero refBufPa (4 * ufsBlockSize)
+    let rd ← readBlocks false arena refBufPa 0 1 4
+    if (rd >>> 32) == 1 && ((rd >>> 8) &&& 0xFF) == 0 && ((rd >>> 16) &&& 0xFF) == 0 then
+      if (← Hal.fnv1a64Mem refBufPa (4 * ufsBlockSize).toNat) == refHash then
+        let curTxG ← dmeGet false 0x1568 0
+        let g := if (curTxG >>> 32) == 1 then curTxG &&& 0xFF else gear
+        return ((1 : UInt64) <<< 63) ||| (upmcrs <<< 48) ||| (lanes <<< 40) |||
+               (lanes <<< 32) ||| ((pwrMode &&& 0xFF) <<< 16) ||| (g <<< 8) ||| g
+  let _ ← ufsWakeAndLinkup false
+  let _ ← nopPing false arena
+  let _ ← deviceInit false arena
+  return 0
+
 private def enablePwm2Lane (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     (refBufPa refHash : UInt64) : BaseIO UInt64 := do
   if isQemuVirt then return 0
@@ -1617,30 +1650,17 @@ private def enablePwm2Lane (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
   let minL := fun a b => if a < b then a else b
   let lanes := minL (minL (r1 &&& 0xFF) (r2 &&& 0xFF)) (minL (r3 &&& 0xFF) (r4 &&& 0xFF))
   if lanes < 2 then return 0
-  let fh ← vsRd32 false vsForceHcs
-  vsWr32 false vsForceHcs (fh &&& 0xFFFFFBDF)
-  let _ ← dmeSetRaw false 0x1568 0 1
-  let _ ← dmeSetRaw false 0x1583 0 1
-  let _ ← dmeSetRaw false 0x1569 0 0
-  let _ ← dmeSetRaw false 0x1584 0 0
-  let _ ← dmeSetRaw false 0x1560 0 2
-  let _ ← dmeSetRaw false 0x1580 0 2
-  hciWr32 false regIs 0x00000014
-  let ep ← dmeSetRaw false 0x1571 0 0x55
-  let upmsOk ← pollIsBits false 0x00000010 400000
-  let hcs ← hciRd32 false regHcs
-  hciWr32 false regIs 0x00000014
-  let upmcrs := (hcs.toUInt64 >>> 8) &&& 0x7
-  if ep == 0 && upmsOk && upmcrs == 1 && ((← nopPing false arena) >>> 32) == 1 then
-    Hal.memzero refBufPa (4 * ufsBlockSize)
-    let rd ← readBlocks false arena refBufPa 0 1 4
-    if (rd >>> 32) == 1 && ((rd >>> 8) &&& 0xFF) == 0 && ((rd >>> 16) &&& 0xFF) == 0 then
-      if (← Hal.fnv1a64Mem refBufPa (4 * ufsBlockSize).toNat) == refHash then
-        return ((1 : UInt64) <<< 63) ||| (upmcrs <<< 48) ||| ((2 : UInt64) <<< 40) |||
-               ((2 : UInt64) <<< 32) ||| ((0x55 : UInt64) <<< 16) ||| 0x0101
-  let _ ← ufsWakeAndLinkup false
-  let _ ← nopPing false arena
-  let _ ← deviceInit false arena
+  let locPwmR ← dmeGet false 0x1586 0
+  let peerPwmR ← dmePeerGet false 0x1586 0
+  let locMax := if (locPwmR >>> 32) == 1 && (locPwmR &&& 0xFF) >= 1 then locPwmR &&& 0xFF else 1
+  let maxPwm :=
+    if (peerPwmR >>> 32) == 1 && (peerPwmR &&& 0xFF) >= 1 then
+      minL locMax (peerPwmR &&& 0xFF)
+    else locMax
+  for g in [7, 6, 5, 4, 3, 2, 1] do
+    if g.toUInt64 <= maxPwm then
+      let res ← tryPwmGear arena refBufPa refHash g.toUInt64 0x55 2
+      if (res >>> 48) == 0x8001 then return res
   return 0
 
 private def nopPingProbe (arena : @& Hal.UfsDmaArena) : BaseIO UInt64 := do
@@ -1681,18 +1701,20 @@ def promoteHsGearDiag (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (refBufPa
   let refHash ← Hal.fnv1a64Mem refBufPa (4 * ufsBlockSize).toNat
   let maxRxR ← dmeGet false 0x1587 0
   let maxG := if (maxRxR >>> 32) == 1 then maxRxR &&& 0xFF else 0
+  let maxPwmR ← dmeGet false 0x1586 0
+  let prePmax ← dmePeerGet false 0x1587 0
   let snap ← snapshotState false
   let bref ← queryReadAttr false arena 0x0A
   let mut diag := "max=" ++ Nat.repr maxG.toNat ++
+    " mpwm=" ++ Console.hex64Str (maxPwmR &&& 0xFFFF) ++
+    " ppmax=" ++ Console.hex64Str prePmax ++
     " bref=" ++ Console.hex64Str (bref &&& 0xFFFFFFFF) ++ " " ++ snap
   let cands : List (UInt64 × UInt64 × UInt64 × UInt64 × UInt64) :=
-    [ (4, 2, 0x11, 1, 6)
-    , (3, 2, 0x11, 3, 6)
-    , (3, 2, 0x11, 3, 2)
-    , (3, 2, 0x11, 3, 14)
-    , (1, 2, 0x11, 3, 6)
-    , (1, 1, 0x44, 3, 6)
-    , (3, 2, 0x11, 3, 22)
+    [ (4, 2, 0x11, 1, 38)
+    , (3, 2, 0x11, 3, 38)
+    , (3, 2, 0x11, 3, 34)
+    , (1, 1, 0x44, 3, 38)
+    , (3, 2, 0x11, 3, 54)
     ]
   let mut didPost := false
   for (gear, ser, pwr, adapt, flags) in cands do

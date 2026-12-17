@@ -371,6 +371,18 @@ private def builtinPolicies : List AppPolicy :=
   , { appId := "dev.silo.netguest"
       allowedCapMask64 := ((1 : UInt64) <<< 7) ||| ((1 : UInt64) <<< 8) ||| ((1 : UInt64) <<< 9)
       httpOrigins := [] }
+  , { appId := "dev.silo.voiceguest"
+      allowedCapMask64 := ((1 : UInt64) <<< 7) ||| ((1 : UInt64) <<< 8) ||| ((1 : UInt64) <<< 9) ||| ((1 : UInt64) <<< 10)
+      httpOrigins := [] }
+  , { appId := "dev.silo.driver.wifi"
+      allowedCapMask64 := ((1 : UInt64) <<< 3) ||| ((1 : UInt64) <<< 7) ||| ((1 : UInt64) <<< 8)
+      httpOrigins := [] }
+  , { appId := "dev.silo.driver.modem"
+      allowedCapMask64 := ((1 : UInt64) <<< 7) ||| ((1 : UInt64) <<< 8)
+      httpOrigins := [] }
+  , { appId := "dev.silo.media"
+      allowedCapMask64 := ((1 : UInt64) <<< 8) ||| ((1 : UInt64) <<< 11) ||| ((1 : UInt64) <<< 12)
+      httpOrigins := [] }
   , { appId := "test.silo.capbroker"
       allowedCapMask64 := allBrokerMask64 ||| ((1 : UInt64) <<< 0)
       httpOrigins := [] }
@@ -413,6 +425,7 @@ structure BrokerState where
   wRef?         : Option (IO.Ref WifiKexec.WdevState) := none
   manifest?     : Option DecodedManifest := none
   effectiveMask : UInt64 := 0
+  vmidManifests : List (UInt64 × DecodedManifest × UInt64) := []
   policies      : List AppPolicy := builtinPolicies
   clockAnchor   : ClockAnchor := {}
   mockHttpFn?   : Option MockHttpFn := none
@@ -704,6 +717,28 @@ def installManifestIfPresent (basePa manOff manLen : UInt64) : BaseIO Bool := do
     return true
   return (← installManifestFromMem basePa manOff manLen).isSome
 
+def installManifestForVmid (vmid basePa manOff manLen : UInt64) : BaseIO (Option DecodedManifest) := do
+  if basePa == 0 || manLen < 32 || manLen > 16384 then return none
+  let ba ← Hal.readBytes (basePa + manOff) manLen.toUInt32
+  match decodeManifest ba with
+  | none => return none
+  | some m =>
+    let st ← brokerRef.get
+    let pol := findPolicy st.policies m.appId
+    let eff := m.capMask64 &&& pol.allowedCapMask64
+    let rest := st.vmidManifests.filter fun (v, _, _) => v != vmid
+    brokerRef.set { st with vmidManifests := (vmid, m, eff) :: rest }
+    return some m
+
+def clearVmidManifests : BaseIO Unit := do
+  brokerRef.modify fun st => { st with vmidManifests := [] }
+
+def getStoreAndDrbg : BaseIO (Option (IO.Ref VaultStore.Store × IO.Ref UInt64)) := do
+  let st ← brokerRef.get
+  match st.storeRef?, st.drbgCtrRef? with
+  | some sr, some cr => return some (sr, cr)
+  | _, _ => return none
+
 def initContext (sharedBase guestBase scratchBase : UInt64) (isQemuVirt isStallion : Bool)
     (storeRef? : Option (IO.Ref VaultStore.Store) := none)
     (wRef? : Option (IO.Ref WifiKexec.WdevState) := none) : BaseIO Unit := do
@@ -739,16 +774,29 @@ def initContext (sharedBase guestBase scratchBase : UInt64) (isQemuVirt isStalli
   WifiKexec.manifestInstallHookRef.set installManifestIfPresent
 
 def getActiveAppId : BaseIO String := do
-  match (← brokerRef.get).manifest? with
+  let st ← brokerRef.get
+  let curVmid := ((← Hal.rdVttbr) >>> 48) &&& 0xFF
+  if curVmid != 0 then
+    if let some (_, m, _) := st.vmidManifests.find? fun (v, _, _) => v == curVmid then
+      return m.appId
+  match st.manifest? with
   | some m => return m.appId
   | none => return ""
 
 def isCapabilityAllowed (capName : String) : BaseIO Bool := do
   let st ← brokerRef.get
-  let some m := st.manifest? | return false
+  let curVmid := ((← Hal.rdVttbr) >>> 48) &&& 0xFF
+  let (m?, effMask) :=
+    if curVmid != 0 then
+      match st.vmidManifests.find? fun (v, _, _) => v == curVmid with
+      | some (_, m, eff) => (some m, eff)
+      | none => (st.manifest?, st.effectiveMask)
+    else
+      (st.manifest?, st.effectiveMask)
+  let some m := m? | return false
   let some bit := bitOfCapability? capName | return false
   if bit >= 64 then return false
-  if ((st.effectiveMask >>> bit.toUInt64) &&& 1) == 0 then return false
+  if ((effMask >>> bit.toUInt64) &&& 1) == 0 then return false
   return m.uses.any fun u => coversUse u capName
 
 /-! ## 7. Capability Family Handlers -/

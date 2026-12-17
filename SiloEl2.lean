@@ -31,5 +31,6 @@ import SiloEl2.NvConfig
 import SiloEl2.CapJson
 import SiloEl2.CapBroker
 import SiloEl2.ServiceHvcs
+import SiloEl2.ServiceManager
 import SiloEl2.CrashDump
 import SiloEl2.Core

@@ -166,6 +166,7 @@ build_guest() {
 
   python3 "$ROOT_DIR/tools/pack_silo_el1.py" \
     --bin "$bin_out" \
+    --elf "$elf_out" \
     --out "$img_out" \
     --app-id "$app_id" \
     --uses "$uses"

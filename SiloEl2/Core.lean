@@ -13,21 +13,22 @@ import SiloEl2.Ufs
 import SiloEl2.Ext4
 import SiloEl2.WifiS2mpu
 import SiloEl2.WifiPcie
-import SiloEl2.Stage2
 import SiloEl2.Scheduler
-import SiloEl2.Vault
-import SiloEl2.WifiKexec
 import SiloEl2.ModemPcie
 import SiloEl2.TrustyTipc
+import SiloEl2.SecElem
+import SiloEl2.KeyBackend
 import SiloEl2.Aoc
 import SiloEl2.Audio
 import SiloEl2.AudioRing
+import SiloEl2.Bluetooth
 import SiloEl2.CameraHw
 import SiloEl2.CameraCsis
 import SiloEl2.CameraRing
 import SiloEl2.NvConfig
 import SiloEl2.CapBroker
 import SiloEl2.ServiceHvcs
+import SiloEl2.ServiceManager
 import SiloEl2.CrashDump
 
 /-! Top-Level 3-Layer Pure Lean 4 Silo EL2 Core (`silo_el2_lean_main`, `silo_el2_lean_trap`). -/
@@ -475,7 +476,7 @@ private def fmtOptSpan (opt : Option (UInt64 × UInt64)) : String :=
 
 private def runLiveUfsProbe (_scratchBase : UInt64) (isStallion : Bool) : BaseIO String := do
   let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
-    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 2
+    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
   let ufsArena := Hal.mkUfsDmaArena 0x84400000
   let cap ← Ufs.probeCaps false
   let st ← Ufs.probeStatus false
@@ -589,7 +590,7 @@ private def runLiveAudioAocProbe (_scratchBase : UInt64) (_isStallion : Bool) : 
     " cid=" ++ Console.hex64Str cid00.toUInt64 ++ "/" ++ Console.hex64Str cid10.toUInt64 ++
     " rsv=" ++ Console.hex64Str rsv0.toUInt64 ++ "/" ++ Console.hex64Str ipc0.toUInt64 ++ "\n"
   let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
-    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 2
+    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
   let ufsArena := Hal.mkUfsDmaArena 0x84400000
   let _ ← Ufs.ufsWakeAndLinkup false
   let _ ← Ufs.nopPing false ufsArena
@@ -663,15 +664,18 @@ private def runLiveAudioDump (scratchBase : UInt64) (isStallion : Bool) (sub : U
   else
     return ("AUDIO_CMD ERR unknown_sub\n", ByteArray.emptyWithCapacity 0)
 
-private def runLivePcieProbe (_scratchBase : UInt64) : BaseIO String := do
+private def runLivePcieProbe (scratchBase : UInt64) : BaseIO String := do
   let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
-    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 2
+    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
+  let s2p ← WifiS2mpu.probeHsi2S2mpu false
+  WifiS2mpu.logS2mpuStatus scratchBase s2p
   let bus := WifiPcie.mkStallionPcie1Bus ()
   let pwr ← WifiPcie.pcie1Powerup false bus
   let bars ← if (pwr >>> 32) != 0 then WifiPcie.pcie1EnumBars false bus else pure 0
   let bp ← if (bars >>> 32) != 0 then WifiPcie.bcmProbeBackplane false bus else pure 0
   let erom ← if (bp >>> 32) != 0 then WifiPcie.bcmProbeErom false bus else pure 0
-  return "PCIE1 pwr=" ++ Console.hex64Str pwr ++ " bars=" ++ Console.hex64Str bars ++
+  return "PCIE1 s2hsi2=" ++ Console.hex64Str s2p ++
+    " pwr=" ++ Console.hex64Str pwr ++ " bars=" ++ Console.hex64Str bars ++
     " bp=" ++ Console.hex64Str bp ++ " erom=" ++ Console.hex64Str erom ++ "\n"
 
 private def handlePowerSleepToggle (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
@@ -694,12 +698,109 @@ private def handlePowerSleepToggle (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouch
       Oled.drawBootDashboard ctx.fb ctx.boardTag ctx.pinGateOk true ctx.ufsCap ctx.pcieWord ctx.touchWord ctx.usbProbe "SILO EL2 WAKE"
   return "SLEEP=" ++ (if sleeping then "1" else "0") ++ " idle=evnt_wfe\n"
 
+private def runLiveHardwareDiagProbe : BaseIO String := do
+  -- 1. S2MPU_HSI2 (SError-guarded read-only probe)
+  let s2Line ← do
+    if (← Hal.probeRd32 WifiS2mpu.s2mpuHsi2Base) == 0xDEADFA17 then
+      pure "S2MPU_HSI2 : ERR(mmio_unmapped)\n"
+    else
+      let w ← WifiS2mpu.probeHsi2S2mpu false
+      let ver := (w >>> 48) &&& 0xFFFF
+      let prot := (w >>> 40) &&& 0xFF
+      let flt := (w >>> 32) &&& 0xFF
+      let nctx := (w >>> 24) &&& 0xF
+      let l1v1 := (w >>> 16) &&& 0xFF
+      let l1v0 := (w >>> 8) &&& 0xFF
+      pure ("S2MPU_HSI2 : word=" ++ Console.hex64Str w ++
+        " ver=" ++ Console.hex64Str ver ++
+        " protEn=" ++ Console.hex64Str prot ++
+        " fault=" ++ Console.hex64Str flt ++
+        " nctx=" ++ Nat.repr nctx.toNat ++
+        " l1v1=" ++ Console.hex64Str l1v1 ++
+        " l1v0=" ++ Console.hex64Str l1v0 ++ "\n")
+
+  -- 2. Trusty KeyMint + KeyBackend create/public/agree/sign/delete smoke check (cleaned up immediately)
+  let kmLine ← do
+    match ← CapBroker.getStoreAndDrbg with
+    | none => pure "KEYMINT    : ERR(no_vault_store)\n"
+    | some (sr, ctrRef) =>
+      let trVer ← Hal.smc4Allowlisted false 0xBC00000B 5 0 0
+      let trustyAvail := trVer != 0 && trVer != 0xFFFFFFFFFFFFFFFF
+      let cfg : KeyBackend.BackendConfig := {
+        isQemuVirt := false
+        useTrusty := trustyAvail
+        useStrongbox := false
+        drbgCtrRef := ctrRef
+        storeRef := sr
+      }
+      let hsStr ←
+        if trustyAvail then
+          match ← KeyBackend.kmHandshake cfg with
+          | some (vMaj, vMin, vKm) =>
+            pure ("ok(api=" ++ Nat.repr vMaj.toNat ++ "." ++ Nat.repr vMin.toNat ++
+              ",km=" ++ Nat.repr vKm.toNat ++ ")")
+          | none => pure "UNSUP"
+        else pure "UNSUP"
+      let probeApp := "__diag_probe__"
+      let probeKey := "k0"
+      let smokeStr ← do
+        match ← KeyBackend.create cfg probeApp probeKey .unlocked .preferred with
+        | .error _ => pure "ERR(create)"
+        | .ok ki =>
+          let pubOk ← match ← KeyBackend.publicKey cfg probeApp probeKey with
+            | .ok p => pure (p.size == 65)
+            | .error _ => pure false
+          let agreeOk ← match ← KeyBackend.agree cfg probeApp probeKey ki.pub65 with
+            | .ok ss => pure (ss.size == 32)
+            | .error _ => pure false
+          let dig := ByteArray.mk (Array.replicate 32 0x3C)
+          let signOk ← match ← KeyBackend.sign cfg probeApp probeKey (.digest32 dig) with
+            | .ok sig => pure (sig.size == 64 && KeyBackend.p256VerifyDigest ki.pub65 dig sig)
+            | .error _ => pure false
+          let delOk ← match ← KeyBackend.delete cfg probeApp probeKey with
+            | .ok d => pure d
+            | .error _ => pure false
+          pure ((if pubOk && agreeOk && signOk && delOk then "PASS" else "FAIL") ++
+            "(pub=" ++ (if pubOk then "1" else "0") ++
+            ",ecdh=" ++ (if agreeOk then "1" else "0") ++
+            ",ecdsa=" ++ (if signOk then "1" else "0") ++
+            ",del=" ++ (if delOk then "1" else "0") ++ ")")
+      pure ("KEYMINT    : trusty=" ++ Console.hex64Str trVer ++ " hs=" ++ hsStr ++ " smoke=" ++ smokeStr ++ "\n")
+
+  -- 3. Titan M2 / SecElem (SError-guarded read-only GSA + ST54L GET CHALLENGE TRNG probe)
+  let eseLine ← do
+    let gsaStr ←
+      if (← Hal.probeRd32 SecElem.gsaMboxBase) == 0xDEADFA17 then pure "UNSUP"
+      else pure (Console.hex64Str (← SecElem.gsaProbeSafe))
+    let trngStr ← match ← SecElem.readTrng48Safe false with
+      | some t => pure ("OK(" ++ Console.hex64Str t ++ ")")
+      | none   => pure "UNSUP"
+    pure ("TITAN_M2   : gsa=" ++ gsaStr ++ " st54l_trng=" ++ trngStr ++ "\n")
+
+  -- 4. Bluetooth (non-blocking read-only HCI UART state probe)
+  let btLine ← do
+    let st ← Bluetooth.bleState false
+    let nm := match st with
+      | .poweredOn    => "poweredOn"
+      | .poweredOff   => "poweredOff"
+      | .unauthorized => "unauthorized"
+      | .resetting    => "resetting"
+      | .unsupported  => "unsupported"
+      | .unknown      => "unknown"
+    pure ("BLUETOOTH  : state=" ++ nm ++ "\n")
+
+  -- 5. Live 5 Service Guest VMIDs + W^X (hasAnyRwxPte == false) audit
+  let svcAudit ← ServiceManager.auditSummary
+  return "=== SILO LIVE HW DIAG ('T') ===\n" ++ s2Line ++ kmLine ++ eseLine ++ btLine ++ svcAudit
+
 private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     (_usbArena : @& Hal.UsbDmaArena) (touchCrcMode : UInt64) (touchOnline : Bool) (c : UInt8) : BaseIO String := do
   if c == 0x4D then -- 'M'
     let curLen ← ctx.stagedLenRef.get
     let line ← runStagedEl1 ctx.scratchBase ctx.sharedBase ctx.guestBase curLen
     return "MIRAGE len=" ++ Nat.repr curLen.toNat ++ " out=" ++ line ++ "\n"
+  else if c == 0x54 then -- 'T': live hardware + service guest W^X diagnostic probe
+    runLiveHardwareDiagProbe
   else if c == 0x75 then -- 'u'
     runLiveUfsProbe ctx.scratchBase ctx.isStallion
   else if c == 0x77 then -- 'w'
@@ -712,13 +813,16 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
   else if c == 0x6D then -- 'm': read-only S2MPU_HSI1 / PCIe0 modem probe
     let armed ← ModemPcie.isModemArmedForDoorbell false
     return "MODEM HSI1 armed=" ++ (if armed then "1" else "0") ++ "\n"
-  else if c == 0x61 then -- 'a'
-    listAocServicesSummary
+  else if c == 0x61 then -- 'a': AoC services + VoiceGuest AudioRing status
+    let aocStr ← listAocServicesSummary
+    let audOpen ← AudioRing.isStreamOpen
+    let vStr ← ServiceManager.dispatchVoiceCmd 6 "audio_status"
+    return aocStr ++ "AUDIO_RING open=" ++ (if audOpen then "1" else "0") ++ " | " ++ vStr
   else if c == 0x41 then -- 'A': read-only AoC/Audio/UFS firmware probe
     runLiveAudioAocProbe ctx.scratchBase ctx.isStallion
   else if c == 0x67 then -- 'g': read-only GPT dump
     let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
-      (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 2
+      (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
     let ufsArena := Hal.mkUfsDmaArena 0x84400000
     let _ ← Ufs.ufsWakeAndLinkup false
     let _ ← Ufs.nopPing false ufsArena
@@ -738,21 +842,38 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
     Oled.sleepScreen ctx.fb
     Power.psciSystemOff false
     return "POWEROFF\n"
-  else if c == 0x57 || c == 0x53 || c == 0x44 || c == 0x42 || c == 0x62 ||
-          c == 0x63 || c == 0x72 || c == 0x52 || c == 0x6B || c == 0x43 then
-    return "[EL2] protocol offloaded to isolated EL1 service guest\n"
+  else if c == 0x57 then -- 'W': Wi-Fi boot/bringup via WifiDriverGuest (VMID 4)
+    ServiceManager.dispatchWifiCmd 2 "boot"
+  else if c == 0x53 then -- 'S': Wi-Fi EScan/status via WifiDriverGuest (VMID 4)
+    ServiceManager.dispatchWifiCmd 3 "escan"
+  else if c == 0x44 then -- 'D': DHCP renew/status via NetTls (VMID 2)
+    ServiceManager.dispatchNetCmd 3 "dhcp"
+  else if c == 0x42 then -- 'B': Beeper sync via NetTls (VMID 2)
+    ServiceManager.dispatchNetCmd 4 "beeper_sync"
+  else if c == 0x62 then -- 'b': Beeper poll via NetTls (VMID 2)
+    ServiceManager.dispatchNetCmd 5 "beeper_poll"
+  else if c == 0x63 then -- 'c': Modem bringup/status via ModemDriverGuest (VMID 5)
+    ServiceManager.dispatchModemCmd 1 "bringup"
+  else if c == 0x43 then -- 'C': Camera preview/status via MediaGuest (VMID 6, NEON)
+    ServiceManager.dispatchMediaCmd 0 "preview"
+  else if c == 0x72 then -- 'r': SIP register via VoiceGuest (VMID 3)
+    ServiceManager.dispatchVoiceCmd 3 "sip_reg"
+  else if c == 0x52 then -- 'R': SIP call via VoiceGuest (VMID 3)
+    ServiceManager.dispatchVoiceCmd 4 "sip_call"
+  else if c == 0x6B then -- 'k': SIP hangup via VoiceGuest (VMID 3)
+    ServiceManager.dispatchVoiceCmd 5 "sip_hangup"
   else
     return ""
 
-private def handleBeeperCfg (_ctx : HwDashCtx) (_hostIp : UInt32) (_port : UInt16) (_tok : ByteArray) : BaseIO String :=
-  pure "[EL2] beeper config offloaded to NetGuest/VaultStore\n"
+private def handleBeeperCfg (_ctx : HwDashCtx) (hostIp : UInt32) (port : UInt16) (tok : ByteArray) : BaseIO String :=
+  ServiceManager.dispatchBeeperCfg hostIp port tok
 
-private def handleSipCfg (_ctx : HwDashCtx) (_gwIp : UInt32) (_gwPort : UInt16) : BaseIO String :=
-  pure "[EL2] sip config offloaded to VoiceGuest\n"
+private def handleSipCfg (_ctx : HwDashCtx) (gwIp : UInt32) (gwPort : UInt16) : BaseIO String :=
+  ServiceManager.dispatchSipCfg gwIp gwPort
 
-private def handleBeeperPubCfg (_ctx : HwDashCtx) (_wanIp : UInt32) (_port : UInt16)
-    (_pubHost _pin _tok : ByteArray) : BaseIO String :=
-  pure "[EL2] beeper public config offloaded to NetGuest\n"
+private def handleBeeperPubCfg (_ctx : HwDashCtx) (wanIp : UInt32) (port : UInt16)
+    (pubHost pin tok : ByteArray) : BaseIO String :=
+  ServiceManager.dispatchBeeperPubCfg wanIp port pubHost pin tok
 
 private def handleCamCap (ctx : HwDashCtx) (subcmd : UInt8) : BaseIO (String × Option (UInt64 × UInt64)) := do
   if subcmd == 6 then
@@ -764,18 +885,20 @@ private def handleCamCap (ctx : HwDashCtx) (subcmd : UInt8) : BaseIO (String × 
     if fdtSz <= 64 || fdtSz > 0x200000 then
       return ("FDT DUMP: bad size", none)
     return ("FDT DUMP: bytes=" ++ Nat.repr fdtSz.toNat ++ "\n<DATA>", some (fdtPa, fdtSz))
-  return ("[EL2] camera debayer/capture offloaded to MediaGuest\n", none)
+  let msg ← ServiceManager.dispatchMediaCmd subcmd "capture"
+  return (msg, none)
 
-private def handleSipWanCfg (_ctx : HwDashCtx) (_cfg : Usb.SipWanCfg) : BaseIO String :=
-  pure "[EL2] sip wan config offloaded to VoiceGuest\n"
+private def handleSipWanCfg (_ctx : HwDashCtx) (cfg : Usb.SipWanCfg) : BaseIO String :=
+  ServiceManager.dispatchSipWanCfg cfg
 
-private def handleWifiJoin (_ctx : HwDashCtx) (_devKey : UInt64) (_ssid _psk : ByteArray) : BaseIO String :=
-  pure "[EL2] wifi wpa/dhcp offloaded to WifiDriverGuest + NetGuest\n"
+private def handleWifiJoin (_ctx : HwDashCtx) (devKey : UInt64) (ssid psk : ByteArray) : BaseIO String :=
+  ServiceManager.dispatchWifiJoin devKey ssid psk
 
 private def handlePostHandoffExtra (scratchBase _sharedBase : UInt64) (isStallion : Bool)
     (_wRef : IO.Ref WifiKexec.WdevState) (c : UInt8) : BaseIO String := do
   if c == 0x75 then runLiveUfsProbe scratchBase isStallion
   else if c == 0x77 then runLivePcieProbe scratchBase
+  else if c == 0x54 then runLiveHardwareDiagProbe
   else return ""
 
 private def handlePostHandoffTick (fb : Hal.FbSurface) (isStallion touchOnline : Bool)
@@ -1017,8 +1140,9 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let nvOk ← NvConfig.selfTestNvConfig scratchBase
     let capBrokerOk ← CapBroker.selfTestCapBroker sharedBase guestBase scratchBase
     let svcHvcsOk ← ServiceHvcs.selfTestServiceHvcs scratchBase
+    let svcMgrOk ← ServiceManager.selfTestServiceManager isStallion scratchBase arenaBase sharedBase fb
     let m2bOk := ufsOk && pcieOk && modemPcieOk && tipcOk && aocOk && audOk &&
-      camHwOk && camCsisOk && nvOk && capBrokerOk && svcHvcsOk
+      camHwOk && camCsisOk && nvOk && capBrokerOk && svcHvcsOk && svcMgrOk
     Console.puts scratchBase "QEMU M2B ColdBoot : "
     if m2bOk then Console.println scratchBase "PASS"
     else
@@ -1083,7 +1207,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let cmuHsi2Probe ← Hal.probeRd32 0x13100000
     let pcieWord ←
       if s2Probe != 0xDEADFA17 && cmuHsi2Probe != 0xDEADFA17 then do
-        let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ()) (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 2
+        let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ()) (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
         WifiPcie.wifiProbeSafe false
       else pure 0xDEADFA17
     Console.puts scratchBase "HW ColdBoot Probe : ufsCap="; Console.putHex64 scratchBase ufsCap
@@ -1176,6 +1300,10 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     | none =>
       Console.puts scratchBase "HW NV1 Config     : "
       Console.puts scratchBase (← NvConfig.statusString)
+    let svcStagedOk ← ServiceManager.initAndStageAll false isStallion scratchBase arenaBase sharedBase fb
+    Console.puts scratchBase "HW ServiceMgr     : "
+    Console.println scratchBase (if svcStagedOk then "5/5 STAGED (VMID 2..6, W^X 0-RWX)" else "PARTIAL")
+    Console.puts scratchBase (← ServiceManager.auditSummary)
     if bootEl1FbOk then
       let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
     let onExtraCmd : UInt8 → BaseIO String :=

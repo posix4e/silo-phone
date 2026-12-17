@@ -1135,7 +1135,7 @@ el2_lower_irq_entry:
     add sp, sp, #288
     eret
 
-.section .text.el2_embed, "ax"
+.section .text.el2_embed_el1, "ax"
 .globl el2_hal_embed_el1_start
 el2_hal_embed_el1_start:
     adrp x0, silo_embedded_el1_start
@@ -1148,6 +1148,7 @@ el2_hal_embed_el1_end:
     add  x0, x0, :lo12:silo_embedded_el1_end
     ret
 
+.section .text.el2_embed_winnow, "ax"
 .globl el2_hal_embed_winnow_start
 el2_hal_embed_winnow_start:
     adrp x0, silo_embedded_winnow_start
@@ -1160,7 +1161,72 @@ el2_hal_embed_winnow_end:
     add  x0, x0, :lo12:silo_embedded_winnow_end
     ret
 
-.section .rodata, "a"
+.section .text.el2_embed_net_tls, "ax"
+.globl el2_hal_embed_net_tls_start
+el2_hal_embed_net_tls_start:
+    adrp x0, silo_embedded_net_tls_start
+    add  x0, x0, :lo12:silo_embedded_net_tls_start
+    ret
+
+.globl el2_hal_embed_net_tls_end
+el2_hal_embed_net_tls_end:
+    adrp x0, silo_embedded_net_tls_end
+    add  x0, x0, :lo12:silo_embedded_net_tls_end
+    ret
+
+.section .text.el2_embed_voice, "ax"
+.globl el2_hal_embed_voice_start
+el2_hal_embed_voice_start:
+    adrp x0, silo_embedded_voice_start
+    add  x0, x0, :lo12:silo_embedded_voice_start
+    ret
+
+.globl el2_hal_embed_voice_end
+el2_hal_embed_voice_end:
+    adrp x0, silo_embedded_voice_end
+    add  x0, x0, :lo12:silo_embedded_voice_end
+    ret
+
+.section .text.el2_embed_wifi, "ax"
+.globl el2_hal_embed_wifi_start
+el2_hal_embed_wifi_start:
+    adrp x0, silo_embedded_wifi_start
+    add  x0, x0, :lo12:silo_embedded_wifi_start
+    ret
+
+.globl el2_hal_embed_wifi_end
+el2_hal_embed_wifi_end:
+    adrp x0, silo_embedded_wifi_end
+    add  x0, x0, :lo12:silo_embedded_wifi_end
+    ret
+
+.section .text.el2_embed_modem, "ax"
+.globl el2_hal_embed_modem_start
+el2_hal_embed_modem_start:
+    adrp x0, silo_embedded_modem_start
+    add  x0, x0, :lo12:silo_embedded_modem_start
+    ret
+
+.globl el2_hal_embed_modem_end
+el2_hal_embed_modem_end:
+    adrp x0, silo_embedded_modem_end
+    add  x0, x0, :lo12:silo_embedded_modem_end
+    ret
+
+.section .text.el2_embed_media, "ax"
+.globl el2_hal_embed_media_start
+el2_hal_embed_media_start:
+    adrp x0, silo_embedded_media_start
+    add  x0, x0, :lo12:silo_embedded_media_start
+    ret
+
+.globl el2_hal_embed_media_end
+el2_hal_embed_media_end:
+    adrp x0, silo_embedded_media_end
+    add  x0, x0, :lo12:silo_embedded_media_end
+    ret
+
+.section .rodata.embed_el1, "a"
 .balign 64
 .globl silo_embedded_el1_start
 .globl silo_embedded_el1_end
@@ -1170,6 +1236,7 @@ silo_embedded_el1_start:
 #endif
 silo_embedded_el1_end:
 
+.section .rodata.embed_winnow, "a"
 .balign 64
 .globl silo_embedded_winnow_start
 .globl silo_embedded_winnow_end
@@ -1178,3 +1245,53 @@ silo_embedded_winnow_start:
     .incbin SILO_EMBED_WINNOW_IMG
 #endif
 silo_embedded_winnow_end:
+
+.section .rodata.embed_net_tls, "a"
+.balign 64
+.globl silo_embedded_net_tls_start
+.globl silo_embedded_net_tls_end
+silo_embedded_net_tls_start:
+#ifdef SILO_EMBED_NET_TLS_IMG
+    .incbin SILO_EMBED_NET_TLS_IMG
+#endif
+silo_embedded_net_tls_end:
+
+.section .rodata.embed_voice, "a"
+.balign 64
+.globl silo_embedded_voice_start
+.globl silo_embedded_voice_end
+silo_embedded_voice_start:
+#ifdef SILO_EMBED_VOICE_IMG
+    .incbin SILO_EMBED_VOICE_IMG
+#endif
+silo_embedded_voice_end:
+
+.section .rodata.embed_wifi, "a"
+.balign 64
+.globl silo_embedded_wifi_start
+.globl silo_embedded_wifi_end
+silo_embedded_wifi_start:
+#ifdef SILO_EMBED_WIFI_IMG
+    .incbin SILO_EMBED_WIFI_IMG
+#endif
+silo_embedded_wifi_end:
+
+.section .rodata.embed_modem, "a"
+.balign 64
+.globl silo_embedded_modem_start
+.globl silo_embedded_modem_end
+silo_embedded_modem_start:
+#ifdef SILO_EMBED_MODEM_IMG
+    .incbin SILO_EMBED_MODEM_IMG
+#endif
+silo_embedded_modem_end:
+
+.section .rodata.embed_media, "a"
+.balign 64
+.globl silo_embedded_media_start
+.globl silo_embedded_media_end
+silo_embedded_media_start:
+#ifdef SILO_EMBED_MEDIA_IMG
+    .incbin SILO_EMBED_MEDIA_IMG
+#endif
+silo_embedded_media_end:

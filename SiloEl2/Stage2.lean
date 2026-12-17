@@ -81,6 +81,17 @@ initialize schedTrapHookRef : IO.Ref (Option (UInt64 → UInt64 → UInt64 → B
 def setSchedTrapHook (fn? : Option (UInt64 → UInt64 → UInt64 → BaseIO Bool)) : BaseIO Unit :=
   schedTrapHookRef.set fn?
 
+/-- Per-VMID RAM bounds `(vmid, basePa, limitPa)` authorized for `HVC_CONSOLE_WRITE` buffers. -/
+initialize vmidConsoleBoundsRef : IO.Ref (List (UInt64 × UInt64 × UInt64)) ← IO.mkRef []
+
+def setVmidConsoleBounds (vmid basePa limitPa : UInt64) : BaseIO Unit := do
+  let cur ← vmidConsoleBoundsRef.get
+  let filtered := cur.filter fun (v, _, _) => v != vmid
+  vmidConsoleBoundsRef.set ((vmid, basePa, limitPa) :: filtered)
+
+def clearVmidConsoleBounds : BaseIO Unit :=
+  vmidConsoleBoundsRef.set []
+
 structure TrapState where
   scratchBase        : UInt64
   sharedBase         : UInt64
@@ -627,7 +638,9 @@ def handleTrap (stateRef : IO.Ref TrapState) (pumpNetFn : BaseIO Unit)
         a0 <= st.guestBase + guestSize && len <= (st.guestBase + guestSize - a0)
       let inShm := st.sharedBase != 0 && a0 >= st.sharedBase &&
         a0 <= st.sharedBase + sharedSize && len <= (st.sharedBase + sharedSize - a0)
-      if !inGuest && !inShm then
+      let inVmidRam := (← vmidConsoleBoundsRef.get).any fun (v, lo, hi) =>
+        v == curVmid && lo != 0 && a0 >= lo && a0 <= hi && len <= (hi - a0)
+      if !inGuest && !inShm && !inVmidRam then
         Hal.wr64 tfPa 0xFFFFFFFFFFFFFFFF
         return ()
       Hal.dcacheCivac a0 len

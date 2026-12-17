@@ -58,6 +58,21 @@ fi
 if [ -f "build/winnow_el1.img" ]; then
   EMBED_EL1_FLAG+=("-DSILO_EMBED_WINNOW_IMG=\"build/winnow_el1.img\"")
 fi
+if [ -f "build/guest_net_tls.img" ]; then
+  EMBED_EL1_FLAG+=("-DSILO_EMBED_NET_TLS_IMG=\"build/guest_net_tls.img\"")
+fi
+if [ -f "build/guest_voice.img" ]; then
+  EMBED_EL1_FLAG+=("-DSILO_EMBED_VOICE_IMG=\"build/guest_voice.img\"")
+fi
+if [ -f "build/guest_wifi.img" ]; then
+  EMBED_EL1_FLAG+=("-DSILO_EMBED_WIFI_IMG=\"build/guest_wifi.img\"")
+fi
+if [ -f "build/guest_modem.img" ]; then
+  EMBED_EL1_FLAG+=("-DSILO_EMBED_MODEM_IMG=\"build/guest_modem.img\"")
+fi
+if [ -f "build/guest_media.img" ]; then
+  EMBED_EL1_FLAG+=("-DSILO_EMBED_MEDIA_IMG=\"build/guest_media.img\"")
+fi
 "$CC" -c "${EL2_COMMON_CFLAGS[@]}" ${EMBED_EL1_FLAG[@]+"${EMBED_EL1_FLAG[@]}"} -Oz -o build/el2/pixel_boot.o pixel_boot.S
 "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -Wall -Wextra -Werror -o build/el2/el2_hal.o el2/el2_hal.c
 "$CC" -c "${EL2_COMMON_CFLAGS[@]}" -Oz -Wall -Wextra -Werror -o build/el2/ln_unikernel_rt.o "$LN_UK_DIR/ln_unikernel_rt.c"
@@ -103,6 +118,7 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/CapJson.c"
   ".lake/build/ir/SiloEl2/CapBroker.c"
   ".lake/build/ir/SiloEl2/ServiceHvcs.c"
+  ".lake/build/ir/SiloEl2/ServiceManager.c"
   ".lake/build/ir/SiloEl2/CrashDump.c"
   ".lake/build/ir/SiloEl2/Core.c"
 )
@@ -1118,6 +1134,7 @@ for req in [
     "QEMU NvConfig   : PASS",
     "QEMU CapBroker  : PASS (TLV/8-caps/Key/Vault/CF-Access/Date/Flip)",
     "QEMU ServiceHvcs: PASS (Vault/BlkRO/DB-KillSw/CamI2C/IPC)",
+    "QEMU ServiceMgr : PASS (5-guests W^X/0-RWX + SPSC + SMP)",
     "QEMU M2B ColdBoot : PASS",
     "STATUS: ALL CHECKS PASSED!",
 ]:

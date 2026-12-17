@@ -241,7 +241,7 @@ private def initUfsArena (_scratchBase : UInt64) : BaseIO (Option Hal.UfsDmaAren
     lastErrRef.set "no_ufs_mmio"
     return none
   let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
-    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 2
+    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
   let ufsArena := Hal.mkUfsDmaArena 0x84400000
   let wake ← Ufs.ufsWakeAndLinkup false
   if (wake >>> 32) != 1 then

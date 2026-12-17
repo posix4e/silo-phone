@@ -1,0 +1,778 @@
+import SiloEl2.Hal
+import SiloEl2.Console
+import SiloEl2.Oled
+import SiloEl2.Stage2
+import SiloEl2.Gicv3
+import SiloEl2.Scheduler
+import SiloEl2.VaultStore
+import SiloEl2.WifiS2mpu
+import SiloEl2.WifiPcie
+import SiloEl2.WifiKexec
+import SiloEl2.ModemPcie
+import SiloEl2.CameraHw
+import SiloEl2.CameraRing
+import SiloEl2.CapBroker
+import SiloEl2.ServiceHvcs
+import SiloEl2.Usb
+
+/-! # SiloEl2.ServiceManager — Thin EL2 Orchestrator for the 5 Isolated EL1 Service Guests
+
+Stages, verifies, isolates, and schedules the 5 evicted protocol/driver service guests embedded in
+`silo-lean-el2.Image` without re-importing any evicted protocol stack into EL2:
+  - `VMID 2` = `NetTls` (`guest_net_tls.img`, `dev.silo.netguest`)
+  - `VMID 3` = `Voice`  (`guest_voice.img`,   `dev.silo.voiceguest`)
+  - `VMID 4` = `Wifi`   (`guest_wifi.img`,    `dev.silo.driver.wifi`)
+  - `VMID 5` = `Modem`  (`guest_modem.img`,   `dev.silo.driver.modem`)
+  - `VMID 6` = `Media`  (`guest_media.img`,   `dev.silo.media`, `enableNeon := true`)
+
+`VMID 0` / `VMID 1` remain exclusively for interactive App Guests (`pixel_el1_fb`, `winnow_el1`).
+Each service guest receives:
+  1. FNV-1a64 payload integrity verification (`SILOEL1F`) + `SILO_MANIFEST` TLV verification
+     installed per-VMID in `CapBroker`.
+  2. Strict 4 KiB W^X Stage-2 page tables (`RO+X` `.text`, `RO+XN` `.rodata`, `RW+XN` `.data/.bss/stack/heap`)
+     audited with `Stage2.hasAnyRwxPte vmid == false`.
+  3. Selective 4 KiB mapping of ONLY its authorized SPSC rings inside `sharedBase`, plus S2MPU-caged
+     DMA windows on hardware (`0x84000000` Wi-Fi, `0x84200000`+`0xE8000000` Modem, `0x84600000` Camera
+     + `fb[back]` for `MediaGuest`).
+-/
+
+namespace SiloEl2
+
+namespace ServiceManager
+
+def vmidNetTls : UInt64 := 2
+def vmidVoice  : UInt64 := 3
+def vmidWifi   : UInt64 := 4
+def vmidModem  : UInt64 := 5
+def vmidMedia  : UInt64 := 6
+
+def wxMetaMagic : UInt32 := 0x58574C53 -- "SLWX" LE
+
+-- Disjoint 4 KiB EL2 -> Service Guest command mailboxes inside `sharedBase`
+def ncmdShmOff : UInt64 := 0x00116000 -- "NCMD" (NetTls / Beeper / DHCP)
+def vcmdShmOff : UInt64 := 0x00117000 -- "VCMD" (Voice / SIP LAN+WAN)
+def wcmdShmOff : UInt64 := 0x00118000 -- "WCMD" (WifiDriverGuest join / escan / boot)
+def mcmdShmOff : UInt64 := 0x00119000 -- "MCMD" (ModemDriverGuest bringup / rmnet)
+def ccmdShmOff : UInt64 := 0x0011A000 -- "CCMD" (MediaGuest camera capture / preview)
+
+def ncmdMagic : UInt32 := 0x444D434E -- "NCMD"
+def vcmdMagic : UInt32 := 0x444D4356 -- "VCMD"
+def wcmdMagic : UInt32 := 0x444D4357 -- "WCMD"
+def mcmdMagic : UInt32 := 0x444D434D -- "MCMD"
+def ccmdMagic : UInt32 := 0x444D4343 -- "CCMD"
+
+-- S2MPU-caged hardware DMA windows
+def wifiDmaBase  : UInt64 := 0x84000000
+def wifiDmaSize  : UInt64 := 0x00200000
+def modemDmaBase : UInt64 := 0x84200000
+def modemDmaSize : UInt64 := 0x00200000
+def modemGb3Base : UInt64 := 0xE8000000
+def modemGb3Size : UInt64 := 0x00200000
+def camDmaBase   : UInt64 := 0x84600000
+def camDmaSize   : UInt64 := 0x00800000
+
+-- Disjoint back-buffer physical address for MediaGuest dual-scanout
+def qemuFbBackBase : UInt64 := 0x47400000
+def hwFbBackBase   : UInt64 := 0xA0000000
+
+inductive ServiceKind where
+  | netTls
+  | voice
+  | wifi
+  | modem
+  | media
+  deriving BEq, Inhabited
+
+def ServiceKind.vmid : ServiceKind → UInt64
+  | .netTls => vmidNetTls
+  | .voice  => vmidVoice
+  | .wifi   => vmidWifi
+  | .modem  => vmidModem
+  | .media  => vmidMedia
+
+def ServiceKind.name : ServiceKind → String
+  | .netTls => "NetTls"
+  | .voice  => "Voice"
+  | .wifi   => "Wifi"
+  | .modem  => "Modem"
+  | .media  => "Media"
+
+def ServiceKind.expectedAppId : ServiceKind → String
+  | .netTls => "dev.silo.netguest"
+  | .voice  => "dev.silo.voiceguest"
+  | .wifi   => "dev.silo.driver.wifi"
+  | .modem  => "dev.silo.driver.modem"
+  | .media  => "dev.silo.media"
+
+def ServiceKind.enableNeon : ServiceKind → Bool
+  | .media => true
+  | _      => false
+
+def ServiceKind.spanBytes : ServiceKind → UInt64
+  | .netTls => 0x00400000 -- 4 MiB
+  | .voice  => 0x00200000 -- 2 MiB
+  | .wifi   => 0x00600000 -- 6 MiB
+  | .modem  => 0x00600000 -- 6 MiB
+  | .media  => 0x00600000 -- 6 MiB
+
+def ServiceKind.slotOffsetFromArena : ServiceKind → UInt64
+  | .netTls => 0x06000000 -- 0x50000000 (QEMU) / 0x9E000000 (HW)
+  | .voice  => 0x06400000 -- 0x50400000 (QEMU) / 0x9E400000 (HW)
+  | .wifi   => 0x06600000 -- 0x50600000 (QEMU) / 0x9E600000 (HW)
+  | .modem  => 0x06C00000 -- 0x50C00000 (QEMU) / 0x9EC00000 (HW)
+  | .media  => 0x07200000 -- 0x51200000 (QEMU) / 0x9F200000 (HW)
+
+def allServices : List ServiceKind := [.netTls, .voice, .wifi, .modem, .media]
+
+structure StagedService where
+  kind       : ServiceKind := .netTls
+  vmid       : UInt64 := 0
+  basePa     : UInt64 := 0
+  spanBytes  : UInt64 := 0
+  payloadLen : UInt64 := 0
+  rxEnd      : UInt64 := 0
+  roEnd      : UInt64 := 0
+  rwEnd      : UInt64 := 0
+  appId      : String := ""
+  staged     : Bool   := false
+  enableNeon : Bool   := false
+  runs       : UInt64 := 0
+  lastRc     : UInt64 := 0
+  deriving Inhabited
+
+structure ManagerState where
+  initialized : Bool   := false
+  isQemuVirt  : Bool   := true
+  isStallion  : Bool   := true
+  scratchBase : UInt64 := 0
+  arenaBase   : UInt64 := 0
+  sharedBase  : UInt64 := 0
+  fbFrontPa   : UInt64 := 0
+  fbBackPa    : UInt64 := 0
+  fbWidth     : UInt32 := 1080
+  fbHeight    : UInt32 := 2424
+  fbStride    : UInt32 := 4320
+  cmdSeq      : UInt32 := 1
+  netTls      : StagedService := {}
+  voice       : StagedService := {}
+  wifi        : StagedService := {}
+  modem       : StagedService := {}
+  media       : StagedService := {}
+  deriving Inhabited
+
+initialize mgrStateRef : IO.Ref ManagerState ← IO.mkRef {}
+
+private def getSvcSlot (st : ManagerState) : ServiceKind → StagedService
+  | .netTls => st.netTls
+  | .voice  => st.voice
+  | .wifi   => st.wifi
+  | .modem  => st.modem
+  | .media  => st.media
+
+private def setSvcSlot (st : ManagerState) (k : ServiceKind) (s : StagedService) : ManagerState :=
+  match k with
+  | .netTls => { st with netTls := s }
+  | .voice  => { st with voice := s }
+  | .wifi   => { st with wifi := s }
+  | .modem  => { st with modem := s }
+  | .media  => { st with media := s }
+
+private def embedBoundsFor : ServiceKind → BaseIO (UInt64 × UInt64)
+  | .netTls => return (← Hal.embedNetTlsStart, ← Hal.embedNetTlsEnd)
+  | .voice  => return (← Hal.embedVoiceStart,  ← Hal.embedVoiceEnd)
+  | .wifi   => return (← Hal.embedWifiStart,   ← Hal.embedWifiEnd)
+  | .modem  => return (← Hal.embedModemStart,  ← Hal.embedModemEnd)
+  | .media  => return (← Hal.embedMediaStart,  ← Hal.embedMediaEnd)
+
+private def mapAuthorizedRings (k : ServiceKind) (sharedBase : UInt64) : BaseIO Bool := do
+  let v := k.vmid
+  match k with
+  | .netTls =>
+    let r0 ← Stage2.mapSharedRing v (sharedBase + 0x000000) (sharedBase + 0x000000) 0x001000 true -- LNUK0001 ctrl
+    let r1 ← Stage2.mapSharedRing v (sharedBase + 0x008000) (sharedBase + 0x008000) 0x020000 true -- L2 RX+TX rings
+    let r2 ← Stage2.mapSharedRing v (sharedBase + 0x070000) (sharedBase + 0x070000) 0x021000 true -- cap_req_ring
+    let r3 ← Stage2.mapSharedRing v (sharedBase + 0x0A0000) (sharedBase + 0x0A0000) 0x021000 true -- cap_resp_ring
+    let r4 ← Stage2.mapSharedRing v (sharedBase + 0x0D0000) (sharedBase + 0x0D0000) 0x020000 true -- NPRQ+NPRS proxy rings
+    let r5 ← Stage2.mapSharedRing v (sharedBase + 0x0F0000) (sharedBase + 0x0F0000) 0x020000 true -- NSKT+NSKR sock rings
+    let r6 ← Stage2.mapSharedRing v (sharedBase + 0x110000) (sharedBase + 0x110000) 0x003000 true -- VSVC + NSTS
+    let r7 ← Stage2.mapSharedRing v (sharedBase + ncmdShmOff) (sharedBase + ncmdShmOff) 0x001000 true -- NCMD
+    return r0 && r1 && r2 && r3 && r4 && r5 && r6 && r7
+  | .voice =>
+    let r0 ← Stage2.mapSharedRing v (sharedBase + 0x060000) (sharedBase + 0x060000) 0x005000 true -- Audio UL/DL/ACTL
+    let r1 ← Stage2.mapSharedRing v (sharedBase + 0x0F0000) (sharedBase + 0x0F0000) 0x020000 true -- NSKT+NSKR sock rings
+    let r2 ← Stage2.mapSharedRing v (sharedBase + 0x113000) (sharedBase + 0x113000) 0x001000 true -- VSTS
+    let r3 ← Stage2.mapSharedRing v (sharedBase + vcmdShmOff) (sharedBase + vcmdShmOff) 0x001000 true -- VCMD
+    return r0 && r1 && r2 && r3
+  | .wifi =>
+    let r0 ← Stage2.mapSharedRing v (sharedBase + 0x000000) (sharedBase + 0x000000) 0x001000 true -- LNUK0001 ctrl
+    let r1 ← Stage2.mapSharedRing v (sharedBase + 0x008000) (sharedBase + 0x008000) 0x020000 true -- L2 RX+TX rings
+    let r2 ← Stage2.mapSharedRing v (sharedBase + 0x114000) (sharedBase + 0x114000) 0x002000 true -- VLTU+VLTR
+    let r3 ← Stage2.mapSharedRing v (sharedBase + wcmdShmOff) (sharedBase + wcmdShmOff) 0x001000 true -- WCMD
+    return r0 && r1 && r2 && r3
+  | .modem =>
+    let r0 ← Stage2.mapSharedRing v (sharedBase + 0x000000) (sharedBase + 0x000000) 0x001000 true -- LNUK0001 ctrl
+    let r1 ← Stage2.mapSharedRing v (sharedBase + 0x008000) (sharedBase + 0x008000) 0x020000 true -- L2 RX+TX rings
+    let r2 ← Stage2.mapSharedRing v (sharedBase + mcmdShmOff) (sharedBase + mcmdShmOff) 0x001000 true -- MCMD
+    return r0 && r1 && r2
+  | .media =>
+    let r0 ← Stage2.mapSharedRing v (sharedBase + 0x000000) (sharedBase + 0x000000) 0x001000 true -- FLIP+FBD2
+    let r1 ← Stage2.mapSharedRing v (sharedBase + 0x068000) (sharedBase + 0x068000) 0x001000 true -- CAM1
+    let r2 ← Stage2.mapSharedRing v (sharedBase + ccmdShmOff) (sharedBase + ccmdShmOff) 0x001000 true -- CCMD
+    return r0 && r1 && r2
+
+private def mapAuthorizedDmaAndFb (k : ServiceKind) (isQemuVirt : Bool)
+    (fbFrontPa fbBackPa : UInt64) (fbH fbStride : UInt32) : BaseIO Bool := do
+  let v := k.vmid
+  match k with
+  | .netTls | .voice => return true
+  | .wifi =>
+    if isQemuVirt then return true
+    Stage2.mapRange4K v wifiDmaBase wifiDmaBase wifiDmaSize .rwNoExec true
+  | .modem =>
+    if isQemuVirt then return true
+    let d0 ← Stage2.mapRange4K v modemDmaBase modemDmaBase modemDmaSize .rwNoExec false
+    let d1 ← Stage2.mapRange4K v modemGb3Base modemGb3Base modemGb3Size .rwNoExec true
+    return d0 && d1
+  | .media =>
+    let camOk ←
+      if isQemuVirt then pure true
+      else Stage2.mapRange4K v camDmaBase camDmaBase camDmaSize .rwNoExec false
+    let fbOk ←
+      if fbFrontPa != 0 && fbBackPa != 0 && fbH > Oled.trustedTopY && fbStride >= 1280 then do
+        let alignedFb := Oled.alignUp4K (fbH.toUInt64 * fbStride.toUInt64)
+        let topFloor := Oled.topBarFloor4K fbStride
+        let f0 ← Stage2.mapRange4K v fbFrontPa fbFrontPa alignedFb .roNoExec false
+        let f1 ← if topFloor > 0 then Stage2.mapRange4K v fbBackPa fbBackPa topFloor .roNoExec false else pure true
+        let f2 ←
+          if alignedFb > topFloor then
+            Stage2.mapRange4K v (fbBackPa + topFloor) (fbBackPa + topFloor) (alignedFb - topFloor) .rwNoExec true
+          else pure true
+        pure (f0 && f1 && f2)
+      else pure true
+    return camOk && fbOk
+
+private def stageOneService (k : ServiceKind) (isQemuVirt : Bool)
+    (arenaBase sharedBase fbFrontPa fbBackPa : UInt64) (fbH fbStride : UInt32) : BaseIO StagedService := do
+  let (imgStart, imgEnd) ← embedBoundsFor k
+  let basePa := arenaBase + k.slotOffsetFromArena
+  let span := k.spanBytes
+  let vmid := k.vmid
+  let empty : StagedService := {
+    kind := k, vmid := vmid, basePa := basePa, spanBytes := span, enableNeon := k.enableNeon
+  }
+  if imgStart == 0 || imgEnd <= imgStart + 64 then return empty
+  let imgLen := imgEnd - imgStart
+  let magic ← Hal.rd64LeMem imgStart
+  if magic != WifiKexec.el1FbMagic then return empty
+  let plen ← Hal.rd64LeMem (imgStart + 8)
+  let ehash ← Hal.rd64LeMem (imgStart + 16)
+  let manOff := (← Hal.rd32LeMem (imgStart + 32)).toUInt64
+  let manLen := (← Hal.rd32LeMem (imgStart + 36)).toUInt64
+  let wxMag ← Hal.rd32LeMem (imgStart + 40)
+  let hdrRxEnd := (← Hal.rd32LeMem (imgStart + 44)).toUInt64
+  let hdrRoEnd := (← Hal.rd32LeMem (imgStart + 48)).toUInt64
+  let hdrRwEnd := (← Hal.rd32LeMem (imgStart + 52)).toUInt64
+
+  if plen == 0 || plen > 0x00180000 || 64 + plen > imgLen then return empty
+  if manLen < 32 || manLen > 16384 || manOff + manLen > plen then return empty
+  let gotHash ← Hal.fnv1a64Mem (imgStart + 64) plen.toNat
+  if gotHash != ehash then return empty
+
+  Hal.memzero basePa span
+  Hal.memmove basePa (imgStart + 64) plen
+  Hal.dcacheCivac basePa span
+  Hal.icIallu
+
+  let some decMan ← CapBroker.installManifestForVmid vmid basePa manOff manLen
+    | do
+      Hal.memzero basePa plen
+      Hal.dcacheCivac basePa plen
+      return empty
+  if decMan.appId != k.expectedAppId then
+    Hal.memzero basePa plen
+    Hal.dcacheCivac basePa plen
+    return empty
+
+  -- Resolve exact 4 KiB W^X segment boundaries from SLWX header metadata
+  if wxMag != wxMetaMagic then return empty
+  if hdrRxEnd == 0 || (hdrRxEnd &&& 0xFFF) != 0 || (hdrRoEnd &&& 0xFFF) != 0 || (hdrRwEnd &&& 0xFFF) != 0 then
+    return empty
+  if hdrRxEnd > hdrRoEnd || hdrRoEnd >= span then return empty
+
+  Stage2.resetVmidTable vmid
+  let okWx ← Stage2.mapGuestWxSegments vmid basePa 0 hdrRxEnd hdrRxEnd (hdrRoEnd - hdrRxEnd) hdrRoEnd (span - hdrRoEnd)
+  let okRings ← mapAuthorizedRings k sharedBase
+  let okDma ← mapAuthorizedDmaAndFb k isQemuVirt fbFrontPa fbBackPa fbH fbStride
+  let anyRwx ← Stage2.hasAnyRwxPte vmid
+  if !okWx || !okRings || !okDma || anyRwx then
+    Stage2.resetVmidTable vmid
+    return empty
+
+  Stage2.setVmidConsoleBounds vmid basePa (basePa + span)
+  let spEl1 := basePa + 0x001F0000
+  let vcpuOk ← Scheduler.createVcpu vmid {
+    vmid := vmid
+    entry := basePa
+    spEl1 := spEl1
+    a0 := 0
+    a1 := sharedBase
+    a2 := basePa
+    a3 := basePa + span
+    enableNeon := k.enableNeon
+    unmaskIrq := isQemuVirt
+  }
+  if !vcpuOk then return empty
+
+  return {
+    kind := k
+    vmid := vmid
+    basePa := basePa
+    spanBytes := span
+    payloadLen := plen
+    rxEnd := hdrRxEnd
+    roEnd := hdrRoEnd
+    rwEnd := hdrRwEnd
+    appId := decMan.appId
+    staged := true
+    enableNeon := k.enableNeon
+  }
+
+private def configureServiceHvcsForLive (isQemuVirt isStallion : Bool)
+    (sharedBase : UInt64) (st : ManagerState) : BaseIO Unit := do
+  let (sr?, ctr?) ← match ← CapBroker.getStoreAndDrbg with
+    | some (sr, ctr) => pure (some sr, some ctr)
+    | none => pure (none, none)
+  ServiceHvcs.installCallbacks isQemuVirt isStallion sharedBase sr? ctr?
+  ServiceHvcs.setVmidMasks
+    ((1 : UInt64) <<< vmidWifi)
+    ((1 : UInt64) <<< vmidModem)
+    ((1 : UInt64) <<< vmidMedia)
+  ServiceHvcs.setVmidAccessProfile vmidNetTls sharedBase st.netTls.basePa (st.netTls.basePa + st.netTls.spanBytes)
+    ["dev.silo.netguest", "dev.silo.app", "beeper"]
+  ServiceHvcs.setVmidAccessProfile vmidVoice sharedBase st.voice.basePa (st.voice.basePa + st.voice.spanBytes)
+    ["dev.silo.voiceguest", "sip"]
+  ServiceHvcs.setVmidAccessProfile vmidWifi sharedBase st.wifi.basePa (st.wifi.basePa + st.wifi.spanBytes)
+    ["dev.silo.driver.wifi", "silo.wifi"]
+  ServiceHvcs.setVmidAccessProfile vmidModem sharedBase st.modem.basePa (st.modem.basePa + st.modem.spanBytes)
+    ["dev.silo.driver.modem"]
+  ServiceHvcs.setVmidAccessProfile vmidMedia sharedBase st.media.basePa (st.media.basePa + st.media.spanBytes)
+    ["dev.silo.media"]
+  if !isQemuVirt then
+    ServiceHvcs.addVmidRamRange vmidWifi wifiDmaBase (wifiDmaBase + wifiDmaSize)
+    ServiceHvcs.addVmidRamRange vmidModem modemDmaBase (modemDmaBase + modemDmaSize)
+  else
+    -- QEMU loopback mirrors for ModemDriverGuest synthetic F2FS (1000..1015) & TOC (2000)
+    ServiceHvcs.addUfsAllowSlice 34 4096
+    ServiceHvcs.addQemuUfsMirror 1000 16 (st.modem.basePa + 0x002E0000)
+    ServiceHvcs.addQemuUfsMirror 2000 1  (st.modem.basePa + 0x002F0000)
+
+/-- Stages all 5 embedded EL1 service guests into disjoint physical slots + isolated 4 KiB W^X
+    Stage-2 VMIDs (`2..6`), verifies `SILOEL1F` FNV-1a64 + `SILO_MANIFEST` TLV, maps ONLY each
+    guest's authorized SPSC rings + DMA windows, and creates their vCPUs in `Scheduler`.
+    Restores active `VTTBR_EL2` to VMID 0 before returning. -/
+def initAndStageAll (isQemuVirt isStallion : Bool)
+    (scratchBase arenaBase sharedBase : UInt64) (fb : @& Hal.FbSurface) : BaseIO Bool := do
+  Scheduler.resetAllVcpus
+  -- Zero command mailboxes cleanly
+  Hal.memzero (sharedBase + ncmdShmOff) 0x5000
+  Hal.dcacheCivac (sharedBase + ncmdShmOff) 0x5000
+  Hal.wr64 (sharedBase + 0x0800) 0x4C4E554B30303031 -- "LNUK0001"
+  Hal.dcacheCivac (sharedBase + 0x0800) 64
+
+  let fbBackPa := if isQemuVirt then qemuFbBackBase else hwFbBackBase
+  let sNet   ← stageOneService .netTls isQemuVirt arenaBase sharedBase fb.fbBase fbBackPa fb.height fb.stride
+  let sVoice ← stageOneService .voice  isQemuVirt arenaBase sharedBase fb.fbBase fbBackPa fb.height fb.stride
+  let sWifi  ← stageOneService .wifi   isQemuVirt arenaBase sharedBase fb.fbBase fbBackPa fb.height fb.stride
+  let sModem ← stageOneService .modem  isQemuVirt arenaBase sharedBase fb.fbBase fbBackPa fb.height fb.stride
+  let sMedia ← stageOneService .media  isQemuVirt arenaBase sharedBase fb.fbBase fbBackPa fb.height fb.stride
+
+  let allStaged := sNet.staged && sVoice.staged && sWifi.staged && sModem.staged && sMedia.staged
+  let st : ManagerState := {
+    initialized := allStaged
+    isQemuVirt := isQemuVirt
+    isStallion := isStallion
+    scratchBase := scratchBase
+    arenaBase := arenaBase
+    sharedBase := sharedBase
+    fbFrontPa := fb.fbBase
+    fbBackPa := fbBackPa
+    fbWidth := fb.width
+    fbHeight := fb.height
+    fbStride := fb.stride
+    cmdSeq := 1
+    netTls := sNet
+    voice := sVoice
+    wifi := sWifi
+    modem := sModem
+    media := sMedia
+  }
+  mgrStateRef.set st
+  configureServiceHvcsForLive isQemuVirt isStallion sharedBase st
+  Stage2.installStage2Vmid 0
+  return allStaged
+
+private def nextCmdSeq : BaseIO UInt32 := do
+  let st ← mgrStateRef.get
+  let s := st.cmdSeq
+  mgrStateRef.set { st with cmdSeq := s + 1 }
+  return s
+
+private def trimCtrl (s : String) : String :=
+  let utf := s.toUTF8
+  let rec trimIdx : Nat → Nat
+    | 0 => 0
+    | k' + 1 =>
+      let b := if h : k' < utf.size then utf[k'] else 0
+      if b == 0x0A || b == 0x0D then trimIdx k' else k' + 1
+  let endIdx := trimIdx utf.size
+  Id.run do
+    let mut chars : List Char := []
+    for i in [:endIdx] do
+      let b := if hb : i < utf.size then utf[i] else 32
+      chars := Char.ofNat b.toNat :: chars
+    return String.ofList chars.reverse
+
+/-- Wakes/steps an isolated EL1 service guest's vCPU under its own strict W^X VMID (`2..6`),
+    returning `(ok, exitCode, capturedConsoleOutput)`, then immediately restores VMID 0. -/
+def stepServiceVcpu (k : ServiceKind) : BaseIO (Bool × UInt64 × String) := do
+  let st ← mgrStateRef.get
+  let svc := getSvcSlot st k
+  if !svc.staged then
+    return (false, 0xFFFFFFFFFFFFFFFF, s!"{k.name} not staged")
+  if ← Stage2.hasAnyRwxPte svc.vmid then
+    return (false, 0xFFFFFFFFFFFFFFFE, s!"{k.name} W^X violation")
+
+  -- Notify scheduler if SMP batch is active, and re-arm the vCPU for a clean deterministic step
+  let _ ← ServiceHvcs.onIpcNotifyHvc 0 svc.vmid 0 1 0
+  let rearmed ← Scheduler.createVcpu svc.vmid {
+    vmid := svc.vmid
+    entry := svc.basePa
+    spEl1 := svc.basePa + 0x001F0000
+    a0 := 0
+    a1 := st.sharedBase
+    a2 := svc.basePa
+    a3 := svc.basePa + svc.spanBytes
+    enableNeon := svc.enableNeon
+    unmaskIrq := false
+  }
+  if !rearmed then
+    return (false, 0xFFFFFFFFFFFFFFFD, s!"{k.name} vCPU create failed")
+
+  Console.clearEl1Capture st.scratchBase
+  Stage2.installStage2Vmid svc.vmid
+  let rc ← Hal.callVcpu svc.vmid
+  Stage2.installStage2Vmid 0
+
+  let cap ← Console.readEl1Capture st.scratchBase
+  let out := match String.fromUTF8? cap with
+    | some s => trimCtrl s
+    | none   => ""
+  let svc' := { svc with runs := svc.runs + 1, lastRc := rc }
+  mgrStateRef.set (setSvcSlot (← mgrStateRef.get) k svc')
+  return (rc == 0, rc, out)
+
+private def writeMailboxHeader (pa : UInt64) (magic cmd seq arg0 arg1 : UInt32) : BaseIO Unit := do
+  Hal.memzero pa 512
+  Hal.wr32LeMem (pa + 0) magic
+  Hal.wr32LeMem (pa + 4) cmd
+  Hal.wr32LeMem (pa + 8) seq
+  Hal.wr32LeMem (pa + 12) arg0
+  Hal.wr32LeMem (pa + 16) arg1
+
+private def writeMailboxBytes (pa off maxLen : UInt64) (ba : @& ByteArray) : BaseIO UInt32 := do
+  let n := if ba.size.toUInt64 > maxLen then maxLen.toUInt32 else ba.size.toUInt32
+  if n > 0 then Hal.writeBytes (pa + off) ba 0 n
+  return n
+
+private def sealInVault (appId ns key : String) (val : @& ByteArray) : BaseIO Bool := do
+  if val.size == 0 then return true
+  match ← CapBroker.getStoreAndDrbg with
+  | none => return false
+  | some (sr, _) =>
+    match ← VaultStore.putKeychain sr appId ns key val with
+    | .ok _ => return true
+    | .error _ => return false
+
+/-! ## Hardware Command Dispatchers (Zero Evicted Protocol Code in EL2) -/
+
+/-- Routes `handleWifiJoin` (`GJ`): seals PSK seed in EL2 `VaultStore` (zero plaintext PSK in EL1),
+    arms `s2mpu_s0_hsi2` (`enable = 1`), writes `WCMD`, and steps `WifiDriverGuest` (VMID 4) + `NetTls` (VMID 2). -/
+def dispatchWifiJoin (devKey : UInt64) (ssid psk : @& ByteArray) : BaseIO String := do
+  let st ← mgrStateRef.get
+  let _ ← WifiS2mpu.cageHsi2 st.isQemuVirt (WifiS2mpu.mkDefaultWifiWindow ())
+    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
+  let s2p ← WifiS2mpu.probeHsi2S2mpu st.isQemuVirt
+  let sealed ← sealInVault "silo.wifi" "wifi" "wifi_slot_0" psk
+  let seq ← nextCmdSeq
+  let mbox := st.sharedBase + wcmdShmOff
+  writeMailboxHeader mbox wcmdMagic 1 seq devKey.toUInt32 (if sealed then 1 else 0)
+  let slen ← writeMailboxBytes mbox 32 32 ssid
+  Hal.wr32LeMem (mbox + 20) slen
+  Hal.dcacheCivac mbox 512
+  let (wOk, wRc, wOut) ← stepServiceVcpu .wifi
+  let (nOk, nRc, _) ← stepServiceVcpu .netTls
+  return "WIFI_GUEST[vmid=4] join seq=" ++ Nat.repr seq.toNat ++
+    " sealed=" ++ (if sealed then "1" else "0") ++
+    " s2hsi2=" ++ Console.hex64Str s2p ++
+    " wifi_rc=" ++ Nat.repr wRc.toNat ++ (if wOk then "(OK)" else "(ERR)") ++
+    " net_rc=" ++ Nat.repr nRc.toNat ++ (if nOk then "(OK)" else "(ERR)") ++
+    (if wOut == "" then "" else " out=" ++ wOut) ++ "\n"
+
+/-- Routes `'W'` (boot) or `'S'` (escan/status) into `WifiDriverGuest` (VMID 4). -/
+def dispatchWifiCmd (cmdCode : UInt32) (tag : String) : BaseIO String := do
+  let st ← mgrStateRef.get
+  let _ ← WifiS2mpu.cageHsi2 st.isQemuVirt (WifiS2mpu.mkDefaultWifiWindow ())
+    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
+  let s2p ← WifiS2mpu.probeHsi2S2mpu st.isQemuVirt
+  let seq ← nextCmdSeq
+  let mbox := st.sharedBase + wcmdShmOff
+  writeMailboxHeader mbox wcmdMagic cmdCode seq 0 0
+  Hal.dcacheCivac mbox 512
+  let (ok, rc, out) ← stepServiceVcpu .wifi
+  return "WIFI_GUEST[vmid=4] " ++ tag ++ " seq=" ++ Nat.repr seq.toNat ++
+    " s2hsi2=" ++ Console.hex64Str s2p ++
+    " rc=" ++ Nat.repr rc.toNat ++ (if ok then " OK" else " ERR") ++
+    (if out == "" then "" else " | " ++ out) ++ "\n"
+
+/-- Routes `handleBeeperCfg` (`GB`) into EL2 `VaultStore` + `CapBroker` origin policy + `NetTls` (VMID 2). -/
+def dispatchBeeperCfg (hostIp : UInt32) (port : UInt16) (tok : @& ByteArray) : BaseIO String := do
+  let st ← mgrStateRef.get
+  let sealed ← sealInVault "beeper" "origin:beeper.local" "bearer" tok
+  CapBroker.setAppOriginPolicy "beeper" {
+    scheme := "http", host := "beeper.local", port := port, overrideIp := hostIp
+  } false
+  let seq ← nextCmdSeq
+  let mbox := st.sharedBase + ncmdShmOff
+  writeMailboxHeader mbox ncmdMagic 1 seq hostIp port.toUInt32
+  Hal.dcacheCivac mbox 512
+  let (ok, rc, out) ← stepServiceVcpu .netTls
+  return "NET_GUEST[vmid=2] beeper_cfg seq=" ++ Nat.repr seq.toNat ++
+    " sealed=" ++ (if sealed then "1" else "0") ++
+    " port=" ++ Nat.repr port.toNat ++
+    " rc=" ++ Nat.repr rc.toNat ++ (if ok then " OK" else " ERR") ++
+    (if out == "" then "" else " | " ++ out) ++ "\n"
+
+/-- Routes `handleBeeperPubCfg` (`GP`) into EL2 `VaultStore` + `CapBroker` SPKI pin policy + `NetTls` (VMID 2). -/
+def dispatchBeeperPubCfg (wanIp : UInt32) (port : UInt16)
+    (pubHost pin tok : @& ByteArray) : BaseIO String := do
+  let st ← mgrStateRef.get
+  let hostStr := String.fromUTF8? pubHost |>.getD "beeper.public"
+  let sealed ← sealInVault "beeper" ("origin:" ++ hostStr) "bearer" tok
+  CapBroker.setAppOriginPolicy "beeper" {
+    scheme := "https", host := hostStr, port := port, spkiPinSha256 := pin, overrideIp := wanIp
+  } false
+  let seq ← nextCmdSeq
+  let mbox := st.sharedBase + ncmdShmOff
+  writeMailboxHeader mbox ncmdMagic 2 seq wanIp port.toUInt32
+  let hlen ← writeMailboxBytes mbox 32 128 pubHost
+  Hal.wr32LeMem (mbox + 20) hlen
+  Hal.dcacheCivac mbox 512
+  let (ok, rc, out) ← stepServiceVcpu .netTls
+  return "NET_GUEST[vmid=2] beeper_pub seq=" ++ Nat.repr seq.toNat ++
+    " host=" ++ hostStr ++ " sealed=" ++ (if sealed then "1" else "0") ++
+    " rc=" ++ Nat.repr rc.toNat ++ (if ok then " OK" else " ERR") ++
+    (if out == "" then "" else " | " ++ out) ++ "\n"
+
+/-- Routes `'D'`/`'B'`/`'b'` into `NetTls` (VMID 2) via `NCMD`. -/
+def dispatchNetCmd (cmdCode : UInt32) (tag : String) : BaseIO String := do
+  let st ← mgrStateRef.get
+  let seq ← nextCmdSeq
+  let mbox := st.sharedBase + ncmdShmOff
+  writeMailboxHeader mbox ncmdMagic cmdCode seq 0 0
+  Hal.dcacheCivac mbox 512
+  let (ok, rc, out) ← stepServiceVcpu .netTls
+  let nstsMag ← Hal.rd32 (st.sharedBase + 0x00112000)
+  let unread ← if nstsMag == 0x4E535453 then Hal.rd32 (st.sharedBase + 0x00112030) else pure 0
+  return "NET_GUEST[vmid=2] " ++ tag ++ " seq=" ++ Nat.repr seq.toNat ++
+    " unread=" ++ Nat.repr unread.toNat ++
+    " rc=" ++ Nat.repr rc.toNat ++ (if ok then " OK" else " ERR") ++
+    (if out == "" then "" else " | " ++ out) ++ "\n"
+
+/-- Routes `handleSipCfg` (`GS`) into `VoiceGuest` (VMID 3) via `VCMD`. -/
+def dispatchSipCfg (gwIp : UInt32) (gwPort : UInt16) : BaseIO String := do
+  let st ← mgrStateRef.get
+  let seq ← nextCmdSeq
+  let mbox := st.sharedBase + vcmdShmOff
+  writeMailboxHeader mbox vcmdMagic 1 seq gwIp gwPort.toUInt32
+  Hal.dcacheCivac mbox 512
+  let (ok, rc, out) ← stepServiceVcpu .voice
+  return "VOICE_GUEST[vmid=3] sip_cfg seq=" ++ Nat.repr seq.toNat ++
+    " port=" ++ Nat.repr gwPort.toNat ++
+    " rc=" ++ Nat.repr rc.toNat ++ (if ok then " OK" else " ERR") ++
+    (if out == "" then "" else " | " ++ out) ++ "\n"
+
+/-- Routes `handleSipWanCfg` (`GV`) into EL2 `VaultStore` (sealing password!) + `VoiceGuest` (VMID 3) via `VCMD`. -/
+def dispatchSipWanCfg (cfg : Usb.SipWanCfg) : BaseIO String := do
+  let st ← mgrStateRef.get
+  let hostStr := String.fromUTF8? cfg.host |>.getD "sip.wan"
+  let sealed ← sealInVault "dev.silo.voiceguest" ("origin:" ++ hostStr) "sip_pass" cfg.pass
+  let seq ← nextCmdSeq
+  let mbox := st.sharedBase + vcmdShmOff
+  writeMailboxHeader mbox vcmdMagic 2 seq cfg.gwIp ((cfg.mode.toUInt32 <<< 16) ||| cfg.gwPort.toUInt32)
+  let hlen ← writeMailboxBytes mbox 32 96 cfg.host
+  let dlen ← writeMailboxBytes mbox 128 96 cfg.dom
+  let ulen ← writeMailboxBytes mbox 224 64 cfg.user
+  Hal.wr32LeMem (mbox + 20) hlen
+  Hal.wr32LeMem (mbox + 24) dlen
+  Hal.wr32LeMem (mbox + 28) ulen
+  Hal.dcacheCivac mbox 512
+  let (ok, rc, out) ← stepServiceVcpu .voice
+  return "VOICE_GUEST[vmid=3] sip_wan seq=" ++ Nat.repr seq.toNat ++
+    " host=" ++ hostStr ++ " sealed=" ++ (if sealed then "1" else "0") ++
+    " rc=" ++ Nat.repr rc.toNat ++ (if ok then " OK" else " ERR") ++
+    (if out == "" then "" else " | " ++ out) ++ "\n"
+
+/-- Routes `'r'`/`'R'`/`'k'` into `VoiceGuest` (VMID 3) via `VCMD`. -/
+def dispatchVoiceCmd (cmdCode : UInt32) (tag : String) : BaseIO String := do
+  let st ← mgrStateRef.get
+  let seq ← nextCmdSeq
+  let mbox := st.sharedBase + vcmdShmOff
+  writeMailboxHeader mbox vcmdMagic cmdCode seq 0 0
+  Hal.dcacheCivac mbox 512
+  let (ok, rc, out) ← stepServiceVcpu .voice
+  let vstsMag ← Hal.rd32 (st.sharedBase + 0x00113000)
+  let regSt ← if vstsMag == 0x56535453 then Hal.rd32 (st.sharedBase + 0x00113004) else pure 0
+  return "VOICE_GUEST[vmid=3] " ++ tag ++ " seq=" ++ Nat.repr seq.toNat ++
+    " reg=" ++ Nat.repr regSt.toNat ++
+    " rc=" ++ Nat.repr rc.toNat ++ (if ok then " OK" else " ERR") ++
+    (if out == "" then "" else " | " ++ out) ++ "\n"
+
+/-- Routes `'c'` into `ModemDriverGuest` (VMID 5) via `MCMD`. -/
+def dispatchModemCmd (cmdCode : UInt32) (tag : String) : BaseIO String := do
+  let st ← mgrStateRef.get
+  let armed ← ModemPcie.isModemArmedForDoorbell st.isQemuVirt
+  let seq ← nextCmdSeq
+  let mbox := st.sharedBase + mcmdShmOff
+  writeMailboxHeader mbox mcmdMagic cmdCode seq (if armed then 1 else 0) 0
+  Hal.dcacheCivac mbox 512
+  let (ok, rc, out) ← stepServiceVcpu .modem
+  return "MODEM_GUEST[vmid=5] " ++ tag ++ " seq=" ++ Nat.repr seq.toNat ++
+    " hsi1_armed=" ++ (if armed then "1" else "0") ++
+    " rc=" ++ Nat.repr rc.toNat ++ (if ok then " OK" else " ERR") ++
+    (if out == "" then "" else " | " ++ out) ++ "\n"
+
+/-- Routes `'C'` and `handleCamCap` into `MediaGuest` (VMID 6, `enableNeon := true`) via `CCMD`. -/
+def dispatchMediaCmd (subcmd : UInt8) (tag : String) : BaseIO String := do
+  let st ← mgrStateRef.get
+  let seq ← nextCmdSeq
+  let mbox := st.sharedBase + ccmdShmOff
+  writeMailboxHeader mbox ccmdMagic subcmd.toUInt32 seq 0 0
+  Hal.dcacheCivac mbox 512
+  let (ok, rc, out) ← stepServiceVcpu .media
+  let camSeq ← CameraRing.getFrameSeq
+  return "MEDIA_GUEST[vmid=6,neon=1] " ++ tag ++ " sub=" ++ Nat.repr subcmd.toNat ++
+    " seq=" ++ Nat.repr seq.toNat ++ " cam_seq=" ++ Nat.repr camSeq.toNat ++
+    " rc=" ++ Nat.repr rc.toNat ++ (if ok then " OK" else " ERR") ++
+    (if out == "" then "" else " | " ++ out) ++ "\n"
+
+/-- Live audit summary for `'T'` diagnostic probe: reports all 5 service guest VMIDs,
+    manifest `appId`, `enableNeon`, runs/exit codes, and live `Stage2.hasAnyRwxPte == false` check. -/
+def auditSummary : BaseIO String := do
+  let st ← mgrStateRef.get
+  let mut lines := ""
+  let mut stagedCnt : Nat := 0
+  let mut rwxCnt : Nat := 0
+  for k in allServices do
+    let s := getSvcSlot st k
+    let hasRwx ← if s.staged then Stage2.hasAnyRwxPte s.vmid else pure false
+    if s.staged then stagedCnt := stagedCnt + 1
+    if hasRwx then rwxCnt := rwxCnt + 1
+    lines := lines ++
+      "  VMID=" ++ Nat.repr s.vmid.toNat ++
+      " " ++ k.name ++
+      " staged=" ++ (if s.staged then "1" else "0") ++
+      " app=" ++ (if s.appId == "" then "-" else s.appId) ++
+      " neon=" ++ (if s.enableNeon then "1" else "0") ++
+      " rwx=" ++ (if hasRwx then "FAIL" else "0") ++
+      " runs=" ++ Nat.repr s.runs.toNat ++
+      " rc=" ++ Nat.repr s.lastRc.toNat ++ "\n"
+  let hdr := "SVC_GUESTS staged=" ++ Nat.repr stagedCnt ++ "/5" ++
+    " wx_audit=" ++ (if stagedCnt == 5 && rwxCnt == 0 then "PASS(0_RWX)" else "WARN") ++ "\n"
+  return hdr ++ lines
+
+/-! ## QEMU `-smp 2` Self-Test (Stages & Co-Executes All 5 Embedded Guests, 0 RWX PTEs) -/
+
+def selfTestServiceManager (isStallion : Bool)
+    (scratchBase arenaBase sharedBase : UInt64) (fb : @& Hal.FbSurface) : BaseIO Bool := do
+  -- Save existing VMID 0 & broker/service state so QEMU's subsequent App Guest boot is untouched
+  let savedDual ← Oled.getDualScanoutState
+  let _ ← Gicv3.initPrimary true
+  CapBroker.initControlRings sharedBase
+  let stagedAll ← initAndStageAll true isStallion scratchBase arenaBase sharedBase fb
+
+  let st ← mgrStateRef.get
+  -- 1. Verify strict W^X (0 RWX PTEs) across all 5 service VMIDs
+  let noRwx25 :=
+    !(← Stage2.hasAnyRwxPte vmidNetTls) &&
+    !(← Stage2.hasAnyRwxPte vmidVoice)  &&
+    !(← Stage2.hasAnyRwxPte vmidWifi)   &&
+    !(← Stage2.hasAnyRwxPte vmidModem)  &&
+    !(← Stage2.hasAnyRwxPte vmidMedia)
+
+  -- 2. Verify strict selective SPSC ring isolation (cross-ring pages MUST be unmapped!)
+  let isoOk :=
+    (← Stage2.lookupL3Pte vmidVoice  (sharedBase + 0x114000)).isNone && -- Voice cannot see Wifi VLTU
+    (← Stage2.lookupL3Pte vmidVoice  (sharedBase + 0x008000)).isNone && -- Voice cannot see L2 rings
+    (← Stage2.lookupL3Pte vmidWifi   (sharedBase + 0x060000)).isNone && -- Wifi cannot see Audio rings
+    (← Stage2.lookupL3Pte vmidWifi   (sharedBase + 0x110000)).isNone && -- Wifi cannot see VSVC
+    (← Stage2.lookupL3Pte vmidMedia  (sharedBase + 0x110000)).isNone && -- Media cannot see VSVC
+    (← Stage2.lookupL3Pte vmidMedia  (sharedBase + 0x008000)).isNone && -- Media cannot see L2 rings
+    (← Stage2.lookupL3Pte vmidNetTls (sharedBase + 0x114000)).isNone && -- NetTls cannot see Wifi VLTU
+    (← Stage2.lookupL3Pte vmidNetTls (sharedBase + 0x060000)).isNone    -- NetTls cannot see Audio rings
+
+  -- 3. Seed VaultStore test entries + dual-scanout FB for MediaGuest (VMID 6) & run all 5 on -smp 2
+  if let some (sr, _) ← CapBroker.getStoreAndDrbg then
+    let _ ← VaultStore.putKeychain sr "dev.silo.app" "origin:https://api.example.org:443" "bearer" "el2-unsealed-bearer-token".toUTF8
+    let _ ← VaultStore.putKeychain sr "silo.wifi" "wifi" "wifi_slot_2" "el2-sealed-wifi-seed".toUTF8
+
+  Oled.drawTrustedTopBar fb "SVC-MGR" true true 0
+  let dualOk ← Oled.initDualScanout vmidMedia fb.fbBase qemuFbBackBase fb.width fb.height fb.stride sharedBase Stage2.flipScanoutPerms
+
+  let smpOk ← Scheduler.runSmpBatch true 10 15000
+  let v2 ← Scheduler.getVcpuStats vmidNetTls
+  let v3 ← Scheduler.getVcpuStats vmidVoice
+  let v4 ← Scheduler.getVcpuStats vmidWifi
+  let v5 ← Scheduler.getVcpuStats vmidModem
+  let v6 ← Scheduler.getVcpuStats vmidMedia
+  let dualPost ← Oled.getDualScanoutState
+  let noRwxPost :=
+    !(← Stage2.hasAnyRwxPte vmidNetTls) &&
+    !(← Stage2.hasAnyRwxPte vmidVoice)  &&
+    !(← Stage2.hasAnyRwxPte vmidWifi)   &&
+    !(← Stage2.hasAnyRwxPte vmidModem)  &&
+    !(← Stage2.hasAnyRwxPte vmidMedia)
+
+  let ok := stagedAll && noRwx25 && isoOk && dualOk && smpOk &&
+            v2.exitCode == 0 && v3.exitCode == 0 && v4.exitCode == 0 &&
+            v5.exitCode == 0 && v6.exitCode == 0 &&
+            dualPost.flipCount >= 1 && noRwxPost
+
+  -- Restore VMID 0 cleanly so subsequent App Guest (`pixel_el1_fb`/`cap_test_el1`) runs unaffected
+  if !savedDual.enabled then Oled.disableDualScanout
+  Scheduler.resetAllVcpus
+  Stage2.installStage2Vmid 0
+  Stage2.resetSharedAndSentinel sharedBase (arenaBase + Stage2.arenaGuestOff)
+  CapBroker.initControlRings sharedBase
+  let _ := st
+
+  Console.puts scratchBase "QEMU ServiceMgr : "
+  if ok then
+    Console.println scratchBase "PASS (5-guests W^X/0-RWX + SPSC + SMP)"
+  else do
+    Console.puts scratchBase "FAIL stg="; Console.putDec scratchBase (if stagedAll then 1 else 0)
+    Console.puts scratchBase " rwx="; Console.putDec scratchBase (if noRwx25 && noRwxPost then 1 else 0)
+    Console.puts scratchBase " iso="; Console.putDec scratchBase (if isoOk then 1 else 0)
+    Console.puts scratchBase " dual="; Console.putDec scratchBase (if dualOk then 1 else 0)
+    Console.puts scratchBase " smp="; Console.putDec scratchBase (if smpOk then 1 else 0)
+    Console.puts scratchBase " rc="; Console.putDec scratchBase v2.exitCode
+    Console.puts scratchBase ","; Console.putDec scratchBase v3.exitCode
+    Console.puts scratchBase ","; Console.putDec scratchBase v4.exitCode
+    Console.puts scratchBase ","; Console.putDec scratchBase v5.exitCode
+    Console.puts scratchBase ","; Console.putDec scratchBase v6.exitCode
+    Console.puts scratchBase " flip="; Console.putDec scratchBase dualPost.flipCount
+    Console.println scratchBase ""
+  return ok
+
+end ServiceManager
+
+end SiloEl2

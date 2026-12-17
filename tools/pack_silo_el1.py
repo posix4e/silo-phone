@@ -7,6 +7,7 @@ import sys
 
 SILO_EL1F_MAGIC = 0x46314C454F4C4953  # "SILOEL1F" LE
 WINNOW_TAG_MAGIC = 0x3130574F4E4E4957  # "WINNOW01" LE
+WX_META_MAGIC = 0x58574C53  # "SLWX" LE (4 KiB W^X segment bounds in hdr[40..56])
 MANIFEST_MAGIC = b"SLMN0001"
 MANIFEST_VERSION = 1
 TLV_TYPE_APP_ID = 0x0001
@@ -138,10 +139,46 @@ def fnv1a64(data: bytes) -> int:
     return h
 
 
+def extract_elf_wx_bounds(elf_path: str) -> tuple[int, int, int]:
+    """Extract 4 KiB-aligned (rx_end, ro_end, rw_end) offsets from a freestanding PIE EL1 ELF."""
+    elf = open(elf_path, "rb").read()
+    e_shoff, = struct.unpack_from("<Q", elf, 40)
+    e_shentsize, e_shnum = struct.unpack_from("<HH", elf, 58)
+    secs = [struct.unpack_from("<IIQQQQIIQQ", elf, e_shoff + i * e_shentsize) for i in range(e_shnum)]
+    syms: dict[str, int] = {}
+    for s in secs:
+        if s[1] == 2:  # SHT_SYMTAB
+            st = secs[s[6]][4]
+            for o in range(s[4], s[4] + s[5], s[9]):
+                sn, _, _, shndx, sval, _ = struct.unpack_from("<IBBHQQ", elf, o)
+                if shndx != 0 and sn != 0:
+                    nm = elf[st + sn:elf.index(b"\x00", st + sn)].decode("utf-8", "replace")
+                    if nm.startswith("_el1_"):
+                        syms[nm] = sval
+    if "_el1_rx_end" in syms and "_el1_ro_end" in syms and "_el1_rw_end" in syms:
+        rx_end, ro_end, rw_end = syms["_el1_rx_end"], syms["_el1_ro_end"], syms["_el1_rw_end"]
+    elif "_el1_text_end" in syms and "_el1_data_start" in syms and "_el1_bss_end" in syms:
+        rx_end, ro_end, rw_end = syms["_el1_text_end"], syms["_el1_data_start"], syms["_el1_bss_end"]
+    elif "_el1_bss_start" in syms and "_el1_bss_end" in syms:
+        bss_page = syms["_el1_bss_start"] & ~0xFFF
+        rx_end = bss_page
+        ro_end = bss_page
+        rw_end = (syms["_el1_bss_end"] + 0xFFF) & ~0xFFF
+    else:
+        raise ValueError(f"Could not find W^X segment symbols in {elf_path}")
+    for lbl, v in [("rx_end", rx_end), ("ro_end", ro_end), ("rw_end", rw_end)]:
+        if (v & 0xFFF) != 0:
+            raise ValueError(f"{elf_path}: {lbl}=0x{v:x} is not 4 KiB aligned")
+    if not (0 < rx_end <= ro_end <= rw_end):
+        raise ValueError(f"{elf_path}: invalid W^X bounds rx=0x{rx_end:x} ro=0x{ro_end:x} rw=0x{rw_end:x}")
+    return rx_end, ro_end, rw_end
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True, help="Input raw EL1 binary")
     ap.add_argument("--out", required=True, help="Output SILOEL1F image")
+    ap.add_argument("--elf", default="", help="Optional ELF to embed 4 KiB W^X segment bounds")
     ap.add_argument("--app-id", default="", help="App ID for SILO_MANIFEST TLV")
     ap.add_argument("--uses", default="", help="Comma-separated capability uses")
     ap.add_argument("--tag", default="", help="Optional tag (e.g. WINNOW01)")
@@ -176,6 +213,13 @@ def main() -> int:
             raise ValueError("tag > 8 bytes")
         tag_val = int.from_bytes(b.ljust(8, b"\x00"), "little")
 
+    if args.elf:
+        rx_end, ro_end, rw_end = extract_elf_wx_bounds(args.elf)
+        tail24 = struct.pack("<IIII8s", WX_META_MAGIC, rx_end, ro_end, rw_end, b"\x00" * 8)
+    else:
+        rx_end = ro_end = rw_end = 0
+        tail24 = b"\x00" * 24
+
     h = fnv1a64(payload)
     hdr = struct.pack(
         "<QQQQII24s",
@@ -185,13 +229,14 @@ def main() -> int:
         tag_val,
         man_off,
         man_len,
-        b"\x00" * 24,
+        tail24,
     )
     assert len(hdr) == 64
     open(args.out, "wb").write(hdr + payload)
+    wx_str = f" wx=0x{rx_end:x}/0x{ro_end:x}/0x{rw_end:x}" if args.elf else ""
     print(
         f"Wrote {args.out} ({64 + len(payload)} B, bin={len(el1_bin)} B, "
-        f"manifest={man_len} B, app={args.app_id or 'none'}, fnv1a64=0x{h:016x})"
+        f"manifest={man_len} B, app={args.app_id or 'none'}, fnv1a64=0x{h:016x}{wx_str})"
     )
     return 0
 

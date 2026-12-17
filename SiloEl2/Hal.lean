@@ -124,10 +124,20 @@ namespace Hal
 @[extern "el2_hal_psci_call"]      opaque psciCall      (fid a1 a2 a3 useHvc : UInt64) : BaseIO UInt64
 @[extern "el2_hal_scratch_pa"]     opaque scratchPa     : BaseIO UInt64
 @[extern "el2_hal_usb_dma_pa"]     opaque usbDmaPa      : BaseIO UInt64
-@[extern "el2_hal_embed_el1_start"]    opaque embedEl1Start    : BaseIO UInt64
-@[extern "el2_hal_embed_el1_end"]      opaque embedEl1End      : BaseIO UInt64
-@[extern "el2_hal_embed_winnow_start"] opaque embedWinnowStart : BaseIO UInt64
-@[extern "el2_hal_embed_winnow_end"]   opaque embedWinnowEnd   : BaseIO UInt64
+@[extern "el2_hal_embed_el1_start"]     opaque embedEl1Start    : BaseIO UInt64
+@[extern "el2_hal_embed_el1_end"]       opaque embedEl1End      : BaseIO UInt64
+@[extern "el2_hal_embed_winnow_start"]  opaque embedWinnowStart : BaseIO UInt64
+@[extern "el2_hal_embed_winnow_end"]    opaque embedWinnowEnd   : BaseIO UInt64
+@[extern "el2_hal_embed_net_tls_start"] opaque embedNetTlsStart : BaseIO UInt64
+@[extern "el2_hal_embed_net_tls_end"]   opaque embedNetTlsEnd   : BaseIO UInt64
+@[extern "el2_hal_embed_voice_start"]   opaque embedVoiceStart  : BaseIO UInt64
+@[extern "el2_hal_embed_voice_end"]     opaque embedVoiceEnd    : BaseIO UInt64
+@[extern "el2_hal_embed_wifi_start"]    opaque embedWifiStart   : BaseIO UInt64
+@[extern "el2_hal_embed_wifi_end"]      opaque embedWifiEnd     : BaseIO UInt64
+@[extern "el2_hal_embed_modem_start"]   opaque embedModemStart  : BaseIO UInt64
+@[extern "el2_hal_embed_modem_end"]     opaque embedModemEnd    : BaseIO UInt64
+@[extern "el2_hal_embed_media_start"]   opaque embedMediaStart  : BaseIO UInt64
+@[extern "el2_hal_embed_media_end"]     opaque embedMediaEnd    : BaseIO UInt64
 @[extern "el2_mark_lean_ready"]        opaque markLeanReady    : BaseIO UInt64
 @[extern "el2_debug_trigger_udf"]      opaque triggerFatalUdf  : BaseIO Unit
 @[extern "el2_hal_idle_wait"]          opaque idleWait         (ticks : UInt64) : BaseIO Unit

@@ -393,6 +393,10 @@ def onVaultHvc (vmid a0 a1 _a2 _a3 : UInt64) : BaseIO UInt64 := do
   if sh == 0 then return 0
   if a0 == vltuReqOff && a1 == vltrRespOff then
     return ← handleVaultVltu st vmid (sh + vltuReqOff) (sh + vltrRespOff)
+  if a0 <= 2 && a1 == vsvcShmOff then
+    let shmPa := sh + vsvcShmOff
+    if (← Hal.rd32 shmPa) == vsvcMagic then
+      return ← handleVaultVsvc st vmid shmPa
   if a0 == vsvcShmOff || (a0 < shmWindowSize - 1024 && (a0 &&& 0xFFF) == 0) then
     let shmPa := sh + a0
     let magic ← Hal.rd32 shmPa
@@ -552,6 +556,10 @@ def setVmidAccessProfile (vmid sharedBase ramBase ramLimit : UInt64) (allowedApp
   let rm' := (vmid, ramBase, ramLimit) :: st.vmidRamRanges.filter fun (v, _, _) => v != vmid
   let ap' := (vmid, allowedApps) :: st.vmidAllowedApps.filter fun (v, _) => v != vmid
   svcStateRef.set { st with vmidSharedBases := sh', vmidRamRanges := rm', vmidAllowedApps := ap' }
+
+def addVmidRamRange (vmid lo hi : UInt64) : BaseIO Unit := do
+  if lo >= hi then return ()
+  svcStateRef.modify fun st => { st with vmidRamRanges := (vmid, lo, hi) :: st.vmidRamRanges }
 
 def installCallbacks (isQemuVirt isStallion : Bool) (sharedBase : UInt64)
     (storeRef? : Option (IO.Ref VaultStore.Store) := none)

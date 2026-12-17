@@ -2281,6 +2281,10 @@ def importPersistCfg (sharedBase : UInt64)
     gen := b0.gen + 1
     statusMsg := if configured then (if tlsMode then "Restored WAN TLS" else "Restored LAN") else b0.statusMsg
   }
+  if configured && token.size > 0 then
+    lastSyncMsRef.set 0
+    pushPendingSyncRef.set true
+    wanPushNextTryRef.set 0
   syncEl1BeeperShm sharedBase
 
 end Beeper

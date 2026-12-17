@@ -1023,10 +1023,6 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     Console.puts scratchBase " oled="; Console.putDec scratchBase (tOled - tPreOled)
     Console.puts scratchBase " total="; Console.putDec scratchBase (tOled - t0); Console.println scratchBase ""
 
-    let usbInitWord ←
-      if usbProbe != 0xDEADFA17 then Usb.usbInit usbArena false isStallion
-      else pure 0xDEADFA17
-    Console.puts scratchBase "HW Usb DWC3       : "; Console.putHex64 scratchBase usbInitWord; Console.println scratchBase ""
     let haptCold ←
       if (← Hal.probeRd32 0x10C90000) != 0xDEADFA17 then VoiceCall.initSafeHaptics
       else pure 0
@@ -1244,6 +1240,10 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
         Oled.drawBootDashboard dashCtx.fb dashCtx.boardTag dashCtx.pinGateOk true dashCtx.ufsCap dashCtx.pcieWord dashCtx.touchWord dashCtx.usbProbe ipStr
       return msg
     let onAudioCmd : UInt8 → BaseIO (String × ByteArray) := runLiveAudioDump dashCtx.scratchBase isStallion
+    let usbInitWord ←
+      if usbProbe != 0xDEADFA17 then Usb.usbInit usbArena false isStallion
+      else pure 0xDEADFA17
+    Console.puts scratchBase "HW Usb DWC3       : "; Console.putHex64 scratchBase usbInitWord; Console.println scratchBase ""
     runHwInteractiveLoop dashCtx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
       onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd 0 0
     return ()

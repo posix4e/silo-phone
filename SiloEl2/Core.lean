@@ -712,11 +712,13 @@ private def runLivePcieProbe (_scratchBase : UInt64) : BaseIO String := do
 
 private def runLiveHwDiagProbe : BaseIO String := do
   let s2p ← WifiS2mpu.probeHsi2S2mpu false
+  let hsi2Vid ← WifiS2mpu.probeSysmmuHsi2Vid false
   let kmLine ← KeyBackend.probeKeymint false
   let seLine ← SecElem.probeAndReadChallenge false
   let btSt ← Bluetooth.bleState false
   let btP ← Bluetooth.probeSafe
   return "S2MPU_HSI2: " ++ WifiS2mpu.formatProbeSummary s2p ++ "\n" ++
+    "HSI2_VID: " ++ hsi2Vid ++ "\n" ++
     "TRUSTY_KEYMINT: " ++ kmLine ++ "\n" ++
     "TITAN_M2_SECELEM: " ++ seLine ++ "\n" ++
     "BLUETOOTH: state=" ++ btSt.toName ++ " probe=" ++ Console.hex64Str btP ++ "\n"

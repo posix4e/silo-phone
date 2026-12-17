@@ -120,6 +120,20 @@ def KeyErr.toUInt8 : KeyErr → UInt8
 instance : BEq KeyErr where
   beq a b := a.toUInt8 == b.toUInt8
 
+inductive KeyPurpose where
+  | agree
+  | sign
+  | agreeAndSign
+  deriving Inhabited
+
+def KeyPurpose.toUInt8 : KeyPurpose → UInt8
+  | .agree        => 0
+  | .sign         => 1
+  | .agreeAndSign => 2
+
+instance : BEq KeyPurpose where
+  beq a b := a.toUInt8 == b.toUInt8
+
 structure BackendConfig where
   isQemuVirt     : Bool := true
   useTrusty      : Bool := true
@@ -128,6 +142,7 @@ structure BackendConfig where
   trustyShmSz    : UInt64 := TrustyTipc.shmDefaultSz
   drbgCtrRef     : IO.Ref UInt64
   storeRef       : IO.Ref VaultStore.Store
+  diagRef?       : Option (IO.Ref String) := none
 
 /-! ## 2. Pure-Lean SHA-256 & HMAC-SHA256 (FIPS 180-4 / RFC 2104, Zero MMIO) -/
 
@@ -898,43 +913,80 @@ private def generateP256Scalar (cfg : BackendConfig) (appId keyId : String) : Ba
   let (_, seed32) ← SecElem.seedBlake3Drbg cfg.isQemuVirt salt
   return genScalarLoop 0 seed32
 
-/-! ## 4. Tier 2: Trusty KeyMint (`com.android.trusty.keymaster`) Client -/
+/-! ## 4. Tier 2: Trusty KeyMint 3.0 (`com.android.trusty.keymaster`, `message_version=4`) Client -/
 
 def keymintPortName : String := "com.android.trusty.keymaster"
 
-private abbrev kmRespBit : UInt32 := 1
-private abbrev kmStopBit : UInt32 := 2
-private abbrev kmShift   : UInt32 := 2
+abbrev kmRespBit : UInt32 := 1
+abbrev kmStopBit : UInt32 := 2
+abbrev kmShift   : UInt32 := 2
 
-private abbrev kmCmdGenerateKey     : UInt32 := (0  <<< kmShift)
-private abbrev kmCmdBeginOp         : UInt32 := (1  <<< kmShift)
-private abbrev kmCmdUpdateOp        : UInt32 := (2  <<< kmShift)
-private abbrev kmCmdFinishOp        : UInt32 := (3  <<< kmShift)
-private abbrev kmCmdAbortOp         : UInt32 := (4  <<< kmShift)
-private abbrev kmCmdExportKey       : UInt32 := (6  <<< kmShift)
-private abbrev kmCmdGetVersion      : UInt32 := (7  <<< kmShift)
-private abbrev kmCmdAddRngEntropy   : UInt32 := (8  <<< kmShift)
-private abbrev kmCmdDeleteKey       : UInt32 := (10 <<< kmShift)
-private abbrev kmCmdGetVersion2     : UInt32 := (28 <<< kmShift)
+-- Trusty Keymaster / KeyMint IPC commands (`trusty/app/keymaster/ipc/keymaster_ipc.h`)
+abbrev kmCmdGenerateKey     : UInt32 := (0  <<< kmShift)
+abbrev kmCmdBeginOp         : UInt32 := (1  <<< kmShift)
+abbrev kmCmdUpdateOp        : UInt32 := (2  <<< kmShift)
+abbrev kmCmdFinishOp        : UInt32 := (3  <<< kmShift)
+abbrev kmCmdAbortOp         : UInt32 := (4  <<< kmShift)
+abbrev kmCmdExportKey       : UInt32 := (6  <<< kmShift)
+abbrev kmCmdGetVersion      : UInt32 := (7  <<< kmShift)
+abbrev kmCmdAddRngEntropy   : UInt32 := (8  <<< kmShift)
+abbrev kmCmdConfigure       : UInt32 := (18 <<< kmShift)
+abbrev kmCmdDeleteKey       : UInt32 := (22 <<< kmShift)
+abbrev kmCmdGetVersion2     : UInt32 := (28 <<< kmShift)
 
--- Keymaster Authorization Tags (AOSP keymaster_defs.h)
-private abbrev kmTagPurpose         : UInt32 := 0x20000001
-private abbrev kmTagAlgorithm       : UInt32 := 0x10000002
-private abbrev kmTagKeySize         : UInt32 := 0x30000003
-private abbrev kmTagDigest          : UInt32 := 0x20000005
-private abbrev kmTagEcCurve         : UInt32 := 0x1000000A
-private abbrev kmTagNoAuthRequired  : UInt32 := 0x700001F7
-private abbrev kmTagUserAuthType    : UInt32 := 0x100001F8
-private abbrev kmTagAppId           : UInt32 := 0x90000259
+-- Keymaster / KeyMint Authorization Tags (`hardware/libhardware/include_all/hardware/keymaster_defs.h`)
+abbrev kmTagPurpose          : UInt32 := 0x20000001 -- KM_ENUM_REP | 1
+abbrev kmTagAlgorithm        : UInt32 := 0x10000002 -- KM_ENUM | 2
+abbrev kmTagKeySize          : UInt32 := 0x30000003 -- KM_UINT | 3
+abbrev kmTagDigest           : UInt32 := 0x20000005 -- KM_ENUM_REP | 5
+abbrev kmTagEcCurve          : UInt32 := 0x1000000A -- KM_ENUM | 10
+abbrev kmTagNoAuthRequired   : UInt32 := 0x700001F7 -- KM_BOOL | 503 (1-byte value!)
+abbrev kmTagUserAuthType     : UInt32 := 0x100001F8 -- KM_ENUM | 504
+abbrev kmTagAppId            : UInt32 := 0x90000259 -- KM_BYTES | 601
+abbrev kmTagCreationDatetime : UInt32 := 0x600002BD -- KM_DATE | 701 (8-byte ms epoch)
+abbrev kmTagCertNotBefore    : UInt32 := 0x600003F0 -- KM_DATE | 1008 (required for KeyMint cert gen)
+abbrev kmTagCertNotAfter     : UInt32 := 0x600003F1 -- KM_DATE | 1009 (required for KeyMint cert gen)
 
-private abbrev kmPurposeSign        : UInt32 := 2
-private abbrev kmPurposeAgreeKey    : UInt32 := 6
-private abbrev kmAlgEc              : UInt32 := 3
-private abbrev kmCurveP256          : UInt32 := 1
-private abbrev kmDigestNone         : UInt32 := 0
-private abbrev kmDigestSha256       : UInt32 := 4
-private abbrev kmKeyFormatX509      : UInt32 := 0
-private abbrev kmUserAuthAny        : UInt32 := 3
+abbrev kmPurposeSign        : UInt32 := 2
+abbrev kmPurposeAgreeKey    : UInt32 := 6
+abbrev kmAlgEc              : UInt32 := 3
+abbrev kmCurveP256          : UInt32 := 1
+abbrev kmDigestNone         : UInt32 := 0
+abbrev kmDigestSha256       : UInt32 := 4
+abbrev kmKeyFormatX509      : UInt32 := 0
+abbrev kmUserAuthAny        : UInt32 := 3
+
+-- Keymaster / KeyMint signed 32-bit error codes (`keymaster_error_t`)
+abbrev kmErrOk                     : UInt32 := 0
+abbrev kmErrIncompatiblePurpose    : UInt32 := 0xFFFFFFFD -- -3
+abbrev kmErrKeymasterNotConfigured : UInt32 := 0xFFFFFFC0 -- -64
+
+-- Default KeyMint 3.0 `KM_CONFIGURE` OS version/patchlevel & cert validity dates (ms since epoch)
+abbrev kmDefaultOsVersion     : UInt32 := 150000
+abbrev kmDefaultOsPatchlevel  : UInt32 := 202501
+abbrev kmDefaultCreationMs    : UInt64 := 1735689600000 -- 2025-01-01T00:00:00Z
+abbrev kmDefaultCertNotBefore : UInt64 := 0             -- 1970-01-01T00:00:00Z
+abbrev kmDefaultCertNotAfter  : UInt64 := 4102444800000 -- 2100-01-01T00:00:00Z
+
+/-- Standard 26-byte ASN.1 DER `SubjectPublicKeyInfo` prefix for uncompressed NIST P-256 (`prime256v1`).
+    Followed immediately by 65-byte SEC1 `0x04 || x32 || y32` -> 91 bytes total. -/
+def p256SpkiPrefix26 : ByteArray := ByteArray.mk #[
+  0x30, 0x59, 0x30, 0x13,
+  0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01,
+  0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07,
+  0x03, 0x42, 0x00
+]
+
+/-- Typed AOSP Keymaster/KeyMint `keymaster_key_param_t` for wire serialization. -/
+inductive KmParam where
+  | u32   (tag : UInt32) (v : UInt32)
+  | u64   (tag : UInt32) (v : UInt64)
+  | bool  (tag : UInt32) (v : Bool := true)
+  | bytes (tag : UInt32) (v : ByteArray)
+
+def fmtSignedU32 (v : UInt32) : String :=
+  if v >= 0x80000000 then "-" ++ Nat.repr ((0 - v).toNat)
+  else Nat.repr v.toNat
 
 private def pushU32Le (b : ByteArray) (v : UInt32) : ByteArray :=
   (((b.push v.toUInt8).push (v >>> 8).toUInt8).push (v >>> 16).toUInt8).push (v >>> 24).toUInt8
@@ -942,10 +994,13 @@ private def pushU32Le (b : ByteArray) (v : UInt32) : ByteArray :=
 private def pushU64Le (b : ByteArray) (v : UInt64) : ByteArray :=
   pushU32Le (pushU32Le b v.toUInt32) (v >>> 32).toUInt32
 
-private def pushBlobU32 (b : ByteArray) (blob : @& ByteArray) : ByteArray := Id.run do
-  let mut out := pushU32Le b blob.size.toUInt32
-  for i in [:blob.size] do out := out.push (blob.get! i)
+private def pushBytes (b : ByteArray) (src : @& ByteArray) : ByteArray := Id.run do
+  let mut out := b
+  for i in [:src.size] do out := out.push (src.get! i)
   return out
+
+private def pushBlobU32 (b : ByteArray) (blob : @& ByteArray) : ByteArray :=
+  pushBytes (pushU32Le b blob.size.toUInt32) blob
 
 private def takeBlobU32 (b : @& ByteArray) (off : Nat) : Option (ByteArray × Nat) :=
   if off + 4 > b.size then none
@@ -959,62 +1014,202 @@ private def takeBlobU32 (b : @& ByteArray) (off : Nat) : Option (ByteArray × Na
         return a
       some (out, off + 4 + n)
 
-/-- Serializes a Keymaster `AuthorizationSet` (AOSP `authorization_set.cpp` format). -/
-private def serializeAuthSet (u32Params : List (UInt32 × UInt32)) (bytesParams : List (UInt32 × ByteArray)) :
-    ByteArray := Id.run do
+/-- Serializes a Keymaster/KeyMint `AuthorizationSet` matching AOSP `authorization_set.cpp`:
+    `indirect_data_size (u32) || indirect_data || elems_count (u32) || elems_size (u32) || elems`.
+    `KM_BOOL` tags serialize as `tag (4B) + uint8_t (1B)`; `KM_DATE`/`KM_ULONG` as `tag (4B) + u64 (8B)`;
+    `KM_ENUM`/`KM_UINT` as `tag (4B) + u32 (4B)`; `KM_BYTES`/`KM_BIGNUM` as `tag (4B) + len (4B) + off (4B)`. -/
+def serializeAuthSet (params : List KmParam) : ByteArray := Id.run do
   let mut indirect := ByteArray.emptyWithCapacity 64
-  let mut elems := ByteArray.emptyWithCapacity 128
+  let mut elems := ByteArray.emptyWithCapacity 160
   let mut cnt : Nat := 0
-  for (tag, v) in u32Params do
-    elems := pushU32Le (pushU32Le elems tag) v
+  for p in params do
+    match p with
+    | .u32 tag v =>
+      elems := pushU32Le (pushU32Le elems tag) v
+    | .u64 tag v =>
+      elems := pushU64Le (pushU32Le elems tag) v
+    | .bool tag v =>
+      elems := (pushU32Le elems tag).push (if v then 1 else 0)
+    | .bytes tag ba =>
+      let off := indirect.size.toUInt32
+      for i in [:ba.size] do indirect := indirect.push (ba.get! i)
+      elems := pushU32Le (pushU32Le (pushU32Le elems tag) ba.size.toUInt32) off
     cnt := cnt + 1
-  for (tag, ba) in bytesParams do
-    let off := indirect.size.toUInt32
-    for i in [:ba.size] do indirect := indirect.push (ba.get! i)
-    elems := pushU32Le (pushU32Le (pushU32Le elems tag) ba.size.toUInt32) off
-    cnt := cnt + 1
-  let mut out := pushBlobU32 (ByteArray.emptyWithCapacity 256) indirect
+  let mut out := pushBlobU32 (ByteArray.emptyWithCapacity (12 + indirect.size + elems.size)) indirect
   out := pushU32Le out cnt.toUInt32
   out := pushU32Le out elems.size.toUInt32
   for i in [:elems.size] do out := out.push (elems.get! i)
   return out
 
-private def buildKmMsg (cmd : UInt32) (payload : @& ByteArray) : ByteArray := Id.run do
-  let mut out := pushU32Le (ByteArray.emptyWithCapacity (4 + payload.size)) (cmd ||| kmStopBit)
-  for i in [:payload.size] do out := out.push (payload.get! i)
-  return out
+/-- Builds a Trusty Keymaster/KeyMint IPC request message (`keymaster_message`: `u32 cmd || payload`).
+    Per AOSP `trusty_keymaster_ipc.cpp`, `KEYMASTER_STOP_BIT` is set only by the TA on responses. -/
+def buildKmMsg (cmd : UInt32) (payload : @& ByteArray) : ByteArray :=
+  pushBytes (pushU32Le (ByteArray.emptyWithCapacity (4 + payload.size)) cmd) payload
 
-private def parseKmRsp (expectedCmd : UInt32) (rsp : @& ByteArray) : Option ByteArray :=
-  if rsp.size < 8 then none
+/-- Builds `KM_CONFIGURE` (`ConfigureRequest`: `u32 os_version || u32 os_patchlevel`). -/
+def buildKmConfigureReq (osVersion : UInt32 := kmDefaultOsVersion)
+    (osPatchlevel : UInt32 := kmDefaultOsPatchlevel) : ByteArray :=
+  buildKmMsg kmCmdConfigure (pushU32Le (pushU32Le (ByteArray.emptyWithCapacity 8) osVersion) osPatchlevel)
+
+/-- Builds `KM_GENERATE_KEY` (`GenerateKeyRequest`, `message_version = 4`):
+    `key_description || attestation_signing_key_blob(empty) || attest_key_params(empty) || issuer_subject(empty)`. -/
+def buildKmGenerateKeyReq (appId : String) (access : Access) (purpose : KeyPurpose)
+    (msgVersion : UInt32 := 4) : ByteArray :=
+  let purposeParams : List KmParam :=
+    match purpose with
+    | .agree =>
+      [.u32 kmTagPurpose kmPurposeAgreeKey]
+    | .sign =>
+      [.u32 kmTagPurpose kmPurposeSign,
+       .u32 kmTagDigest kmDigestNone,
+       .u32 kmTagDigest kmDigestSha256]
+    | .agreeAndSign =>
+      [.u32 kmTagPurpose kmPurposeSign,
+       .u32 kmTagPurpose kmPurposeAgreeKey,
+       .u32 kmTagDigest kmDigestNone,
+       .u32 kmTagDigest kmDigestSha256]
+  let authParam : KmParam :=
+    match access with
+    | .unlocked     => .bool kmTagNoAuthRequired true
+    | .userPresence => .u32 kmTagUserAuthType kmUserAuthAny
+  let keyDesc := serializeAuthSet (
+    purposeParams ++
+    [.u32 kmTagAlgorithm kmAlgEc,
+     .u32 kmTagKeySize 256,
+     .u32 kmTagEcCurve kmCurveP256,
+     authParam,
+     .u64 kmTagCreationDatetime kmDefaultCreationMs,
+     .u64 kmTagCertNotBefore kmDefaultCertNotBefore,
+     .u64 kmTagCertNotAfter kmDefaultCertNotAfter,
+     .bytes kmTagAppId appId.toUTF8]
+  )
+  let payload :=
+    if msgVersion >= 4 then
+      let emptyBlob := ByteArray.emptyWithCapacity 0
+      let emptyAuth := serializeAuthSet []
+      pushBlobU32 (pushBytes (pushBlobU32 keyDesc emptyBlob) emptyAuth) emptyBlob
+    else
+      keyDesc
+  buildKmMsg kmCmdGenerateKey payload
+
+/-- Builds `KM_EXPORT_KEY` (`ExportKeyRequest`, AOSP `android_keymaster_messages.cpp:650-654`):
+    `additional_params (AuthorizationSet) || key_format (u32) || key_blob (u32 len + bytes)`. -/
+def buildKmExportKeyReq (appId : String) (keyBlob : @& ByteArray) : ByteArray :=
+  let addParams := serializeAuthSet [.bytes kmTagAppId appId.toUTF8]
+  let payload := pushBlobU32 (pushU32Le addParams kmKeyFormatX509) keyBlob
+  buildKmMsg kmCmdExportKey payload
+
+/-- Builds `KM_BEGIN_OPERATION` (`BeginOperationRequest`, AOSP `android_keymaster_messages.cpp:421-425`):
+    `purpose (u32) || key_blob (u32 len + bytes) || additional_params (AuthorizationSet inline)`. -/
+def buildKmBeginOpReq (appId : String) (purpose : UInt32) (digest? : Option UInt32)
+    (keyBlob : @& ByteArray) : ByteArray :=
+  let digestParams : List KmParam :=
+    match digest? with
+    | some d => [.u32 kmTagDigest d]
+    | none   => []
+  let addParams := serializeAuthSet (digestParams ++ [.bytes kmTagAppId appId.toUTF8])
+  let payload := pushBytes (pushBlobU32 (pushU32Le (ByteArray.emptyWithCapacity (64 + keyBlob.size)) purpose) keyBlob) addParams
+  buildKmMsg kmCmdBeginOp payload
+
+/-- Builds `KM_UPDATE_OPERATION` (`UpdateOperationRequest`, AOSP `android_keymaster_messages.cpp:459-464`):
+    `op_handle (u64) || input (u32 len + bytes) || additional_params (AuthorizationSet inline)`. -/
+def buildKmUpdateOpReq (opHandle : UInt64) (inputData : @& ByteArray) : ByteArray :=
+  let emptyAuth := serializeAuthSet []
+  let payload := pushBytes (pushBlobU32 (pushU64Le (ByteArray.emptyWithCapacity (32 + inputData.size)) opHandle) inputData) emptyAuth
+  buildKmMsg kmCmdUpdateOp payload
+
+/-- Builds `KM_FINISH_OPERATION` (`FinishOperationRequest`, `message_version >= 3`,
+    AOSP `android_keymaster_messages.cpp:530-536`):
+    `op_handle (u64) || signature (u32 len + bytes) || additional_params (AuthorizationSet inline) || input (u32 len + bytes)`. -/
+def buildKmFinishOpReq (opHandle : UInt64) (inputData : @& ByteArray)
+    (signature : @& ByteArray := ByteArray.emptyWithCapacity 0) : ByteArray :=
+  let emptyAuth := serializeAuthSet []
+  let p0 := pushU64Le (ByteArray.emptyWithCapacity (32 + signature.size + inputData.size)) opHandle
+  let p1 := pushBlobU32 p0 signature
+  let p2 := pushBytes p1 emptyAuth
+  let p3 := pushBlobU32 p2 inputData
+  buildKmMsg kmCmdFinishOp p3
+
+/-- Builds `KM_ABORT_OPERATION` (`AbortOperationRequest`: `op_handle (u64)`). -/
+def buildKmAbortOpReq (opHandle : UInt64) : ByteArray :=
+  buildKmMsg kmCmdAbortOp (pushU64Le (ByteArray.emptyWithCapacity 8) opHandle)
+
+/-- Builds `KM_DELETE_KEY` (`DeleteKeyRequest`: `key_blob (u32 len + bytes)`, cmd `22 << 2`). -/
+def buildKmDeleteKeyReq (keyBlob : @& ByteArray) : ByteArray :=
+  buildKmMsg kmCmdDeleteKey (pushBlobU32 (ByteArray.emptyWithCapacity (4 + keyBlob.size)) keyBlob)
+
+/-- Parses Keymaster/KeyMint response header + signed `int32_t` error code.
+    Returns `.ok body` on `KM_ERROR_OK`, or `.error (errCode?, diagText)` on mismatch/error. -/
+def parseKmRspStatus (expectedCmd : UInt32) (rsp : @& ByteArray) :
+    Except (Option UInt32 × String) ByteArray :=
+  if rsp.size < 8 then
+    .error (none, "short=" ++ Nat.repr rsp.size)
   else
     let hdr := SiloPlatform.read32Le rsp 0
     let err := SiloPlatform.read32Le rsp 4
-    if (hdr &&& (kmRespBit ||| (0xFFFFFFFF <<< kmShift))) != (expectedCmd ||| kmRespBit) then none
-    else if err != 0 then none
+    let expectHdr := expectedCmd ||| kmRespBit
+    if (hdr &&& (kmStopBit ^^^ 0xFFFFFFFF)) != expectHdr then
+      .error (none, "hdr=" ++ Console.hex64Str hdr.toUInt64)
+    else if err != 0 then
+      .error (some err, "kmErr=" ++ fmtSignedU32 err)
     else
       let out := Id.run do
         let mut a := ByteArray.emptyWithCapacity (rsp.size - 8)
         for i in [8:rsp.size] do a := a.push (rsp.get! i)
         return a
-      some out
+      .ok out
 
-/-- Extracts uncompressed 65-byte SEC1 P-256 point (`0x04 || x || y`) from X.509 SPKI DER or raw 65B. -/
-private def extractP256Pub65FromSpki (der : @& ByteArray) : Option ByteArray :=
+private def parseKmRsp (expectedCmd : UInt32) (rsp : @& ByteArray) : Option ByteArray :=
+  match parseKmRspStatus expectedCmd rsp with
+  | .ok body => some body
+  | .error _ => none
+
+/-- Encodes uncompressed 65-byte SEC1 P-256 public key (`0x04 || x32 || y32`) into a 91-byte
+    ASN.1 DER `SubjectPublicKeyInfo` (required by KeyMint 3.0 `KM_PURPOSE_AGREE_KEY`). -/
+def encodeP256Pub65ToSpki (pub65 : @& ByteArray) : Option ByteArray :=
+  if pub65.size != 65 || pub65.get! 0 != 0x04 then none
+  else some (pushBytes (pushBytes (ByteArray.emptyWithCapacity 91) p256SpkiPrefix26) pub65)
+
+private def matchBytesAt (haystack needle : @& ByteArray) (off : Nat) : Bool :=
+  if off + needle.size > haystack.size then false
+  else Id.run do
+    for i in [:needle.size] do
+      if haystack.get! (off + i) != needle.get! i then return false
+    return true
+
+/-- Extracts uncompressed 65-byte SEC1 P-256 point (`0x04 || x || y`) from 91-byte X.509 SPKI DER,
+    raw 65B, or an X.509 certificate / KeyMint `GenerateKeyResponse` containing the P-256 SPKI. -/
+def extractP256Pub65FromSpki (der : @& ByteArray) : Option ByteArray :=
   if der.size == 65 && der.get! 0 == 0x04 then some der
-  else if der.size >= 65 then
-    -- Standard P-256 SubjectPublicKeyInfo ends with BIT STRING `03 42 00 04 <64 bytes>` (91 bytes total)
+  else if der.size == 91 && matchBytesAt der p256SpkiPrefix26 0 && der.get! 26 == 0x04 then
+    let out := Id.run do
+      let mut a := ByteArray.emptyWithCapacity 65
+      for i in [:65] do a := a.push (der.get! (26 + i))
+      return a
+    some out
+  else if der.size >= 68 then
     let tailOff := der.size - 65
-    if der.get! tailOff == 0x04 then
+    if der.get! (tailOff - 3) == 0x03 && der.get! (tailOff - 2) == 0x42 &&
+       der.get! (tailOff - 1) == 0x00 && der.get! tailOff == 0x04 then
       let out := Id.run do
         let mut a := ByteArray.emptyWithCapacity 65
         for i in [:65] do a := a.push (der.get! (tailOff + i))
         return a
       some out
-    else none
+    else Id.run do
+      -- Scan for embedded 91-byte P-256 SPKI inside an X.509 certificate chain
+      let limit := if der.size >= 91 then der.size - 91 + 1 else 0
+      for off in [:limit] do
+        if matchBytesAt der p256SpkiPrefix26 off && der.get! (off + 26) == 0x04 then
+          let mut a := ByteArray.emptyWithCapacity 65
+          for i in [:65] do a := a.push (der.get! (off + 26 + i))
+          if (parsePub65ToProj a).isSome then
+            return some a
+      return none
   else none
 
 /-- Converts ASN.1 DER ECDSA `(r, s)` sequence to raw 64-byte `r || s`, or passes through raw 64B. -/
-private def derSigToRaw64 (sig : @& ByteArray) : Option ByteArray := Id.run do
+def derSigToRaw64 (sig : @& ByteArray) : Option ByteArray := Id.run do
   if sig.size == 64 then return some sig
   if sig.size < 8 || sig.get! 0 != 0x30 then return none
   let mut pos : Nat := 2
@@ -1047,7 +1242,16 @@ private def derSigToRaw64 (sig : @& ByteArray) : Option ByteArray := Id.run do
   if !okS then return none
   return some out2
 
-/-- Probes Trusty KeyMint (`com.android.trusty.keymaster`) version handshake.
+private def recordKmDiag (cfg : BackendConfig) (msg : String) : BaseIO Unit := do
+  match cfg.diagRef? with
+  | none => pure ()
+  | some r =>
+    let cur ← r.get
+    if cur.isEmpty then r.set msg
+    else if cur.length < 180 then r.set (cur ++ ";" ++ msg)
+    else pure ()
+
+/-- Probes Trusty KeyMint (`com.android.trusty.keymaster`) version handshake (`KM_GET_VERSION_2` -> `KM_GET_VERSION`).
     Returns `none` on QEMU or if TIPC port is unavailable. -/
 def kmHandshake (cfg : BackendConfig) : BaseIO (Option (UInt32 × UInt32 × UInt32)) := do
   if cfg.isQemuVirt || !cfg.useTrusty then return none
@@ -1080,7 +1284,7 @@ def kmHandshake (cfg : BackendConfig) : BaseIO (Option (UInt32 × UInt32 × UInt
 /-- Feeds 32 bytes of hardware/DRBG entropy into Trusty KeyMint (`KM_ADD_RNG_ENTROPY`). -/
 def kmAddRngEntropy (cfg : BackendConfig) (entropy32 : @& ByteArray) : BaseIO Bool := do
   if cfg.isQemuVirt || !cfg.useTrusty || entropy32.size == 0 then return false
-  let req := buildKmMsg kmCmdAddRngEntropy (pushBlobU32 (ByteArray.emptyWithCapacity 36) entropy32)
+  let req := buildKmMsg kmCmdAddRngEntropy (pushBlobU32 (ByteArray.emptyWithCapacity (4 + entropy32.size)) entropy32)
   let (metaR, rsps) ← TrustyTipc.trustyCallPortSeq cfg.isQemuVirt keymintPortName
     cfg.trustyShmPa cfg.trustyShmSz [req] 64
   if (metaR >>> 63) == 0 then return false
@@ -1088,87 +1292,177 @@ def kmAddRngEntropy (cfg : BackendConfig) (entropy32 : @& ByteArray) : BaseIO Bo
   | [rsp0] => return (parseKmRsp kmCmdAddRngEntropy rsp0).isSome
   | _ => return false
 
-private def kmGenerateAndExportP256 (cfg : BackendConfig) (appId : String) (access : Access) :
-    BaseIO (Option (ByteArray × ByteArray)) := do
+private def kmDeleteKeyBlob (cfg : BackendConfig) (keyBlob : @& ByteArray) : BaseIO Bool := do
+  if cfg.isQemuVirt || !cfg.useTrusty then return false
+  let req := buildKmDeleteKeyReq keyBlob
+  let (metaD, rspsD) ← TrustyTipc.trustyCallPortSeq cfg.isQemuVirt keymintPortName
+    cfg.trustyShmPa cfg.trustyShmSz [req] 64
+  if (metaD >>> 63) == 0 then
+    recordKmDiag cfg ("del:tipc=" ++ Console.hex64Str metaD)
+    return false
+  match rspsD with
+  | [rspD] =>
+    match parseKmRspStatus kmCmdDeleteKey rspD with
+    | .ok _ => return true
+    | .error (_, d) =>
+      recordKmDiag cfg ("del:" ++ d)
+      return false
+  | _ =>
+    recordKmDiag cfg "del:empty"
+    return false
+
+private def kmAbortOp (cfg : BackendConfig) (opHandle : UInt64) : BaseIO Unit := do
+  if cfg.isQemuVirt || !cfg.useTrusty then return ()
+  let _ ← TrustyTipc.trustyCallPortSeq cfg.isQemuVirt keymintPortName
+    cfg.trustyShmPa cfg.trustyShmSz [buildKmAbortOpReq opHandle] 64
+
+/-- Sends `KM_GET_VERSION_2(4)` + `KM_GENERATE_KEY` on one TIPC session (automatically issuing
+    `KM_CONFIGURE` once if KeyMint returns `KM_ERROR_KEYMASTER_NOT_CONFIGURED = -64`), then
+    exports the 65-byte uncompressed P-256 public key via `KM_EXPORT_KEY` (with embedded X.509
+    certificate SPKI fallback if `KM_EXPORT_KEY` is disabled). -/
+private def kmGenerateAndExportP256 (cfg : BackendConfig) (appId : String) (access : Access)
+    (purpose : KeyPurpose) : BaseIO (Option (ByteArray × ByteArray)) := do
   if cfg.isQemuVirt || !cfg.useTrusty then return none
+  let ver2Req := buildKmMsg kmCmdGetVersion2 (pushU32Le (ByteArray.emptyWithCapacity 4) 4)
+  let genReq  := buildKmGenerateKeyReq appId access purpose 4
+  let (metaG, rspsG) ← TrustyTipc.trustyCallPortSeq cfg.isQemuVirt keymintPortName
+    cfg.trustyShmPa cfg.trustyShmSz [ver2Req, genReq] TrustyTipc.shmMaxTipcDataLen
+  if (metaG >>> 63) == 0 then
+    recordKmDiag cfg ("gen:tipc=" ++ Console.hex64Str metaG)
+    return none
+  let [_, rspG0] := rspsG
+    | do recordKmDiag cfg ("gen:cnt=" ++ Nat.repr rspsG.length); return none
+  let genBody? : Option ByteArray ←
+    match parseKmRspStatus kmCmdGenerateKey rspG0 with
+    | .ok body => pure (some body)
+    | .error (some errCode, d) =>
+      if errCode == kmErrKeymasterNotConfigured then
+        -- Bare-metal EL2 booted straight from ABL before Android HLOS called KM_CONFIGURE
+        let cfgReq := buildKmConfigureReq kmDefaultOsVersion kmDefaultOsPatchlevel
+        let (metaC, rspsC) ← TrustyTipc.trustyCallPortSeq cfg.isQemuVirt keymintPortName
+          cfg.trustyShmPa cfg.trustyShmSz [cfgReq, genReq] TrustyTipc.shmMaxTipcDataLen
+        if (metaC >>> 63) == 0 then
+          recordKmDiag cfg ("cfg:tipc=" ++ Console.hex64Str metaC)
+          pure none
+        else
+          match rspsC with
+          | [rspC, rspG1] =>
+            match parseKmRspStatus kmCmdConfigure rspC with
+            | .error (_, dc) =>
+              recordKmDiag cfg ("cfg:" ++ dc)
+              pure none
+            | .ok _ =>
+              match parseKmRspStatus kmCmdGenerateKey rspG1 with
+              | .ok body1 => pure (some body1)
+              | .error (_, dg1) =>
+                recordKmDiag cfg ("gen2:" ++ dg1)
+                pure none
+          | _ =>
+            recordKmDiag cfg ("cfg:cnt=" ++ Nat.repr rspsC.length)
+            pure none
+      else
+        recordKmDiag cfg ("gen:" ++ d)
+        pure none
+    | .error (none, d) =>
+      recordKmDiag cfg ("gen:" ++ d)
+      pure none
+  let some genBody := genBody? | return none
+  let some (keyBlob, _) := takeBlobU32 genBody 0
+    | do recordKmDiag cfg "gen:badBlob"; return none
+
+  -- Feed fresh hardware/DRBG entropy into KeyMint RNG pool (best-effort after configure)
   let (_, seed32) ← SecElem.seedBlake3Drbg cfg.isQemuVirt (Hal.fnv1a64Bytes appId.toUTF8)
   let _ ← kmAddRngEntropy cfg seed32
-  let authTag := match access with
-    | .unlocked => (kmTagNoAuthRequired, (1 : UInt32))
-    | .userPresence => (kmTagUserAuthType, kmUserAuthAny)
-  let authSet := serializeAuthSet
-    [(kmTagPurpose, kmPurposeSign), (kmTagPurpose, kmPurposeAgreeKey),
-     (kmTagAlgorithm, kmAlgEc), (kmTagKeySize, 256), (kmTagEcCurve, kmCurveP256),
-     (kmTagDigest, kmDigestSha256), (kmTagDigest, kmDigestNone), authTag]
-    [(kmTagAppId, appId.toUTF8)]
-  let genReq := buildKmMsg kmCmdGenerateKey authSet
-  let (metaG, rspsG) ← TrustyTipc.trustyCallPortSeq cfg.isQemuVirt keymintPortName
-    cfg.trustyShmPa cfg.trustyShmSz [genReq] 3072
-  if (metaG >>> 63) == 0 then return none
-  let [rspG] := rspsG | return none
-  let some genBody := parseKmRsp kmCmdGenerateKey rspG | return none
-  let some (keyBlob, _) := takeBlobU32 genBody 0 | return none
-  let expPayload :=
-    pushBlobU32
-      (pushBlobU32
-        (pushBlobU32
-          (pushU32Le (ByteArray.emptyWithCapacity 64) kmKeyFormatX509)
-          keyBlob)
-        (ByteArray.emptyWithCapacity 0))
-      (ByteArray.emptyWithCapacity 0)
-  let expReq := buildKmMsg kmCmdExportKey expPayload
+
+  -- Primary export: KM_EXPORT_KEY (KM_KEY_FORMAT_X509=0) with matching KM_TAG_APPLICATION_ID
+  let expReq := buildKmExportKeyReq appId keyBlob
   let (metaE, rspsE) ← TrustyTipc.trustyCallPortSeq cfg.isQemuVirt keymintPortName
     cfg.trustyShmPa cfg.trustyShmSz [expReq] 1024
-  if (metaE >>> 63) == 0 then return none
-  let [rspE] := rspsE | return none
-  let some expBody := parseKmRsp kmCmdExportKey rspE | return none
-  let some (derPub, _) := takeBlobU32 expBody 0 | return none
-  let some pub65 := extractP256Pub65FromSpki derPub | return none
-  return some (keyBlob, pub65)
+  let pubFromExport? : Option ByteArray ←
+    if (metaE >>> 63) == 0 then
+      recordKmDiag cfg ("exp:tipc=" ++ Console.hex64Str metaE)
+      pure none
+    else
+      match rspsE with
+      | [rspE] =>
+        match parseKmRspStatus kmCmdExportKey rspE with
+        | .ok expBody =>
+          match takeBlobU32 expBody 0 with
+          | some (derPub, _) =>
+            match extractP256Pub65FromSpki derPub with
+            | some p65 => pure (some p65)
+            | none =>
+              recordKmDiag cfg ("exp:badSpki=" ++ Nat.repr derPub.size)
+              pure none
+          | none =>
+            recordKmDiag cfg "exp:badBlob"
+            pure none
+        | .error (_, de) =>
+          recordKmDiag cfg ("exp:" ++ de)
+          pure none
+      | _ =>
+        recordKmDiag cfg ("exp:cnt=" ++ Nat.repr rspsE.length)
+        pure none
+  match pubFromExport? with
+  | some pub65 => return some (keyBlob, pub65)
+  | none =>
+    -- Fallback for KeyMint 3.0 builds returning public key solely inside GenerateKeyResponse cert chain
+    match extractP256Pub65FromSpki genBody with
+    | some pub65 => return some (keyBlob, pub65)
+    | none =>
+      let _ ← kmDeleteKeyBlob cfg keyBlob
+      return none
 
-private def kmBeginUpdateFinish (cfg : BackendConfig) (purpose : UInt32) (digest : UInt32)
-    (keyBlob inputData : @& ByteArray) : BaseIO (Option ByteArray) := do
+/-- Executes a KeyMint 3.0 `KM_BEGIN_OPERATION` -> `KM_FINISH_OPERATION` sequence (`message_version = 4`).
+    Passes `inputData` in `FinishOperationRequest::input` (required by AOSP `EcdhOperation::Finish`
+    for `KM_PURPOSE_AGREE_KEY` and supported by `EcdsaSignOperation::Finish` via `UpdateForFinish`). -/
+private def kmBeginFinish (cfg : BackendConfig) (appId : String) (purpose : UInt32)
+    (digest? : Option UInt32) (keyBlob inputData : @& ByteArray) : BaseIO (Option ByteArray) := do
   if cfg.isQemuVirt || !cfg.useTrusty then return none
-  let params := serializeAuthSet [(kmTagAlgorithm, kmAlgEc), (kmTagDigest, digest)] []
-  let beginPay :=
-    pushBlobU32
-      (pushBlobU32
-        (pushU32Le (ByteArray.emptyWithCapacity 64) purpose)
-        keyBlob)
-      params
-  let beginReq := buildKmMsg kmCmdBeginOp beginPay
+  let beginReq := buildKmBeginOpReq appId purpose digest? keyBlob
   let (metaB, rspsB) ← TrustyTipc.trustyCallPortSeq cfg.isQemuVirt keymintPortName
     cfg.trustyShmPa cfg.trustyShmSz [beginReq] 512
-  if (metaB >>> 63) == 0 then return none
-  let [rspB] := rspsB | return none
-  let some beginBody := parseKmRsp kmCmdBeginOp rspB | return none
-  if beginBody.size < 8 then return none
+  if (metaB >>> 63) == 0 then
+    recordKmDiag cfg ("beg:tipc=" ++ Console.hex64Str metaB)
+    return none
+  let [rspB] := rspsB
+    | do recordKmDiag cfg ("beg:cnt=" ++ Nat.repr rspsB.length); return none
+  let beginBody ←
+    match parseKmRspStatus kmCmdBeginOp rspB with
+    | .ok b => pure b
+    | .error (_, db) =>
+      recordKmDiag cfg ("beg:" ++ db)
+      return none
+  if beginBody.size < 8 then
+    recordKmDiag cfg ("beg:short=" ++ Nat.repr beginBody.size)
+    return none
   let opHandle := SiloPlatform.read64Le beginBody 0
-  let emptyParams := serializeAuthSet [] []
-  let updPay := pushBlobU32 (pushBlobU32 (pushU64Le (ByteArray.emptyWithCapacity 64) opHandle) emptyParams) inputData
-  let finPay := pushBlobU32 (pushBlobU32 (pushBlobU32 (pushU64Le (ByteArray.emptyWithCapacity 64) opHandle) emptyParams) (ByteArray.emptyWithCapacity 0)) (ByteArray.emptyWithCapacity 0)
-  let (metaUF, rspsUF) ← TrustyTipc.trustyCallPortSeq cfg.isQemuVirt keymintPortName
-    cfg.trustyShmPa cfg.trustyShmSz [buildKmMsg kmCmdUpdateOp updPay, buildKmMsg kmCmdFinishOp finPay] 1024
-  if (metaUF >>> 63) == 0 then return none
-  let [rspU, rspF] := rspsUF | return none
-  let some _ := parseKmRsp kmCmdUpdateOp rspU | return none
-  let some finBody := parseKmRsp kmCmdFinishOp rspF | return none
-  -- FinishResponse: out_params + output_blob
-  if finBody.size < 4 then return none
-  let indLen := (SiloPlatform.read32Le finBody 0).toNat
-  let elemOff := 4 + indLen
-  if elemOff + 8 > finBody.size then return none
-  let elemsSz := (SiloPlatform.read32Le finBody (elemOff + 4)).toNat
-  let outBlobOff := elemOff + 8 + elemsSz
-  match takeBlobU32 finBody outBlobOff with
+  let finReq := buildKmFinishOpReq opHandle inputData
+  let (metaF, rspsF) ← TrustyTipc.trustyCallPortSeq cfg.isQemuVirt keymintPortName
+    cfg.trustyShmPa cfg.trustyShmSz [finReq] 1024
+  if (metaF >>> 63) == 0 then
+    recordKmDiag cfg ("fin:tipc=" ++ Console.hex64Str metaF)
+    kmAbortOp cfg opHandle
+    return none
+  let [rspF] := rspsF
+    | do
+      recordKmDiag cfg ("fin:cnt=" ++ Nat.repr rspsF.length)
+      kmAbortOp cfg opHandle
+      return none
+  let finBody ←
+    match parseKmRspStatus kmCmdFinishOp rspF with
+    | .ok b => pure b
+    | .error (_, df) =>
+      recordKmDiag cfg ("fin:" ++ df)
+      kmAbortOp cfg opHandle
+      return none
+  -- FinishOperationResponse (AOSP android_keymaster_messages.cpp:553-557):
+  -- output (Buffer: u32 len + bytes) FIRST, then output_params (AuthorizationSet)
+  match takeBlobU32 finBody 0 with
   | some (outBlob, _) => return some outBlob
-  | none => return none
-
-private def kmDeleteKeyBlob (cfg : BackendConfig) (keyBlob : @& ByteArray) : BaseIO Unit := do
-  if cfg.isQemuVirt || !cfg.useTrusty then return ()
-  let req := buildKmMsg kmCmdDeleteKey (pushBlobU32 (ByteArray.emptyWithCapacity 64) keyBlob)
-  let _ ← TrustyTipc.trustyCallPortSeq cfg.isQemuVirt keymintPortName
-    cfg.trustyShmPa cfg.trustyShmSz [req] 64
+  | none =>
+    recordKmDiag cfg ("fin:badOut=" ++ Nat.repr finBody.size)
+    return none
 
 /-! ## 5. Sealed `VaultStore` Key Record Format & Unified 3-Tier API -/
 
@@ -1216,9 +1510,11 @@ private def tryStrongboxCreate (_cfg : BackendConfig) (_appId _keyId : String) (
     BaseIO (Option SealedKeyRecord) :=
   pure none
 
-/-- Creates a new P-256 keypair scoped to `(appId, keyId)` across Tier 3 -> Tier 2 -> Tier 1. -/
-def create (cfg : BackendConfig) (appId keyId : String) (access : Access) (hardware : Hardware) :
-    BaseIO (Except KeyErr KeyInfo) := do
+/-- Creates a new P-256 keypair scoped to `(appId, keyId)` across Tier 3 -> Tier 2 -> Tier 1.
+    Pass explicit `purpose := .agree` or `.sign` for strict KeyMint 3.0 (`km_version=300`) compliance
+    (KeyMint 3.0 forbids combining `AGREE_KEY` + `SIGN` on one EC key with `KM_ERROR_INCOMPATIBLE_PURPOSE`). -/
+def create (cfg : BackendConfig) (appId keyId : String) (access : Access) (hardware : Hardware)
+    (purpose : KeyPurpose := .agreeAndSign) : BaseIO (Except KeyErr KeyInfo) := do
   if appId.isEmpty || keyId.isEmpty then return .error .invalidInput
   match ← VaultStore.getWrappedKey cfg.storeRef appId keyId with
   | .ok _ => return .error .alreadyExists
@@ -1233,8 +1529,8 @@ def create (cfg : BackendConfig) (appId keyId : String) (access : Access) (hardw
     match t3 with
     | some r => pure (some r)
     | none =>
-      -- Tier 2 (Trusty KeyMint over generalized TrustyTipc)
-      match ← kmGenerateAndExportP256 cfg appId access with
+      -- Tier 2 (Trusty KeyMint 3.0 over generalized TrustyTipc)
+      match ← kmGenerateAndExportP256 cfg appId access purpose with
       | some (blob, pub65) =>
         pure (some { backed := .keymint, access := access, pub65 := pub65, material := blob })
       | none =>
@@ -1285,9 +1581,14 @@ def agree (cfg : BackendConfig) (appId keyId : String) (peerPub65 : @& ByteArray
       | some dh32 => return .ok dh32
       | none => return .error .cryptoError
     | .keymint =>
-      match ← kmBeginUpdateFinish cfg kmPurposeAgreeKey kmDigestNone r.material peerPub65 with
+      -- KeyMint 3.0 AGREE_KEY requires 91-byte X.509 SubjectPublicKeyInfo DER in FinishOperationRequest::input
+      let some peerSpki91 := encodeP256Pub65ToSpki peerPub65 | return .error .invalidInput
+      match ← kmBeginFinish cfg appId kmPurposeAgreeKey none r.material peerSpki91 with
       | some dh32 =>
-        if dh32.size == 32 then return .ok dh32 else return .error .backendError
+        if dh32.size == 32 then return .ok dh32
+        else do
+          recordKmDiag cfg ("agree:sz=" ++ Nat.repr dh32.size)
+          return .error .backendError
       | none => return .error .backendError
     | _ => return .error .unsupported
 
@@ -1308,11 +1609,20 @@ def sign (cfg : BackendConfig) (appId keyId : String) (input : SignInput) :
       | some sig64 => return .ok sig64
       | none => return .error .cryptoError
     | .keymint =>
-      match ← kmBeginUpdateFinish cfg kmPurposeSign kmDigestNone r.material digest32 with
+      let rawOrDer? ← do
+        match ← kmBeginFinish cfg appId kmPurposeSign (some kmDigestNone) r.material digest32 with
+        | some s => pure (some s)
+        | none =>
+          match input with
+          | .message msg => kmBeginFinish cfg appId kmPurposeSign (some kmDigestSha256) r.material msg
+          | .digest32 _ => pure none
+      match rawOrDer? with
       | some rawOrDer =>
         match derSigToRaw64 rawOrDer with
         | some sig64 => return .ok sig64
-        | none => return .error .backendError
+        | none =>
+          recordKmDiag cfg ("sign:badDer=" ++ Nat.repr rawOrDer.size)
+          return .error .backendError
       | none => return .error .backendError
     | _ => return .error .unsupported
 
@@ -1322,7 +1632,7 @@ def delete (cfg : BackendConfig) (appId keyId : String) : BaseIO (Except KeyErr 
   | .error e => return .error e
   | .ok r =>
     if r.backed == .keymint then
-      kmDeleteKeyBlob cfg r.material
+      let _ ← kmDeleteKeyBlob cfg r.material
     match ← VaultStore.deleteWrappedKey cfg.storeRef appId keyId with
     | .ok b => return .ok b
     | .error e => return .error (mapStoreErr e)
@@ -1344,8 +1654,10 @@ private def keyErrTagStr : KeyErr → String
   | .cryptoError   => "cryptoError"
 
 /-- Safe read-only Trusty KeyMint (`com.android.trusty.keymaster`) version probe plus
-    ephemeral `KeyBackend` create/public/agree/sign/delete smoke check under synthetic
-    `appId = "__diag_probe__"` (cleaned up immediately via `delete`). -/
+    ephemeral KeyMint 3.0 smoke checks under synthetic `appId = "__diag_probe__"`:
+    tests BOTH an `AGREE_KEY` P-256 key (`create -> public -> agree -> delete`) AND
+    a `SIGN` P-256 key (`create -> public -> sign -> delete`), printing exact TIPC `meta`
+    and signed AOSP `keymaster_error_t` if any KeyMint op fails or falls back. -/
 def probeKeymint (isQemuVirt : Bool)
     (shmPa : UInt64 := TrustyTipc.shmDefaultPa)
     (shmSz : UInt64 := TrustyTipc.shmDefaultSz) : BaseIO String := do
@@ -1362,8 +1674,8 @@ def probeKeymint (isQemuVirt : Bool)
         if (meta2 >>> 63) == 1 then
           match rsps2 with
           | [rsp0] =>
-            match parseKmRsp kmCmdGetVersion2 rsp0 with
-            | some body =>
+            match parseKmRspStatus kmCmdGetVersion2 rsp0 with
+            | .ok body =>
               if body.size >= 12 then
                 let mMsg := SiloPlatform.read32Le body 0
                 let kmV  := SiloPlatform.read32Le body 4
@@ -1372,24 +1684,25 @@ def probeKeymint (isQemuVirt : Bool)
                   Nat.repr mMsg.toNat ++ "/" ++ Nat.repr kmV.toNat ++ "/" ++ Nat.repr kmD.toNat ++ ")")
               else
                 pure (false, "ERR(api=" ++ Nat.repr apiVer.toNat ++ ",v2_short=" ++ Nat.repr body.size ++ ")")
-            | none =>
+            | .error (_, d2) =>
               let req1 := buildKmMsg kmCmdGetVersion (ByteArray.emptyWithCapacity 0)
               let (meta1, rsps1) ← TrustyTipc.trustyCallPortSeq false keymintPortName shmPa shmSz [req1] 256
               match rsps1 with
               | [rsp1] =>
                 if (meta1 >>> 63) == 1 then
-                  match parseKmRsp kmCmdGetVersion rsp1 with
-                  | some b1 =>
+                  match parseKmRspStatus kmCmdGetVersion rsp1 with
+                  | .ok b1 =>
                     if b1.size >= 3 then
                       pure (true, "OK(api=" ++ Nat.repr apiVer.toNat ++ ",v1=" ++
                         Nat.repr (b1.get! 0).toNat ++ "." ++ Nat.repr (b1.get! 1).toNat ++ "." ++
                         Nat.repr (b1.get! 2).toNat ++ ")")
                     else
                       pure (false, "ERR(api=" ++ Nat.repr apiVer.toNat ++ ",v1_short)")
-                  | none => pure (false, "ERR(api=" ++ Nat.repr apiVer.toNat ++ ",km_err)")
+                  | .error (_, d1) =>
+                    pure (false, "ERR(api=" ++ Nat.repr apiVer.toNat ++ ",v2=" ++ d2 ++ ",v1=" ++ d1 ++ ")")
                 else
-                  pure (false, "ERR(api=" ++ Nat.repr apiVer.toNat ++ ",v1_tipc=" ++ Console.hex64Str meta1 ++ ")")
-              | _ => pure (false, "ERR(api=" ++ Nat.repr apiVer.toNat ++ ",v1_none)")
+                  pure (false, "ERR(api=" ++ Nat.repr apiVer.toNat ++ ",v2=" ++ d2 ++ ",v1_tipc=" ++ Console.hex64Str meta1 ++ ")")
+              | _ => pure (false, "ERR(api=" ++ Nat.repr apiVer.toNat ++ ",v2=" ++ d2 ++ ",v1_none)")
           | _ => pure (false, "ERR(api=" ++ Nat.repr apiVer.toNat ++ ",v2_empty)")
         else
           pure (false, "ERR(api=" ++ Nat.repr apiVer.toNat ++ ",tipc=" ++ Console.hex64Str meta2 ++ ")")
@@ -1400,6 +1713,7 @@ def probeKeymint (isQemuVirt : Bool)
   if !unlocked then
     return "km=" ++ kmStr ++ " smoke=ERR(vault_unlock)"
   let ctrRef ← IO.mkRef 1
+  let diagRef ← IO.mkRef ""
   let cfg : BackendConfig := {
     isQemuVirt := isQemuVirt
     useTrusty := kmReady
@@ -1407,49 +1721,75 @@ def probeKeymint (isQemuVirt : Bool)
     trustyShmSz := shmSz
     drbgCtrRef := ctrRef
     storeRef := stRef
+    diagRef? := some diagRef
   }
   let diagApp := "__diag_probe__"
-  let k1 := "diag_k1"
-  let k2 := "diag_k2"
-  let c1 ← create cfg diagApp k1 .unlocked .preferred
-  let c2 ← create cfg diagApp k2 .unlocked .preferred
-  let smokeStr ←
-    match c1, c2 with
+
+  -- 1. KeyMint 3.0 AGREE_KEY P-256 smoke check (create -> public -> agree -> delete)
+  let a1 := "diag_a1"
+  let a2 := "diag_a2"
+  let ca1 ← create cfg diagApp a1 .unlocked .preferred .agree
+  let ca2 ← create cfg diagApp a2 .unlocked .preferred .agree
+  let agreeStr ←
+    match ca1, ca2 with
     | .ok info1, .ok info2 => do
-      let pubOk := match ← publicKey cfg diagApp k1 with
+      let pubOk := match ← publicKey cfg diagApp a1 with
         | .ok p => p == info1.pub65 && p.size == 65
         | .error _ => false
       let agreeOk ← do
-        let dh1 ← agree cfg diagApp k1 info2.pub65
-        let dh2 ← agree cfg diagApp k2 info1.pub65
+        let dh1 ← agree cfg diagApp a1 info2.pub65
+        let dh2 ← agree cfg diagApp a2 info1.pub65
         match dh1, dh2 with
         | .ok a, .ok b => pure (a.size == 32 && a == b)
         | _, _ => pure false
-      let msg := "silo_diag_probe".toUTF8
-      let signOk := match ← sign cfg diagApp k1 (.message msg) with
-        | .ok s64 => s64.size == 64 && p256VerifyDigest info1.pub65 (sha256 msg) s64
-        | .error _ => false
-      let d1 ← delete cfg diagApp k1
-      let d2 ← delete cfg diagApp k2
-      let gone1 := match ← publicKey cfg diagApp k1 with | .error .notFound => true | _ => false
+      let d1 ← delete cfg diagApp a1
+      let d2 ← delete cfg diagApp a2
+      let gone1 := match ← publicKey cfg diagApp a1 with | .error .notFound => true | _ => false
       let delOk := (match d1 with | .ok true => true | _ => false) &&
                    (match d2 with | .ok true => true | _ => false) && gone1
-      let allOk := pubOk && agreeOk && signOk && delOk
+      let allOk := pubOk && agreeOk && delOk
       pure ((if allOk then "OK" else "ERR") ++
         "(backed=" ++ backedTagStr info1.backed ++
         ",pub=" ++ (if pubOk then "1" else "0") ++
         ",agree=" ++ (if agreeOk then "1" else "0") ++
-        ",sign=" ++ (if signOk then "1" else "0") ++
         ",del=" ++ (if delOk then "1" else "0") ++ ")")
     | .error e, _ => do
-      let _ ← delete cfg diagApp k2
+      let _ ← delete cfg diagApp a2
       pure ("ERR(create1=" ++ keyErrTagStr e ++ ")")
     | .ok _, .error e => do
-      let _ ← delete cfg diagApp k1
+      let _ ← delete cfg diagApp a1
       pure ("ERR(create2=" ++ keyErrTagStr e ++ ")")
-  return "km=" ++ kmStr ++ " smoke=" ++ smokeStr
 
-/-! ## 6. Known-Answer NIST P-256 ECDH + RFC 6979 ECDSA-SHA256 & KeyBackend Self-Tests -/
+  -- 2. KeyMint 3.0 SIGN P-256 smoke check (create -> public -> sign -> delete)
+  let s1 := "diag_s1"
+  let cs1 ← create cfg diagApp s1 .unlocked .preferred .sign
+  let signStr ←
+    match cs1 with
+    | .ok infoS => do
+      let pubOk := match ← publicKey cfg diagApp s1 with
+        | .ok p => p == infoS.pub65 && p.size == 65
+        | .error _ => false
+      let msg := "silo_diag_probe".toUTF8
+      let signOk := match ← sign cfg diagApp s1 (.message msg) with
+        | .ok s64 => s64.size == 64 && p256VerifyDigest infoS.pub65 (sha256 msg) s64
+        | .error _ => false
+      let ds ← delete cfg diagApp s1
+      let goneS := match ← publicKey cfg diagApp s1 with | .error .notFound => true | _ => false
+      let delOk := (match ds with | .ok true => true | _ => false) && goneS
+      let allOk := pubOk && signOk && delOk
+      pure ((if allOk then "OK" else "ERR") ++
+        "(backed=" ++ backedTagStr infoS.backed ++
+        ",pub=" ++ (if pubOk then "1" else "0") ++
+        ",sign=" ++ (if signOk then "1" else "0") ++
+        ",del=" ++ (if delOk then "1" else "0") ++ ")")
+    | .error e =>
+      pure ("ERR(create=" ++ keyErrTagStr e ++ ")")
+
+  let diagStr ← diagRef.get
+  let diagTail := if diagStr.isEmpty then "" else " kmDiag=" ++ diagStr
+  return "km=" ++ kmStr ++ " agree=" ++ agreeStr ++ " sign=" ++ signStr ++ diagTail
+
+/-! ## 6. Known-Answer NIST P-256 ECDH + RFC 6979 ECDSA-SHA256 & KeyMint 3.0 Wire Self-Tests -/
 
 private def hexByte (c1 c2 : UInt8) : UInt8 :=
   let nib := fun (c : UInt8) =>
@@ -1494,7 +1834,96 @@ def selfTestKeyBackend (scratchBase : UInt64) : BaseIO Bool := do
     p256VerifyDigest expPubRfc sampleDig expSigRfc &&
     !p256VerifyDigest expPubRfc (sha256 "tamper".toUTF8) expSigRfc
 
-  -- 3. End-to-end 3-tier KeyBackend + VaultStore lifecycle & cross-app isolation on QEMU
+  -- 3. KeyMint 3.0 wire serialization unit tests:
+  --    (a) AuthorizationSet: KM_BOOL is 5B (tag4+u8), KM_DATE is 12B (tag4+u64), KM_BYTES uses indirect pool
+  let emptyAuth := serializeAuthSet []
+  let sampleAuth := serializeAuthSet [
+    .u32 kmTagAlgorithm kmAlgEc,           -- 8 B
+    .bool kmTagNoAuthRequired true,        -- 5 B
+    .u64 kmTagCreationDatetime 0x0102030405060708, -- 12 B
+    .bytes kmTagAppId "app".toUTF8         -- 12 B + 3 B indirect
+  ]
+  -- indirect: 4 + 3 = 7 B; count: 4 B (=4); elems_size: 4 B (=8+5+12+12=37); elems: 37 B -> total 52 B
+  let authSetOk :=
+    emptyAuth.size == 12 &&
+    SiloPlatform.read32Le emptyAuth 0 == 0 &&
+    SiloPlatform.read32Le emptyAuth 4 == 0 &&
+    SiloPlatform.read32Le emptyAuth 8 == 0 &&
+    sampleAuth.size == 52 &&
+    SiloPlatform.read32Le sampleAuth 0 == 3 &&
+    sampleAuth.get! 4 == 0x61 && sampleAuth.get! 5 == 0x70 && sampleAuth.get! 6 == 0x70 &&
+    SiloPlatform.read32Le sampleAuth 7 == 4 &&
+    SiloPlatform.read32Le sampleAuth 11 == 37 &&
+    SiloPlatform.read32Le sampleAuth 15 == kmTagAlgorithm &&
+    SiloPlatform.read32Le sampleAuth 19 == kmAlgEc &&
+    SiloPlatform.read32Le sampleAuth 23 == kmTagNoAuthRequired &&
+    sampleAuth.get! 27 == 1 &&
+    SiloPlatform.read32Le sampleAuth 28 == kmTagCreationDatetime &&
+    SiloPlatform.read64Le sampleAuth 32 == 0x0102030405060708 &&
+    SiloPlatform.read32Le sampleAuth 40 == kmTagAppId &&
+    SiloPlatform.read32Le sampleAuth 44 == 3 &&
+    SiloPlatform.read32Le sampleAuth 48 == 0
+
+  --    (b) KeyMint 3.0 command IDs (no STOP_BIT on req, KM_DELETE_KEY = 22<<2) & request framing
+  let fakeBlob := fromHex "deadbeef"
+  let genAgreeReq := buildKmGenerateKeyReq "app" .unlocked .agree 4
+  let expReq := buildKmExportKeyReq "app" fakeBlob
+  let delReq := buildKmDeleteKeyReq fakeBlob
+  let finReq := buildKmFinishOpReq 0x1122334455667788 (fromHex "aabb")
+  -- expReq = 4 (cmd) + [4+3+4+4+12=27 (addParams)] + 4 (fmt=0) + 8 (blob) = 43 B
+  -- finReq = 4 (cmd) + 8 (opHandle) + 4 (sig empty) + 12 (emptyAuth) + 6 (input len=2 + 2B) = 34 B
+  let kmWireOk :=
+    SiloPlatform.read32Le genAgreeReq 0 == kmCmdGenerateKey &&
+    (SiloPlatform.read32Le genAgreeReq 0 &&& kmStopBit) == 0 &&
+    SiloPlatform.read32Le delReq 0 == kmCmdDeleteKey &&
+    kmCmdDeleteKey == 88 &&
+    expReq.size == 43 &&
+    SiloPlatform.read32Le expReq 0 == kmCmdExportKey &&
+    SiloPlatform.read32Le expReq 31 == kmKeyFormatX509 &&
+    SiloPlatform.read32Le expReq 35 == 4 &&
+    finReq.size == 34 &&
+    SiloPlatform.read32Le finReq 0 == kmCmdFinishOp &&
+    SiloPlatform.read64Le finReq 4 == 0x1122334455667788 &&
+    SiloPlatform.read32Le finReq 12 == 0 &&
+    SiloPlatform.read32Le finReq 28 == 2 &&
+    fmtSignedU32 kmErrIncompatiblePurpose == "-3" &&
+    fmtSignedU32 kmErrKeymasterNotConfigured == "-64"
+
+  --    (c) 91-byte P-256 X.509 SPKI DER encode/decode round-trip + embedded cert scan
+  let spkiOk :=
+    match encodeP256Pub65ToSpki expPubA with
+    | some spki91 =>
+      let fakeCert := pushBytes (pushBytes (fromHex "308199a003020102") spki91) (fromHex "300a06082a8648ce3d040302")
+      spki91.size == 91 &&
+      spki91.get! 0 == 0x30 && spki91.get! 1 == 0x59 &&
+      spki91.get! 25 == 0x00 && spki91.get! 26 == 0x04 &&
+      extractP256Pub65FromSpki spki91 == some expPubA &&
+      extractP256Pub65FromSpki fakeCert == some expPubA &&
+      (encodeP256Pub65ToSpki (mkFillBytes 64 0x04)).isNone
+    | none => false
+
+  --    (d) ASN.1 DER ECDSA (r, s) -> raw 64-byte r||s (with leading-zero 33B int & short 31B int)
+  let derSigSample := fromHex (
+    "3045" ++
+    "022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716" ++
+    "0220f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"
+  )
+  let derSigShortR := fromHex (
+    "3043" ++
+    "021f" ++ "11223344556677889900aabbccddeeff11223344556677889900aabbccddee" ++
+    "0220" ++ "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+  )
+  let expShortRaw := fromHex (
+    "0011223344556677889900aabbccddeeff11223344556677889900aabbccddee" ++
+    "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+  )
+  let derSigOk :=
+    derSigToRaw64 derSigSample == some expSigRfc &&
+    derSigToRaw64 derSigShortR == some expShortRaw &&
+    derSigToRaw64 expSigRfc == some expSigRfc &&
+    (derSigToRaw64 (fromHex "30020200")).isNone
+
+  -- 4. End-to-end 3-tier KeyBackend + VaultStore lifecycle & cross-app isolation on QEMU
   let (be, _) ← VaultStore.mkRamBackend
   let stRef ← VaultStore.init be
   let unlocked ← VaultStore.unlock stRef 0x11223344 0x55667788 0x0102030405060708 0x1112131415161718
@@ -1505,19 +1934,20 @@ def selfTestKeyBackend (scratchBase : UInt64) : BaseIO Bool := do
     drbgCtrRef := ctrRef
     storeRef := stRef
   }
-  let c1 ← create cfg "app.one" "signing_key" .unlocked .preferred
-  let c2 ← create cfg "app.two" "agree_key" .unlocked .required
+  let c1 ← create cfg "app.one" "signing_key" .unlocked .preferred .sign
+  let c2 ← create cfg "app.two" "agree_key" .unlocked .required .agree
+  let c3 ← create cfg "app.one" "dual_key" .unlocked .preferred .agreeAndSign
   let backendOk ←
-    match c1, c2 with
-    | .ok info1, .ok info2 =>
+    match c1, c2, c3 with
+    | .ok info1, .ok info2, .ok info3 =>
       let isoReject := match ← publicKey cfg "app.two" "signing_key" with | .error .notFound => true | _ => false
       let sig1 ← sign cfg "app.one" "signing_key" (.message "hello silo".toUTF8)
       let sigOk :=
         match sig1 with
         | .ok s64 => p256VerifyDigest info1.pub65 (sha256 "hello silo".toUTF8) s64
         | .error _ => false
-      let dh1 ← agree cfg "app.one" "signing_key" info2.pub65
-      let dh2 ← agree cfg "app.two" "agree_key" info1.pub65
+      let dh1 ← agree cfg "app.one" "dual_key" info2.pub65
+      let dh2 ← agree cfg "app.two" "agree_key" info3.pub65
       let dhSym :=
         match dh1, dh2 with
         | .ok a, .ok b => a == b && a.size == 32
@@ -1528,15 +1958,17 @@ def selfTestKeyBackend (scratchBase : UInt64) : BaseIO Bool := do
         | .error _ => false
       let delCheck := match ← delete cfg "app.one" "signing_key" with | .ok true => true | _ => false
       let goneCheck := match ← publicKey cfg "app.one" "signing_key" with | .error .notFound => true | _ => false
-      pure (info1.backed == .el2Vault && info2.backed == .el2Vault && isoReject && sigOk && dhSym && infoCheck && delCheck && goneCheck)
-    | _, _ => pure false
+      pure (info1.backed == .el2Vault && info2.backed == .el2Vault && info3.backed == .el2Vault &&
+            isoReject && sigOk && dhSym && infoCheck && delCheck && goneCheck)
+    | _, _, _ => pure false
 
   let probeQemu ← probeKeymint true
-  let probeOk := probeQemu == "km=UNSUP(qemu) smoke=OK(backed=el2Vault,pub=1,agree=1,sign=1,del=1)"
-  let allOk := unlocked && ecdhOk && ecdsaOk && backendOk && probeOk
+  let probeOk :=
+    probeQemu == "km=UNSUP(qemu) agree=OK(backed=el2Vault,pub=1,agree=1,del=1) sign=OK(backed=el2Vault,pub=1,sign=1,del=1)"
+  let allOk := unlocked && ecdhOk && ecdsaOk && authSetOk && kmWireOk && spkiOk && derSigOk && backendOk && probeOk
   if scratchBase != 0 then
     Console.puts scratchBase "QEMU KeyBackend : "
-    Console.println scratchBase (if allOk then "PASS (P-256 KATs + RFC6979 + VaultStore isolation)" else "FAIL")
+    Console.println scratchBase (if allOk then "PASS (P-256 KATs + KM3 wire/SPKI/DER + VaultStore)" else "FAIL")
   return allOk
 
 end KeyBackend

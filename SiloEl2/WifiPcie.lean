@@ -1708,9 +1708,11 @@ def selfTestWifiPcie (scratchBase : UInt64) : BaseIO Bool := do
   let accOk  ← WifiS2mpu.cageHsi2 true goodWifi ufsWin smptPa 1
   let smptW0 ← Hal.rd32 smptPa
   let smptW128 ← Hal.rd32 (smptPa + 128 * 4)
+  let vidProbeQemu ← WifiS2mpu.probeSysmmuHsi2Vid true
   let s2mpuOk := rejEl2 == 0xE1 && rejFb == 0xE1 &&
                  accOk == (((2 : UInt64) <<< 32) ||| 2) &&
-                 smptW0 == 0x11111111 && smptW128 == 0xDDDDDDDD
+                 smptW0 == 0x11111111 && smptW128 == 0xDDDDDDDD &&
+                 vidProbeQemu == "UNSUP(qemu)"
 
   -- 2. EROM / BAR1 / PCIe1 gated bring-up math
   let bus := mkStallionPcie1Bus ()

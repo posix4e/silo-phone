@@ -785,7 +785,12 @@ private def handleKeyCap (appId cap : String) (args : JVal) : BaseIO JVal := do
       match args.fieldStr? "hardware" with
       | some "preferred" => .preferred
       | _ => .required
-    match ← KeyBackend.create cfg appId kid access hw with
+    let purpose : KeyBackend.KeyPurpose :=
+      match args.fieldStr? "purpose" with
+      | some "agree" => .agree
+      | some "sign"  => .sign
+      | _            => .agreeAndSign
+    match ← KeyBackend.create cfg appId kid access hw purpose with
     | .error e => return mapKeyErr e
     | .ok inf =>
       return .obj [

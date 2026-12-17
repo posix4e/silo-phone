@@ -18,6 +18,8 @@ namespace WifiS2mpu
 /-! ## 1. Verified Tensor G4 `s2mpu_s0_hsi2@0x131F0000` Register Map (`google,s2mpu-v9`) -/
 
 def s2mpuHsi2Base    : UInt64 := 0x131F0000 -- 64 KiB, `always-on;`
+def sysregHsi2Base   : UInt64 := 0x13020000 -- `SYSREG_HSI2` (sharability / AXI / VID ctrl)
+def pcie1ElbiBase    : UInt64 := 0x13120000 -- `pcie_1` ELBI (`0x13120000`, 8 KiB)
 def s2RegCtrl0       : UInt64 := 0x0000
 def s2RegCfgMptw     : UInt64 := 0x0010
 def s2RegIntEnSet    : UInt64 := 0x0020
@@ -536,6 +538,53 @@ def formatProbeSummary (probeWord : UInt64) : String :=
       ",fault=" ++ hexFixedStr fstat 2 ++
       ",l1v1=" ++ hexFixedStr l1v1 2 ++
       ",l1v0=" ++ hexFixedStr l1v0 2 ++ ")"
+
+private def fmtProbeReg32 (v : UInt32) : String :=
+  if v == 0xDEADFA17 then "FAULT" else hexFixedStr v.toUInt64 8
+
+/-- 100% SError-safe read-only probe of Tensor G4 `BLK_HSI2` VID routing & `s2mpu_s0_hsi2` state:
+    inspects `SYSREG_HSI2` (`0x13020000`), `pcie_1` ELBI (`0x13120000`), and `s2mpu_s0_hsi2`
+    (`0x131F0000`: `CTRL0`, `PROT_EN_SET`, `INFO`, `NUM_CONTEXT`, `CONTEXT_CFG_VALID_VID`,
+    `FAULT_STATUS`, GB2 `L1_L2ADDR`/`L1_ATTR` for VID 0 & VID 1) using exclusively `Hal.probeRd32`.
+    Gated on `!isQemuVirt`. Never mutates any register; runtime caging remains `enable = 1` (union-VID). -/
+def probeSysmmuHsi2Vid (isQemuVirt : Bool) : BaseIO String := do
+  if isQemuVirt then
+    return "UNSUP(qemu)"
+  -- SYSREG_HSI2 (`0x13020000`) read-only inspection
+  let sr000 ← Hal.probeRd32 (sysregHsi2Base + 0x0000)
+  let sr400 ← Hal.probeRd32 (sysregHsi2Base + 0x0400)
+  let sr700 ← Hal.probeRd32 (sysregHsi2Base + 0x0700)
+  let sr730 ← Hal.probeRd32 (sysregHsi2Base + 0x0730) -- SHARABILITY_CTRL
+  let sr800 ← Hal.probeRd32 (sysregHsi2Base + 0x0800)
+  -- PCIe1 ELBI (`0x13120000`) read-only inspection (gated if clock/power off -> FAULT sentinel)
+  let elDev  ← Hal.probeRd32 (pcie1ElbiBase + 0x0080) -- ELBI_DEVICE_TYPE
+  let elLink ← Hal.probeRd32 (pcie1ElbiBase + 0x02C8) -- ELBI_RDLH_LINKUP
+  let elQch  ← Hal.probeRd32 (pcie1ElbiBase + 0x03A8) -- ELBI_QCH_SEL
+  -- s2mpu_s0_hsi2 (`0x131F0000`, always-on) read-only VID & protection inspection
+  let s2Ctrl0  ← Hal.probeRd32 (s2mpuHsi2Base + s2RegCtrl0)
+  let s2ProtEn ← Hal.probeRd32 (s2mpuHsi2Base + s2RegProtEnSet)
+  let s2Info   ← Hal.probeRd32 (s2mpuHsi2Base + s2RegInfo)
+  let s2Nctx   ← Hal.probeRd32 (s2mpuHsi2Base + s2RegNumContext)
+  let s2CtxVid ← Hal.probeRd32 (s2mpuHsi2Base + s2RegCtxCfgVid)
+  let s2Fstat  ← Hal.probeRd32 (s2mpuHsi2Base + s2RegFaultStatus)
+  let v0L2     ← Hal.probeRd32 (s2mpuHsi2Base + regL1L2Addr vidUfsDefault 2)
+  let v1L2     ← Hal.probeRd32 (s2mpuHsi2Base + regL1L2Addr vidPcie1Wifi 2)
+  return "sysreg(0=" ++ fmtProbeReg32 sr000 ++
+    ",400=" ++ fmtProbeReg32 sr400 ++
+    ",700=" ++ fmtProbeReg32 sr700 ++
+    ",730=" ++ fmtProbeReg32 sr730 ++
+    ",800=" ++ fmtProbeReg32 sr800 ++
+    ") elbi(dev=" ++ fmtProbeReg32 elDev ++
+    ",link=" ++ fmtProbeReg32 elLink ++
+    ",qch=" ++ fmtProbeReg32 elQch ++
+    ") s2(ctrl0=" ++ fmtProbeReg32 s2Ctrl0 ++
+    ",protEn=" ++ fmtProbeReg32 s2ProtEn ++
+    ",info=" ++ fmtProbeReg32 s2Info ++
+    ",nctx=" ++ fmtProbeReg32 s2Nctx ++
+    ",ctxVid=" ++ fmtProbeReg32 s2CtxVid ++
+    ",fault=" ++ fmtProbeReg32 s2Fstat ++
+    ",v0l2=" ++ fmtProbeReg32 v0L2 ++
+    ",v1l2=" ++ fmtProbeReg32 v1L2 ++ ")"
 
 def logS2mpuStatus (scratchBase probeWord : UInt64) : BaseIO Unit := do
   Console.puts scratchBase "S2MPU_HSI2: ver="

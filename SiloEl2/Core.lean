@@ -489,6 +489,7 @@ private def runLiveUfsProbe (scratchBase : UInt64) (isStallion : Bool) : BaseIO 
   let wake ← Ufs.ufsWakeAndLinkup false
   let _ ← Ufs.nopPing false ufsArena
   let _ ← Ufs.deviceInit false ufsArena
+  let (hsW, hsDiag) ← Ufs.promoteHsGearDiag false ufsArena 0x84440000
   let gpt ← Ufs.readGpt false ufsArena
   let sup ← Ufs.findGptPartition false ufsArena "super"
   let lpVa ← match sup with
@@ -498,7 +499,8 @@ private def runLiveUfsProbe (scratchBase : UInt64) (isStallion : Bool) : BaseIO 
     | some (va0, _) => Ext4.findWifiFirmware false ufsArena 0 va0 0x84420000 isStallion
     | none => pure ({} : Ext4.WifiFwInfo)
   return "UFS cap=" ++ Console.hex64Str cap ++ " st=" ++ Console.hex64Str st ++
-    " wake=" ++ Console.hex64Str wake ++ " gpt=" ++ Console.hex64Str gpt ++
+    " wake=" ++ Console.hex64Str wake ++ " hs=" ++ Console.hex64Str hsW ++ "(" ++ hsDiag ++ ")" ++
+    " gpt=" ++ Console.hex64Str gpt ++
     " sup=" ++ fmtOptSpan sup ++ " lp_va=" ++ fmtOptSpan lpVa ++
     " sb=" ++ (if fwInfo.superOk then "1" else "0") ++
     " fw=" ++ fwInfo.fwName ++ "(" ++ Nat.repr fwInfo.fwSize.toNat ++ ")" ++

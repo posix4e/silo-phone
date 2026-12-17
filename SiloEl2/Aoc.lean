@@ -928,14 +928,16 @@ def bootAocFromUfs (scratchBase : UInt64) (isStallion : Bool) : BaseIO String :=
     let _ ← Ufs.ufsWakeAndLinkup false
     let _ ← Ufs.nopPing false ufsArena
     let _ ← Ufs.deviceInit false ufsArena
-  let gearR ← Ufs.promoteHsGear false ufsArena stage256kPa
+  let (gearR, hsDiag) ← Ufs.promoteHsGearDiag false ufsArena stage256kPa
+  let isHs := (gearR >>> 63) == 1 && ((gearR >>> 16) &&& 0xFF) == 0x11
   let spdTag :=
     if (gearR >>> 63) == 1 then
       let pwr := (gearR >>> 16) &&& 0xFF
       let txG := (gearR >>> 8) &&& 0xFF
       let lanes := (gearR >>> 40) &&& 0xFF
-      (if pwr == 0x11 then "hs" else "pwm") ++ Nat.repr txG.toNat ++ "x" ++ Nat.repr lanes.toNat
-    else "pwm1x1"
+      let base := (if pwr == 0x11 then "hs" else "pwm") ++ Nat.repr txG.toNat ++ "x" ++ Nat.repr lanes.toNat
+      if isHs then base else base ++ "[" ++ hsDiag ++ "]"
+    else "pwm1x1[" ++ hsDiag ++ "]"
   let sup ← Ufs.findGptPartition false ufsArena "super"
   let lpVa ← match sup with
     | some (sup0, _) => Ufs.lpFindPartition false ufsArena sup0 "vendor_a"

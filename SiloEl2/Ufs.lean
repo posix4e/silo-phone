@@ -1441,15 +1441,23 @@ private def applyHsCalDirect (isQemuVirt : Bool) (adaptType : UInt32) : BaseIO U
 
 def setHsGearEx (isQemuVirt : Bool) (targetGear hsSeries pwrMode adaptType : UInt64) : BaseIO UInt64 := do
   if isQemuVirt then return 0
-  let idle ← pollDbrClear false 0xFFFFFFFF 200000
+  let _ ← ensureLinkAwake false
+  let idle ← pollDbrClear false 0xFFFFFFFF 100000
   if !idle then return ((0xEB00 : UInt64) <<< 48)
   let r0 ← dmeGet false 0x1587 0
   let r1 ← dmeGet false 0x1520 0
   let r2 ← dmeGet false 0x1540 0
   let r3 ← dmeGet false 0x1561 0
   let r4 ← dmeGet false 0x1581 0
-  if (r0 >>> 32) != 1 || (r1 >>> 32) != 1 || (r2 >>> 32) != 1 || (r3 >>> 32) != 1 || (r4 >>> 32) != 1 then
-    return ((0xEB01 : UInt64) <<< 48)
+  let ok0 := (r0 >>> 32) == 1
+  let ok1 := (r1 >>> 32) == 1
+  let ok2 := (r2 >>> 32) == 1
+  let ok3 := (r3 >>> 32) == 1
+  let ok4 := (r4 >>> 32) == 1
+  if !ok0 || !ok1 || !ok2 || !ok3 || !ok4 then
+    let m : UInt64 := (if ok0 then 1 else 0) ||| (if ok1 then 2 else 0) |||
+                      (if ok2 then 4 else 0) ||| (if ok3 then 8 else 0) ||| (if ok4 then 16 else 0)
+    return ((0xEB01 : UInt64) <<< 48) ||| m
   let maxRxG  := r0 &&& 0xFFFFFFFF
   let availTx := r1 &&& 0xFFFFFFFF
   let availRx := r2 &&& 0xFFFFFFFF
@@ -1476,8 +1484,13 @@ def setHsGearEx (isQemuVirt : Bool) (targetGear hsSeries pwrMode adaptType : UIn
   let e5 ← dmeSetRaw false 0x1584 0 1
   let e6 ← dmeSetRaw false 0x1560 0 txL
   let e7 ← dmeSetRaw false 0x1580 0 rxL
-  if e1 != 0 || e2 != 0 || e3 != 0 || e4 != 0 || e5 != 0 || e6 != 0 || e7 != 0 then
-    return ((0xEB03 : UInt64) <<< 48)
+  if e1 != 0 then return ((0xEB03 : UInt64) <<< 48) ||| ((1 : UInt64) <<< 16) ||| e1.toUInt64
+  if e2 != 0 then return ((0xEB03 : UInt64) <<< 48) ||| ((2 : UInt64) <<< 16) ||| e2.toUInt64
+  if e3 != 0 then return ((0xEB03 : UInt64) <<< 48) ||| ((3 : UInt64) <<< 16) ||| e3.toUInt64
+  if e4 != 0 then return ((0xEB03 : UInt64) <<< 48) ||| ((4 : UInt64) <<< 16) ||| e4.toUInt64
+  if e5 != 0 then return ((0xEB03 : UInt64) <<< 48) ||| ((5 : UInt64) <<< 16) ||| e5.toUInt64
+  if e6 != 0 then return ((0xEB03 : UInt64) <<< 48) ||| ((6 : UInt64) <<< 16) ||| e6.toUInt64
+  if e7 != 0 then return ((0xEB03 : UInt64) <<< 48) ||| ((7 : UInt64) <<< 16) ||| e7.toUInt64
   let _ ← dmeSetRaw false 0x15D4 0 adaptType
   let _ ← dmeSetRaw false 0x2041 0 0x1F80
   let _ ← dmeSetRaw false 0x2042 0 0x6E40
@@ -1489,7 +1502,7 @@ def setHsGearEx (isQemuVirt : Bool) (targetGear hsSeries pwrMode adaptType : UIn
   hciWr32 false regIs 0x00000014
   let ep ← dmeSetRaw false 0x1571 0 pwrMode
   if ep != 0 then return ((0xEB04 : UInt64) <<< 48) ||| ep.toUInt64
-  let upmsOk ← pollIsBits false 0x00000010 600000
+  let upmsOk ← pollIsBits false 0x00000010 100000
   let isReg  ← hciRd32 false regIs
   let hcs    ← hciRd32 false regHcs
   hciWr32 false regIs 0x00000014
@@ -1553,40 +1566,85 @@ private def enablePwm2Lane (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
   let _ ← deviceInit false arena
   return 0
 
-/-- Promotes an active UFS link to the highest verified HS Gear (HS-G4 -> G3 -> G1, 2-lane)
-    or PWM-G1 2-lane fallback, verifying multi-block `readBlocks` integrity against pre-shift LBA 1..4.
-    `refBufPa` must be 4 KiB-aligned with at least 16 KiB inside the UFS DMA window. -/
-def promoteHsGear (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (refBufPa : UInt64) : BaseIO UInt64 := do
-  if isQemuVirt || refBufPa == 0 || (refBufPa &&& 0xFFF) != 0 then return 0
+private def nopPingProbe (arena : @& Hal.UfsDmaArena) : BaseIO UInt64 := do
+  stageNopOutUpiu arena
+  let res ← submitSlot0Limit false arena false 80000
+  if (res >>> 32) != 1 then return res
+  let rspTxn := (res >>> 24) &&& 0xFF
+  if rspTxn != upiuTxnNopIn then
+    return ((0xE7 : UInt64) <<< 56) ||| (res &&& 0xFFFFFFFF)
+  return res
+
+private def readBlocksProbe (arena : @& Hal.UfsDmaArena) (dataPhysBase lun lba blocks : UInt64) : BaseIO UInt64 := do
+  let ok ← stageRead10Upiu arena dataPhysBase lun lba blocks
+  if !ok then return ((0xE1 : UInt64) <<< 56)
+  Hal.dcacheCivac dataPhysBase (blocks * ufsBlockSize)
+  let res ← submitSlot0Limit false arena true 100000
+  Hal.dcacheCivac dataPhysBase (blocks * ufsBlockSize)
+  return res
+
+/-- Promotes an active UFS link to the highest verified HS Gear (HS-G4 -> G3 -> G1)
+    or PWM-G1 2-lane fallback, returning `(gearWord, diagSummary)` with per-candidate error
+    telemetry if HS gear fails. `refBufPa` must be 4 KiB-aligned (`>= 16 KiB` in DMA window). -/
+def promoteHsGearDiag (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (refBufPa : UInt64) :
+    BaseIO (UInt64 × String) := do
+  if isQemuVirt || refBufPa == 0 || (refBufPa &&& 0xFFF) != 0 then return (0, "skip")
   let curPwr ← dmeGet false 0x1571 0
   let curTxG ← dmeGet false 0x1568 0
   if (curPwr >>> 32) == 1 && (curPwr &&& 0xFF) == 0x11 &&
      (curTxG >>> 32) == 1 && (curTxG &&& 0xFF) >= 1 then
-    if ((← nopPing false arena) >>> 32) == 1 then
+    if ((← nopPingProbe arena) >>> 32) == 1 then
       let g := curTxG &&& 0xFF
-      return ((1 : UInt64) <<< 63) ||| ((1 : UInt64) <<< 48) ||| ((2 : UInt64) <<< 40) |||
-             ((2 : UInt64) <<< 32) ||| ((0x11 : UInt64) <<< 16) ||| (g <<< 8) ||| g
+      let w := ((1 : UInt64) <<< 63) ||| ((1 : UInt64) <<< 48) ||| ((2 : UInt64) <<< 40) |||
+               ((2 : UInt64) <<< 32) ||| ((0x11 : UInt64) <<< 16) ||| (g <<< 8) ||| g
+      return (w, "cached")
   let refRd ← readBlocks false arena refBufPa 0 1 4
   if (refRd >>> 32) != 1 || ((refRd >>> 8) &&& 0xFF) != 0 || ((refRd >>> 16) &&& 0xFF) != 0 then
-    return 0
+    return (0, "ref=" ++ Console.hex64Str refRd)
   let refHash ← Hal.fnv1a64Mem refBufPa (4 * ufsBlockSize).toNat
   let maxRxR ← dmeGet false 0x1587 0
   let maxG := if (maxRxR >>> 32) == 1 then maxRxR &&& 0xFF else 0
+  let bref ← queryReadAttr false arena 0x0A
+  let rsel ← vsRd32 false 0x108
+  let p140 ← pmaRd32 false 0x140
+  let mut diag := "max=" ++ Nat.repr maxG.toNat ++
+    " bref=" ++ Console.hex64Str (bref &&& 0xFFFFFFFF) ++
+    " rs=" ++ Console.hex64Str rsel.toUInt64 ++
+    " p140=" ++ Console.hex64Str p140.toUInt64
   let cands : List (UInt64 × UInt64 × UInt64 × UInt64) :=
-    [(4, 2, 0x11, 1), (3, 2, 0x11, 3), (1, 2, 0x11, 3), (1, 1, 0x11, 3)]
+    [(4, 2, 0x11, 1), (3, 2, 0x11, 3), (3, 1, 0x11, 3), (1, 2, 0x11, 3), (1, 1, 0x11, 3)]
   for (gear, ser, pwr, adapt) in cands do
     if gear <= maxG then
       let gr ← setHsGearEx false gear ser pwr adapt
-      if (gr >>> 63) == 1 && ((← nopPing false arena) >>> 32) == 1 then
-        Hal.memzero refBufPa (4 * ufsBlockSize)
-        let rd ← readBlocks false arena refBufPa 0 1 4
-        if (rd >>> 32) == 1 && ((rd >>> 8) &&& 0xFF) == 0 && ((rd >>> 16) &&& 0xFF) == 0 then
-          if (← Hal.fnv1a64Mem refBufPa (4 * ufsBlockSize).toNat) == refHash then
-            return gr
+      let tag := " g" ++ Nat.repr gear.toNat ++ "s" ++ Nat.repr ser.toNat ++ "="
+      if (gr >>> 63) == 1 then
+        let nop ← nopPingProbe arena
+        if (nop >>> 32) == 1 then
+          Hal.memzero refBufPa (4 * ufsBlockSize)
+          let rd ← readBlocksProbe arena refBufPa 0 1 4
+          if (rd >>> 32) == 1 && ((rd >>> 8) &&& 0xFF) == 0 && ((rd >>> 16) &&& 0xFF) == 0 then
+            let gotH ← Hal.fnv1a64Mem refBufPa (4 * ufsBlockSize).toNat
+            if gotH == refHash then
+              return (gr, diag ++ tag ++ "ok")
+            else
+              diag := diag ++ tag ++ "hash"
+          else
+            diag := diag ++ tag ++ "rd:" ++ Console.hex64Str rd
+        else
+          diag := diag ++ tag ++ "nop:" ++ Console.hex64Str nop
+      else
+        let uecPa ← hciRd32 false regUecpa
+        let uecDl ← hciRd32 false regUecdl
+        diag := diag ++ tag ++ Console.hex64Str gr ++ "(pa:" ++ Console.hex64Str uecPa.toUInt64 ++ ",dl:" ++ Console.hex64Str uecDl.toUInt64 ++ ")"
       let _ ← ufsWakeAndLinkup false
       let _ ← nopPing false arena
       let _ ← deviceInit false arena
-  enablePwm2Lane false arena refBufPa refHash
+  let pwmR ← enablePwm2Lane false arena refBufPa refHash
+  return (pwmR, diag)
+
+def promoteHsGear (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (refBufPa : UInt64) : BaseIO UInt64 := do
+  let (w, _) ← promoteHsGearDiag isQemuVirt arena refBufPa
+  return w
 
 end Ufs
 

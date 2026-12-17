@@ -1295,8 +1295,15 @@ def joinWifiAndDhcp
     setFail ("Flow2 st=" ++ Nat.repr flSt.toNat)
     return "WIFI JOIN: ERR flow2 st=" ++ Nat.repr flSt.toNat ++ " BSSID=" ++ formatMac bhi blo ++ "\n"
 
-  let (dhcpOk, myIp, maskIp, gwIp, dnsIp, rxCnt, txCnt) ←
+  let (dhcpOk0, myIp0, maskIp0, gwIp0, dnsIp0, rxCnt0, txCnt0) ←
     runDhcpClient wRef c1.macHi.toUInt16 c1.macLo
+  let (dhcpOk, myIp, maskIp, gwIp, dnsIp, rxCnt, txCnt) ←
+    if (!dhcpOk0 || myIp0 == 0) && rxCnt0 == 0 && promiscVal == 0 then do
+      let _ ← setIoctl32 w 10 1 300 -- WLC_SET_PROMISC = 1 fallback for BCM4390
+      Hal.delayMs 20
+      runDhcpClient wRef c1.macHi.toUInt16 c1.macLo
+    else
+      pure (dhcpOk0, myIp0, maskIp0, gwIp0, dnsIp0, rxCnt0, txCnt0)
   if !dhcpOk || myIp == 0 then
     setFail "DHCP timeout"
     return "WIFI JOIN: ERR dhcp rx=" ++ Nat.repr rxCnt.toNat ++ " txc=" ++ Nat.repr txCnt.toNat ++

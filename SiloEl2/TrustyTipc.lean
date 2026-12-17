@@ -732,7 +732,7 @@ private partial def pollDataRspBytesLoopV5
         pollDataRspBytesLoopV5 shmPhys vr0UsedOff vr0Num vdevNotify rxNotify nextUsed expectLocal expectRemote rspCap (rem - 1)
       else
         repostRxSlotV5 shmPhys vr0Num vdevNotify rxNotify rxId.toUInt64
-        return ((errBadReply <<< 48) ||| (src.toUInt64 &&& 0xFFFFFFFF), nextUsed, ByteArray.emptyWithCapacity 0)
+        return ((errBadReply <<< 48) ||| ((payLen &&& 0xFFFF) <<< 32) ||| ((rxLen.toUInt64 &&& 0xFFFF) <<< 16) ||| (src.toUInt64 &&& 0xFFFF), nextUsed, ByteArray.emptyWithCapacity 0)
     else
       repostRxSlotV5 shmPhys vr0Num vdevNotify rxNotify rxId.toUInt64
       pollDataRspBytesLoopV5 shmPhys vr0UsedOff vr0Num vdevNotify rxNotify nextUsed expectLocal expectRemote rspCap (rem - 1)

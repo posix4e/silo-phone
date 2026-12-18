@@ -1620,29 +1620,38 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
   let (ntwRc, _) ← sitStep exynosFmtCh1 sitSetAllowedNtw 0x041B (payLe32 0x00000080) 8000
   let (nwAutoRc, _) ← sitStep exynosFmtCh1 0x0704 0x041C (ByteArray.emptyWithCapacity 0) 10000
   let _ ← fmtDrainInd 400 200
+  let isRealCar := fun (c : String) => c != "" && !(c.startsWith "999")
   let (s1Rc0, sim1Pay0) ← sitStep exynosFmtCh1 sitGetSimStatus 0x0201 (ByteArray.emptyWithCapacity 0) 5000
-  let (s1Rc, sim1PayOpt) ← if s1Rc0 == 0 then pure (s1Rc0, sim1Pay0) else do
+  let (s1RcInit, sim1PayInit) ← if s1Rc0 == 0 then pure (s1Rc0, sim1Pay0) else do
     Hal.delayMs 300
     sitStep exynosFmtCh1 sitGetSimStatus 0x0204 (ByteArray.emptyWithCapacity 0) 5000
-  let sim1St := match sim1PayOpt with | some p => parseSitSimStatusRsp p | none => simUnknown
-  let (s0Rc, sim0PayOpt) ← sitStep exynosFmtCh0 sitGetSimStatus 0x0202 (ByteArray.emptyWithCapacity 0) 5000
-  let sim0St := match sim0PayOpt with | some p => parseSitSimStatusRsp p | none => simUnknown
-  if sim1St != simReady && (← simCarrier1Ref.get) == "" then
+  let mut s1Rc := s1RcInit
+  let mut sim1PayOpt := sim1PayInit
+  let mut sim1St := match sim1PayOpt with | some p => parseSitSimStatusRsp p | none => simUnknown
+  let (s0RcInit, sim0PayInit) ← sitStep exynosFmtCh0 sitGetSimStatus 0x0202 (ByteArray.emptyWithCapacity 0) 5000
+  let mut s0Rc := s0RcInit
+  let mut sim0PayOpt := sim0PayInit
+  let mut sim0St := match sim0PayOpt with | some p => parseSitSimStatusRsp p | none => simUnknown
+  if sim1St != simReady && !isRealCar (← simCarrier1Ref.get) then
     let _ ← sitStep exynosFmtCh1 sitSetSimCardPower 0x0210 (ByteArray.mk #[0]) 6000
     let _ ← sitStep exynosFmtCh1 sitSetSimCardPower 0x0211 (ByteArray.mk #[1]) 6000
     let _ ← fmtDrainInd 2500 400
-    if (← simCarrier1Ref.get) == "" then
+    if !isRealCar (← simCarrier1Ref.get) then
       let _ ← sitStep exynosFmtCh1 sitSetUiccSub 0x0212 (ByteArray.mk #[0]) 6000
       let _ ← sitStep exynosFmtCh1 sitSetUiccSub 0x0213 (ByteArray.mk #[1]) 6000
       let _ ← fmtDrainInd 2500 400
-  if (← simCarrier0Ref.get) == "" && sim0St != simNoSim then
-    let _ ← sitStep exynosFmtCh0 sitSetSimCardPower 0x0214 (ByteArray.mk #[0]) 6000
-    let _ ← sitStep exynosFmtCh0 sitSetSimCardPower 0x0215 (ByteArray.mk #[1]) 6000
+    let (s1Rc', sim1Pay') ← sitStep exynosFmtCh1 sitGetSimStatus 0x0218 (ByteArray.emptyWithCapacity 0) 5000
+    s1Rc := s1Rc'; sim1PayOpt := sim1Pay'
+    sim1St := match sim1PayOpt with | some p => parseSitSimStatusRsp p | none => simUnknown
+  if sim1St != simReady && sim0St != simReady then
+    let _ ← sitStep exynosFmtCh0 sitSetSimCardPower 0x0214 (ByteArray.mk #[1]) 6000
     let _ ← fmtDrainInd 2500 400
-    if (← simCarrier0Ref.get) == "" then
-      let _ ← sitStep exynosFmtCh0 sitSetUiccSub 0x0216 (ByteArray.mk #[0]) 6000
-      let _ ← sitStep exynosFmtCh0 sitSetUiccSub 0x0217 (ByteArray.mk #[1]) 6000
+    if !isRealCar (← simCarrier0Ref.get) then
+      let _ ← sitStep exynosFmtCh0 sitSetUiccSub 0x0216 (ByteArray.mk #[1]) 6000
       let _ ← fmtDrainInd 2500 400
+    let (s0Rc', sim0Pay') ← sitStep exynosFmtCh0 sitGetSimStatus 0x0219 (ByteArray.emptyWithCapacity 0) 5000
+    s0Rc := s0Rc'; sim0PayOpt := sim0Pay'
+    sim0St := match sim0PayOpt with | some p => parseSitSimStatusRsp p | none => simUnknown
   let c1Tag ← simCarrier1Ref.get
   let c0Tag ← simCarrier0Ref.get
   logStep ("[CELL] sim1=" ++ simStatusStr sim1St ++ "(" ++ simTag s1Rc sim1PayOpt ++ ") sim0=" ++ simStatusStr sim0St ++ "(" ++ simTag s0Rc sim0PayOpt ++ ") ntw=" ++ Nat.repr ntwRc.toNat ++ "/" ++ Nat.repr nwAutoRc.toNat ++ " m4601=" ++ Nat.repr (← seen4601MaskRef.get).toNat ++ " car1=" ++ (if c1Tag == "" then "none" else c1Tag) ++ " car0=" ++ (if c0Tag == "" then "none" else c0Tag))

@@ -425,6 +425,13 @@ def isRmnetReady : BaseIO Bool := do
   let r ← rmnetRef.get
   return m.cellEn && m.pcieUp && m.fwStage >= 4 && r.up && r.simStatus == simReady && r.ipv4Be != 0
 
+def getRmnetIpv4 : BaseIO UInt32 := do
+  let m ← modemRef.get
+  let r ← rmnetRef.get
+  if m.cellEn && m.pcieUp && m.fwStage >= 4 && r.up && r.simStatus == simReady then
+    return r.ipv4Be
+  return 0
+
 /-! ## Hardware `PKTPROC` UL TX & `PKTPROC` DL / `RAW_RXQ` RX -/
 
 def rmnetTxIpPacket (isQemuVirt : Bool) (ipv4 : @& ByteArray) : BaseIO Bool := do
@@ -751,13 +758,18 @@ private def stageExt4SliceToDma
   return n
 
 private def findModemAPartitionLba (scratchBase : UInt64) : BaseIO UInt64 := do
-  if scratchBase != 0 then
-    let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
-      (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
   let ufsArena := Hal.mkUfsDmaArena 0x84400000
-  let _ ← Ufs.ufsWakeAndLinkup false
-  let _ ← Ufs.nopPing false ufsArena
-  let _ ← Ufs.deviceInit false ufsArena
+  let alreadyUp ←
+    if (← Ufs.linkState false) == 3 then
+      pure (((← Ufs.nopPing false ufsArena) >>> 32) == 1)
+    else pure false
+  if !alreadyUp then
+    if scratchBase != 0 then
+      let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
+        (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
+    let _ ← Ufs.ufsWakeAndLinkup false
+    let _ ← Ufs.nopPing false ufsArena
+    let _ ← Ufs.deviceInit false ufsArena
   match ← Ufs.findGptPartition false ufsArena "modem_a" with
   | some (lba, _) => return lba
   | none => return 0

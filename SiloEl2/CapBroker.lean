@@ -75,7 +75,7 @@ def phoneTagMagic     : UInt64 := 0x3130454E4F485053 -- "SPHONE01" LE
 def beeperTagMagic    : UInt64 := 0x3130524550454542 -- "BEEPER01" LE
 def vaultTagMagic     : UInt64 := 0x3130544C55415653 -- "SVAULT01" LE
 def settingsTagMagic  : UInt64 := 0x3130305454455353 -- "SSETT001" LE
-def winnowEl1SpOff    : UInt64 := 0x00500000
+def winnowEl1SpOff    : UInt64 := 0x01800000
 def mvEl1SpOff        : UInt64 := 0x01800000
 def silophoneEl1SpOff : UInt64 := 0x00300000
 def winnowEl1Max      : UInt64 := 0x00380000
@@ -1394,8 +1394,7 @@ private def handleHttpCap (appId cap : String) (args : JVal) : BaseIO JVal := do
       match st.wRef? with
       | none => pure none
       | some wRef => do
-        let w ← wRef.get
-        if !w.active || w.dhcpIp == 0 then
+        if !(← Modem.isNetReady wRef) then
           pure none
         else
           let reqBytes := serializeHttpRequest method uEff.path uEff.host finalHeaders bodyBytes

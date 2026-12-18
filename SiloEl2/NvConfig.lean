@@ -238,15 +238,20 @@ private def initUfsArena (_scratchBase : UInt64) : BaseIO (Option Hal.UfsDmaAren
   if (← Hal.probeRd32 0x13200000) == 0xDEADFA17 then
     lastErrRef.set "no_ufs_mmio"
     return none
-  let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
-    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
   let ufsArena := Hal.mkUfsDmaArena 0x84400000
-  let wake ← Ufs.ufsWakeAndLinkup false
-  if (wake >>> 32) != 1 then
-    lastErrRef.set ("ufs_wake=" ++ Console.hex64Str wake)
-    return none
-  let _ ← Ufs.nopPing false ufsArena
-  let _ ← Ufs.deviceInit false ufsArena
+  let alreadyUp ←
+    if (← Ufs.linkState false) == 3 then
+      pure (((← Ufs.nopPing false ufsArena) >>> 32) == 1)
+    else pure false
+  if !alreadyUp then
+    let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
+      (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
+    let wake ← Ufs.ufsWakeAndLinkup false
+    if (wake >>> 32) != 1 then
+      lastErrRef.set ("ufs_wake=" ++ Console.hex64Str wake)
+      return none
+    let _ ← Ufs.nopPing false ufsArena
+    let _ ← Ufs.deviceInit false ufsArena
   return some ufsArena
 
 /-- Scans `klog` tail slots `(0, 1)` on LUN0 and decrypts the newest valid `SILO_NV1` snapshot. -/

@@ -258,6 +258,19 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
   let curGuest ← ctx.activeGuestRef.get
   if curGuest == guestSettings then
     WifiBoot.syncEl1WifiShm ctx.sharedBase ctx.wRef
+  else if curGuest == guestWinnow then do
+    let wNow0 ← ctx.wRef.get
+    let wifiOk := wNow0.active && wNow0.dhcpIp != 0
+    let rmIp ← Modem.getRmnetIpv4
+    let rmOk ← Modem.isRmnetReady
+    let netIp := if wifiOk then wNow0.dhcpIp else rmIp
+    let netUp := wifiOk || rmOk
+    if ctx.sharedBase != 0 then
+      Hal.wr32LeMem (ctx.sharedBase + 1024) 0x57494649
+      Hal.wr32LeMem (ctx.sharedBase + 1028) netIp
+      Hal.wr32LeMem (ctx.sharedBase + 1032) 0
+      Hal.wr8 (ctx.sharedBase + 1036) (if netUp then 1 else 0)
+      Hal.dcacheCivac (ctx.sharedBase + 1024) 64
   if curGuest == guestBeeper then
     Beeper.syncEl1BeeperShm ctx.sharedBase
   let w ← ctx.wRef.get
@@ -460,11 +473,17 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
   if actId == 2 then
     let v := !(← ctx.airplaneRef.get)
     ctx.airplaneRef.set v
+    if v then
+      ctx.wRef.set { (← ctx.wRef.get) with active := false, dhcpIp := 0 }
+      let _ ← Modem.lockAndPowerOff false
     let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get) v (← ctx.wifiEnRef.get) {}
     return true
   if actId == 3 then
     let v := !(← ctx.wifiEnRef.get)
     ctx.wifiEnRef.set v
+    if !v then
+      ctx.wRef.set { (← ctx.wRef.get) with active := false, dhcpIp := 0 }
+      WifiBoot.syncEl1WifiShm ctx.sharedBase ctx.wRef
     let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) v {}
     return true
   return false

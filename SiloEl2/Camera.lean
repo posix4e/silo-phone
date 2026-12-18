@@ -39,6 +39,10 @@ initialize lastNzRef      : IO.Ref Bool   ← IO.mkRef false
 initialize lastDiagRef    : IO.Ref String ← IO.mkRef "CAM IDLE"
 initialize writeBufIdxRef : IO.Ref UInt32 ← IO.mkRef 0
 initialize readyBufIdxRef : IO.Ref UInt32 ← IO.mkRef 0
+initialize qemuSimRef     : IO.Ref Bool   ← IO.mkRef false
+
+def setQemuSim (v : Bool) : BaseIO Unit :=
+  qemuSimRef.set v
 
 @[inline] private def bufPaFor (idx : UInt32) : UInt64 :=
   if (idx &&& 1) == 0 then camDmaBase else camBuf1Base
@@ -113,6 +117,17 @@ private partial def waitForFirstFrame (port : UInt32) (fuel : UInt32) : BaseIO (
 
 def startPipeline (isStallion : Bool) (sel patFlags : UInt32) : BaseIO String := do
   isStallionRef.set isStallion
+  if ← qemuSimRef.get then
+    sensorSelRef.set sel
+    patFlagsRef.set patFlags
+    csisPortRef.set (portForSel sel)
+    liveOnRef.set true
+    lastNzRef.set true
+    frameCntRef.set 0
+    fpsEstRef.set 30
+    let msg := "CAM UP (QEMU SIM): sel=" ++ Nat.repr sel.toNat ++ "\n"
+    lastDiagRef.set msg
+    return msg
   CameraCsis.camCsisQemuRef.set false
   let port := portForSel sel
   let (pmicR, slgR, sensR, uwR) ←
@@ -177,6 +192,9 @@ def startPipeline (isStallion : Bool) (sel patFlags : UInt32) : BaseIO String :=
   return summary
 
 def stopPipeline : BaseIO Unit := do
+  if ← qemuSimRef.get then
+    liveOnRef.set false
+    return ()
   if ← liveOnRef.get then
     let isStal ← isStallionRef.get
     if !isStal || (← sensorSelRef.get) == 0 then
@@ -317,8 +335,36 @@ private def drawChrome (fb : @& Hal.FbSurface) (hasLive : Bool) : BaseIO Unit :=
   drawButtonBox fb (pad * 4 + bw * 3) btnY bw btnH "EXIT" 0xFF7F1D1D Oled.colRed Oled.colWhite
   Oled.flushRows fb.fbBase fb.stride topY (fb.height - topY)
 
+private def simBarColor (idx : Nat) : UInt32 :=
+  match idx % 7 with
+  | 0 => 0xFF1E293B
+  | 1 => 0xFF0EA5E9
+  | 2 => 0xFF10B981
+  | 3 => 0xFFF59E0B
+  | 4 => 0xFFEF4444
+  | 5 => 0xFF8B5CF6
+  | _ => 0xFF334155
+
+private def drawSimViewport (fb : @& Hal.FbSurface) (vx vy vw vh sel pat : UInt32) : BaseIO Unit := do
+  let stripeW := if vw >= 7 then vw / 7 else 1
+  for i in [:7] do
+    let sx := vx + i.toUInt32 * stripeW
+    let sw := if i == 6 then (vx + vw - sx) else stripeW
+    let c := simBarColor (i + sel.toNat + (if (pat &&& 2) != 0 then 2 else 0))
+    Oled.fillRect fb sx vy sw vh c
+  let tag := if sel == 1 then "FRONT SIM 1080P" else if sel == 2 then "REAR UW SIM 1080P" else "REAR MAIN SIM 1080P"
+  Oled.fillRect fb (vx + 24) (vy + vh / 2 - 36) (vw - 48) 72 0xFF0F172A
+  Oled.drawString fb (vx + 48) (vy + vh / 2 - 12) 3 tag Oled.colCyan 0xFF0F172A
+  Oled.flushRows fb.fbBase fb.stride vy vh
+
 def tickViewfinder (fb : @& Hal.FbSurface) (_isStallion : Bool) (scratchBase : UInt64) : BaseIO Unit := do
   if !(← viewOpenRef.get) || !(← liveOnRef.get) then return ()
+  if ← qemuSimRef.get then
+    let (vpX, vpY, vpW, vpH) := vpRect fb
+    drawSimViewport fb vpX vpY vpW vpH (← sensorSelRef.get) (← patFlagsRef.get)
+    lastNzRef.set true
+    drawChrome fb true
+    return ()
   let port ← csisPortRef.get
   let _ ← CameraCsis.camCsisPollFrame port
   let _ ← pollAndFlipWdma port
@@ -391,6 +437,10 @@ def handleViewfinderTap (fb : @& Hal.FbSurface) (isStallion : Bool) (_scratchBas
     let now ← Hal.timeMs
     snapBannerUntilMsRef.set (now + 2500)
     let (vpX, vpY, vpW, vpH) := vpRect fb
+    if ← qemuSimRef.get then
+      drawSimViewport fb vpX vpY vpW vpH curSel (← patFlagsRef.get)
+      drawChrome fb true
+      return false
     debayer1080pFrame fb vpX vpY (curSel == 1) (((← patFlagsRef.get) &&& 2) != 0) true (← pspanRef.get)
     Oled.fillRect fb vpX vpY vpW 10 Oled.colWhite
     Oled.fillRect fb vpX (vpY + vpH - 10) vpW 10 Oled.colWhite
@@ -407,6 +457,11 @@ def handleViewfinderTap (fb : @& Hal.FbSurface) (isStallion : Bool) (_scratchBas
     let nextPat : UInt32 := curPat ^^^ 2
     patFlagsRef.set nextPat
     let patMode : UInt32 := if (nextPat &&& 2) != 0 then 2 else 0
+    if ← qemuSimRef.get then
+      let (vpX, vpY, vpW, vpH) := vpRect fb
+      drawSimViewport fb vpX vpY vpW vpH (← sensorSelRef.get) nextPat
+      drawChrome fb true
+      return false
     let _ ←
       if isStallion then CameraSensor.setPatternStallion (← sensorSelRef.get) patMode
       else CameraSensor.setPattern (← sensorSelRef.get) patMode

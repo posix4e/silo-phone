@@ -67,6 +67,11 @@ initialize lastRegMsRef : IO.Ref UInt64 ← IO.mkRef 0
 
 -- Call state (0=Idle, 1=Dialing, 2=RingingOut, 3=Active, 4=Ended, 5=Incoming)
 initialize callStateRef   : IO.Ref UInt8  ← IO.mkRef 0
+initialize qemuSimRef     : IO.Ref Bool   ← IO.mkRef false
+
+def seedQemuSim : BaseIO Unit := do
+  qemuSimRef.set true
+  regStateRef.set 2
 initialize incActiveRef   : IO.Ref Bool   ← IO.mkRef false
 initialize incToTagRef    : IO.Ref UInt32 ← IO.mkRef 1
 initialize callIdRef      : IO.Ref UInt32 ← IO.mkRef 0x5110CA00
@@ -591,6 +596,17 @@ private def stageDialAsciiToRx (bs : @& ByteArray) : BaseIO UInt32 := do
 
 def startOutgoingCall (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (dialBcd dialLen : UInt64) : BaseIO Bool := do
   if (← callStateRef.get) != 0 && (← callStateRef.get) != 4 then return false
+  if ← qemuSimRef.get then
+    if dialLen == 0 then return false
+    let now ← Hal.timeMs
+    callerBcdRef.set dialBcd
+    callerLenRef.set dialLen
+    callStateRef.set 3
+    callStartMsRef.set now
+    callElapsedRef.set 0
+    rtpRxPktsRef.set 12
+    rtpTxPktsRef.set 12
+    return true
   let gwIp ← gwIpRef.get
   let gwPort ← gwPortRef.get
   let some (myIp, myMacHi, myMacLo, _, _) ← Modem.netCfg wRef | return false
@@ -670,6 +686,13 @@ private def resetCallToIdle (isStallion : Bool) : BaseIO Unit := do
 
 def hangupOrDecline (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO Bool := do
   let cs ← callStateRef.get
+  if ← qemuSimRef.get then
+    if cs != 0 then
+      callStateRef.set 0
+      callerLenRef.set 0
+      callElapsedRef.set 0
+      return true
+    return false
   let inc ← incActiveRef.get
   let mut sent := false
   if cs == 5 && inc then
@@ -1095,6 +1118,23 @@ def onRxEth (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) (eth : @& By
 
 def tick (wRef : IO.Ref WifiKexec.WdevState) (isStallion : Bool) : BaseIO (Bool × Bool) := do
   let now ← Hal.timeMs
+  if ← qemuSimRef.get then
+    let cs ← callStateRef.get
+    if cs == 2 && now >= (← callStartMsRef.get) + 1200 then
+      callStateRef.set 3
+      callStartMsRef.set now
+      callElapsedRef.set 0
+      lastElapsedTickMsRef.set now
+      uiDirtyRef.set true
+    else if cs == 3 then
+      let prev ← lastElapsedTickMsRef.get
+      if now >= prev + 1000 then
+        lastElapsedTickMsRef.set now
+        callElapsedRef.set ((now - (← callStartMsRef.get)) / 1000).toUInt32
+        uiDirtyRef.set true
+    let dirty ← uiDirtyRef.swap false
+    let autoSw ← autoSwitchPhoneRef.swap false
+    return (dirty, autoSw)
   let mode ← sipModeRef.get
   if (← Modem.isNetReady wRef) && (← gwIpRef.get) == 0 && (← sipHostRef.get).size > 0 && now >= (← sipNextDnsMsRef.get) then
     sipNextDnsMsRef.set (now + 5000)

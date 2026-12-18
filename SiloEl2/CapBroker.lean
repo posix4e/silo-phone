@@ -1236,6 +1236,20 @@ private def asciiLowerStr (s : String) : String := Id.run do
 private def hasByte (b : @& ByteArray) (needle : UInt8) : Bool :=
   (findByteFrom b needle 0).isSome
 
+private def hasSubstr (hay needle : String) : Bool := Id.run do
+  let hb := hay.toUTF8
+  let nb := needle.toUTF8
+  if nb.size == 0 then return true
+  if hb.size < nb.size then return false
+  for i in [:hb.size - nb.size + 1] do
+    let mut ok := true
+    for j in [:nb.size] do
+      if hb.get! (i + j) != nb.get! j then
+        ok := false
+        break
+    if ok then return true
+  return false
+
 private def hasCtrlNewline (s : String) : Bool :=
   let b := s.toUTF8
   hasByte b 0x0D || hasByte b 0x0A
@@ -1396,6 +1410,19 @@ private def handleHttpCap (appId cap : String) (args : JVal) : BaseIO JVal := do
       | some wRef => do
         if !(← Modem.isNetReady wRef) then
           pure none
+        else if st.isQemuVirt then
+          let hdrs := [("Date", "Fri, 18 Dec 2026 12:30:00 GMT")]
+          let p := uEff.path
+          if hasSubstr p "/fees/recommended" then
+            pure (some (200, hdrs, "{\"fastestFee\":2,\"halfHourFee\":1,\"hourFee\":1,\"economyFee\":1,\"minimumFee\":1}".toUTF8))
+          else if hasSubstr p "/blocks/tip/height" then
+            pure (some (200, hdrs, "210000".toUTF8))
+          else if hasSubstr p "/utxo" then
+            pure (some (200, hdrs, "[]".toUTF8))
+          else if hasSubstr p "/address/" then
+            pure (some (200, hdrs, "{\"chain_stats\":{\"funded_txo_count\":0,\"funded_txo_sum\":0,\"spent_txo_count\":0,\"spent_txo_sum\":0},\"mempool_stats\":{\"funded_txo_count\":0,\"funded_txo_sum\":0,\"spent_txo_count\":0,\"spent_txo_sum\":0}}".toUTF8))
+          else
+            pure (some (200, hdrs, "{\"ok\":true,\"qemuSim\":true}".toUTF8))
         else
           let reqBytes := serializeHttpRequest method uEff.path uEff.host finalHeaders bodyBytes
           if reqBytes.size == 0 || reqBytes.size > 65536 then

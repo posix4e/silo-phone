@@ -648,37 +648,39 @@ private def kbdBtn (lbl cmd : String) : Html Msg :=
 private def kbdSection (st : WinnowState) : Html Msg :=
   let rowKeys :=
     if st.kbdDigits then
-      [["1","2","3","4","5"],["6","7","8","9","0"],[".","-","SPC","BKSP","DONE"]]
+      [["1","2","3","4","5"],["6","7","8","9","0"],[".","-","SPC","DEL","OK"]]
     else
       [["a","b","c","d","e","f"],["g","h","i","j","k","l"],
        ["m","n","o","p","q","r"],["s","t","u","v","w","x"],
-       ["y","z","123","SPC","BKSP","DONE"]]
+       ["y","z","123","SPC","DEL","OK"]]
   let rows : List (Html Msg) := rowKeys.map fun ks =>
     .row (ks.map fun k => kbdBtn k k)
   .section "Keyboard" (s!"Typing: {st.kbdText}") rows
 
-private partial def attachKbdToList (kbd : Html Msg) : List (Html Msg) → List (Html Msg) × Bool
+private partial def attachSheetAndKbd (st : WinnowState) : List (Html Msg) → List (Html Msg) × Bool
   | [] => ([], false)
   | c :: cs =>
-    match attachKbdToList kbd cs with
-    | (cs', true) => (c :: cs', true)
-    | (_, false) =>
-      match c with
-      | .sheet t d scs lt sz =>
-        let (scs', ok) := attachKbdToList kbd scs
-        if ok then (.sheet t d scs' lt sz :: cs, true) else (.sheet t d (scs ++ [kbd]) lt sz :: cs, true)
-      | .list items => (.list (items ++ [kbd]) :: cs, true)
-      | other => (other :: cs, false)
-
-private def attachKbdToChildren (cs : List (Html Msg)) (st : WinnowState) : List (Html Msg) :=
-  if st.kbdPath.isNone then cs
-  else
-    let kbd := kbdSection st
-    let (cs', ok) := attachKbdToList kbd cs
-    if ok then cs' else cs ++ [kbd]
+    match c with
+    | .sheet t d scs lt sz =>
+      -- Fixed slot at index 0 keeps all child wire_paths stable across open/close of the keyboard.
+      let slot0 : Html Msg :=
+        if st.kbdPath.isSome then kbdSection st
+        else
+          match d with
+          | some dm => .row [.button "Close" .secondary (some dm)]
+          | none => .row []
+      (.sheet t d (slot0 :: scs) lt sz :: cs, true)
+    | .list items =>
+      let (cs', ok) := attachSheetAndKbd st cs
+      if ok then (c :: cs', true)
+      else if st.kbdPath.isSome then (.list (items ++ [kbdSection st]) :: cs, true)
+      else (c :: cs, false)
+    | other =>
+      let (cs', ok) := attachSheetAndKbd st cs
+      (other :: cs', ok)
 
 private def addExitButton (cs : List (Html Msg)) : List (Html Msg) :=
-  let exitBtn : Html Msg := .button "Back to Silo" .plain (some (.openURL "silo://exit"))
+  let exitBtn : Html Msg := .button "Silo" .plain (some (.openURL "silo://exit"))
   if hasToolbar cs then
     cs.map fun
       | .toolbar bs => .toolbar (bs ++ [exitBtn])
@@ -689,9 +691,9 @@ private def addExitButton (cs : List (Html Msg)) : List (Html Msg) :=
 private def injectBackToSilo (st : WinnowState) (v : Html Msg) : Html Msg :=
   match v with
   | .screen title back cs onRefresh largeTitle depth =>
-    let cs1 := attachKbdToChildren cs st
+    let (cs1, _) := attachSheetAndKbd st cs
     match back with
-    | none => .screen (if title == "Winnow" then "Winnow (Signet)" else title) none (addExitButton cs1) onRefresh largeTitle depth
+    | none => .screen title none (addExitButton cs1) onRefresh largeTitle depth
     | some _ => .screen title back cs1 onRefresh largeTitle depth
   | other => other
 
@@ -709,12 +711,12 @@ def dispatch (v : Html Msg) (path : List Nat) (ev : LeanNative.Event) : Option M
   v.dispatch path ev
 
 private def applyKbdCmd (st : WinnowState) (cmd : String) (v : Html Msg) : BaseIO WinnowState := do
-  if cmd == "DONE" then
+  if cmd == "DONE" || cmd == "OK" then
     return { st with kbdPath := none }
   if cmd == "123" then
     return { st with kbdDigits := !st.kbdDigits }
   let nextText :=
-    if cmd == "BKSP" then String.ofList st.kbdText.toList.dropLast
+    if cmd == "BKSP" || cmd == "DEL" then String.ofList st.kbdText.toList.dropLast
     else if cmd == "SPC" then st.kbdText ++ " "
     else if cmd == "CLR" then ""
     else st.kbdText ++ cmd

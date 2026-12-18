@@ -14,17 +14,66 @@ def hdrUartOff      : UInt64 := 0x4200
 def hdrBootLenOff   : UInt64 := 0x4208
 def hdrEl1CapLenOff : UInt64 := 0x4210
 
+initialize suppressUartTxRef : IO.Ref Bool ← IO.mkRef false
+
+def setSuppressUartTx (v : Bool) : BaseIO Unit :=
+  suppressUartTxRef.set v
+
 def init (scratchBase uartBase : UInt64) : BaseIO Unit := do
   Hal.memzero scratchBase 0x4300
   Hal.wr64 (scratchBase + hdrUartOff) uartBase
 
-def uartPutc (scratchBase : UInt64) (b : UInt8) : BaseIO Unit := do
+def uartPutByteRaw (scratchBase : UInt64) (b : UInt8) : BaseIO Unit := do
   let uart ← Hal.rd64 (scratchBase + hdrUartOff)
   if uart != 0 then
     for _ in [:100000] do
       let fr ← Hal.rd32 (uart + 0x18)
       if (fr &&& 0x20) == 0 then break
     Hal.wr32 uart b.toUInt32
+
+def uartTxBytesRaw (scratchBase : UInt64) (bs : @& ByteArray) : BaseIO Unit := do
+  for i in [:bs.size] do
+    let b := if h : i < bs.size then bs[i] else 0
+    uartPutByteRaw scratchBase b
+
+def uartRxByte? (scratchBase : UInt64) : BaseIO (Option UInt8) := do
+  let uart ← Hal.rd64 (scratchBase + hdrUartOff)
+  if uart == 0 then return none
+  let fr ← Hal.rd32 (uart + 0x18)
+  if (fr &&& 0x10) != 0 then return none
+  let dr ← Hal.rd32 uart
+  return some (dr &&& 0xFF).toUInt8
+
+partial def uartRxByteTimeout? (scratchBase t0 timeoutMs : UInt64) : BaseIO (Option UInt8) := do
+  match ← uartRxByte? scratchBase with
+  | some b => return some b
+  | none =>
+    if (← Hal.timeMs) - t0 >= timeoutMs then return none
+    Hal.delayMs 1
+    uartRxByteTimeout? scratchBase t0 timeoutMs
+
+private partial def uartRxExactLoop (scratchBase dstPa rem tLast timeoutMs : UInt64) : BaseIO Bool := do
+  if rem == 0 then return true
+  match ← uartRxByte? scratchBase with
+  | some b =>
+    Hal.wr8 dstPa b
+    let now ← Hal.timeMs
+    uartRxExactLoop scratchBase (dstPa + 1) (rem - 1) now timeoutMs
+  | none =>
+    let now ← Hal.timeMs
+    if now - tLast >= timeoutMs then return false
+    uartRxExactLoop scratchBase dstPa rem tLast timeoutMs
+
+def uartRxExactToMem (scratchBase dstPa totalLen timeoutMs : UInt64) : BaseIO Bool := do
+  let t0 ← Hal.timeMs
+  let ok ← uartRxExactLoop scratchBase dstPa totalLen t0 timeoutMs
+  if ok && totalLen > 0 then
+    Hal.dcacheCivac dstPa totalLen
+  return ok
+
+def uartPutc (scratchBase : UInt64) (b : UInt8) : BaseIO Unit := do
+  if !(← suppressUartTxRef.get) then
+    uartPutByteRaw scratchBase b
 
 def emitByte (scratchBase : UInt64) (b : UInt8) (toBootLog : Bool := true) : BaseIO Unit := do
   if b == 10 then

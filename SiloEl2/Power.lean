@@ -157,6 +157,11 @@ def pollButtons (isQemuVirt : Bool) (nowMs : UInt64) : BaseIO ButtonActions := d
 def isScreenSleeping : BaseIO Bool := do
   return (← btnStateRef.get).screenSleeping
 
+def seedQemuSim : BaseIO Unit := do
+  batPctRef.set 92
+  chargingRef.set false
+  fgOnlineRef.set true
+
 def wakeScreen : BaseIO Bool := do
   let st ← btnStateRef.get
   if !st.screenSleeping then return false

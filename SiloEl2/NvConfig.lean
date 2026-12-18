@@ -65,6 +65,10 @@ initialize lastSlotRef  : IO.Ref UInt64 ← IO.mkRef 1
 initialize lastLbaRef   : IO.Ref UInt64 ← IO.mkRef 0
 initialize lastWrResRef : IO.Ref UInt64 ← IO.mkRef 0
 initialize lastErrRef   : IO.Ref String ← IO.mkRef "uninitialized"
+initialize qemuSimRef   : IO.Ref Bool   ← IO.mkRef false
+
+def setQemuSim (v : Bool) : BaseIO Unit :=
+  qemuSimRef.set v
 
 private def pushU32Le (b : ByteArray) (v : UInt32) : ByteArray :=
   (((b.push v.toUInt8).push (v >>> 8).toUInt8).push (v >>> 16).toUInt8).push (v >>> 24).toUInt8
@@ -256,6 +260,9 @@ private def initUfsArena (_scratchBase : UInt64) : BaseIO (Option Hal.UfsDmaAren
 
 /-- Scans `klog` tail slots `(0, 1)` on LUN0 and decrypts the newest valid `SILO_NV1` snapshot. -/
 def loadFromUfs (scratchBase : UInt64) : BaseIO (Option NvCfg) := do
+  if ← qemuSimRef.get then
+    lastErrRef.set "qemu_sim"
+    return none
   let some arena ← initUfsArena scratchBase | return none
   let some (g0, g1) ← Ufs.readGptDiskGuid false arena
     | do
@@ -288,6 +295,9 @@ def loadFromUfs (scratchBase : UInt64) : BaseIO (Option NvCfg) := do
 /-- Snapshots current Wi-Fi, Beeper, SIP, and Vault/device state and writes an A/B `SILO_NV1` block to `klog`. -/
 def saveSnapshot (scratchBase : UInt64)
     (lockdown airplane wifiEn : Bool) (gate : Vault.VaultRevealGate) : BaseIO String := do
+  if ← qemuSimRef.get then
+    lastErrRef.set "qemu_sim"
+    return "NV1 SAVE: SKIP qemu_sim\n"
   let (wAuto, wKey, wSsid, wPsk) ← WifiBoot.getSavedCreds
   let (bCfg, bTls, bHostIp, bWanIp, bPort, bPubHost, bPin, bTok) ← Beeper.exportPersistCfg
   let (sMode, sGwIp, sGwPort, sHost, sDom, sUser, sPass, sPin) ← VoiceCall.exportPersistCfg

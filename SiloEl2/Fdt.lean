@@ -21,6 +21,7 @@ private structure FdtHdr where
 
 structure FdtInfo where
   isQemuVirt     : Bool := false
+  qemuInteractive : Bool := false
   isStallion     : Bool := false
   uartBase       : UInt64 := 0
   initrdStart    : UInt64 := 0
@@ -268,6 +269,9 @@ partial def discover (fdtPa : UInt64) : BaseIO FdtInfo := do
       else if curPath == "chosen" && (← eqCstr pnamePa "linux,initrd-end") then
         info := { info with initrdEnd := ← readRegAddr valPa plen }
       else if curPath == "chosen" && (← eqCstr pnamePa "bootargs") && plen > 0 then
+        let simOff ← findBootargKey valPa plen "silo_sim=1"
+        if simOff.isSome then
+          info := { info with qemuInteractive := true }
         let keyOff ← match ← findBootargKey valPa plen "androidboot.cdt_hwid=" with
           | some off => pure (some off)
           | none => findBootargKey valPa plen "cdt_hwid="

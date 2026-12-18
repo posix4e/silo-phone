@@ -60,6 +60,26 @@ private def getListAt {α : Type} : List α → Nat → Option α
   | _ :: xs, n + 1 => getListAt xs n
 
 initialize beeperRef : IO.Ref BeeperState ← IO.mkRef {}
+initialize qemuSimRef : IO.Ref Bool ← IO.mkRef false
+
+def setQemuSim (v : Bool) : BaseIO Unit :=
+  qemuSimRef.set v
+
+private def simChats : List BeeperChat :=
+  [ { chatId := "!sim1:silo".toUTF8, title := "Alice Dev".toUTF8, network := "Signal".toUTF8, preview := "Ready for Launcher QA".toUTF8, unread := 2 }
+  , { chatId := "!sim2:silo".toUTF8, title := "Bob Lab".toUTF8, network := "iMessage".toUTF8, preview := "P-256 enclave check green".toUTF8, unread := 1 }
+  , { chatId := "!sim3:silo".toUTF8, title := "Silo CI".toUTF8, network := "Matrix".toUTF8, preview := "6/6 EL1 guests passed".toUTF8, unread := 0 } ]
+
+private def simMsgsFor (idx : Nat) : List BeeperMsg :=
+  match idx with
+  | 0 =>
+    [ { sender := "Alice Dev".toUTF8, text := "Can you test Home Launcher back nav?".toUTF8, isSender := false }
+    , { sender := "Me".toUTF8, text := "Booting QEMU + DeskPilot now".toUTF8, isSender := true } ]
+  | 1 =>
+    [ { sender := "Bob Lab".toUTF8, text := "KeyMint CBOR probe passed on 9 Pro".toUTF8, isSender := false } ]
+  | _ =>
+    [ { sender := "Silo CI".toUTF8, text := "All 6 EL1 guests passed QEMU gate".toUTF8, isSender := false } ]
+
 initialize ephemPortRef : IO.Ref UInt16 ← IO.mkRef 52100
 initialize tlsErrRef : IO.Ref UInt32 ← IO.mkRef 0
 
@@ -1433,6 +1453,22 @@ def syncEl1BeeperShm (sharedBase : UInt64) : BaseIO Unit := do
 
   Hal.dcacheCivac base 2432
 
+def seedQemuSim (sharedBase : UInt64) : BaseIO Unit := do
+  qemuSimRef.set true
+  beeperRef.set {
+    configured := true
+    tlsMode := true
+    httpStatus := 200
+    state := 2
+    gen := 1
+    activeChatIdx := 0xFF
+    totalUnread := 3
+    statusMsg := "Synced (QEMU Sim)"
+    chats := simChats
+    msgs := []
+  }
+  syncEl1BeeperShm sharedBase
+
 def getSummaryFlags : BaseIO (UInt8 × UInt16) := do
   let b ← beeperRef.get
   return (b.totalUnread, b.httpStatus)
@@ -1513,6 +1549,14 @@ private def errStatusText (st : UInt16) (tlsMode : Bool) : BaseIO String := do
 
 mutual
 def syncChats (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO String := do
+  if ← qemuSimRef.get then
+    let b0 ← beeperRef.get
+    if b0.chats.isEmpty then
+      seedQemuSim sharedBase
+    else
+      beeperRef.set { b0 with state := 2, httpStatus := 200, statusMsg := "Synced (QEMU Sim)", gen := b0.gen + 1 }
+      syncEl1BeeperShm sharedBase
+    return "BEEPER SYNC: OK chats=3 (QEMU Sim)\n"
   let b0 ← beeperRef.get
   let readyCfg := b0.configured && b0.token.size > 0 &&
     (if b0.tlsMode then (b0.pubHost.size > 0 && b0.spkiPin.size == 32) else b0.hostIp != 0)
@@ -1598,6 +1642,12 @@ def syncChats (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO
     " unread=" ++ Nat.repr u8.toNat ++ (if tlsMode then " via=cf_tls13\n" else "\n")
 
 def syncMessages (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) (chatIdx : UInt8) : BaseIO String := do
+  if ← qemuSimRef.get then
+    let b0 ← beeperRef.get
+    let ms := simMsgsFor chatIdx.toNat
+    beeperRef.set { b0 with activeChatIdx := chatIdx, state := 2, statusMsg := "Thread loaded (QEMU Sim)", msgs := ms, gen := b0.gen + 1 }
+    syncEl1BeeperShm sharedBase
+    return "BEEPER MSGS: OK (QEMU Sim)\n"
   let b0 ← beeperRef.get
   let readyCfg := b0.configured && b0.token.size > 0 &&
     (if b0.tlsMode then (b0.pubHost.size > 0 && b0.spkiPin.size == 32) else b0.hostIp != 0)
@@ -1659,6 +1709,11 @@ def sendReplyFromEl1Shm (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState
   if text.size == 0 then
     return "BEEPER SEND: ERR empty_msg\n"
   let b0 ← beeperRef.get
+  if ← qemuSimRef.get then
+    let newMsg : BeeperMsg := { sender := "Me".toUTF8, text := text, isSender := true }
+    beeperRef.set { b0 with activeChatIdx := chatIdx, state := 2, statusMsg := "Sent (QEMU Sim)", msgs := b0.msgs ++ [newMsg], gen := b0.gen + 1 }
+    syncEl1BeeperShm sharedBase
+    return "BEEPER SEND: OK (QEMU Sim)\n"
   if !b0.configured || !(← Modem.isNetReady wRef) then
     return "BEEPER SEND: ERR offline\n"
   let idx := chatIdx.toNat
@@ -1748,6 +1803,11 @@ def startChatFromEl1Shm (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState
   if recip.size == 0 || text.size == 0 then
     return "BEEPER START: ERR empty_args\n"
   let b0 ← beeperRef.get
+  if ← qemuSimRef.get then
+    let newChat : BeeperChat := { chatId := "!simnew:silo".toUTF8, title := recip, network := "SMS".toUTF8, preview := text, unread := 0 }
+    beeperRef.set { b0 with state := 2, statusMsg := "Started chat (QEMU Sim)", chats := newChat :: b0.chats, gen := b0.gen + 1 }
+    syncEl1BeeperShm sharedBase
+    return "BEEPER START: OK (QEMU Sim)\n"
   if !b0.configured || !(← Modem.isNetReady wRef) then
     return "BEEPER START: ERR offline\n"
   let tokCopy := copyBytes b0.token

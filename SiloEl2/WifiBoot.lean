@@ -73,7 +73,11 @@ private structure CtrlRingState where
   deriving Inhabited
 
 initialize ctrlRef : IO.Ref CtrlRingState ← IO.mkRef {}
+initialize qemuSimRef : IO.Ref Bool ← IO.mkRef false
 initialize promiscFallbackRef : IO.Ref Bool ← IO.mkRef false
+
+def setQemuSim (v : Bool) : BaseIO Unit :=
+  qemuSimRef.set v
 
 def setPromiscFallback (en : Bool) : BaseIO Unit :=
   promiscFallbackRef.set en
@@ -815,6 +819,26 @@ def syncEl1WifiShm (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) : B
       Hal.wr8 (apPa + 36) ap.rsnFlags
   Hal.dcacheCivac base 512
 
+def seedQemuSim (sharedBase : UInt64) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Unit := do
+  qemuSimRef.set true
+  let w ← wRef.get
+  wRef.set { w with booted := true, active := true, dhcpIp := 0x0A00020F }
+  let demoAps : Array ScannedAp := #[
+    { ssid := "HomeWiFi-6G".toUTF8, channel := 149, rssiI8 := 0xD6, rsnFlags := 1 },
+    { ssid := "SiloLab-5G".toUTF8, channel := 36, rssiI8 := 0xC9, rsnFlags := 1 },
+    { ssid := "Guest-Open".toUTF8, channel := 6, rssiI8 := 0xBC, rsnFlags := 0 }
+  ]
+  ctrlRef.set {
+    booted := true
+    isUp := true
+    aps := demoAps
+    curSsid := "HomeWiFi-6G".toUTF8
+    scanGen := 1
+    joinState := 3
+    statusMsg := "Connected (QEMU Sim)"
+  }
+  syncEl1WifiShm sharedBase wRef
+
 private def asciiSafeStr (bs : @& ByteArray) (maxN : Nat) : String := Id.run do
   let n := if bs.size < maxN then bs.size else maxN
   let mut chars : List Char := []
@@ -974,6 +998,9 @@ def bootWifiFromUfs (_scratchBase : UInt64) (isStallion : Bool)
   return line
 
 def scanWifiForUi (scratchBase sharedBase : UInt64) (isStallion : Bool) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO String := do
+  if ← qemuSimRef.get then
+    seedQemuSim sharedBase wRef
+    return "WIFI SCAN: aps=3 (QEMU Sim)\n"
   let c0 ← ctrlRef.get
   let w0 ← wRef.get
   if w0.booted && !c0.booted then
@@ -1359,6 +1386,11 @@ def joinWifiFromEl1Shm
     syncEl1WifiShm sharedBase wRef
     return "WIFI JOIN: ERR bad_el1_req\n"
   let w0 ← wRef.get
+  if ← qemuSimRef.get then
+    let cOk ← ctrlRef.get
+    ctrlRef.set { cOk with booted := true, curSsid := ssid, joinState := 3, scanGen := cOk.scanGen + 1, statusMsg := "Connected (QEMU Sim)" }
+    syncEl1WifiShm sharedBase wRef
+    return "WIFI JOIN: OK (QEMU Sim)\n"
   let effKey ←
     if w0.devKey != 0 then pure w0.devKey
     else do

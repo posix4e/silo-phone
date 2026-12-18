@@ -736,11 +736,11 @@ private def kbdSection (st : MvEl1State) : Html MV.Msg :=
   let rowKeys :=
     if st.kbdSymbols then
       [["1","2","3","4","5","6"],["7","8","9","0","@","."],
-       ["/",":","-","_","?","!"],["abc","SPC","BKSP","DONE"]]
+       ["/",":","-","_","?","!"],["abc","SPC","DEL","OK"]]
     else
       [["a","b","c","d","e","f"],["g","h","i","j","k","l"],
        ["m","n","o","p","q","r"],["s","t","u","v","w","x"],
-       ["y","z","123","SPC","BKSP","DONE"]]
+       ["y","z","123","SPC","DEL","OK"]]
   let rows : List (Html MV.Msg) := rowKeys.map fun ks =>
     .row (ks.map fun k => kbdBtn k k)
   .section "Keyboard" (s!"Typing: {st.kbdText}") rows
@@ -827,12 +827,12 @@ def dispatch (v : Html MV.Msg) (path : List Nat) (ev : LeanNative.Event) : Optio
   v.dispatch path ev
 
 private def applyKbdCmd (st : MvEl1State) (cmd : String) (v : Html MV.Msg) : BaseIO MvEl1State := do
-  if cmd == "DONE" then
+  if cmd == "DONE" || cmd == "OK" then
     return { st with kbdPath := none }
   if cmd == "123" || cmd == "abc" then
     return { st with kbdSymbols := !st.kbdSymbols }
   let nextText :=
-    if cmd == "BKSP" then String.ofList st.kbdText.toList.dropLast
+    if cmd == "BKSP" || cmd == "DEL" then String.ofList st.kbdText.toList.dropLast
     else if cmd == "SPC" then st.kbdText ++ " "
     else st.kbdText ++ cmd
   let st1 := { st with kbdText := nextText }

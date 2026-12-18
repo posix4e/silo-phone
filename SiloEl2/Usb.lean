@@ -1030,6 +1030,29 @@ def usbStreamScreenshot (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
   if ok && pos > 0 then
     let _ ← flushBulkInPkt arena isQemuVirt pos
 
+def uartStreamScreenshot (scratchBase : UInt64)
+    (fbBase : UInt64) (fbW fbH fbStride : UInt32) (scaleRaw : UInt8) : BaseIO Unit := do
+  let s := normalizeScreenshotScale scaleRaw
+  let s32 := s.toUInt32
+  let validFb := fbBase != 0 && fbW > 0 && fbH > 0 && fbStride >= fbW * 4
+  let outW : UInt16 := if validFb then (fbW / s32).toUInt16 else 0
+  let outH : UInt16 := if validFb then (fbH / s32).toUInt16 else 0
+  let hdr := buildScreenshotHeader outW outH s
+  Console.uartTxBytesRaw scratchBase hdr
+  if !validFb || outW == 0 || outH == 0 then return ()
+  let s64 := s.toUInt64
+  let stride64 := fbStride.toUInt64
+  for oy in [:outH.toNat] do
+    let rowPa := fbBase + (oy.toUInt64 * s64) * stride64
+    for ox in [:outW.toNat] do
+      let px ← Hal.rd32 (rowPa + (ox.toUInt64 * s64) * 4)
+      let r := ((px >>> 16) &&& 0xFF).toUInt8
+      let g := ((px >>> 8) &&& 0xFF).toUInt8
+      let b := (px &&& 0xFF).toUInt8
+      Console.uartPutByteRaw scratchBase r
+      Console.uartPutByteRaw scratchBase g
+      Console.uartPutByteRaw scratchBase b
+
 def usbTxPhysMem (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool) (pa len : UInt64) : BaseIO Unit :=
   usbTxPhysLoop arena isQemuVirt pa len 0
 
@@ -1113,11 +1136,11 @@ def usbRxExactToMem (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
   let now ← Hal.timeMs
   usbRxExactToMemLoop arena isQemuVirt dstPa totalLen timeoutMs now
 
-private def receiveEl1OverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
+private def receiveEl1Over (rxExact : UInt64 → UInt64 → UInt64 → BaseIO Bool)
     (scratchBase guestBase : UInt64) : BaseIO (Option (UInt64 × UInt64)) := do
   if guestBase == 0 then return none
   let hdrPa := scratchBase + 0x5800
-  if !(← usbRxExactToMem arena isQemuVirt hdrPa 64 1500) then return none
+  if !(← rxExact hdrPa 64 1500) then return none
   let magic ← Hal.rd64LeMem hdrPa
   if magic != 0x46314C454F4C4953 then return none -- "SILOEL1F" LE
   let plen ← Hal.rd64LeMem (hdrPa + 8)
@@ -1128,16 +1151,16 @@ private def receiveEl1OverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
     else if tag == 0x3130574F4E4E4957 then 0x00380000
     else 0x00200000
   if plen == 0 || plen > maxLen then return none
-  if !(← usbRxExactToMem arena isQemuVirt guestBase plen 15000) then return none
+  if !(← rxExact guestBase plen 15000) then return none
   let got ← Hal.fnv1a64Mem guestBase plen.toNat
   if got != ehash then return none
   Hal.dcacheCivac guestBase plen
   return some (plen, ehash)
 
-private def receiveWifiJoinOverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
+private def receiveWifiJoinOver (rxExact : UInt64 → UInt64 → UInt64 → BaseIO Bool)
     (scratchBase : UInt64) : BaseIO (Option (UInt64 × ByteArray × ByteArray)) := do
   let hdrPa := scratchBase + 0x5800
-  if !(← usbRxExactToMem arena isQemuVirt hdrPa 10 1500) then return none
+  if !(← rxExact hdrPa 10 1500) then return none
   let devKey ← Hal.rd64LeMem hdrPa
   let ssidLen := (← Hal.rd8 (hdrPa + 8)).toUInt64
   let pskLen  := (← Hal.rd8 (hdrPa + 9)).toUInt64
@@ -1145,7 +1168,7 @@ private def receiveWifiJoinOverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bo
     Hal.memzero hdrPa 128
     return none
   let bodyPa := hdrPa + 0x10
-  if !(← usbRxExactToMem arena isQemuVirt bodyPa (ssidLen + pskLen) 1500) then
+  if !(← rxExact bodyPa (ssidLen + pskLen) 1500) then
     Hal.memzero hdrPa 128
     return none
   let ssid ← Hal.readBytes bodyPa ssidLen.toUInt32
@@ -1154,10 +1177,10 @@ private def receiveWifiJoinOverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bo
   Hal.dmb
   return some (devKey, ssid, psk)
 
-private def receiveBeeperCfgOverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
+private def receiveBeeperCfgOver (rxExact : UInt64 → UInt64 → UInt64 → BaseIO Bool)
     (scratchBase : UInt64) : BaseIO (Option (UInt32 × UInt16 × ByteArray)) := do
   let hdrPa := scratchBase + 0x5900
-  if !(← usbRxExactToMem arena isQemuVirt hdrPa 8 1500) then return none
+  if !(← rxExact hdrPa 8 1500) then return none
   let hostIp ← Hal.rd32LeMem hdrPa
   let port ← Hal.rd16LeMem (hdrPa + 4)
   let tokLen := (← Hal.rd8 (hdrPa + 6)).toUInt64
@@ -1165,7 +1188,7 @@ private def receiveBeeperCfgOverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : B
     Hal.memzero hdrPa 160
     return none
   let bodyPa := hdrPa + 0x10
-  if !(← usbRxExactToMem arena isQemuVirt bodyPa tokLen 1500) then
+  if !(← rxExact bodyPa tokLen 1500) then
     Hal.memzero hdrPa 160
     return none
   let tok ← Hal.readBytes bodyPa tokLen.toUInt32
@@ -1173,10 +1196,10 @@ private def receiveBeeperCfgOverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : B
   Hal.dmb
   return some (hostIp, port, tok)
 
-private def receiveBeeperPubOverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
+private def receiveBeeperPubOver (rxExact : UInt64 → UInt64 → UInt64 → BaseIO Bool)
     (scratchBase : UInt64) : BaseIO (Option (UInt32 × UInt16 × ByteArray × ByteArray × ByteArray)) := do
   let hdrPa := scratchBase + 0x5900
-  if !(← usbRxExactToMem arena isQemuVirt hdrPa 8 1500) then return none
+  if !(← rxExact hdrPa 8 1500) then return none
   let wanIp ← Hal.rd32LeMem hdrPa
   let port ← Hal.rd16LeMem (hdrPa + 4)
   let hostLen := (← Hal.rd8 (hdrPa + 6)).toUInt64
@@ -1186,7 +1209,7 @@ private def receiveBeeperPubOverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : B
     return none
   let bodyPa := hdrPa + 0x10
   let totalBody := 32 + hostLen + tokLen
-  if !(← usbRxExactToMem arena isQemuVirt bodyPa totalBody 2000) then
+  if !(← rxExact bodyPa totalBody 2000) then
     Hal.memzero hdrPa 224
     return none
   let pin ← Hal.readBytes bodyPa 32
@@ -1196,10 +1219,10 @@ private def receiveBeeperPubOverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : B
   Hal.dmb
   return some (wanIp, port, pubHost, pin, tok)
 
-private def receiveSipCfgOverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
+private def receiveSipCfgOver (rxExact : UInt64 → UInt64 → UInt64 → BaseIO Bool)
     (scratchBase : UInt64) : BaseIO (Option (UInt32 × UInt16)) := do
   let hdrPa := scratchBase + 0x59A0
-  if !(← usbRxExactToMem arena isQemuVirt hdrPa 6 1500) then
+  if !(← rxExact hdrPa 6 1500) then
     Hal.memzero hdrPa 16
     return none
   let gwIp ← Hal.rd32LeMem hdrPa
@@ -1219,10 +1242,10 @@ structure SipWanCfg where
   pass   : ByteArray
   pin    : ByteArray
 
-private def receiveSipWanCfgOverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
+private def receiveSipWanCfgOver (rxExact : UInt64 → UInt64 → UInt64 → BaseIO Bool)
     (scratchBase : UInt64) : BaseIO (Option SipWanCfg) := do
   let hdrPa := scratchBase + 0x5A00
-  if !(← usbRxExactToMem arena isQemuVirt hdrPa 12 1500) then
+  if !(← rxExact hdrPa 12 1500) then
     Hal.memzero hdrPa 384
     return none
   let mode ← Hal.rd8 hdrPa
@@ -1239,7 +1262,7 @@ private def receiveSipWanCfgOverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : B
   let pinBytes : UInt64 := if hasPin then 32 else 0
   let totalBody := pinBytes + hLen + dLen + uLen + pLen
   let bodyPa := hdrPa + 0x10
-  if totalBody > 352 || !(← usbRxExactToMem arena isQemuVirt bodyPa totalBody 2000) then
+  if totalBody > 352 || !(← rxExact bodyPa totalBody 2000) then
     Hal.memzero hdrPa 384
     return none
   let pin ← if hasPin then Hal.readBytes bodyPa 32 else pure (ByteArray.emptyWithCapacity 0)
@@ -1251,23 +1274,170 @@ private def receiveSipWanCfgOverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : B
   Hal.dmb
   return some { mode := mode, gwIp := gwIp, gwPort := gwPort, host := host, dom := dom, user := user, pass := pass, pin := pin }
 
-private def receiveMailVaultCfgOverUsb (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
+private def receiveMailVaultCfgOver (rxExact : UInt64 → UInt64 → UInt64 → BaseIO Bool)
     (scratchBase : UInt64) : BaseIO (Option ByteArray) := do
   let bufPa := scratchBase + 0x5A00
-  if !(← usbRxExactToMem arena isQemuVirt bufPa 2 1500) then
+  if !(← rxExact bufPa 2 1500) then
     Hal.memzero bufPa 16
     return none
   let plen := (← Hal.rd16LeMem bufPa).toUInt64
   if plen < 16 || plen > 1500 then
     Hal.memzero bufPa 16
     return none
-  if !(← usbRxExactToMem arena isQemuVirt (bufPa + 16) plen 2500) then
+  if !(← rxExact (bufPa + 16) plen 2500) then
     Hal.memzero bufPa (16 + plen)
     return none
   let blob ← Hal.readBytes (bufPa + 16) plen.toUInt32
   Hal.memzero bufPa (16 + plen)
   Hal.dmb
   return some blob
+
+private def dispatchConsoleByte (isQemuVirt isStallion : Bool)
+    (scratchBase faults guestBase : UInt64)
+    (rxTimeout : UInt64 → UInt64 → BaseIO (Option UInt8))
+    (rxExact : UInt64 → UInt64 → UInt64 → BaseIO Bool)
+    (txChunked : ByteArray → BaseIO Unit)
+    (txScreenshot : UInt64 → UInt32 → UInt32 → UInt32 → UInt8 → BaseIO Unit)
+    (txPhysMem : UInt64 → UInt64 → BaseIO Unit)
+    (onExtraCmd : UInt8 → BaseIO String)
+    (onEl1Loaded : UInt64 → UInt64 → BaseIO String)
+    (onWifiJoin : UInt64 → ByteArray → ByteArray → BaseIO String)
+    (onEl1Tap : UInt32 → UInt32 → BaseIO String)
+    (onEl1Scroll : UInt64 → BaseIO String)
+    (onBeeperCfg : UInt32 → UInt16 → ByteArray → BaseIO String)
+    (onSipCfg : UInt32 → UInt16 → BaseIO String)
+    (onBeeperPubCfg : UInt32 → UInt16 → ByteArray → ByteArray → ByteArray → BaseIO String)
+    (onCamCap : UInt8 → BaseIO (String × Option (UInt64 × UInt64)))
+    (onSipWanCfg : SipWanCfg → BaseIO String)
+    (onAudioCmd : UInt8 → BaseIO (String × ByteArray))
+    (onFatalPanic : BaseIO Unit)
+    (onMailVaultCfg : ByteArray → BaseIO String)
+    (c : UInt8) : BaseIO Unit := do
+  if c == 0x50 then -- 'P': stream PONG + full live boot log + <EOF>
+    let board := if isStallion then "stallion" else "komodo"
+    let hdr := ("PONG board=" ++ board ++ " core=lean-el2-3layer\n").toUTF8
+    let logBytes ← Console.readBootLog scratchBase
+    let eofTag := "\n<EOF>\n".toUTF8
+    txChunked hdr
+    txChunked logBytes
+    txChunked eofTag
+  else if c == 0x47 then -- 'G' ('F' = SILOEL1F, 'T' = tap, 'S' = scroll, 'J' = Wi-Fi join, ...)
+    let t0 ← Hal.timeMs
+    match ← rxTimeout t0 500 with
+    | some 0x46 =>
+      match ← receiveEl1Over rxExact scratchBase guestBase with
+      | some (plen, ehash) =>
+        let msg ← onEl1Loaded plen ehash
+        if msg != "" then txChunked msg.toUTF8
+      | none =>
+        txChunked "EL1 FB LOAD: ERR stream/magic/hash\n".toUTF8
+    | some 0x54 =>
+      let tapBuf := scratchBase + 0x5840
+      if ← rxExact tapBuf 4 2000 then
+        let x := (← Hal.rd16LeMem tapBuf).toUInt32
+        let y := (← Hal.rd16LeMem (tapBuf + 2)).toUInt32
+        let msg ← onEl1Tap x y
+        if msg != "" then txChunked msg.toUTF8
+      else
+        txChunked "EL1 FB TAP: ERR timeout\n".toUTF8
+    | some 0x53 =>
+      let scrBuf := scratchBase + 0x5848
+      if ← rxExact scrBuf 2 2000 then
+        let raw := (← Hal.rd16LeMem scrBuf).toUInt64
+        let dyU64 : UInt64 := if raw >= 0x8000 then (0 : UInt64) - (65536 - raw) else raw
+        let msg ← onEl1Scroll dyU64
+        if msg != "" then txChunked msg.toUTF8
+      else
+        txChunked "EL1 FB SCROLL: ERR timeout\n".toUTF8
+    | some 0x4A =>
+      match ← receiveWifiJoinOver rxExact scratchBase with
+      | some (devKey, ssid, psk) =>
+        let msg ← onWifiJoin devKey ssid psk
+        if msg != "" then txChunked msg.toUTF8
+      | none =>
+        txChunked "WIFI JOIN: ERR stream/args\n".toUTF8
+    | some 0x42 =>
+      match ← receiveBeeperCfgOver rxExact scratchBase with
+      | some (hostIp, port, tok) =>
+        let msg ← onBeeperCfg hostIp port tok
+        if msg != "" then txChunked msg.toUTF8
+      | none =>
+        txChunked "BEEPER CFG: ERR stream/args\n".toUTF8
+    | some 0x50 =>
+      match ← receiveBeeperPubOver rxExact scratchBase with
+      | some (wanIp, port, pubHost, pin, tok) =>
+        let msg ← onBeeperPubCfg wanIp port pubHost pin tok
+        if msg != "" then txChunked msg.toUTF8
+      | none =>
+        txChunked "BEEPER PUB: ERR stream/args\n".toUTF8
+    | some 0x56 =>
+      match ← receiveSipCfgOver rxExact scratchBase with
+      | some (gwIp, gwPort) =>
+        let msg ← onSipCfg gwIp gwPort
+        if msg != "" then txChunked msg.toUTF8
+      | none =>
+        txChunked "SIP CFG: ERR stream/args\n".toUTF8
+    | some 0x43 =>
+      let t1 ← Hal.timeMs
+      let sub := match ← rxTimeout t1 300 with
+        | some s => s
+        | none => 0
+      let (hdr, optMem) ← onCamCap sub
+      if hdr != "" then txChunked hdr.toUTF8
+      match optMem with
+      | some (pa, len) => txPhysMem pa len
+      | none => pure ()
+    | some 0x57 =>
+      match ← receiveSipWanCfgOver rxExact scratchBase with
+      | some cfg =>
+        let msg ← onSipWanCfg cfg
+        if msg != "" then txChunked msg.toUTF8
+      | none =>
+        txChunked "SIP WAN: ERR stream/args\n".toUTF8
+    | some 0x41 =>
+      match ← rxTimeout t0 500 with
+      | some sub =>
+        let (hdr, blob) ← onAudioCmd sub
+        if hdr != "" then txChunked hdr.toUTF8
+        if blob.size > 0 then txChunked blob
+      | none =>
+        txChunked "AUDIO DUMP: ERR sub timeout\n".toUTF8
+    | some 0x52 => -- 'GR' + optional 1-byte scale in {1, 2, 4} (default 2)
+      let t1 ← Hal.timeMs
+      let rawScale := match ← rxTimeout t1 20 with
+        | some s => s
+        | none => 2
+      let scale := normalizeScreenshotScale rawScale
+      match ← Oled.activeSurfaceRef.get with
+      | some surf => txScreenshot surf.fbBase surf.width surf.height surf.stride scale
+      | none => txScreenshot 0 0 0 0 scale
+    | some 0x4D => -- 'GM': MailVault v3 SMVC provisioning into CapBroker policy + VaultStore
+      match ← receiveMailVaultCfgOver rxExact scratchBase with
+      | some blob =>
+        let msg ← onMailVaultCfg blob
+        if msg != "" then txChunked msg.toUTF8
+      | none =>
+        txChunked "MV CFG: ERR stream/len\n".toUTF8
+    | some 0x44 => -- 'GD' \x01 = deliberate fatal panic trigger
+      let t1 ← Hal.timeMs
+      match ← rxTimeout t1 200 with
+      | some 0x01 =>
+        txChunked "PANIC_TRIGGER: GD\\x01\n".toUTF8
+        onFatalPanic
+      | _ =>
+        txChunked "PANIC_TRIGGER: ERR arg\n".toUTF8
+    | _ => pure ()
+  else if c == 0x58 then -- 'X': deliberate fatal panic trigger
+    txChunked "PANIC_TRIGGER: X\n".toUTF8
+    onFatalPanic
+  else
+    let reply ← handleConsoleCmd isQemuVirt isStallion faults c
+    if reply != "" then
+      txChunked reply.toUTF8
+    else
+      let extra ← onExtraCmd c
+      if extra != "" then
+        txChunked extra.toUTF8
 
 def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
     (scratchBase faults : UInt64)
@@ -1296,131 +1466,44 @@ def pollConsoleOnce (arena : @& Hal.UsbDmaArena) (isQemuVirt isStallion : Bool)
   match ← usbRxByte arena isQemuVirt with
   | none => return ()
   | some c =>
-    if c == 0x50 then -- 'P': stream PONG + full live boot log + <EOF> for silo_ctl.py
-      let board := if isStallion then "stallion" else "komodo"
-      let hdr := ("PONG board=" ++ board ++ " core=lean-el2-3layer\n").toUTF8
-      let logBytes ← Console.readBootLog scratchBase
-      let eofTag := "\n<EOF>\n".toUTF8
-      usbTxChunked arena isQemuVirt hdr
-      usbTxChunked arena isQemuVirt logBytes
-      usbTxChunked arena isQemuVirt eofTag
-    else if c == 0x47 then -- 'G' ('F' = SILOEL1F, 'T' = tap, 'S' = scroll, 'J' = Wi-Fi join)
-      let t0 ← Hal.timeMs
-      match ← usbRxByteTimeout arena isQemuVirt t0 500 with
-      | some 0x46 =>
-        match ← receiveEl1OverUsb arena isQemuVirt scratchBase guestBase with
-        | some (plen, ehash) =>
-          let msg ← onEl1Loaded plen ehash
-          if msg != "" then usbTxChunked arena isQemuVirt msg.toUTF8
-        | none =>
-          usbTxChunked arena isQemuVirt "EL1 FB LOAD: ERR stream/magic/hash\n".toUTF8
-      | some 0x54 =>
-        let tapBuf := scratchBase + 0x5840
-        if ← usbRxExactToMem arena isQemuVirt tapBuf 4 2000 then
-          let x := (← Hal.rd16LeMem tapBuf).toUInt32
-          let y := (← Hal.rd16LeMem (tapBuf + 2)).toUInt32
-          let msg ← onEl1Tap x y
-          if msg != "" then usbTxChunked arena isQemuVirt msg.toUTF8
-        else
-          usbTxChunked arena isQemuVirt "EL1 FB TAP: ERR timeout\n".toUTF8
-      | some 0x53 =>
-        let scrBuf := scratchBase + 0x5848
-        if ← usbRxExactToMem arena isQemuVirt scrBuf 2 2000 then
-          let raw := (← Hal.rd16LeMem scrBuf).toUInt64
-          let dyU64 : UInt64 := if raw >= 0x8000 then (0 : UInt64) - (65536 - raw) else raw
-          let msg ← onEl1Scroll dyU64
-          if msg != "" then usbTxChunked arena isQemuVirt msg.toUTF8
-        else
-          usbTxChunked arena isQemuVirt "EL1 FB SCROLL: ERR timeout\n".toUTF8
-      | some 0x4A =>
-        match ← receiveWifiJoinOverUsb arena isQemuVirt scratchBase with
-        | some (devKey, ssid, psk) =>
-          let msg ← onWifiJoin devKey ssid psk
-          if msg != "" then usbTxChunked arena isQemuVirt msg.toUTF8
-        | none =>
-          usbTxChunked arena isQemuVirt "WIFI JOIN: ERR stream/args\n".toUTF8
-      | some 0x42 =>
-        match ← receiveBeeperCfgOverUsb arena isQemuVirt scratchBase with
-        | some (hostIp, port, tok) =>
-          let msg ← onBeeperCfg hostIp port tok
-          if msg != "" then usbTxChunked arena isQemuVirt msg.toUTF8
-        | none =>
-          usbTxChunked arena isQemuVirt "BEEPER CFG: ERR stream/args\n".toUTF8
-      | some 0x50 =>
-        match ← receiveBeeperPubOverUsb arena isQemuVirt scratchBase with
-        | some (wanIp, port, pubHost, pin, tok) =>
-          let msg ← onBeeperPubCfg wanIp port pubHost pin tok
-          if msg != "" then usbTxChunked arena isQemuVirt msg.toUTF8
-        | none =>
-          usbTxChunked arena isQemuVirt "BEEPER PUB: ERR stream/args\n".toUTF8
-      | some 0x56 =>
-        match ← receiveSipCfgOverUsb arena isQemuVirt scratchBase with
-        | some (gwIp, gwPort) =>
-          let msg ← onSipCfg gwIp gwPort
-          if msg != "" then usbTxChunked arena isQemuVirt msg.toUTF8
-        | none =>
-          usbTxChunked arena isQemuVirt "SIP CFG: ERR stream/args\n".toUTF8
-      | some 0x43 =>
-        let t1 ← Hal.timeMs
-        let sub := match ← usbRxByteTimeout arena isQemuVirt t1 300 with
-          | some s => s
-          | none => 0
-        let (hdr, optMem) ← onCamCap sub
-        if hdr != "" then usbTxChunked arena isQemuVirt hdr.toUTF8
-        match optMem with
-        | some (pa, len) => usbTxPhysMem arena isQemuVirt pa len
-        | none => pure ()
-      | some 0x57 =>
-        match ← receiveSipWanCfgOverUsb arena isQemuVirt scratchBase with
-        | some cfg =>
-          let msg ← onSipWanCfg cfg
-          if msg != "" then usbTxChunked arena isQemuVirt msg.toUTF8
-        | none =>
-          usbTxChunked arena isQemuVirt "SIP WAN: ERR stream/args\n".toUTF8
-      | some 0x41 =>
-        match ← usbRxByteTimeout arena isQemuVirt t0 500 with
-        | some sub =>
-          let (hdr, blob) ← onAudioCmd sub
-          if hdr != "" then usbTxChunked arena isQemuVirt hdr.toUTF8
-          if blob.size > 0 then usbTxChunked arena isQemuVirt blob
-        | none =>
-          usbTxChunked arena isQemuVirt "AUDIO DUMP: ERR sub timeout\n".toUTF8
-      | some 0x52 => -- 'GR' + optional 1-byte scale in {1, 2, 4} (default 2)
-        let t1 ← Hal.timeMs
-        let rawScale := match ← usbRxByteTimeout arena isQemuVirt t1 20 with
-          | some s => s
-          | none => 2
-        let scale := normalizeScreenshotScale rawScale
-        match ← Oled.activeSurfaceRef.get with
-        | some surf => usbStreamScreenshot arena isQemuVirt surf.fbBase surf.width surf.height surf.stride scale
-        | none => usbStreamScreenshot arena isQemuVirt 0 0 0 0 scale
-      | some 0x4D => -- 'GM': MailVault v3 SMVC provisioning into CapBroker policy + VaultStore
-        match ← receiveMailVaultCfgOverUsb arena isQemuVirt scratchBase with
-        | some blob =>
-          let msg ← onMailVaultCfg blob
-          if msg != "" then usbTxChunked arena isQemuVirt msg.toUTF8
-        | none =>
-          usbTxChunked arena isQemuVirt "MV CFG: ERR stream/len\n".toUTF8
-      | some 0x44 => -- 'GD' \x01 = deliberate fatal panic trigger
-        let t1 ← Hal.timeMs
-        match ← usbRxByteTimeout arena isQemuVirt t1 200 with
-        | some 0x01 =>
-          usbTxChunked arena isQemuVirt "PANIC_TRIGGER: GD\\x01\n".toUTF8
-          onFatalPanic
-        | _ =>
-          usbTxChunked arena isQemuVirt "PANIC_TRIGGER: ERR arg\n".toUTF8
-      | _ => pure ()
-    else if c == 0x58 then -- 'X': deliberate fatal panic trigger
-      usbTxChunked arena isQemuVirt "PANIC_TRIGGER: X\n".toUTF8
-      onFatalPanic
-    else
-      let reply ← handleConsoleCmd isQemuVirt isStallion faults c
-      if reply != "" then
-        usbTxChunked arena isQemuVirt reply.toUTF8
-      else
-        let extra ← onExtraCmd c
-        if extra != "" then
-          usbTxChunked arena isQemuVirt extra.toUTF8
+    dispatchConsoleByte isQemuVirt isStallion scratchBase faults guestBase
+      (usbRxByteTimeout arena isQemuVirt)
+      (usbRxExactToMem arena isQemuVirt)
+      (usbTxChunked arena isQemuVirt)
+      (usbStreamScreenshot arena isQemuVirt)
+      (usbTxPhysMem arena isQemuVirt)
+      onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg
+      onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onFatalPanic onMailVaultCfg c
+
+def pollUartConsoleOnce (isStallion : Bool)
+    (scratchBase faults : UInt64)
+    (guestBase : UInt64 := 0)
+    (onExtraCmd : UInt8 → BaseIO String := fun _ => pure "")
+    (onEl1Loaded : UInt64 → UInt64 → BaseIO String := fun _ _ => pure "")
+    (onWifiJoin : UInt64 → ByteArray → ByteArray → BaseIO String := fun _ _ _ => pure "")
+    (onEl1Tap : UInt32 → UInt32 → BaseIO String := fun _ _ => pure "")
+    (onEl1Scroll : UInt64 → BaseIO String := fun _ => pure "")
+    (onBeeperCfg : UInt32 → UInt16 → ByteArray → BaseIO String := fun _ _ _ => pure "")
+    (onSipCfg : UInt32 → UInt16 → BaseIO String := fun _ _ => pure "")
+    (onBeeperPubCfg : UInt32 → UInt16 → ByteArray → ByteArray → ByteArray → BaseIO String := fun _ _ _ _ _ => pure "")
+    (onCamCap : UInt8 → BaseIO (String × Option (UInt64 × UInt64)) := fun _ => pure ("", none))
+    (onSipWanCfg : SipWanCfg → BaseIO String := fun _ => pure "")
+    (onAudioCmd : UInt8 → BaseIO (String × ByteArray) := fun _ => pure ("", ByteArray.emptyWithCapacity 0))
+    (onFatalPanic : BaseIO Unit := pure ())
+    (onMailVaultCfg : ByteArray → BaseIO String := fun _ => pure "") : BaseIO Unit := do
+  match ← Console.uartRxByte? scratchBase with
+  | none => return ()
+  | some c =>
+    dispatchConsoleByte true isStallion scratchBase faults guestBase
+      (Console.uartRxByteTimeout? scratchBase)
+      (Console.uartRxExactToMem scratchBase)
+      (Console.uartTxBytesRaw scratchBase)
+      (uartStreamScreenshot scratchBase)
+      (fun pa len => do
+        for i in [:len.toNat] do
+          Console.uartPutByteRaw scratchBase (← Hal.rd8 (pa + i.toUInt64)))
+      onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg
+      onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onFatalPanic onMailVaultCfg c
 
 /-! ## 5. Self-Test (QEMU & Hardware) -/
 

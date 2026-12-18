@@ -2,6 +2,7 @@ import SiloPlatform.Types
 import SiloEl2.Hal
 import SiloEl2.Console
 import SiloEl2.Vault
+import SiloEl2.TrustyTipc
 
 /-! # SiloEl2.SecElem — Pure-Lean 4 `GSA` / `Titan M2` Mailbox & `ST54L` eSE ISO 7816-4 T=1' Driver
 
@@ -152,6 +153,34 @@ def lrcGetChallenge (nad : UInt64) : UInt64 :=
 def lrcGetCplc (nad : UInt64) : UInt64 :=
   lrc8 nad t1PcbIblockNs1 0x05 0x80 0xCA 0x9F 0x7F 0x00
 
+def lrcGetCplcNs (nad ns : UInt64) : UInt64 :=
+  let pcb : UInt64 := if (ns &&& 1) != 0 then t1PcbIblockNs1 else t1PcbIblockNs0
+  lrc8 nad pcb 0x05 0x80 0xCA 0x9F 0x7F 0x00
+
+def lrcSelectIsd (nad ns : UInt64) : UInt64 :=
+  let pcb : UInt64 := if (ns &&& 1) != 0 then t1PcbIblockNs1 else t1PcbIblockNs0
+  lrc8 nad pcb 0x05 0x00 0xA4 0x04 0x00 0x00
+
+-- Strictly read-only ISO 7816-4 / GlobalPlatform APDUs for ST54L eSE
+def apduGetChallengeLe6 : ByteArray := ByteArray.mk #[0x00, 0x84, 0x00, 0x00, 0x06]
+def apduGetCplc         : ByteArray := ByteArray.mk #[0x80, 0xCA, 0x9F, 0x7F, 0x00]
+def apduSelectIsd       : ByteArray := ByteArray.mk #[0x00, 0xA4, 0x04, 0x00, 0x00]
+
+/-- Builds a complete ISO 7816-4 T=1' I-block with LRC checksum:
+    `[NAD, PCB(ns), LEN, APDU..., LRC]`. Pure helper for unit testing and framing verification. -/
+def buildT1IblockLrc (txNad ns : UInt64) (apdu : @& ByteArray) : ByteArray := Id.run do
+  let nadB : UInt8 := (txNad &&& 0xFF).toUInt8
+  let pcbB : UInt8 := (if (ns &&& 1) != 0 then t1PcbIblockNs1 else t1PcbIblockNs0).toUInt8
+  let lenB : UInt8 := (apdu.size &&& 0xFF).toUInt8
+  let mut out := ByteArray.emptyWithCapacity (apdu.size + 4)
+  out := ((out.push nadB).push pcbB).push lenB
+  let mut lrc : UInt8 := nadB ^^^ pcbB ^^^ lenB
+  for i in [:apdu.size] do
+    let b := apdu.get! i
+    out := out.push b
+    lrc := lrc ^^^ b
+  return out.push lrc
+
 def isAllowedReadOnlyGsaCmd (cmd : UInt64) : Bool :=
   cmd == gsaCmdGetChipId || cmd == gsaCmdBootCrumbs || cmd == gsaCmdSjtagStatus
 
@@ -159,11 +188,15 @@ def isAllowedReadOnlyGsaCmd (cmd : UInt64) : Bool :=
 
 @[export silo_gsa_probe_safe]
 def gsaProbeSafe : BaseIO UInt64 := do
-  let con ← hwRead32 gpioGpa6Con
-  let dat ← hwRead32 gpioGpa6Dat
-  let intmr0 ← hwRead32 (gsaMboxBase + gsaRegIntmr0)
-  let intsr0 ← hwRead32 (gsaMboxBase + gsaRegIntsr0)
-  let sr0 ← hwRead32 (gsaMboxBase + gsaRegSrBase)
+  let con ← Hal.probeRd32 gpioGpa6Con
+  if con == 0xDEADFA17 then return 0xDEADFA17
+  let dat ← Hal.probeRd32 gpioGpa6Dat
+  let intmr0 ← Hal.probeRd32 (gsaMboxBase + gsaRegIntmr0)
+  if intmr0 == 0xDEADFA17 then return 0xDEADFA17
+  let intsr0 ← Hal.probeRd32 (gsaMboxBase + gsaRegIntsr0)
+  let sr0 ← Hal.probeRd32 (gsaMboxBase + gsaRegSrBase)
+  if dat == 0xDEADFA17 || intsr0 == 0xDEADFA17 || sr0 == 0xDEADFA17 then
+    return 0xDEADFA17
   let ctdlLvl  : UInt64 := (dat.toUInt64 >>> pinCtdlApIrq) &&& 1
   let ctdlFunc : UInt64 := (con.toUInt64 >>> (pinCtdlApIrq <<< 2)) &&& 0xF
   return okBit63 |||
@@ -175,7 +208,8 @@ def gsaProbeSafe : BaseIO UInt64 := do
 
 private partial def gsaPollRsp (fuel : UInt32) : BaseIO UInt64 := do
   if fuel == 0 then return 0
-  let sr ← hwRead32 (gsaMboxBase + gsaRegIntsr0)
+  let sr ← Hal.probeRd32 (gsaMboxBase + gsaRegIntsr0)
+  if sr == 0xDEADFA17 then return 0
   if (sr.toUInt64 &&& 1) != 0 then return 1
   gsaPollRsp (fuel - 1)
 
@@ -183,20 +217,21 @@ private partial def gsaPollRsp (fuel : UInt32) : BaseIO UInt64 := do
 def gsaCmd0 (cmd : UInt64) : BaseIO UInt64 := do
   if !isAllowedReadOnlyGsaCmd cmd then
     return 0xE0000000
-  let mr0 ← hwRead32 (gsaMboxBase + gsaRegIntmr0)
-  hwWrite32 (gsaMboxBase + gsaRegIntmr0) (mr0.toUInt64 ||| 1).toUInt32
-  hwWrite32 (gsaMboxBase + gsaRegIntcr0) 1
-  hwWrite32 (gsaMboxBase + gsaRegSrBase) cmd.toUInt32
-  hwWrite32 (gsaMboxBase + gsaRegSrBase + 4) 0
-  hwWrite32 (gsaMboxBase + gsaRegIntgr1) 1
+  let mr0 ← Hal.probeRd32 (gsaMboxBase + gsaRegIntmr0)
+  if mr0 == 0xDEADFA17 then return 0xE3000000
+  let _ ← Hal.probeWr32 (gsaMboxBase + gsaRegIntmr0) (mr0.toUInt64 ||| 1).toUInt32
+  let _ ← Hal.probeWr32 (gsaMboxBase + gsaRegIntcr0) 1
+  let _ ← Hal.probeWr32 (gsaMboxBase + gsaRegSrBase) cmd.toUInt32
+  let _ ← Hal.probeWr32 (gsaMboxBase + gsaRegSrBase + 4) 0
+  let _ ← Hal.probeWr32 (gsaMboxBase + gsaRegIntgr1) 1
   let got ← gsaPollRsp 200000
   if got == 0 then
     return 0xE1000000
-  let rspCmd  ← hwRead32 (gsaMboxBase + gsaRegSrBase)
-  let rspErr  ← hwRead32 (gsaMboxBase + gsaRegSrBase + 4)
-  let rspArgc ← hwRead32 (gsaMboxBase + gsaRegSrBase + 8)
-  let sr3     ← hwRead32 (gsaMboxBase + gsaRegSrBase + 12)
-  hwWrite32 (gsaMboxBase + gsaRegIntcr0) 1
+  let rspCmd  ← Hal.probeRd32 (gsaMboxBase + gsaRegSrBase)
+  let rspErr  ← Hal.probeRd32 (gsaMboxBase + gsaRegSrBase + 4)
+  let rspArgc ← Hal.probeRd32 (gsaMboxBase + gsaRegSrBase + 8)
+  let sr3     ← Hal.probeRd32 (gsaMboxBase + gsaRegSrBase + 12)
+  let _ ← Hal.probeWr32 (gsaMboxBase + gsaRegIntcr0) 1
   if rspCmd.toUInt64 == (cmd ||| gsaRspBit) && rspErr.toUInt64 == 0 then
     return okBit63 |||
            ((rspArgc.toUInt64 &&& 0xFF) <<< 40) |||
@@ -215,10 +250,14 @@ def gsaSrRead (idx : UInt64) : BaseIO UInt64 := do
 /-! ## 4. Non-Destructive `ST54L` eSE ISO 7816-4 T=1' over `spi_15@0x10CE0000` -/
 
 private def checkEseReadyReadOnly : BaseIO UInt64 := do
-  let a0 ← hwRead32 gpioGpa0Dat
-  let h1 ← hwRead32 gpioGph1Dat
-  let gIp ← hwRead32 cmuPeric1GatUsi15Ip
-  let gPk ← hwRead32 cmuPeric1GatUsi15Pclk
+  let a0 ← Hal.probeRd32 gpioGpa0Dat
+  if a0 == 0xDEADFA17 then return 0xE2DEAD01
+  let h1 ← Hal.probeRd32 gpioGph1Dat
+  if h1 == 0xDEADFA17 then return 0xE2DEAD02
+  let gIp ← Hal.probeRd32 cmuPeric1GatUsi15Ip
+  if gIp == 0xDEADFA17 then return 0xE2DEAD03
+  let gPk ← Hal.probeRd32 cmuPeric1GatUsi15Pclk
+  if gPk == 0xDEADFA17 then return 0xE2DEAD04
   let eseEn  : UInt64 := (a0.toUInt64 >>> pinEseChipEn) &&& 1
   let eseRst : UInt64 := (h1.toUInt64 >>> pinEseReset) &&& 1
   let clkBit : UInt64 := (1 : UInt64) <<< 21
@@ -438,12 +477,38 @@ private partial def readCplcPayloadLrc (rxNad pcb len idx lrcAcc d0 d1 d2 d3 d4 
   let d8' := if idx == 8 then d else d8
   readCplcPayloadLrc rxNad pcb len (idx + 1) l' d0' d1' d2' d3' d4' d5' d6' d7' d8' prev1 d
 
-private partial def waitApduRspLrc
-    (txNad curNs cla ins p1 p2 le isCplc : UInt64)
-    (wtxLeft rblkLeft swLeft : UInt32) : BaseIO UInt64 := do
+private partial def readSelectPayloadLrc (rxNad pcb len idx lrcAcc d0 d1 d2 d3 d4 prev2 prev1 : UInt64) :
+    BaseIO UInt64 := do
+  if idx >= len then
+    let rxLrc ← spi15XferByte 0x00
+    let lrcOk : UInt64 := if (rxLrc &&& 0xFF) == (lrcAcc &&& 0xFF) then 1 else 0
+    let sw16 := ((prev2 &&& 0xFF) <<< 8) ||| (prev1 &&& 0xFF)
+    if lrcOk == 1 && sw16 == 0x9000 && len >= 2 then
+      let fci48 := ((len &&& 0xFF) <<< 40) ||| ((d0 &&& 0xFF) <<< 32) |||
+                   ((d1 &&& 0xFF) <<< 24) ||| ((d2 &&& 0xFF) <<< 16) |||
+                   ((d3 &&& 0xFF) <<< 8)  ||| (d4 &&& 0xFF)
+      return (sw16 <<< 48) ||| (fci48 &&& 0xFFFFFFFFFFFF)
+    else
+      return ((sw16 &&& 0x7FFF) <<< 48) ||| ((lrcOk &&& 1) <<< 32) |||
+             ((rxNad &&& 0xFF) <<< 24) ||| ((pcb &&& 0xFF) <<< 16) ||| (len &&& 0xFF)
+  let d ← spi15XferByte 0x00
+  let l' := (lrcAcc ^^^ d) &&& 0xFF
+  let d0' := if idx == 0 then d else d0
+  let d1' := if idx == 1 then d else d1
+  let d2' := if idx == 2 then d else d2
+  let d3' := if idx == 3 then d else d3
+  let d4' := if idx == 4 then d else d4
+  readSelectPayloadLrc rxNad pcb len (idx + 1) l' d0' d1' d2' d3' d4' prev1 d
+
+/-- `rspMode`: `0` = GET CHALLENGE (6B TRNG), `1` = GET CPLC, `2` = SELECT ISD (FCI).
+    Returns `(packedResult, nextNs)` so consecutive I-blocks stay synchronized across 6C/61 retries. -/
+private partial def waitApduRspLrcWithNs
+    (txNad curNs cla ins p1 p2 le rspMode : UInt64)
+    (wtxLeft rblkLeft swLeft : UInt32) : BaseIO (UInt64 × UInt64) := do
+  let nextNs := (curNs ^^^ 1) &&& 1
   let nadR ← pollNadCsLoop 64 0 0
   if ((nadR >>> 16) &&& 1) == 0 then
-    return nadR &&& 0xFF
+    return (nadR &&& 0xFF, curNs)
   let rxNad := (nadR >>> 8) &&& 0xFF
   let pcb ← spi15XferByte 0x00
   let len ← spi15XferByte 0x00
@@ -456,9 +521,9 @@ private partial def waitApduRspLrc
       delayMs 1
       spi15SendWtxRspLrc txNad wtx
       delayMs 3
-      waitApduRspLrc txNad curNs cla ins p1 p2 le isCplc (wtxLeft - 1) rblkLeft swLeft
+      waitApduRspLrcWithNs txNad curNs cla ins p1 p2 le rspMode (wtxLeft - 1) rblkLeft swLeft
     else
-      return ((lrcOk &&& 1) <<< 32) ||| ((rxNad &&& 0xFF) <<< 24) ||| ((pcb &&& 0xFF) <<< 16) ||| (len &&& 0xFF)
+      return (((lrcOk &&& 1) <<< 32) ||| ((rxNad &&& 0xFF) <<< 24) ||| ((pcb &&& 0xFF) <<< 16) ||| (len &&& 0xFF), curNs)
   else if (pcb &&& 0xC0) == 0x80 then
     let l0 := lrc3 rxNad pcb len
     let lFin ← if len <= 64 then lrcXorLoop 0 len l0 else pure l0
@@ -470,60 +535,65 @@ private partial def waitApduRspLrc
       delayMs 2
       sendApdu5Lrc txNad reqNs cla ins p1 p2 le
       delayMs 3
-      waitApduRspLrc txNad reqNs cla ins p1 p2 le isCplc wtxLeft (rblkLeft - 1) swLeft
+      waitApduRspLrcWithNs txNad reqNs cla ins p1 p2 le rspMode wtxLeft (rblkLeft - 1) swLeft
     else
-      return ((lrcOk &&& 1) <<< 32) ||| ((rxNad &&& 0xFF) <<< 24) ||| ((pcb &&& 0xFF) <<< 16) ||| (len &&& 0xFF)
+      return (((lrcOk &&& 1) <<< 32) ||| ((rxNad &&& 0xFF) <<< 24) ||| ((pcb &&& 0xFF) <<< 16) ||| (len &&& 0xFF), curNs)
   else if (pcb &&& 0x80) == 0 then
-    let maxLen : UInt64 := if isCplc != 0 then 128 else 64
+    let maxLen : UInt64 := if rspMode != 0 then 255 else 64
     if len >= 2 && len <= maxLen then
       let l0 := lrc3 rxNad pcb len
       let res ←
-        if isCplc != 0 then
+        if rspMode == 1 then
           readCplcPayloadLrc rxNad pcb len 0 l0 0 0 0 0 0 0 0 0 0 0 0
+        else if rspMode == 2 then
+          readSelectPayloadLrc rxNad pcb len 0 l0 0 0 0 0 0 0 0
         else
           readIblockPayloadLrc rxNad pcb len 0 l0 0 0 0 0 0 0 0 0
       hwWrite32 (spi15Base + regSpiSlaveSel) 1
       if (res >>> 48) == 0x9000 then
-        return res
+        return (res, nextNs)
       let resLrcOk := ((res >>> 32) &&& 1) == 1
       let sw1 := (res >>> 56) &&& 0xFF
       let sw2 := (res >>> 48) &&& 0xFF
       if !resLrcOk || swLeft == 0 then
-        return res
+        return (res, nextNs)
       else if sw1 == 0x6C then
-        let nextNs := (curNs ^^^ 1) &&& 1
         delayMs 2
         sendApdu5Lrc txNad nextNs cla ins p1 p2 sw2
         delayMs 3
-        waitApduRspLrc txNad nextNs cla ins p1 p2 sw2 isCplc wtxLeft rblkLeft (swLeft - 1)
+        waitApduRspLrcWithNs txNad nextNs cla ins p1 p2 sw2 rspMode wtxLeft rblkLeft (swLeft - 1)
       else if sw1 == 0x61 then
-        let nextNs := (curNs ^^^ 1) &&& 1
         delayMs 2
         sendApdu5Lrc txNad nextNs 0x00 0xC0 0x00 0x00 sw2
         delayMs 3
-        waitApduRspLrc txNad nextNs 0x00 0xC0 0x00 0x00 sw2 isCplc wtxLeft rblkLeft (swLeft - 1)
+        waitApduRspLrcWithNs txNad nextNs 0x00 0xC0 0x00 0x00 sw2 rspMode wtxLeft rblkLeft (swLeft - 1)
       else
-        return res
+        return (res, nextNs)
     else
       let l0 := lrc3 rxNad pcb len
-      let lFin ← if len <= 128 then lrcXorLoop 0 len l0 else pure l0
+      let lFin ← if len <= 255 then lrcXorLoop 0 len l0 else pure l0
       let rxLrc ← spi15XferByte 0x00
       hwWrite32 (spi15Base + regSpiSlaveSel) 1
-      let lrcOk : UInt64 := if len <= 128 && (rxLrc &&& 0xFF) == (lFin &&& 0xFF) then 1 else 0
-      return ((lrcOk &&& 1) <<< 32) ||| ((rxNad &&& 0xFF) <<< 24) ||| ((pcb &&& 0xFF) <<< 16) ||| (len &&& 0xFF)
+      let lrcOk : UInt64 := if len <= 255 && (rxLrc &&& 0xFF) == (lFin &&& 0xFF) then 1 else 0
+      return (((lrcOk &&& 1) <<< 32) ||| ((rxNad &&& 0xFF) <<< 24) ||| ((pcb &&& 0xFF) <<< 16) ||| (len &&& 0xFF), nextNs)
   else
     let l0 := lrc3 rxNad pcb len
     let lFin ← if len <= 64 then lrcXorLoop 0 len l0 else pure l0
     let rxLrc ← spi15XferByte 0x00
     hwWrite32 (spi15Base + regSpiSlaveSel) 1
     let lrcOk : UInt64 := if len <= 64 && (rxLrc &&& 0xFF) == (lFin &&& 0xFF) then 1 else 0
-    return ((lrcOk &&& 1) <<< 32) ||| ((rxNad &&& 0xFF) <<< 24) ||| ((pcb &&& 0xFF) <<< 16) ||| (len &&& 0xFF)
+    return (((lrcOk &&& 1) <<< 32) ||| ((rxNad &&& 0xFF) <<< 24) ||| ((pcb &&& 0xFF) <<< 16) ||| (len &&& 0xFF), curNs)
 
-private def apduExchangeLrc (txNad ns cla ins p1 p2 le isCplc : UInt64) : BaseIO UInt64 := do
+private def apduExchangeLrcWithNs (txNad ns cla ins p1 p2 le rspMode : UInt64) :
+    BaseIO (UInt64 × UInt64) := do
   let ns0 := ns &&& 1
   sendApdu5Lrc txNad ns0 cla ins p1 p2 le
   delayMs 3
-  waitApduRspLrc txNad ns0 cla ins p1 p2 le isCplc 4 3 2
+  waitApduRspLrcWithNs txNad ns0 cla ins p1 p2 le rspMode 4 3 2
+
+private def apduExchangeLrc (txNad ns cla ins p1 p2 le rspMode : UInt64) : BaseIO UInt64 := do
+  let (res, _) ← apduExchangeLrcWithNs txNad ns cla ins p1 p2 le rspMode
+  return res
 
 @[export silo_ese_t1_get_challenge]
 def eseT1GetChallenge : BaseIO UInt64 := do
@@ -549,6 +619,20 @@ def eseT1GetCplcNs (ns : UInt64) : BaseIO UInt64 := do
   if ((r1 >>> 24) &&& 0xFF) == t1NadStS2H then return r1
   delayMs 5
   let r2 ← apduExchangeLrc t1NadStS2H ns0 0x80 0xCA 0x9F 0x7F 0x00 1
+  if (r2 >>> 48) == 0x9000 then return r2
+  return if r2 != 0 then r2 else r1
+
+@[export silo_ese_t1_select_isd_ns]
+def eseT1SelectIsdNs (ns : UInt64) : BaseIO UInt64 := do
+  let err ← checkEseReadyReadOnly
+  if err != 0 then return err
+  spi15EnsureMode0
+  let ns0 := ns &&& 1
+  let r1 ← apduExchangeLrc t1NadStH2S ns0 0x00 0xA4 0x04 0x00 0x00 2
+  if (r1 >>> 48) == 0x9000 then return r1
+  if ((r1 >>> 24) &&& 0xFF) == t1NadStS2H then return r1
+  delayMs 5
+  let r2 ← apduExchangeLrc t1NadStS2H ns0 0x00 0xA4 0x04 0x00 0x00 2
   if (r2 >>> 48) == 0x9000 then return r2
   return if r2 != 0 then r2 else r1
 
@@ -604,11 +688,34 @@ def splitmix64 (x : UInt64) : UInt64 :=
 def eseMixEntropy (trng48 salt64 : UInt64) : UInt64 :=
   splitmix64 (trng48 ^^^ mul64 salt64 0xD6E8FEB86659FD93)
 
+private def hexFixedStr (v : UInt64) (nibbles : Nat) : String := Id.run do
+  let digits := "0123456789abcdef".toUTF8
+  let mut chars : List Char := []
+  for i in [:nibbles] do
+    let nib := ((v >>> ((nibbles - 1 - i).toUInt64 * 4)) &&& 0xF).toNat
+    chars := Char.ofNat (digits.get! nib).toNat :: chars
+  return "0x" ++ String.ofList chars.reverse
+
+private def fmtSw16 (res : UInt64) : String :=
+  hexFixedStr ((res >>> 48) &&& 0xFFFF) 4
+
+-- One-shot cached hardware identifiers for BLAKE3-DRBG seeding (avoids repeated SPI/TIPC overhead)
+initialize eseCplcCacheRef  : IO.Ref (Bool × UInt64) ← IO.mkRef (false, 0)
+initialize kmSeedCacheRef   : IO.Ref (Bool × UInt64) ← IO.mkRef (false, 0)
+initialize allowSlowHwSeedRef : IO.Ref Bool ← IO.mkRef false
+
+/-- Enable synchronous `ST54L` SPI15 + Trusty KeyMint TIPC entropy mixing in `seedBlake3Drbg`
+    once early cold-boot hardware (`Usb.usbInit`) has finished enumerating. -/
+def enableSlowHwSeed : BaseIO Unit :=
+  allowSlowHwSeedRef.set true
+
 /-- Non-destructive hardware probe + 48-bit `ST54L` `GET CHALLENGE` TRNG read.
     Returns `none` on QEMU or if `spi_15` / `ST54L` is unavailable. -/
 def readTrng48Safe (isQemuVirt : Bool) : BaseIO (Option UInt64) := do
   if isQemuVirt then return none
+  if (← checkEseReadyReadOnly) != 0 then return none
   if (← Hal.probeRd32 spi15Base) == 0xDEADFA17 then return none
+  if (← Hal.probeRd32 gpioGpp22Con) == 0xDEADFA17 then return none
   let r ← eseT1GetChallenge
   if (r >>> 48) == 0x9000 then
     return some (r &&& 0xFFFFFFFFFFFF)
@@ -617,30 +724,171 @@ def readTrng48Safe (isQemuVirt : Bool) : BaseIO (Option UInt64) := do
     return some (rSess &&& 0xFFFFFFFFFFFF)
   return none
 
-private def pushU64Le (b : ByteArray) (v : UInt64) : ByteArray :=
-  let b := b.push v.toUInt8
-  let b := b.push (v >>> 8).toUInt8
-  let b := b.push (v >>> 16).toUInt8
-  let b := b.push (v >>> 24).toUInt8
-  let b := b.push (v >>> 32).toUInt8
-  let b := b.push (v >>> 40).toUInt8
-  let b := b.push (v >>> 48).toUInt8
-  b.push (v >>> 56).toUInt8
+/-- Non-destructive read of 48-bit `ST54L` CPLC (`icFab16 || icType16 || osId16`, cached once per boot). -/
+def readCplc48Safe (isQemuVirt : Bool) : BaseIO (Option UInt64) := do
+  if isQemuVirt then return none
+  let (probed, cached) ← eseCplcCacheRef.get
+  if probed then
+    return if cached != 0 then some cached else none
+  if (← checkEseReadyReadOnly) != 0 then
+    eseCplcCacheRef.set (true, 0)
+    return none
+  if (← Hal.probeRd32 spi15Base) == 0xDEADFA17 || (← Hal.probeRd32 gpioGpp22Con) == 0xDEADFA17 then
+    eseCplcCacheRef.set (true, 0)
+    return none
+  spi15PrepMode0
+  let rs ← tryResyncLrcNoPrep t1NadStH2S
+  let txNad := if (rs >>> 63) != 0 then t1NadStH2S else t1NadStS2H
+  let mut ns : UInt64 := 0
+  let (c0, ns1) ← apduExchangeLrcWithNs txNad ns 0x80 0xCA 0x9F 0x7F 0x00 1
+  ns := ns1
+  let cFinal ←
+    if (c0 >>> 48) == 0x9000 then
+      pure c0
+    else do
+      let (selR, ns2) ← apduExchangeLrcWithNs txNad ns 0x00 0xA4 0x04 0x00 0x00 2
+      if (selR >>> 48) == 0x9000 then
+        let (c1, _) ← apduExchangeLrcWithNs txNad ns2 0x80 0xCA 0x9F 0x7F 0x00 1
+        pure c1
+      else
+        pure c0
+  if (cFinal >>> 48) == 0x9000 then
+    let v := cFinal &&& 0xFFFFFFFFFFFF
+    eseCplcCacheRef.set (true, v)
+    return some v
+  else
+    eseCplcCacheRef.set (true, 0)
+    return none
 
-/-- Seed hook for BLAKE3-DRBG: mixes `ST54L` 48-bit TRNG (if available on hardware)
-    with `Hal.cntpct` and caller `salt64` via `eseMixEntropy` + `Vault.b3HashPublicBytes`
-    to produce a 32-byte seed. Returns `(hwTrngUsed, seed32)`. -/
+/-- SError-safe read-only live probe of GSA/Titan M2 (`0x16490000`) and `ST54L` eSE over `spi_15@0x10CE0000`:
+    issues strictly non-destructive `RESYNC` -> `GET DATA CPLC (80 CA 9F 7F 00)` -> `SELECT ISD (00 A4 04 00 00)`
+    (with post-SELECT `GET CPLC` retry if needed) -> `GET CHALLENGE (00 84 00 00 06)`, printing exact `SW` and
+    hex payload summaries. Never toggles `ese_chip_enable` or `esereset`. -/
+def probeAndReadChallenge (isQemuVirt : Bool) : BaseIO String := do
+  if isQemuVirt then
+    return "UNSUP(qemu)"
+  let gsaP ← gsaProbeSafe
+  let gsaStr ←
+    if (gsaP >>> 63) == 1 then
+      let chip ← gsaCmd0 gsaCmdGetChipId
+      if (chip >>> 63) == 1 then
+        pure ("OK(probe=" ++ Console.hex64Str gsaP ++ ",chip=" ++ Console.hex64Str (chip &&& 0xFFFFFFFF) ++ ")")
+      else
+        pure ("OK(probe=" ++ Console.hex64Str gsaP ++ ",chipErr=" ++ Console.hex64Str chip ++ ")")
+    else
+      pure ("ERR(mmio=" ++ Console.hex64Str gsaP ++ ")")
+  let readyErr ← checkEseReadyReadOnly
+  let eseStr ←
+    if readyErr != 0 then
+      pure ("UNSUP(ready=" ++ Console.hex64Str readyErr ++ ")")
+    else if (← Hal.probeRd32 spi15Base) == 0xDEADFA17 || (← Hal.probeRd32 gpioGpp22Con) == 0xDEADFA17 then
+      pure "ERR(spi15_fault)"
+    else do
+      spi15PrepMode0
+      let rs1 ← tryResyncLrcNoPrep t1NadStH2S
+      let (rs, txNad) ←
+        if (rs1 >>> 63) != 0 then pure (rs1, t1NadStH2S)
+        else do
+          delayMs 3
+          let rs2 ← tryResyncLrcNoPrep t1NadStS2H
+          if (rs2 >>> 63) != 0 then pure (rs2, t1NadStS2H)
+          else pure (rs1, t1NadStH2S)
+      if (rs >>> 63) == 0 then
+        pure ("ERR(resync=" ++ Console.hex64Str rs ++ ")")
+      else do
+        delayMs 2
+        let (cplc0, ns1) ← apduExchangeLrcWithNs txNad 0 0x80 0xCA 0x9F 0x7F 0x00 1
+        delayMs 2
+        let (selR, ns2) ← apduExchangeLrcWithNs txNad ns1 0x00 0xA4 0x04 0x00 0x00 2
+        let (cplcR, ns3) ←
+          if (cplc0 >>> 48) != 0x9000 && (selR >>> 48) == 0x9000 then do
+            delayMs 2
+            apduExchangeLrcWithNs txNad ns2 0x80 0xCA 0x9F 0x7F 0x00 1
+          else
+            pure (cplc0, ns2)
+        delayMs 2
+        let (chalR, _) ← apduExchangeLrcWithNs txNad ns3 0x00 0x84 0x00 0x00 0x06 0
+        if (cplcR >>> 48) == 0x9000 then
+          eseCplcCacheRef.set (true, cplcR &&& 0xFFFFFFFFFFFF)
+        let cplcOk := (cplcR >>> 48) == 0x9000
+        let selOk  := (selR >>> 48) == 0x9000
+        let chalOk := (chalR >>> 48) == 0x9000
+        let cplcPart :=
+          "cplc_sw=" ++ fmtSw16 cplcR ++
+          (if cplcOk then ",cplc=" ++ hexFixedStr (cplcR &&& 0xFFFFFFFFFFFF) 12 else "")
+        let selPart :=
+          ",sel_sw=" ++ fmtSw16 selR ++
+          (if selOk then ",fci=" ++ hexFixedStr (selR &&& 0xFFFFFFFFFFFF) 12 else "")
+        let chalPart :=
+          ",chal_sw=" ++ fmtSw16 chalR ++
+          (if chalOk then ",trng48=" ++ hexFixedStr (chalR &&& 0xFFFFFFFFFFFF) 12 else "")
+        if chalOk || cplcOk || selOk then
+          pure ("OK(" ++ cplcPart ++ selPart ++ chalPart ++ ")")
+        else
+          pure ("ERR(" ++ cplcPart ++ selPart ++ chalPart ++ ",rsp=" ++ Console.hex64Str chalR ++ ")")
+  return "gsa=" ++ gsaStr ++ " ese=" ++ eseStr
+
+private def pushU32Le (b : ByteArray) (v : UInt32) : ByteArray :=
+  (((b.push v.toUInt8).push (v >>> 8).toUInt8).push (v >>> 16).toUInt8).push (v >>> 24).toUInt8
+
+private def pushU64Le (b : ByteArray) (v : UInt64) : ByteArray :=
+  pushU32Le (pushU32Le b v.toUInt32) (v >>> 32).toUInt32
+
+/-- One-shot Trusty KeyMint `KM_GET_VERSION_2` + `KM_ADD_RNG_ENTROPY` DRBG mixer on hardware.
+    Returns `(kmMixed, kmEntropyWord)` (returns `(false, 0)` immediately on QEMU). -/
+private def mixTrustyKeymintEntropyOnce (isQemuVirt : Bool) (preSeed32 : @& ByteArray) :
+    BaseIO (Bool × UInt64) := do
+  if isQemuVirt then return (false, 0)
+  let (probed, cached) ← kmSeedCacheRef.get
+  if probed then
+    return (cached != 0, cached)
+  -- KM_GET_VERSION_2 = (28 << 2) with max_message_version = 4
+  let reqV2 := pushU32Le (pushU32Le (ByteArray.emptyWithCapacity 8) ((28 : UInt32) <<< 2)) 4
+  -- KM_ADD_RNG_ENTROPY = (8 << 2) with u32 len + preSeed32
+  let mut reqRng := pushU32Le (pushU32Le (ByteArray.emptyWithCapacity (8 + preSeed32.size)) ((8 : UInt32) <<< 2)) preSeed32.size.toUInt32
+  for i in [:preSeed32.size] do reqRng := reqRng.push (preSeed32.get! i)
+  let (metaR, rsps) ← TrustyTipc.trustyCallPortSeq false "com.android.trusty.keymaster"
+    TrustyTipc.shmDefaultPa TrustyTipc.shmDefaultSz [reqV2, reqRng] 256
+  if (metaR >>> 63) == 1 then
+    match rsps with
+    | rspV2 :: _ =>
+      if rspV2.size >= 20 && SiloPlatform.read32Le rspV2 4 == 0 then
+        let w0 := SiloPlatform.read32Le rspV2 8
+        let w1 := SiloPlatform.read32Le rspV2 12
+        let w2 := SiloPlatform.read32Le rspV2 16
+        let kmWord := eseMixEntropy ((w0.toUInt64 <<< 32) ||| w1.toUInt64) (w2.toUInt64 ^^^ metaR)
+        kmSeedCacheRef.set (true, if kmWord == 0 then 1 else kmWord)
+        return (true, if kmWord == 0 then 1 else kmWord)
+    | _ => pure ()
+  kmSeedCacheRef.set (true, 0)
+  return (false, 0)
+
+/-- Seed hook for BLAKE3-DRBG: mixes `ST54L` 48-bit TRNG + `ST54L` CPLC + Trusty KeyMint
+    `KM_GET_VERSION_2`/`KM_ADD_RNG_ENTROPY` (when available on hardware) with `Hal.cntpct` and
+    caller `salt64` via `eseMixEntropy` + `Vault.b3HashPublicBytes` to produce a 32-byte seed.
+    Returns `(hwEntropyUsed, seed32)`. -/
 def seedBlake3Drbg (isQemuVirt : Bool) (salt64 : UInt64) : BaseIO (Bool × ByteArray) := do
   let ticks ← if isQemuVirt then pure (salt64 ^^^ 0x51454D5554524E47) else Hal.cntpct
-  let trngOpt ← readTrng48Safe isQemuVirt
-  let (hwUsed, trngWord) :=
-    match trngOpt with
-    | some t => (true, t)
-    | none   => (false, 0)
-  let m0 := eseMixEntropy trngWord (salt64 ^^^ ticks)
+  let slowOk := !isQemuVirt && (← allowSlowHwSeedRef.get)
+  let trngOpt ← if slowOk then readTrng48Safe false else pure none
+  let cplcOpt ← if slowOk then readCplc48Safe false else pure none
+  let trngWord := trngOpt.getD 0
+  let cplcWord := cplcOpt.getD 0
+  let m0 := eseMixEntropy trngWord (salt64 ^^^ ticks ^^^ cplcWord)
   let m1 := eseMixEntropy (trngWord ^^^ ticks) (m0 ^^^ 0x5345435F454C454D)
-  let inp := pushU64Le (pushU64Le (pushU64Le "SILO_ESE_B3SEED1".toUTF8 m0) m1) ticks
-  let dig := Vault.b3HashPublicBytes inp inp.size
+  let preInp := pushU64Le (pushU64Le (pushU64Le (pushU64Le "SILO_ESE_B3SEED1".toUTF8 m0) m1) cplcWord) ticks
+  let preDig := Vault.b3HashPublicBytes preInp preInp.size
+  let mut preSeed := ByteArray.emptyWithCapacity 32
+  preSeed := pushU64Le preSeed preDig.w0
+  preSeed := pushU64Le preSeed preDig.w1
+  preSeed := pushU64Le preSeed preDig.w2
+  preSeed := pushU64Le preSeed preDig.w3
+  let (kmOk, kmWord) ← if slowOk then mixTrustyKeymintEntropyOnce false preSeed else pure (false, 0)
+  let hwUsed := trngOpt.isSome || cplcOpt.isSome || kmOk
+  if !kmOk then
+    return (hwUsed, preSeed)
+  let finInp := pushU64Le (pushU64Le preInp kmWord) (m0 ^^^ kmWord)
+  let dig := Vault.b3HashPublicBytes finInp finInp.size
   let mut seed := ByteArray.emptyWithCapacity 32
   seed := pushU64Le seed dig.w0
   seed := pushU64Le seed dig.w1
@@ -690,7 +938,11 @@ theorem st54l_lrc_vectors_exact :
     lrc3 0x12 0xC0 0x00 = 0xD2 ∧
     lrc3 0x21 0xC0 0x00 = 0xE1 ∧
     lrcGetChallenge 0x12 = 0x95 ∧
-    lrcGetCplc 0x12 = 0xFD := by
+    lrcGetCplc 0x12 = 0xFD ∧
+    lrcGetCplcNs 0x12 0 = 0xBD ∧
+    lrcGetCplcNs 0x12 1 = 0xFD ∧
+    lrcSelectIsd 0x12 0 = 0xB7 ∧
+    lrcSelectIsd 0x12 1 = 0xF7 := by
   decide
 
 set_option maxRecDepth 16384 in
@@ -713,15 +965,29 @@ theorem mix_entropy_bijective_proofs :
 def selfTestSecElem (scratchBase : UInt64) : BaseIO Bool := do
   let (hw1, s1) ← seedBlake3Drbg true 0x1122334455667788
   let (_, s2) ← seedBlake3Drbg true 0x1122334455667789
+  let pQemu ← probeAndReadChallenge true
+  let fChal := buildT1IblockLrc t1NadStH2S 0 apduGetChallengeLe6
+  let fCplc := buildT1IblockLrc t1NadStH2S 0 apduGetCplc
+  let fCplc1 := buildT1IblockLrc t1NadStH2S 1 apduGetCplc
+  let fSel0 := buildT1IblockLrc t1NadStH2S 0 apduSelectIsd
+  let fSel1 := buildT1IblockLrc t1NadStH2S 1 apduSelectIsd
+  let apduOk :=
+    fChal == ByteArray.mk #[0x12, 0x00, 0x05, 0x00, 0x84, 0x00, 0x00, 0x06, 0x95] &&
+    fCplc == ByteArray.mk #[0x12, 0x00, 0x05, 0x80, 0xCA, 0x9F, 0x7F, 0x00, 0xBD] &&
+    fCplc1 == ByteArray.mk #[0x12, 0x40, 0x05, 0x80, 0xCA, 0x9F, 0x7F, 0x00, 0xFD] &&
+    fSel0 == ByteArray.mk #[0x12, 0x00, 0x05, 0x00, 0xA4, 0x04, 0x00, 0x00, 0xB7] &&
+    fSel1 == ByteArray.mk #[0x12, 0x40, 0x05, 0x00, 0xA4, 0x04, 0x00, 0x00, 0xF7]
   let ok :=
     !hw1 && s1.size == 32 && s2.size == 32 && s1 != s2 &&
+    pQemu == "UNSUP(qemu)" &&
     isAllowedReadOnlyGsaCmd gsaCmdGetChipId &&
     !isAllowedReadOnlyGsaCmd 60 &&
     crcGetChallengeLe6 == 0x9A0F &&
-    lrcGetChallenge 0x12 == 0x95
+    lrcGetChallenge 0x12 == 0x95 &&
+    apduOk
   if scratchBase != 0 then
     Console.puts scratchBase "QEMU SecElem    : "
-    Console.println scratchBase (if ok then "PASS (GSA allowlist + ST54L T=1' CRC/LRC + B3-seed)" else "FAIL")
+    Console.println scratchBase (if ok then "PASS (GSA allowlist + ST54L T=1' CPLC/SELECT/CRC/LRC + B3-seed)" else "FAIL")
   return ok
 
 end SecElem

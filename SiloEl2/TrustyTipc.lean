@@ -702,7 +702,7 @@ private partial def pollDataRspBytesLoopV5
     (shmPhys vr0UsedOff vr0Num vdevNotify rxNotify lastUsed expectLocal expectRemote rspCap rem : UInt64) :
     BaseIO (UInt64 × UInt64 × ByteArray) := do
   if rem == 0 then
-    return (packHwmgrReplyMeta 0 expectRemote 0 errRxTimeout, lastUsed, ByteArray.emptyWithCapacity 0)
+    return ((errRxTimeout <<< 48) ||| (expectRemote &&& 0xFFFF), lastUsed, ByteArray.emptyWithCapacity 0)
   let _ ← trustyStdCall smcScNop 0 0 0
   let vr0Pa := shmPhys + shmVring0Off
   let usedIdx ← dmaRead16 (vr0Pa + vr0UsedOff + 2)
@@ -732,7 +732,7 @@ private partial def pollDataRspBytesLoopV5
         pollDataRspBytesLoopV5 shmPhys vr0UsedOff vr0Num vdevNotify rxNotify nextUsed expectLocal expectRemote rspCap (rem - 1)
       else
         repostRxSlotV5 shmPhys vr0Num vdevNotify rxNotify rxId.toUInt64
-        return ((errBadReply <<< 48) ||| (src.toUInt64 &&& 0xFFFFFFFF), nextUsed, ByteArray.emptyWithCapacity 0)
+        return ((errBadReply <<< 48) ||| ((dst.toUInt64 &&& 0xFFFF) <<< 32) ||| ((payLen &&& 0xFFFF) <<< 16) ||| (src.toUInt64 &&& 0xFFFF), nextUsed, ByteArray.emptyWithCapacity 0)
     else
       repostRxSlotV5 shmPhys vr0Num vdevNotify rxNotify rxId.toUInt64
       pollDataRspBytesLoopV5 shmPhys vr0UsedOff vr0Num vdevNotify rxNotify nextUsed expectLocal expectRemote rspCap (rem - 1)
@@ -932,6 +932,88 @@ def trustyCallPortSeq (isQemuVirt : Bool) (portName : String) (shmPhys shmSize :
     let curTxUsed ← dmaRead16 (ctx.shmPhys + shmVring1Off + ctx.vr1UsedOff + 2)
     sendPortSeqLoop ctx rspCap ctx.nextRxUsed curTxUsed [] reqs
 
+/-- KeyMint TIPC multi-fragment framing constants (`kmr_wire::keymint::NEXT_MESSAGE_SIGNAL_*`). -/
+def keymintChunkSignalMore : UInt8 := 1
+def keymintChunkSignalLast : UInt8 := 0
+def keymintMaxRspBytes : Nat := 16384
+
+/-- Strips the 1-byte `NEXT_MESSAGE_SIGNAL` prefix from one KeyMint TIPC packet (`kmService::split_rsp`)
+    and appends its payload onto `acc`. Returns `(hasMoreFragments, updatedAcc)` or an error code. -/
+def appendKeymintChunk (acc chunk : ByteArray) (maxBytes : Nat := keymintMaxRspBytes) :
+    Except UInt64 (Bool × ByteArray) :=
+  if chunk.size < 2 then
+    .error errBadReply
+  else
+    let sig := chunk.get! 0
+    if sig != keymintChunkSignalLast && sig != keymintChunkSignalMore then
+      .error errBadReply
+    else
+      let payloadLen := chunk.size - 1
+      if acc.size + payloadLen > maxBytes then
+        .error errBadReply
+      else
+        let nextAcc := Id.run do
+          let mut out := acc
+          for i in [1:chunk.size] do
+            out := out.push (chunk.get! i)
+          return out
+        .ok (sig == keymintChunkSignalMore, nextAcc)
+
+private partial def recvKeymintMsgLoop (ctx : TipcConnCtx) (nextRxUsed : UInt64)
+    (acc : ByteArray) (remChunks : Nat) : BaseIO (UInt64 × UInt64 × ByteArray) := do
+  if remChunks == 0 then
+    return (errBadReply <<< 48, nextRxUsed, ByteArray.emptyWithCapacity 0)
+  let (metaR, nextRx2, chunk) ←
+    pollDataRspBytesLoopV5 ctx.shmPhys ctx.vr0UsedOff ctx.vr0Num ctx.vdevNotify ctx.rxNotify nextRxUsed ctx.localAddr ctx.remoteAddr shmMaxTipcDataLen 500
+  if (metaR >>> 63) == 0 then
+    return (metaR, nextRx2, ByteArray.emptyWithCapacity 0)
+  match appendKeymintChunk acc chunk with
+  | .error eCode =>
+    let low16 := if chunk.size > 0 then (chunk.get! 0).toUInt64 else 0xFF
+    return ((eCode <<< 48) ||| ((chunk.size.toUInt64 &&& 0xFFFF) <<< 16) ||| low16, nextRx2, ByteArray.emptyWithCapacity 0)
+  | .ok (true, nextAcc) =>
+    recvKeymintMsgLoop ctx nextRx2 nextAcc (remChunks - 1)
+  | .ok (false, finalAcc) =>
+    return (packHwmgrReplyMeta 1 ctx.remoteAddr (finalAcc.size.toUInt64 &&& 0xFFFF) 0, nextRx2, finalAcc)
+
+private def sendKeymintCborSeqLoop (ctx : TipcConnCtx)
+    (nextRxUsed curTxUsed : UInt64) (acc : List ByteArray) :
+    List ByteArray → BaseIO (UInt64 × List ByteArray)
+  | [] => pure (packHwmgrReplyMeta 1 ctx.remoteAddr 0 0, acc.reverse)
+  | req :: rest => do
+    let reqLen := req.size.toUInt64
+    if reqLen == 0 || reqLen > shmMaxTipcDataLen || (ctx.maxMsgSz != 0 && reqLen > ctx.maxMsgSz) then
+      return (((ctx.ver &&& 0xF) <<< 56) ||| (errBadReqLen <<< 48) ||| (ctx.maxMsgSz &&& 0xFFFFFFFF), acc.reverse)
+    let tx1Pa := ctx.shmPhys + shmTx1Off
+    let okDh ← writeTipcDataHdr tx1Pa ctx.localAddr ctx.remoteAddr reqLen
+    let okPay ← writeBytesToDma (tx1Pa + tipcMsgHdrSize) req
+    if !(okDh && okPay) then
+      return (((ctx.ver &&& 0xF) <<< 56) ||| (errFaultWrite <<< 48), acc.reverse)
+    let eq1 ← enqueueTxSlotV5 ctx.shmPhys ctx.vr1Num 1 ctx.tx1Id (tipcMsgHdrSize + reqLen)
+    if (eq1 >>> 63) == 0 then
+      return (((ctx.ver &&& 0xF) <<< 56) ||| ((eq1 &&& 0xFF) <<< 48), acc.reverse)
+    let k1 ← trustyStdCall smcScVdevKickVq ctx.vdevNotify ctx.txNotify 0
+    if isSmErr k1 then
+      return (((ctx.ver &&& 0xF) <<< 56) ||| (errKickFail <<< 48) ||| (k1 &&& 0xFFFFFFFF), acc.reverse)
+    let _ ← waitTxSlotConsumed (ctx.shmPhys + shmVring1Off) ctx.vr1UsedOff ctx.vr1Num curTxUsed 16
+    let nextTxUsed ← dmaRead16 (ctx.shmPhys + shmVring1Off + ctx.vr1UsedOff + 2)
+    let (metaR, nextRx2, rspMsg) ← recvKeymintMsgLoop ctx nextRxUsed (ByteArray.emptyWithCapacity 0) 16
+    if (metaR >>> 63) == 0 then
+      return (metaR, acc.reverse)
+    sendKeymintCborSeqLoop ctx nextRx2 nextTxUsed (rspMsg :: acc) rest
+
+/-- Connects to Trusty KeyMint CBOR port (`com.android.trusty.keymint`) over FF-A v1.0 + Virtio TIPC,
+    sends CBOR `PerformOpReq` requests in order, and reassembles `NEXT_MESSAGE_SIGNAL`-framed
+    multi-packet replies (up to `keymintMaxRspBytes` = 16 KiB per reply).
+    Returns `(0, [])` immediately if `isQemuVirt = true`. -/
+def trustyCallKeymintCbor (isQemuVirt : Bool) (portName : String) (shmPhys shmSize : UInt64)
+    (reqs : List ByteArray) : BaseIO (UInt64 × List ByteArray) := do
+  if isQemuVirt then return (0, [])
+  withTipcConnection portName shmPhys shmSize fun ctx => do
+    let _ ← waitTxSlotConsumed (ctx.shmPhys + shmVring1Off) ctx.vr1UsedOff ctx.vr1Num 0 16
+    let curTxUsed ← dmaRead16 (ctx.shmPhys + shmVring1Off + ctx.vr1UsedOff + 2)
+    sendKeymintCborSeqLoop ctx ctx.nextRxUsed curTxUsed [] reqs
+
 /-- Parameterized single-shot Trusty TIPC call over EL2 shared DMA (`shmPhys + reqOff -> rspOff`). -/
 def trustyCallPort (portName : String) (shmPhys shmSize reqOff reqLen rspOff rspCap : UInt64) : BaseIO UInt64 := do
   let err := validateCallerSlice shmPhys shmSize reqOff reqLen rspOff rspCap
@@ -973,18 +1055,45 @@ def trustyCallHwmgr (shmPhys shmSize reqOff reqLen rspOff rspCap : UInt64) : Bas
 
 def selfTestTrustyTipc (scratchBase : UInt64) : BaseIO Bool := do
   let (qRes, qRsps) ← trustyCallPortSeq true "com.android.trusty.keymaster" shmDefaultPa shmDefaultSz ["test".toUTF8] 256
+  let (kmRes, kmRsps) ← trustyCallKeymintCbor true "com.android.trusty.keymint" shmDefaultPa shmDefaultSz ["test".toUTF8]
+  -- Test single-frame (`0x00`) and multi-frame (`0x01` + `0x00`) KeyMint chunk assembly
+  let singleChunk := ByteArray.mk #[keymintChunkSignalLast, 0x82, 0x00]
+  let part1 := ByteArray.mk #[keymintChunkSignalMore, 0x82, 0x00]
+  let part2 := ByteArray.mk #[keymintChunkSignalLast, 0x81, 0x82, 0x11]
+  let chunkOk :=
+    match appendKeymintChunk (ByteArray.emptyWithCapacity 0) singleChunk with
+    | .ok (false, out1) =>
+      if out1 != ByteArray.mk #[0x82, 0x00] then false
+      else match appendKeymintChunk (ByteArray.emptyWithCapacity 0) part1 with
+        | .ok (true, acc1) =>
+          match appendKeymintChunk acc1 part2 with
+          | .ok (false, out2) =>
+            out2 == ByteArray.mk #[0x82, 0x00, 0x81, 0x82, 0x11]
+          | _ => false
+        | _ => false
+    | _ => false
+  let badChunkOk :=
+    match appendKeymintChunk (ByteArray.emptyWithCapacity 0) (ByteArray.mk #[0x00]) with
+    | .error _ =>
+      match appendKeymintChunk (ByteArray.emptyWithCapacity 0) (ByteArray.mk #[0x02, 0xaa]) with
+      | .error _ => true
+      | _ => false
+    | _ => false
   let ok :=
     validateShmBuf shmDefaultPa shmDefaultSz == 0 &&
     validateHwmgrSlice shmDefaultPa shmDefaultSz 0x9200 8 0x9400 12 == 0 &&
     validateCallerSlice shmDefaultPa shmDefaultSz 0x9200 2048 0x9A00 1024 == 0 &&
     validatePortName "com.android.trusty.gsa.hwmgr.aoc" &&
     validatePortName "com.android.trusty.keymaster" &&
+    validatePortName "com.android.trusty.keymint" &&
     !validatePortName "" &&
     qRes == 0 && qRsps.isEmpty &&
+    kmRes == 0 && kmRsps.isEmpty &&
+    chunkOk && badChunkOk &&
     isTrustySmcAllowed smcFcApiVersion && !isTrustySmcAllowed 0x84000009
   if scratchBase != 0 then
     Console.puts scratchBase "QEMU TrustyTipc : "
-    if ok then Console.println scratchBase "PASS (FF-A v1.0 + parameterized TIPC)"
+    if ok then Console.println scratchBase "PASS (FF-A v1.0 + parameterized TIPC + KM3 chunking)"
     else Console.println scratchBase "FAIL"
   return ok
 

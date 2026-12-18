@@ -735,17 +735,27 @@ private def runLiveHardwareDiagProbe : BaseIO String := do
       let cfg : KeyBackend.BackendConfig := {
         isQemuVirt := false
         useTrusty := trustyAvail
+        trustyStorageProxyReady := false
         useStrongbox := false
         drbgCtrRef := ctrRef
         storeRef := sr
       }
       let hsStr ←
         if trustyAvail then
+          let cborHw ← KeyBackend.kmGetHardwareInfo cfg
+          let (_, seed32) ← SecElem.seedBlake3Drbg false 0x4B4D43424F525F52
+          let rngOk ← KeyBackend.kmAddRngEntropy cfg seed32
+          let rngStr := ",rng=" ++ (if rngOk then "1" else "0")
+          let cborTag :=
+            match cborHw with
+            | .ok (ver, sec, name, _, _) =>
+              ",cbor=v" ++ Nat.repr ver.toNat ++ "/s" ++ Nat.repr sec.toNat ++ "/" ++ name
+            | .error d => ",cbor=ERR(" ++ d ++ ")"
           match ← KeyBackend.kmHandshake cfg with
           | some (vMaj, vMin, vKm) =>
             pure ("ok(api=" ++ Nat.repr vMaj.toNat ++ "." ++ Nat.repr vMin.toNat ++
-              ",km=" ++ Nat.repr vKm.toNat ++ ")")
-          | none => pure "UNSUP"
+              ",km=" ++ Nat.repr vKm.toNat ++ cborTag ++ rngStr ++ ")")
+          | none => pure ("UNSUP(" ++ cborTag ++ rngStr ++ ")")
         else pure "UNSUP"
       let probeApp := "__diag_probe__"
       let probeKeySign := "k_sign"
@@ -965,6 +975,13 @@ private def handlePostHandoffTick (fb : Hal.FbSurface) (isStallion touchOnline :
       let px := (ev &&& 0xFFFF).toUInt32
       let py := ((ev >>> 16) &&& 0xFFFF).toUInt32
       let _ ← Touch.pushUiRingEvent sharedBase Touch.uiEvTap px py
+
+private partial def settleUsbEnum (arena : @& Hal.UsbDmaArena) (deadlineMs : UInt64) : BaseIO Bool := do
+  Usb.pollEventsAndVbus arena false
+  if ← Usb.isUsbConfigured arena then return true
+  if (← Hal.timeMs) >= deadlineMs then return false
+  Hal.delayMs 2
+  settleUsbEnum arena deadlineMs
 
 private partial def runHwInteractiveLoop
     (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus) (usbArena : @& Hal.UsbDmaArena)
@@ -1342,6 +1359,13 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       dialBcdRef := dialBcdRef
       dialLenRef := dialLenRef
     }
+    let usbInitWord ←
+      if usbProbe != 0xDEADFA17 then Usb.usbInit usbArena false isStallion
+      else pure 0xDEADFA17
+    Console.puts scratchBase "HW Usb DWC3       : "; Console.putHex64 scratchBase usbInitWord; Console.println scratchBase ""
+    SecElem.enableSlowHwSeed
+    if usbProbe != 0xDEADFA17 then
+      let _ ← settleUsbEnum usbArena ((← Hal.timeMs) + 1200)
     match ← NvConfig.loadFromUfs scratchBase with
     | some nvCfg =>
       let (lk, ap, we, _) ← NvConfig.applyToRuntime scratchBase sharedBase isStallion wRef stRef nvCfg
@@ -1372,10 +1396,6 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let onSipWanCfg : Usb.SipWanCfg → BaseIO String := handleSipWanCfg dashCtx
     let onWifiJoin : UInt64 → ByteArray → ByteArray → BaseIO String := handleWifiJoin dashCtx
     let onAudioCmd : UInt8 → BaseIO (String × ByteArray) := runLiveAudioDump dashCtx.scratchBase isStallion
-    let usbInitWord ←
-      if usbProbe != 0xDEADFA17 then Usb.usbInit usbArena false isStallion
-      else pure 0xDEADFA17
-    Console.puts scratchBase "HW Usb DWC3       : "; Console.putHex64 scratchBase usbInitWord; Console.println scratchBase ""
     runHwInteractiveLoop dashCtx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
       onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd 0 0
     return ()

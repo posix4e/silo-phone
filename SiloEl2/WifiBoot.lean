@@ -847,7 +847,7 @@ def bootWifiFromUfs (_scratchBase : UInt64) (isStallion : Bool)
   if c0.booted && c0.bootSummary != "" then
     return c0.bootSummary
   let _ ← WifiS2mpu.cageHsi2 false (WifiS2mpu.mkDefaultWifiWindow ())
-    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 2
+    (WifiS2mpu.mkDefaultUfsWindow ()) WifiS2mpu.defaultWifiSmptPa 1
   let ufsArena := Hal.mkUfsDmaArena 0x84400000
   let wake ← Ufs.ufsWakeAndLinkup false
   let _ ← Ufs.nopPing false ufsArena
@@ -916,19 +916,25 @@ def bootWifiFromUfs (_scratchBase : UInt64) (isStallion : Bool)
 
   let bootR ← WifiPcie.bcmArmBootAndWait false bus armWrap ramSize.toUInt32 2500
   if (bootR >>> 63) == 0 then
-    return "WIFI FW BOOT: ERR arm_timeout boot=" ++ Console.hex64Str bootR ++ " bars=" ++ Console.hex64Str bars ++ "\n"
+    let s2Err ← WifiS2mpu.probeHsi2S2mpu false
+    return "WIFI FW BOOT: ERR arm_timeout boot=" ++ Console.hex64Str bootR ++ " bars=" ++ Console.hex64Str bars ++
+      " s2hsi2=" ++ WifiS2mpu.formatProbeSummary s2Err ++ "\n"
 
   let (shA, shFlg, shTrp, shFid, shRi) ←
     pollSharedBootState bus ramBase ramEnd (bootR &&& 0xFFFFFFFF).toUInt32 250
   let shCons ← WifiPcie.bcmRamRead32 false bus (shA + 0x14)
   ctrlRef.set { (← ctrlRef.get) with shCons := shCons, ramBase := ramBase, ramEnd := ramEnd }
   if shTrp != 0 || shRi == 0 then
+    let s2Err ← WifiS2mpu.probeHsi2S2mpu false
     return "WIFI FW BOOT: ERR shared=" ++ Console.hex64Str shA.toUInt64 ++
-      " flags=" ++ Console.hex64Str shFlg.toUInt64 ++ " trap=" ++ Console.hex64Str shTrp.toUInt64 ++ "\n"
+      " flags=" ++ Console.hex64Str shFlg.toUInt64 ++ " trap=" ++ Console.hex64Str shTrp.toUInt64 ++
+      " s2hsi2=" ++ WifiS2mpu.formatProbeSummary s2Err ++ "\n"
 
   let ringsOk ← initMsgbufRings bus pcie2Base.toUInt64 shA.toUInt64 wRef
   if !ringsOk then
-    return "WIFI FW BOOT: ERR msgbuf_init ri=" ++ Console.hex64Str shRi.toUInt64 ++ "\n"
+    let s2Err ← WifiS2mpu.probeHsi2S2mpu false
+    return "WIFI FW BOOT: ERR msgbuf_init ri=" ++ Console.hex64Str shRi.toUInt64 ++
+      " s2hsi2=" ++ WifiS2mpu.formatProbeSummary s2Err ++ "\n"
 
   let wNow ← wRef.get
   let (macOk, macSt, macBytes) ← ioctlRaw wNow WifiWpa.wlcGetVar ("cur_etheraddr".toUTF8.push 0) 64 1000
@@ -949,6 +955,7 @@ def bootWifiFromUfs (_scratchBase : UInt64) (isStallion : Bool)
 
   let cPost ← ctrlRef.get
   let cons ← readFwConsTail 160
+  let s2p ← WifiS2mpu.probeHsi2S2mpu false
   let wUpdated := { (← wRef.get) with myMacHi := macHi, myMacLo := macLo }
   wRef.set wUpdated
   let line := "WIFI FW BOOT: fw=" ++ fw.fwName ++ "(" ++ Nat.repr fwBytes.toNat ++
@@ -957,6 +964,7 @@ def bootWifiFromUfs (_scratchBase : UInt64) (isStallion : Bool)
     " fwpkg=" ++ (if fwpkgOk then "1" else "0") ++
     " sb=" ++ Console.hex64Str sbR ++ " boot=" ++ Console.hex64Str bootR ++
     " fwid=" ++ Console.hex64Str shFid.toUInt64 ++ " ri=" ++ Console.hex64Str shRi.toUInt64 ++
+    " s2hsi2=" ++ WifiS2mpu.formatProbeSummary s2p ++
     " MAC=" ++ formatMac macHi macLo ++ " macSt=" ++ Nat.repr macSt.toNat ++
     " WLC_UP=" ++ (if upOk then "1" else "0") ++ " ISUP=" ++ Nat.repr isupVal.toNat ++
     "(" ++ Nat.repr isupSt.toNat ++ ") [" ++ cPost.diagStr ++ "] cons=[" ++ cons ++ "] VER=" ++ verStr ++ "\n"
@@ -1278,16 +1286,23 @@ def joinWifiAndDhcp
   let _ ← setIovarStr32 w "arp_ol" 0 300
   let _ ← setIovarStr32 w "allmulti" 1 300
   let _ ← setIovarStr32 w "eap_restrict" 0 300
-  let promiscVal : UInt32 := if ← promiscFallbackRef.get then 1 else 0
-  let _ ← setIoctl32 w 10 promiscVal 300 -- WLC_SET_PROMISC (default 0; configurable fallback)
+  let promiscVal : UInt32 := if !isStallion || (← promiscFallbackRef.get) then 1 else 0
+  let _ ← setIoctl32 w 10 promiscVal 300 -- WLC_SET_PROMISC (BCM4390 uses 1; BCM4383 defaults to 0)
 
   let (flOk, flSt) ← createTxFlowring2 wRef bhi blo c1.macHi c1.macLo
   if !flOk then
     setFail ("Flow2 st=" ++ Nat.repr flSt.toNat)
     return "WIFI JOIN: ERR flow2 st=" ++ Nat.repr flSt.toNat ++ " BSSID=" ++ formatMac bhi blo ++ "\n"
 
-  let (dhcpOk, myIp, maskIp, gwIp, dnsIp, rxCnt, txCnt) ←
+  let (dhcpOk0, myIp0, maskIp0, gwIp0, dnsIp0, rxCnt0, txCnt0) ←
     runDhcpClient wRef c1.macHi.toUInt16 c1.macLo
+  let (dhcpOk, myIp, maskIp, gwIp, dnsIp, rxCnt, txCnt) ←
+    if (!dhcpOk0 || myIp0 == 0) && rxCnt0 == 0 && promiscVal == 0 then do
+      let _ ← setIoctl32 w 10 1 300 -- WLC_SET_PROMISC = 1 fallback for BCM4390
+      Hal.delayMs 20
+      runDhcpClient wRef c1.macHi.toUInt16 c1.macLo
+    else
+      pure (dhcpOk0, myIp0, maskIp0, gwIp0, dnsIp0, rxCnt0, txCnt0)
   if !dhcpOk || myIp == 0 then
     setFail "DHCP timeout"
     return "WIFI JOIN: ERR dhcp rx=" ++ Nat.repr rxCnt.toNat ++ " txc=" ++ Nat.repr txCnt.toNat ++

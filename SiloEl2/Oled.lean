@@ -477,7 +477,7 @@ def handleHvcFbSubmit (guestBase sharedBase : UInt64) (isQemuVirt : Bool)
   if fbPa != 0 then
     let expectBytes : UInt64 := vpW.toUInt64 * vpH.toUInt64 * 4
     if fbBytes != expectBytes || (fbPa &&& 15) != 0 || guestBase == 0 then return false
-    if fbPa < guestBase || fbPa + fbBytes > guestBase + 0x04000000 then return false
+    if fbPa < guestBase || fbPa + fbBytes < fbPa || fbPa + fbBytes > guestBase + 0x04000000 then return false
     Hal.dcacheCivac fbPa fbBytes
     if !isQemuVirt && fastMode == 0 then
       let gotHash ← Hal.fnv1a64Mem fbPa fbBytes.toNat
@@ -486,7 +486,12 @@ def handleHvcFbSubmit (guestBase sharedBase : UInt64) (isQemuVirt : Bool)
       match ← activeSurfaceRef.get with
       | none => pure true
       | some s =>
-        if s.fbBase == 0 || (fastMode == 0 && (vpW != s.width || vpH != s.height)) then pure true
+        if s.fbBase == 0 then pure true
+        else if vpW != s.width || vpH != s.height then
+          -- Allow verified cold-boot parity check across Komodo (1344x2992) <-> Stallion/QEMU (1080x2424) only
+          let komodoParity := vpW == 1080 && vpH == 2424 && s.width == 1344 && s.height == 2992
+          let stallionParity := vpW == 1344 && vpH == 2992 && s.width == 1080 && s.height == 2424
+          pure (fastMode == 0 && (komodoParity || stallionParity))
         else compositeCore s.fbBase s.width s.height s.stride fbPa minY vpW vpH
     if !composited then return false
   el1FbStatusRef.set {

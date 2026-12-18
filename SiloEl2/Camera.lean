@@ -311,7 +311,8 @@ private def drawChrome (fb : @& Hal.FbSurface) (hasLive : Bool) : BaseIO Unit :=
     if sel == 1 then "FRONT " ++ sensorName ++ " 1080P"
     else if sel == 2 then "REAR UW " ++ sensorName ++ " 1080P"
     else "REAR MAIN " ++ sensorName ++ " 1080P"
-  let modeStr := if (pat &&& 2) != 0 then "COLORBAR" else "LIVE"
+  let isSim ← qemuSimRef.get
+  let modeStr := if (pat &&& 2) != 0 then "COLORBAR" else if isSim then "SIM" else "LIVE"
   let liveCol := if hasLive then Oled.colGreen else Oled.colAmber
   Oled.drawString fb 48 (topY + 20) 3 lensStr Oled.colWhite Oled.colCardBg
   if shots > 0 && now < snapUntil then

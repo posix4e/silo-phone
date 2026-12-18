@@ -340,6 +340,7 @@ void * el2_hal_psci_off(void) { lean_internal_panic("off"); }
 void * el2_hal_psci_call(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e) { (void)a;(void)b;(void)c;(void)d;(void)e; return 0; }
 uint64_t el2_hal_cntpct(void) { return 0; }
 uint64_t el2_hal_cntfrq(void) { return 0; }
+uint64_t el2_hal_fnv1a64(uint64_t pa, uint64_t len) { (void)pa;(void)len; return 0; }
 uint64_t el2_hal_fnv1a64_bytes(void * p) { (void)p; return 0; }
 uint64_t el2_hal_probe_read32(uint64_t a) { (void)a; return 0; }
 void * el2_hal_probe_write32(uint64_t a, uint32_t v) { (void)a;(void)v; return 0; }

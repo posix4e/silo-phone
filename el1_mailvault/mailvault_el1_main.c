@@ -24,7 +24,10 @@ extern lean_object * ln_uk_init_state(void);
 extern lean_object * ln_uk_view_wire(lean_object * st);
 extern lean_object * ln_uk_dispatch(lean_object * v, lean_object * path, lean_object * ev);
 extern lean_object * ln_uk_step_state(lean_object * st, lean_object * v, lean_object * msg);
-extern lean_object * ln_uk_open_kbd(lean_object * st, lean_object * path, lean_object * cur_val);
+extern lean_object * ln_uk_open_kbd(lean_object * st, lean_object * v, lean_object * path, lean_object * cur_val);
+extern uint8_t       ln_uk_kbd_active(lean_object * st);
+extern lean_object * ln_uk_kbd_path(lean_object * st);
+extern lean_object * ln_uk_key_event(lean_object * st, lean_object * v, lean_object * raw);
 extern uint64_t      ln_uk_boot_self_test(void);
 
 /* Persistent across warm shm[64]==1 re-entry; cleared on cold boot */
@@ -228,7 +231,47 @@ static int setup_fb_for_vp(uint64_t vp_req, uint64_t guest_base, uint64_t guest_
     return 0;
 }
 
+static int g_scroll_focus_pending = 0;
+
+static int find_focused_node_idx(void) {
+    for (int i = 0; i < g_fb_ctx.node_count; i++) {
+        if (g_fb_ctx.nodes[i].focused) return i;
+    }
+    return -1;
+}
+
+static int find_kbd_node_idx(void) {
+    for (int i = 0; i < g_fb_ctx.node_count; i++) {
+        if (str_eq_c(g_fb_ctx.nodes[i].role, "button") &&
+            str_eq_c(g_fb_ctx.nodes[i].label, "OK")) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void sync_focus_from_lean_state(void) {
+    lean_inc(g_state);
+    if (!ln_uk_kbd_active(g_state)) {
+        ln_fb_set_focus(&g_fb_ctx, NULL, 0);
+        return;
+    }
+    int fpath[LN_FB_MAX_DEPTH];
+    int flen = 0;
+    lean_inc(g_state);
+    lean_object * plist = ln_uk_kbd_path(g_state);
+    lean_object * cur = plist;
+    while (!lean_is_scalar(cur) && flen < LN_FB_MAX_DEPTH) {
+        size_t v = lean_unbox(lean_ctor_get(cur, 0));
+        fpath[flen++] = (int)v;
+        cur = lean_ctor_get(cur, 1);
+    }
+    lean_dec(plist);
+    ln_fb_set_focus(&g_fb_ctx, flen > 0 ? fpath : NULL, flen);
+}
+
 static int render_state_now(void) {
+    sync_focus_from_lean_state();
     lean_inc(g_state);
     lean_object * pair = ln_uk_view_wire(g_state);
     lean_object * view = lean_ctor_get(pair, 0);
@@ -239,7 +282,15 @@ static int render_state_now(void) {
     int jlen = mv_wire_to_json(wire, g_json_buf, (int)sizeof(g_json_buf));
     lean_dec_ref(pair);
     if (jlen <= 0) return -1;
-    return ln_fb_render_wire_json(&g_fb_ctx, g_json_buf, jlen);
+    int rc = ln_fb_render_wire_json(&g_fb_ctx, g_json_buf, jlen);
+    if (rc == 0 && g_scroll_focus_pending) {
+        g_scroll_focus_pending = 0;
+        int fi = find_focused_node_idx();
+        if (fi >= 0) (void)ln_fb_scroll_into_view(&g_fb_ctx, fi);
+        int ki = find_kbd_node_idx();
+        if (ki >= 0) (void)ln_fb_scroll_into_view(&g_fb_ctx, ki);
+    }
+    return rc;
 }
 
 static lean_object * build_wire_path(const ln_fb_node_t * node) {
@@ -261,15 +312,20 @@ static void dispatch_tap_at(int x, int y) {
 
     if (str_eq_c(node->role, "input") || str_eq_c(node->role, "field") ||
         str_eq_c(node->role, "secureField") || str_eq_c(node->role, "textArea")) {
+        int is_sec = str_eq_c(node->role, "secureField");
+        ln_fb_set_focus(&g_fb_ctx, node->wire_path, node->wire_path_len);
+        g_scroll_focus_pending = 1;
         lean_object * path = build_wire_path(node);
-        lean_object * cur_val = lean_mk_string(node->value);
-        g_state = ln_uk_open_kbd(g_state, path, cur_val);
+        lean_object * cur_val = lean_mk_string(is_sec ? "" : node->value);
+        lean_inc(g_view);
+        g_state = ln_uk_open_kbd(g_state, g_view, path, cur_val);
         return;
     }
 
     lean_object * path = NULL;
     lean_object * ev = NULL;
-    if (str_eq_c(node->role, "nav_back") || str_eq_c(node->role, "dismiss")) {
+    if (str_eq_c(node->role, "navBack") || str_eq_c(node->role, "nav_back") ||
+        str_eq_c(node->role, "dismiss")) {
         path = build_wire_path(node);
         ev = lean_box(5); /* Event.dismiss */
     } else if (str_eq_c(node->role, "disclosure")) {
@@ -296,9 +352,23 @@ static void dispatch_tap_at(int x, int y) {
         lean_dec_ref(opt_msg);
         lean_inc(g_view);
         g_state = ln_uk_step_state(g_state, g_view, msg);
+        sync_focus_from_lean_state();
     } else {
         lean_dec(opt_msg);
     }
+}
+
+static void dispatch_key_at(const uint8_t * bytes, uint32_t len) {
+    if (!bytes || len == 0u || len > 32u || g_view == NULL) return;
+    lean_object * ba = lean_alloc_sarray(1, (size_t)len, (size_t)len);
+    uint8_t * dst = lean_sarray_cptr(ba);
+    for (uint32_t i = 0u; i < len; i++) dst[i] = bytes[i];
+    lean_inc(g_view);
+    g_state = ln_uk_key_event(g_state, g_view, ba);
+    if (bytes[0] == 0x09u) {
+        g_scroll_focus_pending = 1;
+    }
+    sync_focus_from_lean_state();
 }
 
 static void append_str(char * buf, int * pos, int cap, const char * s) {
@@ -373,7 +443,7 @@ static void publish_fb_and_exit(volatile uint64_t * shm, const struct mv_arena *
     shm[80] = act_id;
     shm[81] = 0ULL;
     shm[82] = 0ULL;
-    shm[83] = (uint64_t)(int64_t)g_fb_ctx.scroll_y_px;
+    shm[83] = (uint64_t)(int64_t)(g_fb_ctx.modal_active ? g_fb_ctx.modal_scroll_y_px : g_fb_ctx.scroll_y_px);
     __asm__ __volatile__("dmb ish" ::: "memory");
     if (render_ok) {
         (void)call_hvc(5, fb_hash, (uint64_t)g_fb_cfg.safe_top_px, vp_out);
@@ -405,9 +475,13 @@ void mailvault_el1_main(uint64_t silo_secret_addr, uint64_t shared_region_base,
         if (ev_type == 1ULL) {
             dispatch_tap_at((int)ev_x, (int)ev_y);
         } else if (ev_type == 2ULL) {
-            int prev = g_fb_ctx.scroll_y_px;
+            int prev = g_fb_ctx.modal_active ? g_fb_ctx.modal_scroll_y_px : g_fb_ctx.scroll_y_px;
             int next = ln_fb_set_scroll(&g_fb_ctx, (int)(int64_t)ev_x);
             did_scroll = (next != prev);
+        } else if (ev_type == 3ULL) {
+            uint32_t klen = (uint32_t)((ev_x <= 32ULL) ? ev_x : 32ULL);
+            const uint8_t * kbytes = (const uint8_t *)(uintptr_t)(shm + 73);
+            dispatch_key_at(kbytes, klen);
         }
         int ok = 1;
         if (!did_scroll) {

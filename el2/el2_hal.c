@@ -40,7 +40,7 @@ static uint64_t g_el2_mmu_l1[512]     __attribute__((aligned(4096)));
 static uint64_t g_el2_mmu_l2_gb3[512] __attribute__((aligned(4096)));
 static uint64_t g_s2_l1[512]          __attribute__((aligned(4096)));
 static uint64_t g_s2_l2[512]          __attribute__((aligned(4096)));
-static uint8_t  g_el2_heap[1048576]   __attribute__((aligned(16)));
+static uint8_t  g_el2_heap[4194304]   __attribute__((aligned(16)));
 static uint8_t  g_el2_scratch[32768]  __attribute__((aligned(4096)));
 static uint8_t  g_usb_dma_arena[16384] __attribute__((aligned(4096)));
 
@@ -134,6 +134,36 @@ LEAN_EXPORT lean_object * el2_hal_memmove(uint64_t dst, uint64_t src, uint64_t l
         for (i = len; i > 0ULL; i--) ((uint8_t *)(uintptr_t)dst)[i - 1ULL] = ((const uint8_t *)(uintptr_t)src)[i - 1ULL];
     }
     return lean_box(0);
+}
+
+LEAN_EXPORT uint64_t el2_hal_fnv1a64(uint64_t pa, uint64_t len) {
+    const uint8_t * p = (const uint8_t *)(uintptr_t)pa;
+    uint64_t h = 14695981039346656037ULL;
+    const uint64_t prime = 1099511628211ULL;
+    while (len > 0ULL && (((uintptr_t)p & 7ULL) != 0ULL)) {
+        h ^= (uint64_t)(*p++);
+        h *= prime;
+        len--;
+    }
+    while (len >= 8ULL) {
+        uint64_t w = *(const uint64_t *)p;
+        h ^= (w & 0xFFULL);         h *= prime;
+        h ^= ((w >> 8)  & 0xFFULL); h *= prime;
+        h ^= ((w >> 16) & 0xFFULL); h *= prime;
+        h ^= ((w >> 24) & 0xFFULL); h *= prime;
+        h ^= ((w >> 32) & 0xFFULL); h *= prime;
+        h ^= ((w >> 40) & 0xFFULL); h *= prime;
+        h ^= ((w >> 48) & 0xFFULL); h *= prime;
+        h ^= (w >> 56);             h *= prime;
+        p += 8ULL;
+        len -= 8ULL;
+    }
+    while (len > 0ULL) {
+        h ^= (uint64_t)(*p++);
+        h *= prime;
+        len--;
+    }
+    return h;
 }
 
 /* ----------------------------------------------------------------------------

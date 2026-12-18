@@ -33,13 +33,18 @@ structure MineState where
   device : Vault.Device
 
 structure MvEl1State where
-  model      : MV.Model := {}
-  mine       : Option MineState := none
-  bodies     : List (String × Vault.Opened) := [] -- bounded RAM cache (<= 12 opened objects)
-  clipboard  : String := ""
-  kbdPath    : Option (List Nat) := none
-  kbdText    : String := ""
-  kbdSymbols : Bool := false
+  model             : MV.Model := {}
+  mine              : Option MineState := none
+  bodies            : List (String × Vault.Opened) := [] -- bounded RAM cache (<= 12 opened objects)
+  clipboard         : String := ""
+  netOnline         : Bool := false
+  provisionedOrigin : String := ""
+  kbdPath           : Option (List Nat) := none
+  kbdText           : String := ""
+  kbdSecure         : Bool := false
+  kbdLabel          : String := ""
+  kbdUpper          : Bool := false
+  kbdSymbols        : Bool := false
   deriving Inhabited
 
 /-! ## Helpers: Clock, Keychain, HTTP over Unified `CapBroker` (`HVC_CAP_CALL = 0x0200`) -/
@@ -712,38 +717,64 @@ def initState : BaseIO MvEl1State := do
           let _ ← hvcKvPut "mv_keys_json" j.compress.toUTF8
         | .error _ => pure ()
       let mine : MineState := { origin, device := { baseDev with ring } }
-      let st0 : MvEl1State := { mine := some mine }
+      let st0 : MvEl1State := { mine := some mine, netOnline := dhcpUp, provisionedOrigin := origin }
       let (m1, cs1) := MV.stepAll (.host (.booted "phone" origin name devId true nonce (some {}) [] {} nowMs zoneMs)) st0.model
       if dhcpUp then
         runCmds maxCmdFuel { st0 with model := m1 } cs1
       else
         return { st0 with model := { m1 with fetching := false, syncing := false, net := .offline } }
     else
+      let netSt ← hvcNetStatus
+      let dhcpUp := (netSt &&& 2) != 0
       let (m1, cs1) := MV.stepAll (.host (.booted "phone" origin name "" false nonce none [] {} nowMs zoneMs)) {}
-      runCmds maxCmdFuel { model := m1 } cs1
+      runCmds maxCmdFuel { model := m1, netOnline := dhcpUp, provisionedOrigin := origin } cs1
   | none =>
+    let netSt ← hvcNetStatus
+    let dhcpUp := (netSt &&& 2) != 0
     let (m1, cs1) := MV.stepAll (.host (.booted "phone" origin name "" false nonce none [] {} nowMs zoneMs)) {}
-    runCmds maxCmdFuel { model := m1 } cs1
+    runCmds maxCmdFuel { model := m1, netOnline := dhcpUp, provisionedOrigin := origin } cs1
 
 /-! ## Silo View Adaptation (Nav Bar Budgeting + Back to Silo + Inline Keyboard) -/
 
 private def exitMsg : MV.Msg := .host (.test "__silo_exit" "")
 
-private def kbdBtn (lbl cmd : String) : Html MV.Msg :=
-  .button lbl .secondary (some (.host (.test "__kbd" cmd)))
+private def kbdBtn (lbl cmd : String) (role : ButtonRole := .secondary) : Html MV.Msg :=
+  .button lbl role (some (.host (.test "__kbd" cmd)))
 
 private def kbdSection (st : MvEl1State) : Html MV.Msg :=
-  let rowKeys :=
+  let r0 := ["1","2","3","4","5","6","7","8","9","0"]
+  let rowsList : List (List String) :=
     if st.kbdSymbols then
-      [["1","2","3","4","5","6"],["7","8","9","0","@","."],
-       ["/",":","-","_","?","!"],["abc","SPC","DEL","OK"]]
+      [ r0
+      , ["!","@","#","$","%","^","&","*","(",")"]
+      , ["-","_","=","+","[","]","{","}","\\","|"]
+      , [";",":","'","\"",",",".","<",">","/","?"]
+      , ["abc","~","`","SPC","CLR","<="]
+      , ["OK"] ]
+    else if st.kbdUpper then
+      [ r0
+      , ["Q","W","E","R","T","Y","U","I","O","P"]
+      , ["A","S","D","F","G","H","J","K","L"]
+      , ["aa","Z","X","C","V","B","N","M","<="]
+      , ["SYM","SPC","CLR","OK"] ]
     else
-      [["a","b","c","d","e","f"],["g","h","i","j","k","l"],
-       ["m","n","o","p","q","r"],["s","t","u","v","w","x"],
-       ["y","z","123","SPC","DEL","OK"]]
-  let rows : List (Html MV.Msg) := rowKeys.map fun ks =>
-    .row (ks.map fun k => kbdBtn k k)
-  .section "Keyboard" (s!"Typing: {st.kbdText}") rows
+      [ r0
+      , ["q","w","e","r","t","y","u","i","o","p"]
+      , ["a","s","d","f","g","h","j","k","l"]
+      , ["Aa","z","x","c","v","b","n","m","<="]
+      , ["SYM","SPC","CLR","OK"] ]
+  let rows : List (Html MV.Msg) := rowsList.map fun ks =>
+    .row (ks.map fun k => kbdBtn k k (if k == "OK" then .primary else .secondary))
+  let rawDisp :=
+    if st.kbdSecure then String.ofList (List.replicate st.kbdText.length '*')
+    else st.kbdText
+  let disp :=
+    if rawDisp.length > 26 then "..." ++ (rawDisp.drop (rawDisp.length - 23)).toString
+    else rawDisp
+  let hdr :=
+    if st.kbdLabel.isEmpty then s!"Keyboard: {disp}_"
+    else s!"{st.kbdLabel}: {disp}_"
+  .section hdr "Aa/aa: case | SYM/abc: symbols | <=: del" rows
 
 private partial def attachKbdToList (kbd : Html MV.Msg) : List (Html MV.Msg) → List (Html MV.Msg) × Bool
   | [] => ([], false)
@@ -798,6 +829,24 @@ private partial def extractToolbars (cs : List (Html MV.Msg)) : List (Html MV.Ms
     | .toolbar tcs _ => (tcs ++ btnsRest, keepRest)
     | other => (btnsRest, other :: keepRest)
 
+private def lockedStatusSection (st : MvEl1State) : List (Html MV.Msg) :=
+  if st.model.phase != .locked then []
+  else
+    let wifiVal := if st.netOnline then "Connected" else "Offline (Settings)"
+    let provVal :=
+      if !st.provisionedOrigin.isEmpty then st.provisionedOrigin
+      else if !st.model.origin.isEmpty then "Manual URL"
+      else "Not provisioned ('GM' or type URL)"
+    let hint :=
+      if st.model.origin.isEmpty || st.model.passphrase.isEmpty then
+        [Html.tone .secondary (.text "Enter Vault address and Passphrase to enable Unlock." .footnote)]
+      else if !st.netOnline then
+        [Html.tone .warning (.text "Wi-Fi is offline — connect in Silo Settings before unlocking." .footnote)]
+      else []
+    [.section "Connection & Setup" ""
+      ([ .labeled "Wi-Fi" wifiVal
+       , .labeled "Vault Config" provVal ] ++ hint)]
+
 private partial def adaptForSilo (st : MvEl1State) : Html MV.Msg → Html MV.Msg
   | .identified id h => .identified id (adaptForSilo st h)
   | .decorated d h => .decorated d (adaptForSilo st h)
@@ -809,7 +858,7 @@ private partial def adaptForSilo (st : MvEl1State) : Html MV.Msg → Html MV.Msg
     let topBar : List (Html MV.Msg) := if navBtns.isEmpty then [] else [.toolbar navBtns]
     let actionRows : List (Html MV.Msg) :=
       (chunk3 (tbBtns.map compactBtn)).map fun grp => .row grp
-    let bodyCs := attachKbdToChildren (actionRows ++ contentCs) st
+    let bodyCs := attachKbdToChildren (actionRows ++ contentCs ++ lockedStatusSection st) st
     .screen title back (topBar ++ bodyCs) onRefresh largeTitle depth
   | other => other
 
@@ -818,23 +867,52 @@ def viewWire (st : MvEl1State) : Html MV.Msg × Wire :=
   let v := adaptForSilo st (MV.view st.model)
   (v, v.toWire)
 
+private partial def unwrapHtml : Html MV.Msg → Html MV.Msg
+  | .identified _ h => unwrapHtml h
+  | .decorated _ h => unwrapHtml h
+  | h => h
+
+private def inputPropsAt (v : Html MV.Msg) (path : List Nat) (fallback : String) :
+    String × Bool × String :=
+  match v.at? path with
+  | some h =>
+    match unwrapHtml h with
+    | .input k lbl pl val _ _ => (val, k == .secure, if lbl.isEmpty then pl else lbl)
+    | .field pl val _ _ => (val, false, pl)
+    | _ => (fallback, false, "")
+  | none => (fallback, false, "")
+
+private partial def collectInputPathsAux (h : Html MV.Msg) (revPath : List Nat) : List (List Nat) :=
+  match unwrapHtml h with
+  | .input .. | .field .. => [revPath.reverse]
+  | node =>
+    let cs := node.children
+    let rec go (i : Nat) : List (Html MV.Msg) → List (List Nat)
+      | [] => []
+      | c :: rest => collectInputPathsAux c (i :: revPath) ++ go (i + 1) rest
+    go 0 cs
+
+private def collectInputPaths (v : Html MV.Msg) : List (List Nat) :=
+  collectInputPathsAux v []
+
 @[export ln_uk_open_kbd]
-def openKbd (st : MvEl1State) (path : List Nat) (curVal : String) : MvEl1State :=
-  { st with kbdPath := some path, kbdText := curVal }
+def openKbd (st : MvEl1State) (v : Html MV.Msg) (path : List Nat) (fallbackVal : String) : MvEl1State :=
+  let (realVal, isSec, lbl) := inputPropsAt v path fallbackVal
+  { st with kbdPath := some path, kbdText := realVal, kbdSecure := isSec, kbdLabel := lbl }
+
+@[export ln_uk_kbd_active]
+def kbdActive (st : MvEl1State) : UInt8 :=
+  if st.kbdPath.isSome then 1 else 0
+
+@[export ln_uk_kbd_path]
+def kbdPathList (st : MvEl1State) : List Nat :=
+  st.kbdPath.getD []
 
 @[export ln_uk_dispatch]
 def dispatch (v : Html MV.Msg) (path : List Nat) (ev : LeanNative.Event) : Option MV.Msg :=
   v.dispatch path ev
 
-private def applyKbdCmd (st : MvEl1State) (cmd : String) (v : Html MV.Msg) : BaseIO MvEl1State := do
-  if cmd == "DONE" || cmd == "OK" then
-    return { st with kbdPath := none }
-  if cmd == "123" || cmd == "abc" then
-    return { st with kbdSymbols := !st.kbdSymbols }
-  let nextText :=
-    if cmd == "BKSP" || cmd == "DEL" then String.ofList st.kbdText.toList.dropLast
-    else if cmd == "SPC" then st.kbdText ++ " "
-    else st.kbdText ++ cmd
+private def setKbdTextAndDispatch (st : MvEl1State) (nextText : String) (v : Html MV.Msg) : BaseIO MvEl1State := do
   let st1 := { st with kbdText := nextText }
   match st.kbdPath with
   | none => return st1
@@ -845,18 +923,87 @@ private def applyKbdCmd (st : MvEl1State) (cmd : String) (v : Html MV.Msg) : Bas
       runCmds maxCmdFuel { st1 with model := m1 } cs
     | none => return st1
 
+private def applyKbdCmd (st : MvEl1State) (cmd : String) (v : Html MV.Msg) : BaseIO MvEl1State := do
+  if cmd == "DONE" || cmd == "OK" then
+    return { st with kbdPath := none, kbdSecure := false, kbdLabel := "" }
+  if cmd == "Aa" then
+    return { st with kbdUpper := true }
+  if cmd == "aa" then
+    return { st with kbdUpper := false }
+  if cmd == "SYM" then
+    return { st with kbdSymbols := true }
+  if cmd == "123" || cmd == "abc" then
+    return { st with kbdSymbols := if cmd == "abc" then false else !st.kbdSymbols }
+  let nextText :=
+    if cmd == "CLR" then ""
+    else if cmd == "BKSP" || cmd == "DEL" || cmd == "<=" then String.ofList st.kbdText.toList.dropLast
+    else if cmd == "SPC" then st.kbdText ++ " "
+    else st.kbdText ++ cmd
+  setKbdTextAndDispatch st nextText v
+
+@[export ln_uk_key_event]
+def handleKeyEvent (st : MvEl1State) (v : Html MV.Msg) (raw : ByteArray) : BaseIO MvEl1State := do
+  if raw.size == 0 then return st
+  let b0 := raw.get! 0
+  if b0 == 0x1B then
+    if st.kbdPath.isSome then
+      return { st with kbdPath := none, kbdSecure := false, kbdLabel := "" }
+    return st
+  if b0 == 0x09 then
+    let inputs := collectInputPaths v
+    match inputs with
+    | [] => return st
+    | first :: _ =>
+      let nextPath :=
+        match st.kbdPath with
+        | none => first
+        | some cur =>
+          let rec findNext : List (List Nat) → List Nat
+            | [] => first
+            | [p] => if p == cur then first else first
+            | p :: q :: rest => if p == cur then q else findNext (q :: rest)
+          findNext inputs
+      return openKbd st v nextPath ""
+  -- Ensure an active input field if typing printable chars/backspace without tapping first
+  let mut curSt := st
+  if curSt.kbdPath.isNone then
+    match collectInputPaths v with
+    | first :: _ => curSt := openKbd curSt v first ""
+    | [] => return curSt
+  if b0 == 0x08 || b0 == 0x7F then
+    return (← applyKbdCmd curSt "<=" v)
+  if b0 == 0x15 then
+    return (← applyKbdCmd curSt "CLR" v)
+  if b0 == 0x0D || b0 == 0x0A then
+    let path := curSt.kbdPath.getD []
+    let stClosed : MvEl1State := { curSt with kbdPath := none, kbdSecure := false, kbdLabel := "" }
+    match v.dispatch path .submit with
+    | some appMsg =>
+      let (m1, cs) := MV.stepAll appMsg stClosed.model
+      return (← runCmds maxCmdFuel { stClosed with model := m1 } cs)
+    | none => return stClosed
+  -- Printable UTF-8 bytes (>= 0x20, != 0x7F)
+  let filtered := ByteArray.mk (raw.data.filter fun b => b >= 0x20 && b != 0x7F)
+  match String.fromUTF8? filtered with
+  | some s =>
+    if s.isEmpty then return curSt
+    setKbdTextAndDispatch curSt (curSt.kbdText ++ s) v
+  | none => return curSt
+
 @[export ln_uk_step_state]
 def stepState (st : MvEl1State) (v : Html MV.Msg) (msg : MV.Msg) : BaseIO MvEl1State := do
+  let netSt ← hvcNetStatus
+  let stNet := { st with netOnline := (netSt &&& 2) != 0 }
   match msg with
   | .host (.test "__silo_exit" _) =>
     hvcRequestExitSilo
-    return st
+    return stNet
   | .host (.test "__kbd" cmd) =>
-    return (← applyKbdCmd st cmd v)
+    return (← applyKbdCmd stNet cmd v)
   | _ => pure ()
-  let (m1, cs) := MV.stepAll msg st.model
+  let (m1, cs) := MV.stepAll msg stNet.model
   let m2 := if m1.letter.isSome then { m1 with asText := true } else m1
-  runCmds maxCmdFuel { st with model := m2 } cs
+  runCmds maxCmdFuel { stNet with model := m2 } cs
 
 /-! ## Boot Self-Test (QEMU EL2 Stage-2 Gate) -/
 

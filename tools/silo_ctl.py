@@ -26,7 +26,7 @@ import bisect, ctypes, hashlib, hmac, json, os, re, socket, struct, subprocess, 
 
 EL1_FB_MAGIC = 0x46314C454F4C4953
 EL1_FB_HDR_SIZE = 64
-EL1_FB_MAX_LEN = 0x00200000
+EL1_FB_MAX_LEN = 0x00C00000
 DEFAULT_EL1_FB_IMG = os.path.normpath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "build", "pixel_el1_fb.img")
 )

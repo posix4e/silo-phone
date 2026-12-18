@@ -76,6 +76,9 @@ structure WinnowState where
   clipboard     : String := ""
   kbdPath       : Option (List Nat) := none
   kbdText       : String := ""
+  kbdSecure     : Bool := false
+  kbdLabel      : String := ""
+  kbdUpper      : Bool := false
   kbdDigits     : Bool := false
   deriving Inhabited
 
@@ -642,34 +645,81 @@ private def hasToolbar : List (Html Msg) → Bool
   | .toolbar _ :: _ => true
   | _ :: xs => hasToolbar xs
 
-private def kbdBtn (lbl cmd : String) : Html Msg :=
-  .button lbl .secondary (some (.setExpanded ("__kbd:" ++ cmd) false))
+private def kbdBtn (lbl cmd : String) (role : ButtonRole := .secondary) : Html Msg :=
+  .button lbl role (some (.setExpanded ("__kbd:" ++ cmd) false))
 
 private def kbdSection (st : WinnowState) : Html Msg :=
-  let rowKeys :=
+  let r0 := ["1","2","3","4","5","6","7","8","9","0"]
+  let rowsList : List (List String) :=
     if st.kbdDigits then
-      [["1","2","3","4","5"],["6","7","8","9","0"],[".","-","SPC","DEL","OK"]]
+      [ r0
+      , ["!","@","#","$","%","^","&","*","(",")"]
+      , ["-","_","=","+","[","]","{","}","\\","|"]
+      , [";",":","'","\"",",",".","<",">","/","?"]
+      , ["abc","~","`","SPC","CLR","<="]
+      , ["OK"] ]
+    else if st.kbdUpper then
+      [ r0
+      , ["Q","W","E","R","T","Y","U","I","O","P"]
+      , ["A","S","D","F","G","H","J","K","L"]
+      , ["aa","Z","X","C","V","B","N","M","<="]
+      , ["SYM","SPC","CLR","OK"] ]
     else
-      [["a","b","c","d","e","f"],["g","h","i","j","k","l"],
-       ["m","n","o","p","q","r"],["s","t","u","v","w","x"],
-       ["y","z","123","SPC","DEL","OK"]]
-  let rows : List (Html Msg) := rowKeys.map fun ks =>
-    .row (ks.map fun k => kbdBtn k k)
-  .section "Keyboard" (s!"Typing: {st.kbdText}") rows
+      [ r0
+      , ["q","w","e","r","t","y","u","i","o","p"]
+      , ["a","s","d","f","g","h","j","k","l"]
+      , ["Aa","z","x","c","v","b","n","m","<="]
+      , ["SYM","SPC","CLR","OK"] ]
+  let rows : List (Html Msg) := rowsList.map fun ks =>
+    .row (ks.map fun k => kbdBtn k k (if k == "OK" then .primary else .secondary))
+  let rawDisp :=
+    if st.kbdSecure then String.ofList (List.replicate st.kbdText.length '*')
+    else st.kbdText
+  let disp :=
+    if rawDisp.length > 26 then "..." ++ (rawDisp.drop (rawDisp.length - 23)).toString
+    else rawDisp
+  let hdr :=
+    if st.kbdLabel.isEmpty then s!"Keyboard: {disp}_"
+    else s!"{st.kbdLabel}: {disp}_"
+  .section hdr "Aa/aa: case | SYM/abc: symbols | <=: del" rows
+
+private def sanitizeSiloStr (s : String) : String :=
+  if s == "iCloud backup" then "Device Backup"
+  else if s == "Look for iCloud backups again" then "Check Saved Backups"
+  else
+    let s1 := "Device Backup".intercalate (s.splitOn "iCloud backup")
+    let s2 := "Device Backups".intercalate (s1.splitOn "iCloud backups")
+    "local device".intercalate (s2.splitOn "iCloud")
+
+private partial def sanitizeSiloHtml : Html Msg → Html Msg
+  | .text s st => .text (sanitizeSiloStr s) st
+  | .button l r c => .button (sanitizeSiloStr l) r c
+  | .labeled l v => .labeled (sanitizeSiloStr l) (sanitizeSiloStr v)
+  | .col cs => .col (cs.map sanitizeSiloHtml)
+  | .row cs => .row (cs.map sanitizeSiloHtml)
+  | .list cs => .list (cs.map sanitizeSiloHtml)
+  | .section h f cs => .section (sanitizeSiloStr h) (sanitizeSiloStr f) (cs.map sanitizeSiloHtml)
+  | .screen t b cs r lt d => .screen (sanitizeSiloStr t) b (cs.map sanitizeSiloHtml) r lt d
+  | .toolbar cs p => .toolbar (cs.map sanitizeSiloHtml) p
+  | .tabs ls is sel f cs => .tabs ls is sel f (cs.map sanitizeSiloHtml)
+  | .split sh cs => .split sh (cs.map sanitizeSiloHtml)
+  | .sheet t d cs lt sz => .sheet (sanitizeSiloStr t) d (cs.map sanitizeSiloHtml) lt sz
+  | .alert t m cs st => .alert (sanitizeSiloStr t) (sanitizeSiloStr m) (cs.map sanitizeSiloHtml) st
+  | .empty t i m cs => .empty (sanitizeSiloStr t) i (sanitizeSiloStr m) (cs.map sanitizeSiloHtml)
+  | .disclosure t e f cs => .disclosure (sanitizeSiloStr t) e f (cs.map sanitizeSiloHtml)
+  | .identified i h => .identified i (sanitizeSiloHtml h)
+  | .decorated d h => .decorated d (sanitizeSiloHtml h)
+  | other => other
 
 private partial def attachSheetAndKbd (st : WinnowState) : List (Html Msg) → List (Html Msg) × Bool
   | [] => ([], false)
   | c :: cs =>
     match c with
     | .sheet t d scs lt sz =>
-      -- Fixed slot at index 0 keeps all child wire_paths stable across open/close of the keyboard.
-      let slot0 : Html Msg :=
-        if st.kbdPath.isSome then kbdSection st
-        else
-          match d with
-          | some dm => .row [.button "Close" .secondary (some dm)]
-          | none => .row []
-      (.sheet t d (slot0 :: scs) lt sz :: cs, true)
+      let (scs', ok) := attachSheetAndKbd st scs
+      if ok then (.sheet t d scs' lt sz :: cs, true)
+      else if st.kbdPath.isSome then (.sheet t d (scs ++ [kbdSection st]) lt sz :: cs, true)
+      else (.sheet t d scs lt sz :: cs, true)
     | .list items =>
       let (cs', ok) := attachSheetAndKbd st cs
       if ok then (c :: cs', true)
@@ -689,7 +739,7 @@ private def addExitButton (cs : List (Html Msg)) : List (Html Msg) :=
     [.toolbar [exitBtn]] ++ cs
 
 private def injectBackToSilo (st : WinnowState) (v : Html Msg) : Html Msg :=
-  match v with
+  match sanitizeSiloHtml v with
   | .screen title back cs onRefresh largeTitle depth =>
     let (cs1, _) := attachSheetAndKbd st cs
     match back with
@@ -702,24 +752,52 @@ def viewWire (st : WinnowState) : Html Msg × Wire :=
   let v := injectBackToSilo st (WinnowApp.view st.model)
   (v, v.toWire)
 
+private partial def unwrapHtml : Html Msg → Html Msg
+  | .identified _ h => unwrapHtml h
+  | .decorated _ h => unwrapHtml h
+  | h => h
+
+private def inputPropsAt (v : Html Msg) (path : List Nat) (fallback : String) :
+    String × Bool × String :=
+  match v.at? path with
+  | some h =>
+    match unwrapHtml h with
+    | .input k lbl pl val _ _ => (val, k == .secure, if lbl.isEmpty then pl else lbl)
+    | .field pl val _ _ => (val, false, pl)
+    | _ => (fallback, false, "")
+  | none => (fallback, false, "")
+
+private partial def collectInputPathsAux (h : Html Msg) (revPath : List Nat) : List (List Nat) :=
+  match unwrapHtml h with
+  | .input .. | .field .. => [revPath.reverse]
+  | node =>
+    let cs := node.children
+    let rec go (i : Nat) : List (Html Msg) → List (List Nat)
+      | [] => []
+      | c :: rest => collectInputPathsAux c (i :: revPath) ++ go (i + 1) rest
+    go 0 cs
+
+private def collectInputPaths (v : Html Msg) : List (List Nat) :=
+  collectInputPathsAux v []
+
 @[export ln_uk_open_kbd]
-def openKbd (st : WinnowState) (path : List Nat) (curVal : String) : WinnowState :=
-  { st with kbdPath := some path, kbdText := curVal }
+def openKbd (st : WinnowState) (v : Html Msg) (path : List Nat) (fallbackVal : String) : WinnowState :=
+  let (realVal, isSec, lbl) := inputPropsAt v path fallbackVal
+  { st with kbdPath := some path, kbdText := realVal, kbdSecure := isSec, kbdLabel := lbl }
+
+@[export ln_uk_kbd_active]
+def kbdActive (st : WinnowState) : UInt8 :=
+  if st.kbdPath.isSome then 1 else 0
+
+@[export ln_uk_kbd_path]
+def kbdPathList (st : WinnowState) : List Nat :=
+  st.kbdPath.getD []
 
 @[export ln_uk_dispatch]
 def dispatch (v : Html Msg) (path : List Nat) (ev : LeanNative.Event) : Option Msg :=
   v.dispatch path ev
 
-private def applyKbdCmd (st : WinnowState) (cmd : String) (v : Html Msg) : BaseIO WinnowState := do
-  if cmd == "DONE" || cmd == "OK" then
-    return { st with kbdPath := none }
-  if cmd == "123" then
-    return { st with kbdDigits := !st.kbdDigits }
-  let nextText :=
-    if cmd == "BKSP" || cmd == "DEL" then String.ofList st.kbdText.toList.dropLast
-    else if cmd == "SPC" then st.kbdText ++ " "
-    else if cmd == "CLR" then ""
-    else st.kbdText ++ cmd
+private def setKbdTextAndDispatch (st : WinnowState) (nextText : String) (v : Html Msg) : BaseIO WinnowState := do
   let st1 := { st with kbdText := nextText }
   match st.kbdPath with
   | none => return st1
@@ -729,6 +807,76 @@ private def applyKbdCmd (st : WinnowState) (cmd : String) (v : Html Msg) : BaseI
       let (m1, cs) := WinnowApp.step appMsg st1.model
       runCmds { st1 with model := m1 } cs
     | none => return st1
+
+private def applyKbdCmd (st : WinnowState) (cmd : String) (v : Html Msg) : BaseIO WinnowState := do
+  if cmd == "DONE" || cmd == "OK" then
+    return { st with kbdPath := none, kbdSecure := false, kbdLabel := "" }
+  if cmd == "Aa" then
+    return { st with kbdUpper := true }
+  if cmd == "aa" then
+    return { st with kbdUpper := false }
+  if cmd == "SYM" then
+    return { st with kbdDigits := true }
+  if cmd == "123" || cmd == "abc" then
+    return { st with kbdDigits := if cmd == "abc" then false else !st.kbdDigits }
+  let nextText :=
+    if cmd == "BKSP" || cmd == "DEL" || cmd == "<=" then String.ofList st.kbdText.toList.dropLast
+    else if cmd == "SPC" then st.kbdText ++ " "
+    else if cmd == "CLR" then ""
+    else st.kbdText ++ cmd
+  setKbdTextAndDispatch st nextText v
+
+private def natListEq : List Nat → List Nat → Bool
+  | [], [] => true
+  | x :: xs, y :: ys => x == y && natListEq xs ys
+  | _, _ => false
+
+@[export ln_uk_key_event]
+def handleKeyEvent (st : WinnowState) (v : Html Msg) (raw : ByteArray) : BaseIO WinnowState := do
+  if raw.size == 0 then return st
+  let b0 := raw.get! 0
+  if b0 == 0x1B then
+    if st.kbdPath.isSome then
+      return { st with kbdPath := none, kbdSecure := false, kbdLabel := "" }
+    return st
+  if b0 == 0x09 then
+    let inputs := collectInputPaths v
+    match inputs with
+    | [] => return st
+    | first :: _ =>
+      let nextPath :=
+        match st.kbdPath with
+        | none => first
+        | some cur =>
+          let rec findNext : List (List Nat) → List Nat
+            | [] => first
+            | [p] => if natListEq p cur then first else first
+            | p :: q :: rest => if natListEq p cur then q else findNext (q :: rest)
+          findNext inputs
+      return openKbd st v nextPath ""
+  let mut curSt := st
+  if curSt.kbdPath.isNone then
+    match collectInputPaths v with
+    | first :: _ => curSt := openKbd curSt v first ""
+    | [] => return curSt
+  if b0 == 0x08 || b0 == 0x7F then
+    return (← applyKbdCmd curSt "<=" v)
+  if b0 == 0x15 then
+    return (← applyKbdCmd curSt "CLR" v)
+  if b0 == 0x0D || b0 == 0x0A then
+    let path := curSt.kbdPath.getD []
+    let stClosed : WinnowState := { curSt with kbdPath := none, kbdSecure := false, kbdLabel := "" }
+    match v.dispatch path .submit with
+    | some appMsg =>
+      let (m1, cs) := WinnowApp.step appMsg stClosed.model
+      return (← runCmds { stClosed with model := m1 } cs)
+    | none => return stClosed
+  let filtered := ByteArray.mk (raw.data.filter fun b => b >= 0x20 && b != 0x7F)
+  match String.fromUTF8? filtered with
+  | some s =>
+    if s.isEmpty then return curSt
+    setKbdTextAndDispatch curSt (curSt.kbdText ++ s) v
+  | none => return curSt
 
 @[export ln_uk_step_state]
 def stepState (st : WinnowState) (v : Html Msg) (msg : Msg) : BaseIO WinnowState := do

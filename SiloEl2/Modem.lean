@@ -1325,6 +1325,19 @@ private def fmtSendAndWait (ch : UInt8) (msgId : UInt16) (token : UInt32)
   let mut txH : UInt32 := 0
   let btnStep := frq / 10
   let mut nextBtn := t0 + btnStep
+  let mut cp0Since : UInt64 := 0
+  if (((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x4) == 0 then
+    cp0Since ← Hal.cntpct
+    while (((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x4) == 0 do
+      Hal.dcacheCivac modemIpcShmemBase 64
+      if (← Hal.rd32LeMem modemIpcShmemBase) == 0xDEADDEAD then return (7, none)
+      let now ← Hal.cntpct
+      if now >= nextBtn then
+        if ← checkUdlVolDownAbort then return (3, none)
+        nextBtn := now + btnStep
+      if now - cp0Since >= frq then return (8, none)
+      Hal.delayMs 5
+    cp0Since := 0
   while true do
     Hal.dcacheCivac modemIpcShmemBase 64
     if (← Hal.rd32LeMem modemIpcShmemBase) == 0xDEADDEAD then return (7, none)
@@ -1337,7 +1350,6 @@ private def fmtSendAndWait (ch : UInt8) (msgId : UInt16) (token : UInt32)
       nextBtn := now + btnStep
     if now - t0 >= ticks then return (4, none)
     Hal.delayMs 1
-  if (((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x4) == 0 then return (8, none)
   ringCopyIn (modemIpcShmemBase + shmemFmtTxBaseOff) qSz txH udlFramePa tot
   Hal.wr32LeMem txHtPa (circAdvance qSz txH tot)
   Hal.dcacheCivac modemIpcShmemBase 64
@@ -1358,6 +1370,11 @@ private def fmtSendAndWait (ch : UInt8) (msgId : UInt16) (token : UInt32)
       usage := circUsage qSz rxH rxT
       if usage < 12 then
         let now ← Hal.cntpct
+        if (((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x4) == 0 then
+          if cp0Since == 0 then cp0Since := now
+          else if now - cp0Since >= frq then return (8, none)
+        else
+          cp0Since := 0
         if now >= nextBtn then
           if ← checkUdlVolDownAbort then return (3, none)
           nextBtn := now + btnStep
@@ -1393,7 +1410,7 @@ private def fmtSendAndWait (ch : UInt8) (msgId : UInt16) (token : UInt32)
     Hal.dcacheCivac modemIpcShmemBase 64
     match matched with
     | some rcm =>
-      Hal.delayMs 60
+      Hal.delayMs 80
       return (0, some rcm)
     | none => pure ()
   return (1, none)
@@ -1557,12 +1574,14 @@ private def logCpDropDiag (logStep : String → BaseIO Unit) (tag : String) (rc 
   Hal.dcacheCivac (modemIpcShmemBase + 0x0800) 64
   let magic ← Hal.rd32LeMem modemIpcShmemBase
   let cp2ap ← Hal.rd32LeMem (modemIpcShmemBase + 0x0804)
+  let cpSt  ← Hal.rd32LeMem (modemIpcShmemBase + 0x080C)
   let simW  ← ModemPcie.modemProbeSimDet
   let flt1  ← Hal.probeRd32 0x12092000
   let flt2  ← Hal.probeRd32 0x131F2000
   logStep ("[CELL] cp_drop(" ++ tag ++ ") rc=" ++ Nat.repr rc.toNat ++
     " magic=" ++ Console.hex64Str magic.toUInt64 ++
     " cp2ap=" ++ Console.hex64Str cp2ap.toUInt64 ++
+    " cpSt=" ++ Console.hex64Str cpSt.toUInt64 ++
     " simdet=" ++ Console.hex64Str simW ++
     " s2h1=" ++ Console.hex64Str flt1.toUInt64 ++
     " s2h2=" ++ Console.hex64Str flt2.toUInt64)
@@ -1633,16 +1652,9 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
   let (r0_4, _) ← sitStep exynosFmtCh0 sitSetScreenState 0x0405 (payLe32 1) 5000
   let (r1_3, _) ← sitStep exynosFmtCh1 sitSetScreenState 0x0414 (payLe32 1) 8000
   let (r0_5, _) ← sitStep exynosFmtCh0 sitSetPrefData 0x0406 (ByteArray.mk #[1]) 5000
-  let _ ← sitStep exynosFmtCh0 sitSetUiccSub 0x0407 (ByteArray.mk #[0]) 5000
-  let _ ← sitStep exynosFmtCh0 sitSetSimCardPower 0x040B (ByteArray.mk #[0]) 5000
-  let _ ← sitStep exynosFmtCh0 sitSetPsService 0x0409 (ByteArray.mk #[0]) 5000
-  let _ ← sitStep exynosFmtCh0 sitSetStackStatus 0x040A (ByteArray.mk #[0]) 5000
   let (uiccRc, _) ← sitStep exynosFmtCh1 sitSetUiccSub 0x0415 (ByteArray.mk #[1]) 8000
   let (r1_5, _) ← sitStep exynosFmtCh1 sitSetPsService 0x0416 (ByteArray.mk #[1]) 5000
   let (r1_6, _) ← sitStep exynosFmtCh1 sitSetMobileData 0x0417 (ByteArray.mk #[1, 1]) 5000
-  let _ ← sitStep exynosFmtCh1 sitSetStackStatus 0x041D (ByteArray.mk #[1]) 5000
-  let _ ← sitStep exynosFmtCh1 sitSetDataProfile 0x041E (payDataProfile "h2g2" 0 3 3) 6000
-  let _ ← sitStep exynosFmtCh1 sitSetIaApn 0x041F (payIaApn 17 3 3 "h2g2") 6000
   let (rpRc, _) ← sitStep exynosFmtCh1 sitSetRadioPower 0x0418 (ByteArray.mk #[2, 0, 0, 0, 0, 0]) 25000
   let (sgcRc, _) ← sitStep exynosFmtCh1 sitOemSetSgcVal 0x0419 ("01".toUTF8) 10000
   let ccHash ← carrierShaRef.get
@@ -1651,49 +1663,60 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
   let s4601b ← fmtDrainInd 400 400
   let s4601c ← fmtDrainInd 400 400
   let seen4601 := s4601a || s4601b || s4601c
+  Hal.dcacheCivac (modemIpcShmemBase + 0x0800) 64
+  let ccCpSt ← Hal.rd32LeMem (modemIpcShmemBase + 0x080C)
+  let ccGpa5 := ((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x7
   let ccHead := match ccPay with | some p => if p.size > 0 then (p.get! 0).toNat else 255 | none => 255
   let r0Tag := Nat.repr r0_0.toNat ++ "/" ++ Nat.repr r0_1.toNat ++ "/" ++ Nat.repr r0_2.toNat ++ "/" ++ Nat.repr r0_3.toNat ++ "/" ++ Nat.repr r0_4.toNat ++ "/" ++ Nat.repr r0_5.toNat
   let r1Tag := Nat.repr r1_0.toNat ++ "/" ++ Nat.repr r1_1.toNat ++ "/" ++ Nat.repr r1_2.toNat ++ "/" ++ Nat.repr r1_3.toNat ++ "/" ++ Nat.repr uiccRc.toNat ++ "/" ++ Nat.repr r1_5.toNat ++ "/" ++ Nat.repr r1_6.toNat ++ "/" ++ Nat.repr rpRc.toNat ++ "/" ++ Nat.repr sgcRc.toNat ++ "/" ++ Nat.repr ccRc.toNat
-  logStep ("[CELL] cc rtc=" ++ (if rtcOpt.isSome then "1" else "0") ++ " cc_sha=" ++ Nat.repr ccHash.size ++ " r0=" ++ r0Tag ++ " r1=" ++ r1Tag ++ " m=" ++ Nat.repr ccHead ++ " 4601=" ++ (if seen4601 then "1" else "0") ++ "/" ++ Nat.repr (← seen4601MaskRef.get).toNat)
-  -- 8. Allowed Network Type (`0x00000080` LTE) + Auto Network Mode (`0x0704`), then probe SIM status
-  let (ntwRc, _) ← sitStep exynosFmtCh1 sitSetAllowedNtw 0x041B (payLe32 0x00000080) 8000
+  logStep ("[CELL] cc rtc=" ++ (if rtcOpt.isSome then "1" else "0") ++ " cc_sha=" ++ Nat.repr ccHash.size ++ " r0=" ++ r0Tag ++ " r1=" ++ r1Tag ++ " m=" ++ Nat.repr ccHead ++ " 4601=" ++ (if seen4601 then "1" else "0") ++ "/" ++ Nat.repr (← seen4601MaskRef.get).toNat ++ " cpSt=" ++ Console.hex64Str ccCpSt.toUInt64 ++ " gpa5=" ++ Nat.repr ccGpa5.toNat)
+  -- 8. Allowed Network Type (`0x00000080` LTE) + Auto Network Mode (`0x0704`), avoiding SIM churn if carrier info already arrived
+  let (ntwRc, _) ← sitStep exynosFmtCh1 sitSetAllowedNtw 0x041B (payLe32 0x00000080) 6000
   let (nwAutoRc, _) ← sitStep exynosFmtCh1 0x0704 0x041C (ByteArray.emptyWithCapacity 0) 10000
   let _ ← fmtDrainInd 400 200
   let isRealCar := fun (c : String) => c != "" && !(c.startsWith "999")
-  let (s1Rc0, sim1Pay0) ← sitStep exynosFmtCh1 sitGetSimStatus 0x0201 (ByteArray.emptyWithCapacity 0) 5000
-  let (s1RcInit, sim1PayInit) ← if s1Rc0 == 0 then pure (s1Rc0, sim1Pay0) else do
-    Hal.delayMs 300
-    sitStep exynosFmtCh1 sitGetSimStatus 0x0204 (ByteArray.emptyWithCapacity 0) 5000
-  let mut s1Rc := s1RcInit
-  let mut sim1PayOpt := sim1PayInit
-  let mut sim1St := match sim1PayOpt with | some p => parseSitSimStatusRsp p | none => simUnknown
-  let (s0RcInit, sim0PayInit) ← sitStep exynosFmtCh0 sitGetSimStatus 0x0202 (ByteArray.emptyWithCapacity 0) 5000
-  let mut s0Rc := s0RcInit
-  let mut sim0PayOpt := sim0PayInit
-  let mut sim0St := match sim0PayOpt with | some p => parseSitSimStatusRsp p | none => simUnknown
-  if sim1St != simReady && !isRealCar (← simCarrier1Ref.get) then
-    let _ ← sitStep exynosFmtCh1 sitSetSimCardPower 0x0210 (ByteArray.mk #[0]) 6000
-    let _ ← sitStep exynosFmtCh1 sitSetSimCardPower 0x0211 (ByteArray.mk #[1]) 6000
-    let _ ← fmtDrainInd 2500 400
-    if !isRealCar (← simCarrier1Ref.get) then
-      let _ ← sitStep exynosFmtCh1 sitSetUiccSub 0x0212 (ByteArray.mk #[0]) 6000
-      let _ ← sitStep exynosFmtCh1 sitSetUiccSub 0x0213 (ByteArray.mk #[1]) 6000
-      let _ ← fmtDrainInd 2500 400
-    let (s1Rc', sim1Pay') ← sitStep exynosFmtCh1 sitGetSimStatus 0x0218 (ByteArray.emptyWithCapacity 0) 5000
-    s1Rc := s1Rc'; sim1PayOpt := sim1Pay'
+  let c1Pre ← simCarrier1Ref.get
+  let m4601Pre ← seen4601MaskRef.get
+  let mut sim1St : SimStatus := simUnknown
+  let mut sim0St : SimStatus := simUnknown
+  if isRealCar c1Pre || m4601Pre != 0 then
+    sim1St := simReady
+    logStep ("[CELL] sim1=ready(cc) ntw=" ++ Nat.repr ntwRc.toNat ++ "/" ++ Nat.repr nwAutoRc.toNat ++ " m4601=" ++ Nat.repr m4601Pre.toNat ++ " car1=" ++ (if c1Pre == "" then "none" else c1Pre))
+  else
+    let (s1Rc0, sim1Pay0) ← sitStep exynosFmtCh1 sitGetSimStatus 0x0201 (ByteArray.emptyWithCapacity 0) 5000
+    let (s1RcInit, sim1PayInit) ← if s1Rc0 == 0 then pure (s1Rc0, sim1Pay0) else do
+      Hal.delayMs 300
+      sitStep exynosFmtCh1 sitGetSimStatus 0x0204 (ByteArray.emptyWithCapacity 0) 5000
+    let mut s1Rc := s1RcInit
+    let mut sim1PayOpt := sim1PayInit
     sim1St := match sim1PayOpt with | some p => parseSitSimStatusRsp p | none => simUnknown
-  if sim1St != simReady && sim0St != simReady then
-    let _ ← sitStep exynosFmtCh0 sitSetSimCardPower 0x0214 (ByteArray.mk #[1]) 6000
-    let _ ← fmtDrainInd 2500 400
-    if !isRealCar (← simCarrier0Ref.get) then
-      let _ ← sitStep exynosFmtCh0 sitSetUiccSub 0x0216 (ByteArray.mk #[1]) 6000
-      let _ ← fmtDrainInd 2500 400
-    let (s0Rc', sim0Pay') ← sitStep exynosFmtCh0 sitGetSimStatus 0x0219 (ByteArray.emptyWithCapacity 0) 5000
-    s0Rc := s0Rc'; sim0PayOpt := sim0Pay'
+    let (s0RcInit, sim0PayInit) ← sitStep exynosFmtCh0 sitGetSimStatus 0x0202 (ByteArray.emptyWithCapacity 0) 5000
+    let mut s0Rc := s0RcInit
+    let mut sim0PayOpt := sim0PayInit
     sim0St := match sim0PayOpt with | some p => parseSitSimStatusRsp p | none => simUnknown
-  let c1Tag ← simCarrier1Ref.get
-  let c0Tag ← simCarrier0Ref.get
-  logStep ("[CELL] sim1=" ++ simStatusStr sim1St ++ "(" ++ simTag s1Rc sim1PayOpt ++ ") sim0=" ++ simStatusStr sim0St ++ "(" ++ simTag s0Rc sim0PayOpt ++ ") ntw=" ++ Nat.repr ntwRc.toNat ++ "/" ++ Nat.repr nwAutoRc.toNat ++ " m4601=" ++ Nat.repr (← seen4601MaskRef.get).toNat ++ " car1=" ++ (if c1Tag == "" then "none" else c1Tag) ++ " car0=" ++ (if c0Tag == "" then "none" else c0Tag))
+    if sim1St != simReady && !isRealCar (← simCarrier1Ref.get) then
+      let _ ← sitStep exynosFmtCh1 sitSetSimCardPower 0x0210 (ByteArray.mk #[0]) 6000
+      let _ ← sitStep exynosFmtCh1 sitSetSimCardPower 0x0211 (ByteArray.mk #[1]) 6000
+      let _ ← fmtDrainInd 2500 400
+      if !isRealCar (← simCarrier1Ref.get) then
+        let _ ← sitStep exynosFmtCh1 sitSetUiccSub 0x0212 (ByteArray.mk #[0]) 6000
+        let _ ← sitStep exynosFmtCh1 sitSetUiccSub 0x0213 (ByteArray.mk #[1]) 6000
+        let _ ← fmtDrainInd 2500 400
+      let (s1Rc', sim1Pay') ← sitStep exynosFmtCh1 sitGetSimStatus 0x0218 (ByteArray.emptyWithCapacity 0) 5000
+      s1Rc := s1Rc'; sim1PayOpt := sim1Pay'
+      sim1St := match sim1PayOpt with | some p => parseSitSimStatusRsp p | none => simUnknown
+    if sim1St != simReady && sim0St != simReady then
+      let _ ← sitStep exynosFmtCh0 sitSetSimCardPower 0x0214 (ByteArray.mk #[1]) 6000
+      let _ ← fmtDrainInd 2500 400
+      if !isRealCar (← simCarrier0Ref.get) then
+        let _ ← sitStep exynosFmtCh0 sitSetUiccSub 0x0216 (ByteArray.mk #[1]) 6000
+        let _ ← fmtDrainInd 2500 400
+      let (s0Rc', sim0Pay') ← sitStep exynosFmtCh0 sitGetSimStatus 0x0219 (ByteArray.emptyWithCapacity 0) 5000
+      s0Rc := s0Rc'; sim0PayOpt := sim0Pay'
+      sim0St := match sim0PayOpt with | some p => parseSitSimStatusRsp p | none => simUnknown
+    let c1Tag ← simCarrier1Ref.get
+    let c0Tag ← simCarrier0Ref.get
+    logStep ("[CELL] sim1=" ++ simStatusStr sim1St ++ "(" ++ simTag s1Rc sim1PayOpt ++ ") sim0=" ++ simStatusStr sim0St ++ "(" ++ simTag s0Rc sim0PayOpt ++ ") ntw=" ++ Nat.repr ntwRc.toNat ++ "/" ++ Nat.repr nwAutoRc.toNat ++ " m4601=" ++ Nat.repr (← seen4601MaskRef.get).toNat ++ " car1=" ++ (if c1Tag == "" then "none" else c1Tag) ++ " car0=" ++ (if c0Tag == "" then "none" else c0Tag))
   let useSlot0 := sim1St == simNoSim && sim0St == simReady
   let mut activeSlot : UInt8 := if useSlot0 then 0 else 1
   let mut dataCh     : UInt8 := if useSlot0 then exynosFmtCh0 else exynosFmtCh1
@@ -1709,23 +1732,30 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
     let _ ← sitStep exynosFmtCh0 sitOemSetCarrierCfg 0x041A (payCarrierManifestFi ccHash) 10000
     let _ ← sitStep exynosFmtCh0 sitSetAllowedNtw 0x041B (payLe32 0x00000080) 6000
     let _ ← sitStep exynosFmtCh0 0x0704 0x041C (ByteArray.emptyWithCapacity 0) 10000
-  -- 9. PS Reg poll + Radio cycle (`cyc1` LTE `0x00000080` + `cyc2` all-RAT `0x000403FE`)
-  let (reg0, rej0, rat0) ← pollAttachLoop logStep dataCh 0x0420 20 0 0 0
+  -- 9. PS Reg poll (3 quick pre_cyc polls matching 5c5a853) + Radio cycle (`cyc1` LTE IPv4 `0x00000080` + `cyc2` all-RAT `0x000403FE`)
+  let (reg0, rej0, rat0) ← pollAttachLoop logStep dataCh 0x0420 3 0 0 0
   logStep ("[CELL] pre_cyc reg=" ++ Nat.repr reg0.toNat ++ " rej=" ++ Nat.repr rej0.toNat ++ " rat=" ++ Nat.repr rat0.toNat ++ " m4601=" ++ Nat.repr (← seen4601MaskRef.get).toNat)
   let mut reg := reg0
   let mut rej := rej0
   let mut rat := rat0
   let iaApn := if useSlot0 then "fast.t-mobile.com" else "h2g2"
   let isCpAlive : BaseIO Bool := do
-    Hal.dcacheCivac modemIpcShmemBase 64
-    let magic ← Hal.rd32LeMem modemIpcShmemBase
-    let cpAct := ((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x4
-    return cpAct != 0 && magic != 0xDEADDEAD
+    let frq ← Hal.cntfrq
+    let t0 ← Hal.cntpct
+    while true do
+      Hal.dcacheCivac modemIpcShmemBase 64
+      let magic ← Hal.rd32LeMem modemIpcShmemBase
+      if magic == 0xDEADDEAD then return false
+      let cpAct := ((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x4
+      if cpAct != 0 then return true
+      if (← Hal.cntpct) - t0 >= frq then return false
+      Hal.delayMs 5
+    return false
   if reg != 1 && reg != 5 && (← isCpAlive) then
     let (cy0, _) ← sitStep dataCh sitSetRadioPower 0x0428 (ByteArray.mk #[1, 0, 0, 0, 0, 0]) 20000
     Hal.delayMs (if cy0 == 0 then 500 else 1500)
     let (cy1, _) ← sitStep dataCh sitSetAllowedNtw 0x0429 (payLe32 0x00000080) 12000
-    let (cy2, _) ← sitStep dataCh sitSetIaApn 0x042A (payIaApn dataCid 3 3 iaApn) 12000
+    let (cy2, _) ← sitStep dataCh sitSetIaApn 0x042A (payIaApn dataCid 1 1 iaApn) 12000
     let (cy3, _) ← sitStep dataCh sitSetRadioPower 0x042B (ByteArray.mk #[2, 0, 0, 0, 0, 0]) 25000
     Hal.delayMs 500
     let (cy4, _) ← sitStep dataCh sitSetPsService 0x042C (ByteArray.mk #[1]) 8000
@@ -2032,10 +2062,11 @@ def lockAndPowerOff (isQemuVirt : Bool) : BaseIO String := do
   rmnetRef.set {}
   return "MODEM LOCK: OK s2mpu_hsi1=DENY_ALL\n"
 
-def toggleCellular (isQemuVirt : Bool) (scratchBase : UInt64 := 0) : BaseIO String := do
+def toggleCellular (isQemuVirt : Bool) (scratchBase : UInt64 := 0)
+    (logStep : String → BaseIO Unit := fun _ => pure ()) : BaseIO String := do
   let m ← modemRef.get
   if m.cellEn then lockAndPowerOff isQemuVirt
-  else bringUpModem isQemuVirt scratchBase
+  else bringUpModem isQemuVirt scratchBase logStep
 
 def getUiStatus : BaseIO (Bool × Bool × UInt8) := do
   let m ← modemRef.get

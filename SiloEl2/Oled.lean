@@ -344,19 +344,39 @@ def setCameraPrivacyBadge (active : Bool) : BaseIO Unit := do
 
 /-- Draws the immutable EL2 Trusted Top Band strictly inside `y in [0, 176)`. -/
 def drawTrustedTopBar (fb : @& Hal.FbSurface) (boardTag : String) (wifiUp usbUp : Bool) (faults : UInt64)
-    (batPct : UInt32 := 255) (charging : Bool := false) : BaseIO Unit := do
+    (batPct : UInt32 := 255) (charging : Bool := false) (cellUp : Bool := false) : BaseIO Unit := do
   fillRect fb 0 0 fb.width (trustedTopY - 2) colBarBg
   fillRect fb 0 (trustedTopY - 2) fb.width 2 colCyan
   drawString fb 32 32 3 ("SILO EL2 | " ++ boardTag) colWhite colBarBg
   if ← cameraPrivacyRef.get then
     paintCameraPrivacyOnFb fb true
   let netTag := if wifiUp then "WIFI:UP " else "WIFI:-- "
+  let cellTag := if cellUp then "CELL:UP " else ""
   let usbTag := if usbUp then "USB:UP " else "USB:-- "
   let batTag :=
     if batPct <= 100 then
       "BAT:" ++ Nat.repr batPct.toNat ++ (if charging then "%+ " else "% ")
     else "BAT:-- "
-  drawString fb 32 88 2 (netTag ++ usbTag ++ batTag ++ "FAULTS:" ++ Nat.repr faults.toNat) colCyan colBarBg
+  drawString fb 32 88 2 (netTag ++ cellTag ++ usbTag ++ batTag ++ "FAULTS:" ++ Nat.repr faults.toNat) colCyan colBarBg
+  flushRows fb.fbBase fb.stride 0 trustedTopY
+
+/-- Draws a live progress bar strictly inside the EL2 Trusted Top Band (`y in [0, trustedTopY)`). -/
+def drawTrustedProgressBar (fb : @& Hal.FbSurface) (title detail : String) (pct : UInt32) : BaseIO Unit := do
+  if fb.fbBase == 0 || fb.width < 128 || fb.height < trustedTopY then return ()
+  fillRect fb 0 0 fb.width (trustedTopY - 2) colBarBg
+  fillRect fb 0 (trustedTopY - 2) fb.width 2 colCyan
+  drawString fb 32 20 3 (if title.length > 36 then (title.take 36).toString else title) colWhite colBarBg
+  let dTrim := if detail.length > 52 then (detail.take 52).toString else detail
+  drawString fb 32 76 2 dTrim colCyan colBarBg
+  let trackX : UInt32 := 32
+  let trackY : UInt32 := 114
+  let trackW : UInt32 := fb.width - 64
+  let trackH : UInt32 := 18
+  fillRect fb trackX trackY trackW trackH colCardBg
+  let clampedPct : UInt32 := if pct > 100 then 100 else pct
+  let fillW : UInt32 := (trackW * clampedPct) / 100
+  if fillW > 0 then
+    fillRect fb trackX trackY fillW trackH colGreen
   flushRows fb.fbBase fb.stride 0 trustedTopY
 
 /-- Blanks the entire OLED framebuffer to true black for screen sleep / clean power-off. -/

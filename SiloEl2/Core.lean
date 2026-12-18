@@ -272,11 +272,50 @@ private def syncWinnowNetShm (ctx : HwDashCtx) : BaseIO Unit := do
 private def refreshTrustedTopBar (ctx : HwDashCtx) : BaseIO Unit := do
   let w ← ctx.wRef.get
   let st ← ctx.stRef.get
+  let (_, cellUp, _) ← Modem.getUiStatus
   let (batPct, charging, sleeping) ← Power.getBatteryUi
   if !sleeping then
     let wifiUp := w.active && w.dhcpIp != 0
     let usbUp := ctx.usbProbe != 0xDEADFA17
-    Oled.drawTrustedTopBar ctx.fb ctx.boardTag wifiUp usbUp st.faultTotal batPct charging
+    Oled.drawTrustedTopBar ctx.fb ctx.boardTag wifiUp usbUp st.faultTotal batPct charging cellUp
+
+private def strHasSub (s pat : String) : Bool := Id.run do
+  let sb := s.toUTF8
+  let pb := pat.toUTF8
+  if pb.size == 0 || pb.size > sb.size then return false
+  let lim := sb.size - pb.size + 1
+  for i in [:lim] do
+    let mut ok := true
+    for j in [:pb.size] do
+      if sb.get! (i + j) != pb.get! j then
+        ok := false
+        break
+    if ok then return true
+  return false
+
+private def modemProgressFromLog (s : String) : Option (String × UInt32) :=
+  if strHasSub s "pcie_bringup" then some ("PCIE + S2MPU BRING-UP...", 10)
+  else if strHasSub s "st1_start" then some ("STAGE 1 BL1 BOOT...", 18)
+  else if strHasSub s "st2_start" then some ("STAGE 2A PSP BOOT...", 25)
+  else if strHasSub s "udl_st=" then some ("UDL FIRMWARE STREAM...", 45)
+  else if strHasSub s "online_hs" then some ("MODEM ONLINE HANDSHAKE...", 70)
+  else if strHasSub s "settle_13s" then some ("SETTLING BOOT CC (13S)...", 76)
+  else if strHasSub s "cc " then some ("CARRIER CONFIG + RADIO ON...", 82)
+  else if strHasSub s "pre_cyc" then some ("CHECKING PS ATTACH...", 86)
+  else if strHasSub s "cyc1" then some ("RADIO CYCLE + IA APN...", 90)
+  else if strHasSub s "poll " then some ("WAITING FOR LTE ATTACH...", 93)
+  else if strHasSub s "attach " then some ("ATTACH COMPLETE...", 96)
+  else if strHasSub s "pdp " then some ("ACTIVATING PDP DATA...", 98)
+  else none
+
+private def modemOledStep (ctx : HwDashCtx) (s : String) : BaseIO Unit := do
+  match modemProgressFromLog s with
+  | some (label, pct) =>
+    let (_, _, sleeping) ← Power.getBatteryUi
+    if !sleeping then
+      Oled.drawTrustedProgressBar ctx.fb "5G MODEM BRING-UP" label pct
+  | none => pure ()
+  Hal.pumpUsbKeepAlive
 
 private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) :
     BaseIO (UInt64 × UInt64 × UInt64 × UInt64 × UInt64 × UInt64) := do
@@ -462,11 +501,17 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
     let _ ← Beeper.startChatFromEl1Shm ctx.sharedBase ctx.wRef
     return true
   if actId == 4 then
-    let _ ← Modem.toggleCellular ctx.isQemuVirt ctx.scratchBase
+    let (_, _, sleeping) ← Power.getBatteryUi
+    if !sleeping then
+      Oled.drawTrustedProgressBar ctx.fb "5G MODEM BRING-UP" "STARTING 5G MODEM..." 5
+    let _ ← Modem.toggleCellular ctx.isQemuVirt ctx.scratchBase (modemOledStep ctx)
     refreshTrustedTopBar ctx
     return true
   if actId == 5 then
-    let _ ← Modem.bringUpModem ctx.isQemuVirt ctx.scratchBase
+    let (_, _, sleeping) ← Power.getBatteryUi
+    if !sleeping then
+      Oled.drawTrustedProgressBar ctx.fb "5G MODEM BRING-UP" "STARTING 5G MODEM..." 5
+    let _ ← Modem.bringUpModem ctx.isQemuVirt ctx.scratchBase (modemOledStep ctx)
     refreshTrustedTopBar ctx
     return true
   if actId == 6 then
@@ -933,6 +978,11 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
     return msg
   else if c == 0x44 then -- 'D'
     WifiBoot.checkLinkDiag ctx.wRef
+  else if c == 0x64 then -- 'd': disable Wi-Fi in RAM only (for cellular-only failover test)
+    ctx.wRef.set { (← ctx.wRef.get) with active := false, dhcpIp := 0 }
+    WifiBoot.syncEl1WifiShm ctx.sharedBase ctx.wRef
+    refreshTrustedTopBar ctx
+    return "WIFI DOWN: OK (ram-only)\n"
   else if c == 0x42 then -- 'B'
     let msg ← Beeper.syncChats ctx.sharedBase ctx.wRef
     if ← ctx.el1FbViewRef.get then
@@ -941,10 +991,15 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
   else if c == 0x62 then -- 'b'
     Beeper.statusString
   else if c == 0x63 then -- 'c'
-    let logCell : String → BaseIO Unit := fun s =>
-      if ctx.isQemuVirt then pure ()
-      else Usb.usbTxChunked usbArena false (s ++ "\n").toUTF8
+    let logCell : String → BaseIO Unit := fun s => do
+      modemOledStep ctx s
+      if !ctx.isQemuVirt then
+        Usb.usbTxChunked usbArena false (s ++ "\n").toUTF8
+    let (_, _, sleeping) ← Power.getBatteryUi
+    if !sleeping then
+      Oled.drawTrustedProgressBar ctx.fb "5G MODEM BRING-UP" "STARTING 5G MODEM..." 5
     let msg ← Modem.bringUpModem ctx.isQemuVirt ctx.scratchBase logCell
+    refreshTrustedTopBar ctx
     if !ctx.isQemuVirt then
       let hLive ← Hal.heapLive
       let hPeak ← Hal.heapPeak

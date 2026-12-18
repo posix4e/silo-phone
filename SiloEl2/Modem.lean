@@ -1657,8 +1657,7 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
   let (r1_6, _) ← sitStep exynosFmtCh1 sitSetMobileData 0x0417 (ByteArray.mk #[1, 1]) 5000
   let (rpRc, _) ← sitStep exynosFmtCh1 sitSetRadioPower 0x0418 (ByteArray.mk #[2, 0, 0, 0, 0, 0]) 25000
   let (sgcRc, _) ← sitStep exynosFmtCh1 sitOemSetSgcVal 0x0419 ("01".toUTF8) 10000
-  let ccHash ← carrierShaRef.get
-  let (ccRc, ccPay) ← sitStep exynosFmtCh1 sitOemSetCarrierCfg 0x041A (payCarrierManifestFi ccHash) 10000
+  let (ccRc, ccPay) ← sitStep exynosFmtCh1 sitOemSetCarrierCfg 0x041A (payCarrierManifestFi (ByteArray.emptyWithCapacity 0)) 10000
   let s4601a ← fmtDrainInd 400 400
   let s4601b ← fmtDrainInd 400 400
   let s4601c ← fmtDrainInd 400 400
@@ -1669,7 +1668,7 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
   let ccHead := match ccPay with | some p => if p.size > 0 then (p.get! 0).toNat else 255 | none => 255
   let r0Tag := Nat.repr r0_0.toNat ++ "/" ++ Nat.repr r0_1.toNat ++ "/" ++ Nat.repr r0_2.toNat ++ "/" ++ Nat.repr r0_3.toNat ++ "/" ++ Nat.repr r0_4.toNat ++ "/" ++ Nat.repr r0_5.toNat
   let r1Tag := Nat.repr r1_0.toNat ++ "/" ++ Nat.repr r1_1.toNat ++ "/" ++ Nat.repr r1_2.toNat ++ "/" ++ Nat.repr r1_3.toNat ++ "/" ++ Nat.repr uiccRc.toNat ++ "/" ++ Nat.repr r1_5.toNat ++ "/" ++ Nat.repr r1_6.toNat ++ "/" ++ Nat.repr rpRc.toNat ++ "/" ++ Nat.repr sgcRc.toNat ++ "/" ++ Nat.repr ccRc.toNat
-  logStep ("[CELL] cc rtc=" ++ (if rtcOpt.isSome then "1" else "0") ++ " cc_sha=" ++ Nat.repr ccHash.size ++ " r0=" ++ r0Tag ++ " r1=" ++ r1Tag ++ " m=" ++ Nat.repr ccHead ++ " 4601=" ++ (if seen4601 then "1" else "0") ++ "/" ++ Nat.repr (← seen4601MaskRef.get).toNat ++ " cpSt=" ++ Console.hex64Str ccCpSt.toUInt64 ++ " gpa5=" ++ Nat.repr ccGpa5.toNat)
+  logStep ("[CELL] cc rtc=" ++ (if rtcOpt.isSome then "1" else "0") ++ " cc_sha=20(fi) r0=" ++ r0Tag ++ " r1=" ++ r1Tag ++ " m=" ++ Nat.repr ccHead ++ " 4601=" ++ (if seen4601 then "1" else "0") ++ "/" ++ Nat.repr (← seen4601MaskRef.get).toNat ++ " cpSt=" ++ Console.hex64Str ccCpSt.toUInt64 ++ " gpa5=" ++ Nat.repr ccGpa5.toNat)
   -- 8. Allowed Network Type (`0x00000080` LTE) + Auto Network Mode (`0x0704`), avoiding SIM churn if carrier info already arrived
   let (ntwRc, _) ← sitStep exynosFmtCh1 sitSetAllowedNtw 0x041B (payLe32 0x00000080) 6000
   let (nwAutoRc, _) ← sitStep exynosFmtCh1 0x0704 0x041C (ByteArray.emptyWithCapacity 0) 10000
@@ -1729,7 +1728,7 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
     let _ ← sitStep exynosFmtCh0 sitSetMobileData 0x0417 (ByteArray.mk #[1, 1]) 5000
     let _ ← sitStep exynosFmtCh0 sitSetRadioPower 0x0418 (ByteArray.mk #[2, 0, 0, 0, 0, 0]) 25000
     let _ ← sitStep exynosFmtCh0 sitOemSetSgcVal 0x0419 ("01".toUTF8) 10000
-    let _ ← sitStep exynosFmtCh0 sitOemSetCarrierCfg 0x041A (payCarrierManifestFi ccHash) 10000
+    let _ ← sitStep exynosFmtCh0 sitOemSetCarrierCfg 0x041A (payCarrierManifestFi (ByteArray.emptyWithCapacity 0)) 10000
     let _ ← sitStep exynosFmtCh0 sitSetAllowedNtw 0x041B (payLe32 0x00000080) 6000
     let _ ← sitStep exynosFmtCh0 0x0704 0x041C (ByteArray.emptyWithCapacity 0) 10000
   -- 9. PS Reg poll (3 quick pre_cyc polls matching 5c5a853) + Radio cycle (`cyc1` LTE IPv4 `0x00000080` + `cyc2` all-RAT `0x000403FE`)
@@ -1831,6 +1830,12 @@ private def bringUpKomodoLte (ufsArena : @& Hal.UfsDmaArena) (modemALba0 : UInt6
   let sku   : UInt32 := if fdt.cdtValid then fdt.cdtRfSku    else 0
   let rfsub : UInt32 := if fdt.cdtValid then fdt.cdtRfSub    else 0
   let hwCfg := ModemFs.resolveHwCfgMatch plat prod sku rfsub
+  logStep ("[CELL] fdt cdt=" ++ (if fdt.cdtValid then "1" else "0") ++
+    " plat=" ++ Nat.repr plat.toNat ++
+    " prod=" ++ Nat.repr prod.toNat ++
+    " rfid=" ++ Console.hex64Str (if fdt.platRfidValid then fdt.platRfid.toUInt64 else hwCfg.rfid.toUInt64) ++
+    " mflag=" ++ Console.hex64Str (if fdt.modemFlagValid then fdt.modemFlag.toUInt64 else 0) ++
+    " imei_len=" ++ Nat.repr fdt.imei1.size ++ "/" ++ Nat.repr fdt.imei2.size)
   let mut rfRawSz : UInt32 := 0
   let rfPath := if dirPath == "" then hwCfg.rfCfgName else dirPath ++ "/" ++ hwCfg.rfCfgName
   for cand in [rfPath, rfPath ++ ".gz"] do
@@ -1892,9 +1897,8 @@ private def bringUpKomodoLte (ufsArena : @& Hal.UfsDmaArena) (modemALba0 : UInt6
     Hal.dcacheClean modemIpcShmemBase 0x4000
   let rplSz := match udataOpt with | some (_, rf) => rf.size | none => 0
   logStep ("[CELL] f2fs cpsig=" ++ Nat.repr cpsig.size ++ " efs=" ++ (if efsOpt.isSome then "1" else "0") ++ " udata=" ++ Nat.repr rplSz.toNat)
-  let ccHash ← readVendorCarrierSha ufsArena
-  carrierShaRef.set ccHash
-  logStep ("[CELL] cc_sha=" ++ Nat.repr ccHash.size)
+  carrierShaRef.set (ByteArray.emptyWithCapacity 0)
+  logStep "[CELL] cc_sha=20(fi)"
   -- 4. Pre-load modem.bin inode & stream UDL stages [1..10, 15]
   if (← Ext4.prepareInodeFast false ufsArena 0 modemALba0 sb binIno modemExt4WorkPa).isNone then
     return (3, simEseReady, {}, "udl=no_bin_inode")
@@ -1921,30 +1925,37 @@ private def bringUpKomodoLte (ufsArena : @& Hal.UfsDmaArena) (modemALba0 : UInt6
     return (4, simEseReady, {}, "cp_drop_after_settle")
   sitBringUpKomodo logStep rfRawSz
 
-def bringUpModem (isQemuVirt : Bool) (scratchBase : UInt64 := 0)
-    (logStep : String → BaseIO Unit := fun _ => pure ()) : BaseIO String := do
-  if isQemuVirt then
-    return "MODEM UP: QEMU skipped\n"
-  let isStallion ← isStallionRef.get
-  let mPrev ← modemRef.get
-  if !isStallion && mPrev.fwStage >= 4 then
-    Hal.dcacheCivac modemIpcShmemBase 64
-    let magic ← Hal.rd32LeMem modemIpcShmemBase
-    let cpAct := ((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x4
-    if magic == 0x000000AA && cpAct != 0 then
-      logStep "[CELL] already_online"
-      let (fwSt, simSt, rmState, lteDiag) ← sitBringUpKomodo logStep 3309444
-      modemRef.set { mPrev with simStatus := simSt, fwStage := fwSt }
-      rmnetRef.set rmState
-      return "MODEM UP: OK already_online fw=" ++ Nat.repr fwSt.toNat ++
-        " sim=" ++ simStatusStr simSt ++ " " ++ lteDiag ++ "\n"
+private def readPersistCpsha (ufsArena : @& Hal.UfsDmaArena) : BaseIO ByteArray := do
+  match ← Ufs.findGptPartition false ufsArena "persist" with
+  | some (pLba, _) =>
+    match ← ModemFs.f2fsMount false ufsArena pLba with
+    | some fs =>
+      match ← ModemFs.f2fsFindInDir false ufsArena fs fs.rootIno "modem" true with
+      | some md =>
+        match ← ModemFs.f2fsFindInDir false ufsArena fs md.ino "cpsha" false with
+        | some cf =>
+          let raw ← ModemFs.f2fsReadBytes false ufsArena fs cf 0 64
+          let mut n := raw.size
+          while n > 0 && (raw.get! (n - 1) == 10 || raw.get! (n - 1) == 13) do n := n - 1
+          return extractBytes raw 0 n
+        | none => return ByteArray.emptyWithCapacity 0
+      | none => return ByteArray.emptyWithCapacity 0
+    | none => return ByteArray.emptyWithCapacity 0
+  | none => return ByteArray.emptyWithCapacity 0
+
+private def bringUpModemOnce (isStallion : Bool) (scratchBase : UInt64)
+    (logStep : String → BaseIO Unit) : BaseIO (Bool × String) := do
+  let lba ← findModemAPartitionLba scratchBase
+  let ufsArena := Hal.mkUfsDmaArena 0x84400000
   logStep "[CELL] s2mpu_deny"
   let _ ← ModemPcie.modemS2mpuCage modemDmaBase 0x200000 0
   if !isStallion then
+    ModemPcie.powerOffS5400
+    let cpsigPre ← if lba != 0 then readPersistCpsha ufsArena else pure (ByteArray.emptyWithCapacity 0)
     Hal.memzero modemDmaBase 0x1000
     Hal.dcacheClean modemDmaBase 0x1000
-    logStep "[CELL] shmem_init"
-    initShmemIpc (ByteArray.emptyWithCapacity 0)
+    logStep ("[CELL] shmem_init cpsig=" ++ Nat.repr cpsigPre.size)
+    initShmemIpc cpsigPre
   logStep "[CELL] pcie_bringup"
   let pcieW ← ModemPcie.modemPcie0Bringup 1
   let epW ← ModemPcie.modemPcie0ProbeEp
@@ -1960,23 +1971,21 @@ def bringUpModem (isQemuVirt : Bool) (scratchBase : UInt64 := 0)
       cellEn := false, powered := false, pcieUp := false, s2mpuMode := 1,
       simStatus := simSt0, pcieWord := pcieW, epWord := epW, vidDid := vidDid,
       simDetWord := simW, fwStage := 0 }
-    return "MODEM UP: ERR pcie=" ++ Console.hex64Str pcieW ++
+    return (false, "MODEM UP: ERR pcie=" ++ Console.hex64Str pcieW ++
       " ep=" ++ Console.hex64Str epW ++
       " vid=" ++ Console.hex64Str vidDid.toUInt64 ++
-      " sim=" ++ simStatusStr simSt0 ++ "(" ++ Console.hex64Str simW ++ ")\n"
+      " sim=" ++ simStatusStr simSt0 ++ "(" ++ Console.hex64Str simW ++ ")\n")
 
   logStep "[CELL] smpt_cage"
+  let barW ← ModemPcie.modemPcie0EnumBars
   populateSmptTables
   let cageW ← ModemPcie.modemS2mpuCageDual modemDmaBase 0x200000 modemSmpt0Pa modemShmemGb3Base 0x3000000 modemSmpt1Pa
-  let barW ← ModemPcie.modemPcie0EnumBars
   Hal.memzero modemDmaBase 0x10000
   Hal.dcacheCivac modemDmaBase 0x10000
   let shmW ← ModemPcie.modemSetupInboundShmem modemDmaBase modemDmaBase 0x200000
   let brW ← ModemPcie.modemProbeBootrom
   logStep ("[CELL] cage=" ++ Console.hex64Str cageW ++ " bar=" ++ Console.hex64Str barW)
 
-  let lba ← findModemAPartitionLba scratchBase
-  let ufsArena := Hal.mkUfsDmaArena 0x84400000
   let mut binIno : UInt64 := 0
   let mut binSz  : UInt64 := 0
   let mut toc    : ModemToc := {}
@@ -2029,7 +2038,7 @@ def bringUpModem (isQemuVirt : Bool) (scratchBase : UInt64 := 0)
     simDetWord := simW, modemALba := lba, modemBinIno := binIno, modemBinSz := binSz,
     toc := toc, fwStage := fwSt }
   rmnetRef.set rmState
-  return "MODEM UP: OK vid=" ++ Console.hex64Str vidDid.toUInt64 ++
+  let msg := "MODEM UP: OK vid=" ++ Console.hex64Str vidDid.toUInt64 ++
     " pcie=" ++ Console.hex64Str pcieW ++
     " bar=" ++ Console.hex64Str barW ++
     " st1=" ++ Console.hex64Str st1W ++
@@ -2040,6 +2049,7 @@ def bringUpModem (isQemuVirt : Bool) (scratchBase : UInt64 := 0)
     " sim=" ++ simStatusStr simSt ++
     (if lteDiag != "" then " " ++ lteDiag else "") ++
     " flt=" ++ Console.hex64Str flt.toUInt64 ++ "\n"
+  return (rmState.up, msg)
 where
   populateSmptTables : BaseIO Unit := do
     for w in [:2048] do
@@ -2049,6 +2059,34 @@ where
       Hal.wr32LeMem (modemSmpt1Pa + w.toUInt64 * 4) w1.toUInt32
     Hal.dcacheClean modemSmpt0Pa 8192
     Hal.dcacheClean modemSmpt1Pa 8192
+
+def bringUpModem (isQemuVirt : Bool) (scratchBase : UInt64 := 0)
+    (logStep : String → BaseIO Unit := fun _ => pure ()) : BaseIO String := do
+  if isQemuVirt then
+    return "MODEM UP: QEMU skipped\n"
+  let isStallion ← isStallionRef.get
+  let mPrev ← modemRef.get
+  if !isStallion && mPrev.fwStage >= 4 then
+    Hal.dcacheCivac modemIpcShmemBase 64
+    let magic ← Hal.rd32LeMem modemIpcShmemBase
+    let cpAct := ((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x4
+    if magic == 0x000000AA && cpAct != 0 then
+      logStep "[CELL] already_online"
+      let (fwSt, simSt, rmState, lteDiag) ← sitBringUpKomodo logStep 3309444
+      modemRef.set { mPrev with simStatus := simSt, fwStage := fwSt }
+      rmnetRef.set rmState
+      return "MODEM UP: OK already_online fw=" ++ Nat.repr fwSt.toNat ++
+        " sim=" ++ simStatusStr simSt ++ " " ++ lteDiag ++ "\n"
+  let (up1, msg1) ← bringUpModemOnce isStallion scratchBase logStep
+  if !isStallion && !up1 then
+    let cpAct := ((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x4
+    if cpAct == 0 then
+      logStep "[CELL] retry 1/1 after cp_drop"
+      ModemPcie.powerOffS5400
+      Hal.delayMs 2000
+      let (_, msg2) ← bringUpModemOnce isStallion scratchBase logStep
+      return msg2
+  return msg1
 
 def lockAndPowerOff (isQemuVirt : Bool) : BaseIO String := do
   if !isQemuVirt then

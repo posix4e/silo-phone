@@ -1710,7 +1710,7 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
     let _ ← sitStep exynosFmtCh0 sitSetAllowedNtw 0x041B (payLe32 0x00000080) 6000
     let _ ← sitStep exynosFmtCh0 0x0704 0x041C (ByteArray.emptyWithCapacity 0) 10000
   -- 9. PS Reg poll + Radio cycle (`cyc1` LTE `0x00000080` + `cyc2` all-RAT `0x000403FE`)
-  let (reg0, rej0, rat0) ← pollAttachLoop logStep dataCh 0x0420 5 0 0 0
+  let (reg0, rej0, rat0) ← pollAttachLoop logStep dataCh 0x0420 20 0 0 0
   logStep ("[CELL] pre_cyc reg=" ++ Nat.repr reg0.toNat ++ " rej=" ++ Nat.repr rej0.toNat ++ " rat=" ++ Nat.repr rat0.toNat ++ " m4601=" ++ Nat.repr (← seen4601MaskRef.get).toNat)
   let mut reg := reg0
   let mut rej := rej0
@@ -1725,7 +1725,7 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
     let (cy0, _) ← sitStep dataCh sitSetRadioPower 0x0428 (ByteArray.mk #[1, 0, 0, 0, 0, 0]) 20000
     Hal.delayMs (if cy0 == 0 then 500 else 1500)
     let (cy1, _) ← sitStep dataCh sitSetAllowedNtw 0x0429 (payLe32 0x00000080) 12000
-    let (cy2, _) ← sitStep dataCh sitSetIaApn 0x042A (payIaApn dataCid 1 1 iaApn) 12000
+    let (cy2, _) ← sitStep dataCh sitSetIaApn 0x042A (payIaApn dataCid 3 3 iaApn) 12000
     let (cy3, _) ← sitStep dataCh sitSetRadioPower 0x042B (ByteArray.mk #[2, 0, 0, 0, 0, 0]) 25000
     Hal.delayMs 500
     let (cy4, _) ← sitStep dataCh sitSetPsService 0x042C (ByteArray.mk #[1]) 8000
@@ -1733,11 +1733,12 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
     let (r', rj', rt') ← pollAttachLoop logStep dataCh 0x0430 25 reg rej rat
     reg := r'; rej := rj'; rat := rt'
     if reg != 1 && reg != 5 && (← isCpAlive) then
+      let iaApn2 := if iaApn == "h2g2" then "fast.t-mobile.com" else "h2g2"
       let (d0, _) ← sitStep dataCh sitSetRadioPower 0x0440 (ByteArray.mk #[1, 0, 0, 0, 0, 0]) 15000
       Hal.delayMs (if d0 == 0 then 500 else 1500)
       let (d1, _) ← sitStep dataCh sitSetAllowedNtw 0x0441 (payLe32 0x000403FE) 12000
-      let (d2, _) ← sitStep dataCh sitSetDataProfile 0x044F (payDataProfile iaApn 0 3 3) 8000
-      let (d3, _) ← sitStep dataCh sitSetIaApn 0x0442 (payIaApn dataCid 3 3 iaApn) 12000
+      let (d2, _) ← sitStep dataCh sitSetDataProfile 0x044F (payDataProfile iaApn2 0 3 3) 8000
+      let (d3, _) ← sitStep dataCh sitSetIaApn 0x0442 (payIaApn dataCid 3 3 iaApn2) 12000
       let (d4, _) ← sitStep dataCh sitSetRadioPower 0x0443 (ByteArray.mk #[2, 0, 0, 0, 0, 0]) 25000
       Hal.delayMs 500
       let (d5, _) ← sitStep dataCh sitSetPsService 0x0444 (ByteArray.mk #[1]) 8000

@@ -911,8 +911,6 @@ private def handlePowerSleepToggle (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouch
       Oled.drawBootDashboard ctx.fb ctx.boardTag ctx.pinGateOk true ctx.ufsCap ctx.pcieWord ctx.touchWord ctx.usbProbe "SILO EL2 WAKE"
   return "SLEEP=" ++ (if sleeping then "1" else "0") ++ " idle=evnt_wfe\n"
 
-initialize postModemTraceRef : IO.Ref Bool ← IO.mkRef false
-
 private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     (usbArena : @& Hal.UsbDmaArena) (touchCrcMode : UInt64) (touchOnline : Bool) (c : UInt8) : BaseIO String := do
   if c == 0x4D then -- 'M'
@@ -952,7 +950,6 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
       let hPeak ← Hal.heapPeak
       let s2h2 ← Hal.probeRd32 0x131F2000
       logCell ("[CELL] post_c heap=" ++ Nat.repr hLive.toNat ++ "/" ++ Nat.repr hPeak.toNat ++ " s2h2=" ++ Console.hex64Str s2h2.toUInt64)
-      postModemTraceRef.set true
     if ← ctx.el1FbViewRef.get then
       let _ ← runEl1FbInteractiveStep ctx 0 0 0
     return msg
@@ -1158,13 +1155,8 @@ private partial def runHwInteractiveLoop
   let stNow ← ctx.stRef.get
   Usb.pollConsoleOnce usbArena false ctx.isStallion ctx.scratchBase stNow.faultTotal ctx.guestBase
     onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd CrashDump.triggerFatalPanic onMailVaultCfg onEl1Key
-  let tracePostC ← postModemTraceRef.swap false
-  let tr := fun (s : String) =>
-    if tracePostC then Usb.usbTxChunked usbArena false ("[POST_C] " ++ s ++ "\n").toUTF8
-    else pure ()
   let wNow ← ctx.wRef.get
   CapBroker.pumpAudioIfActive
-  tr "1_wifi"
   if wNow.active && wNow.booted then
     WifiKexec.pollWifiDevOnce ctx.wRef ctx.stRef (fun eth => do
       VoiceCall.onRxEth ctx.wRef ctx.isStallion eth
@@ -1178,19 +1170,15 @@ private partial def runHwInteractiveLoop
         Beeper.onRxEth ctx.wRef eth
       | none => pure ()
     | none => pure ()
-  tr "2_vc"
   let (vcDirty, vcAutoSw) ← VoiceCall.tick ctx.wRef ctx.isStallion
   let usbConfigured ← Usb.isUsbConfigured usbArena
   let canBeeperBg := (pollTick >= 200 || usbConfigured) &&
     ((wNow.active && wNow.dhcpIp != 0) || (← Modem.isRmnetReady)) &&
     (← VoiceCall.getCallState) == 0 && !(← ctx.lastTouchDownRef.get) && !(← Camera.isViewfinderOpen)
-  tr "3_bp"
   let (bpDirty, bpNewNotif, bpClearNotif) ← Beeper.tick ctx.sharedBase ctx.wRef canBeeperBg
-  tr "4_pwr"
   let nowMs ← Hal.timeMs
   let batChanged ← Power.pollTelemetry false nowMs
   let btnAct ← Power.pollButtons false nowMs
-  tr "5_done"
   if btnAct.powerOff then
     if ← Camera.isViewfinderOpen then
       Camera.stopPipeline

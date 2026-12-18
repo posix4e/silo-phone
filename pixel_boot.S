@@ -1226,6 +1226,58 @@ el2_hal_embed_media_end:
     add  x0, x0, :lo12:silo_embedded_media_end
     ret
 
+.section .text.el2_embed_phone, "ax"
+.globl el2_hal_embed_phone_start
+el2_hal_embed_phone_start:
+    adrp x0, silo_embedded_phone_start
+    add  x0, x0, :lo12:silo_embedded_phone_start
+    ret
+
+.globl el2_hal_embed_phone_end
+el2_hal_embed_phone_end:
+    adrp x0, silo_embedded_phone_end
+    add  x0, x0, :lo12:silo_embedded_phone_end
+    ret
+
+.section .text.el2_embed_beeper, "ax"
+.globl el2_hal_embed_beeper_start
+el2_hal_embed_beeper_start:
+    adrp x0, silo_embedded_beeper_start
+    add  x0, x0, :lo12:silo_embedded_beeper_start
+    ret
+
+.globl el2_hal_embed_beeper_end
+el2_hal_embed_beeper_end:
+    adrp x0, silo_embedded_beeper_end
+    add  x0, x0, :lo12:silo_embedded_beeper_end
+    ret
+
+.section .text.el2_embed_vault, "ax"
+.globl el2_hal_embed_vault_start
+el2_hal_embed_vault_start:
+    adrp x0, silo_embedded_vault_start
+    add  x0, x0, :lo12:silo_embedded_vault_start
+    ret
+
+.globl el2_hal_embed_vault_end
+el2_hal_embed_vault_end:
+    adrp x0, silo_embedded_vault_end
+    add  x0, x0, :lo12:silo_embedded_vault_end
+    ret
+
+.section .text.el2_embed_settings, "ax"
+.globl el2_hal_embed_settings_start
+el2_hal_embed_settings_start:
+    adrp x0, silo_embedded_settings_start
+    add  x0, x0, :lo12:silo_embedded_settings_start
+    ret
+
+.globl el2_hal_embed_settings_end
+el2_hal_embed_settings_end:
+    adrp x0, silo_embedded_settings_end
+    add  x0, x0, :lo12:silo_embedded_settings_end
+    ret
+
 .section .rodata.embed_el1, "a"
 .balign 64
 .globl silo_embedded_el1_start
@@ -1295,3 +1347,43 @@ silo_embedded_media_start:
     .incbin SILO_EMBED_MEDIA_IMG
 #endif
 silo_embedded_media_end:
+
+.section .rodata.embed_phone, "a"
+.balign 64
+.globl silo_embedded_phone_start
+.globl silo_embedded_phone_end
+silo_embedded_phone_start:
+#ifdef SILO_EMBED_PHONE_IMG
+    .incbin SILO_EMBED_PHONE_IMG
+#endif
+silo_embedded_phone_end:
+
+.section .rodata.embed_beeper, "a"
+.balign 64
+.globl silo_embedded_beeper_start
+.globl silo_embedded_beeper_end
+silo_embedded_beeper_start:
+#ifdef SILO_EMBED_BEEPER_IMG
+    .incbin SILO_EMBED_BEEPER_IMG
+#endif
+silo_embedded_beeper_end:
+
+.section .rodata.embed_vault, "a"
+.balign 64
+.globl silo_embedded_vault_start
+.globl silo_embedded_vault_end
+silo_embedded_vault_start:
+#ifdef SILO_EMBED_VAULT_IMG
+    .incbin SILO_EMBED_VAULT_IMG
+#endif
+silo_embedded_vault_end:
+
+.section .rodata.embed_settings, "a"
+.balign 64
+.globl silo_embedded_settings_start
+.globl silo_embedded_settings_end
+silo_embedded_settings_start:
+#ifdef SILO_EMBED_SETTINGS_IMG
+    .incbin SILO_EMBED_SETTINGS_IMG
+#endif
+silo_embedded_settings_end:

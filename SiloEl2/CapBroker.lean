@@ -68,6 +68,10 @@ private def slotOffCapId : UInt64 := 8
 private def slotOffJson  : UInt64 := 64
 
 def winnowTagMagic    : UInt64 := 0x3130574F4E4E4957 -- "WINNOW01" LE
+def phoneTagMagic     : UInt64 := 0x3130454E4F485053 -- "SPHONE01" LE
+def beeperTagMagic    : UInt64 := 0x3130524550454542 -- "BEEPER01" LE
+def vaultTagMagic     : UInt64 := 0x3130544C55415653 -- "SVAULT01" LE
+def settingsTagMagic  : UInt64 := 0x3130305454455353 -- "SSETT001" LE
 def winnowEl1SpOff    : UInt64 := 0x00500000
 def silophoneEl1SpOff : UInt64 := 0x00300000
 def winnowEl1Max      : UInt64 := 0x00380000
@@ -361,12 +365,28 @@ private def builtinPolicies : List AppPolicy :=
         ((1 : UInt64) <<< 7) ||| ((1 : UInt64) <<< 8) |||
         ((1 : UInt64) <<< 9) ||| ((1 : UInt64) <<< 12)
       httpOrigins := [] }
+  , { appId := "dev.silo.launcher"
+      allowedCapMask64 :=
+        ((1 : UInt64) <<< 8) ||| ((1 : UInt64) <<< 9) ||| ((1 : UInt64) <<< 12)
+      httpOrigins := [] }
   , { appId := "dev.silo.phone"
       allowedCapMask64 :=
-        ((1 : UInt64) <<< 0) ||| ((1 : UInt64) <<< 2) |||
-        ((1 : UInt64) <<< 6) ||| ((1 : UInt64) <<< 7) |||
-        ((1 : UInt64) <<< 8) ||| ((1 : UInt64) <<< 10) |||
-        ((1 : UInt64) <<< 11) ||| ((1 : UInt64) <<< 12)
+        ((1 : UInt64) <<< 8) ||| ((1 : UInt64) <<< 9) |||
+        ((1 : UInt64) <<< 10) ||| ((1 : UInt64) <<< 12)
+      httpOrigins := [] }
+  , { appId := "dev.silo.beeper"
+      allowedCapMask64 :=
+        ((1 : UInt64) <<< 2) ||| ((1 : UInt64) <<< 4) ||| ((1 : UInt64) <<< 5) |||
+        ((1 : UInt64) <<< 8) ||| ((1 : UInt64) <<< 9) ||| ((1 : UInt64) <<< 12)
+      httpOrigins := [] }
+  , { appId := "dev.silo.vault"
+      allowedCapMask64 :=
+        ((1 : UInt64) <<< 8) ||| ((1 : UInt64) <<< 9) ||| ((1 : UInt64) <<< 12)
+      httpOrigins := [] }
+  , { appId := "dev.silo.settings"
+      allowedCapMask64 :=
+        ((1 : UInt64) <<< 6) ||| ((1 : UInt64) <<< 8) |||
+        ((1 : UInt64) <<< 9) ||| ((1 : UInt64) <<< 12)
       httpOrigins := [] }
   , { appId := "dev.silo.netguest"
       allowedCapMask64 := ((1 : UInt64) <<< 7) ||| ((1 : UInt64) <<< 8) ||| ((1 : UInt64) <<< 9)
@@ -682,6 +702,12 @@ def wipeTransientShm (sharedBase : UInt64) : BaseIO Unit := do
   if sharedBase == 0 then return ()
   Hal.memzero (sharedBase + 512) 512
   Hal.dcacheCivac sharedBase 1024
+  -- Scrub Wi-Fi AP/PSK SHM (1024..1792) while preserving 0x0800 ("LNUK0001") & 0x1000 (Touch ring)
+  Hal.memzero (sharedBase + 1024) 768
+  Hal.dcacheCivac (sharedBase + 1024) 768
+  -- Scrub Beeper chat/message SHM & compose request (0x2000..0x4000)
+  Hal.memzero (sharedBase + 0x2000) 0x2000
+  Hal.dcacheCivac (sharedBase + 0x2000) 0x2000
   Hal.memzero (sharedBase + capReqRingOff) jsonRingTotalBytes
   Hal.dcacheCivac (sharedBase + capReqRingOff) jsonRingTotalBytes
   Hal.memzero (sharedBase + capRespRingOff) jsonRingTotalBytes

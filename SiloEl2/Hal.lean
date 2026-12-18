@@ -138,6 +138,14 @@ namespace Hal
 @[extern "el2_hal_embed_modem_end"]     opaque embedModemEnd    : BaseIO UInt64
 @[extern "el2_hal_embed_media_start"]   opaque embedMediaStart  : BaseIO UInt64
 @[extern "el2_hal_embed_media_end"]     opaque embedMediaEnd    : BaseIO UInt64
+@[extern "el2_hal_embed_phone_start"]   opaque embedPhoneStart  : BaseIO UInt64
+@[extern "el2_hal_embed_phone_end"]     opaque embedPhoneEnd    : BaseIO UInt64
+@[extern "el2_hal_embed_beeper_start"]  opaque embedBeeperStart : BaseIO UInt64
+@[extern "el2_hal_embed_beeper_end"]    opaque embedBeeperEnd   : BaseIO UInt64
+@[extern "el2_hal_embed_vault_start"]   opaque embedVaultStart  : BaseIO UInt64
+@[extern "el2_hal_embed_vault_end"]     opaque embedVaultEnd    : BaseIO UInt64
+@[extern "el2_hal_embed_settings_start"] opaque embedSettingsStart : BaseIO UInt64
+@[extern "el2_hal_embed_settings_end"]   opaque embedSettingsEnd   : BaseIO UInt64
 @[extern "el2_mark_lean_ready"]        opaque markLeanReady    : BaseIO UInt64
 @[extern "el2_debug_trigger_udf"]      opaque triggerFatalUdf  : BaseIO Unit
 @[extern "el2_hal_idle_wait"]          opaque idleWait         (ticks : UInt64) : BaseIO Unit

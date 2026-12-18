@@ -1161,6 +1161,10 @@ private partial def runHwInteractiveLoop
     WifiKexec.pollWifiDevOnce ctx.wRef ctx.stRef (fun eth => do
       VoiceCall.onRxEth ctx.wRef ctx.isStallion eth
       Beeper.onRxEth ctx.wRef eth)
+  else if wNow.booted then
+    let _ ← WifiKexec.drainTxCmpl ctx.wRef
+    for _ in [:4] do
+      if (← WifiKexec.pollRxEth ctx.wRef).isNone then break
   if ← Modem.isRmnetReady then
     match ← Modem.rmnetPollRxIpPacket false with
     | some ipv4 =>
@@ -1738,6 +1742,8 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     SecElem.enableSlowHwSeed
     if usbProbe != 0xDEADFA17 then
       let _ ← settleUsbEnum usbArena ((← Hal.timeMs) + 4000)
+    if bootEl1FbOk then
+      let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
     match ← NvConfig.loadFromUfs scratchBase with
     | some nvCfg =>
       let (lk, ap, we, _) ← NvConfig.applyToRuntime scratchBase sharedBase isStallion wRef stRef nvCfg

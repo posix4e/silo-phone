@@ -767,7 +767,7 @@ def pumpL2Once (wRef : IO.Ref WdevState) (stRef : IO.Ref Stage2.TrapState) (pump
   let w ← wRef.get
   if !w.active || !w.booted then return ()
   let st ← stRef.get
-  if st.sharedBase == 0 then return ()
+  if st.isQemuVirt || st.sharedBase == 0 then return ()
   let mut sent : Nat := 0
   for _ in [:16] do
     match ← l2PopTx st.sharedBase with

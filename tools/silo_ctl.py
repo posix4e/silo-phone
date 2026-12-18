@@ -15,6 +15,8 @@ USB-C & Wi-Fi commands (`--wifi <ip>` / `--wifi-env <path>` / `SILO_WIFI_IP` + `
   kexec [Image] [el1_fb.img]  Upload ARM64 EL2 kernel (+ optional EL1 FB) over Wi-Fi and warm kexec!
   tap-el1 <x> <y>    Send live tap ("GT" over USB, `SDV1` over Wi-Fi) to interactive EL1 SiloPhone UI.
   scroll-el1 <dy>    Send live scroll ("GS" over USB, `SDV1` over Wi-Fi) to interactive EL1 SiloPhone UI.
+  home               Send 'H' (Vol-Up Home / exit viewfinder to Home Launcher).
+  --qemu <sock>      Connect to interactive QEMU PL011 socket (`unix:/path` or `tcp:host:port`).
   --board <stallion|komodo>  Select USB PID (`stallion`=0x5111, `komodo`=0x5110).
   --pid <hex>        Override USB PID explicitly (e.g. `0x5111`).
   --self-test        Offline unit test for SILOEL1F, FNV-1a64, 512 B, GT/GS, SDV1, GR/PNG, and symbolize.
@@ -62,28 +64,111 @@ DEFAULT_IMG = os.path.normpath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "build", "silo-pixel-boot.img")
 )
 
-lib = ctypes.CDLL("/opt/homebrew/lib/libusb-1.0.dylib")
-lib.libusb_init.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
-lib.libusb_exit.argtypes = [ctypes.c_void_p]
-lib.libusb_open_device_with_vid_pid.restype = ctypes.c_void_p
-lib.libusb_open_device_with_vid_pid.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16]
-lib.libusb_claim_interface.argtypes = [ctypes.c_void_p, ctypes.c_int]
-lib.libusb_release_interface.argtypes = [ctypes.c_void_p, ctypes.c_int]
-lib.libusb_close.argtypes = [ctypes.c_void_p]
-lib.libusb_bulk_transfer.argtypes = [
+QEMU_SOCK = os.environ.get("SILO_QEMU_SOCK", "").strip()
+lib_real = ctypes.CDLL("/opt/homebrew/lib/libusb-1.0.dylib")
+lib_real.libusb_init.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+lib_real.libusb_exit.argtypes = [ctypes.c_void_p]
+lib_real.libusb_open_device_with_vid_pid.restype = ctypes.c_void_p
+lib_real.libusb_open_device_with_vid_pid.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_uint16]
+lib_real.libusb_claim_interface.argtypes = [ctypes.c_void_p, ctypes.c_int]
+lib_real.libusb_release_interface.argtypes = [ctypes.c_void_p, ctypes.c_int]
+lib_real.libusb_close.argtypes = [ctypes.c_void_p]
+lib_real.libusb_bulk_transfer.argtypes = [
     ctypes.c_void_p, ctypes.c_ubyte, ctypes.c_void_p, ctypes.c_int,
     ctypes.POINTER(ctypes.c_int), ctypes.c_uint,
 ]
 
 
+class _QemuSockHandle:
+    def __init__(self, sock):
+        self.sock = sock
+
+
+class _LibProxy:
+    def __getattr__(self, name):
+        return getattr(lib_real, name)
+
+    def libusb_release_interface(self, h, iface):
+        if isinstance(h, _QemuSockHandle):
+            return 0
+        return lib_real.libusb_release_interface(h, iface)
+
+    def libusb_close(self, h):
+        if isinstance(h, _QemuSockHandle):
+            try:
+                h.sock.close()
+            except OSError:
+                pass
+            return
+        lib_real.libusb_close(h)
+
+    def libusb_bulk_transfer(self, h, ep, buf_ptr, length, transferred_ptr, timeout_ms):
+        if not isinstance(h, _QemuSockHandle):
+            return lib_real.libusb_bulk_transfer(h, ep, buf_ptr, length, transferred_ptr, timeout_ms)
+        if ep == 0x01:
+            data = ctypes.string_at(buf_ptr, length)
+            h.sock.settimeout(max(0.05, timeout_ms / 1000.0))
+            try:
+                h.sock.sendall(data)
+            except (TimeoutError, socket.timeout):
+                transferred_ptr._obj.value = 0
+                return -7
+            except OSError:
+                transferred_ptr._obj.value = 0
+                return -1
+            transferred_ptr._obj.value = len(data)
+            return 0
+        else:
+            h.sock.settimeout(max(0.005, timeout_ms / 1000.0))
+            try:
+                chunk = h.sock.recv(length)
+            except (TimeoutError, socket.timeout):
+                transferred_ptr._obj.value = 0
+                return -7
+            except OSError:
+                transferred_ptr._obj.value = 0
+                return -1
+            if not chunk:
+                transferred_ptr._obj.value = 0
+                return -1
+            ctypes.memmove(buf_ptr, chunk, len(chunk))
+            transferred_ptr._obj.value = len(chunk)
+            return 0
+
+
+lib = _LibProxy()
+
+
+def _connect_qemu_sock(spec: str, timeout_s=10.0):
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout_s:
+        try:
+            if spec.startswith("tcp:"):
+                host_port = spec[4:]
+                host, _, port_s = host_port.rpartition(":")
+                s = socket.create_connection((host or "127.0.0.1", int(port_s)), timeout=1.0)
+            else:
+                path = spec[5:] if spec.startswith("unix:") else spec
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(1.0)
+                s.connect(path)
+            return _QemuSockHandle(s)
+        except OSError:
+            time.sleep(0.1)
+    return None
+
+
 def open_silo(ctx, timeout_s=30.0):
     t0 = time.time()
+    if QEMU_SOCK:
+        qh = _connect_qemu_sock(QEMU_SOCK, timeout_s)
+        return qh, time.time() - t0
     while time.time() - t0 < timeout_s:
-        h = lib.libusb_open_device_with_vid_pid(ctx, VID, PID)
+        h = lib_real.libusb_open_device_with_vid_pid(ctx, VID, PID)
         if h:
-            if lib.libusb_claim_interface(h, 0) == 0:
+            if lib_real.libusb_claim_interface(h, 0) == 0:
                 return h, time.time() - t0
-            lib.libusb_close(h)
+            lib_real.libusb_close(h)
         time.sleep(0.25)
     return None, time.time() - t0
 
@@ -298,12 +383,19 @@ def capture_screenshot(h, scale: int = 2, timeout_s: float = 20.0):
         if r == 0 and got.value > 0:
             out.extend(bytes(rx_buf[:got.value]))
             if expected_total is None and len(out) >= SILOFB_HDR_SIZE:
-                magic, w, hh, sc, fmt, _, byte_len = struct.unpack_from(SILOFB_HDR_FMT, out, 0)
-                if magic != SILOFB_MAGIC:
-                    raise RuntimeError(f"Unexpected GR magic: {bytes(out[:8])!r}")
-                if w == 0 or hh == 0:
-                    raise RuntimeError(f"Device reported empty OLED surface ({w}x{hh})")
-                expected_total = SILOFB_HDR_SIZE + byte_len
+                if not out.startswith(SILOFB_MAGIC):
+                    idx = out.find(SILOFB_MAGIC)
+                    if idx > 0:
+                        del out[:idx]
+                if len(out) >= SILOFB_HDR_SIZE:
+                    magic, w, hh, sc, fmt, _, byte_len = struct.unpack_from(SILOFB_HDR_FMT, out, 0)
+                    if magic != SILOFB_MAGIC:
+                        if isinstance(h, _QemuSockHandle) and len(out) < 8192:
+                            continue
+                        raise RuntimeError(f"Unexpected GR magic: {bytes(out[:8])!r}")
+                    if w == 0 or hh == 0:
+                        raise RuntimeError(f"Device reported empty OLED surface ({w}x{hh})")
+                    expected_total = SILOFB_HDR_SIZE + byte_len
             if expected_total is not None and len(out) >= expected_total:
                 break
         elif expected_total is not None and len(out) >= expected_total:
@@ -547,7 +639,7 @@ def run_wifi_cli(client: SiloWifiClient, cmd: str, args: list[str]) -> int:
         fl, _, _, rpay = client.rpc(WDEV_CMD_TAP_EL1, x, y, timeout_s=4.0, retries=2)
         txt = rpay.decode("utf-8", "replace")
         sys.stdout.write(txt if txt.endswith("\n") else txt + "\n")
-        return 0 if (fl == 1 and "EL1 FB TAP: x=" in txt) else 1
+        return 0 if (fl == 1 and ("EL1 FB TAP: x=" in txt or "CAM TAP: x=" in txt)) else 1
     elif cmd == "scroll-el1":
         if len(args) < 1:
             print("Usage: silo_ctl.py --wifi ... scroll-el1 <dy>", file=sys.stderr)
@@ -783,7 +875,7 @@ def load_el1_fb(h, img_path: str) -> int:
 
 
 def main():
-    global PID
+    global PID, QEMU_SOCK
     argv = sys.argv[1:]
     wifi_ip = os.environ.get("SILO_WIFI_IP", "").strip()
     wifi_port = int(os.environ.get("SILO_WIFI_PORT", str(SDV1_DEFAULT_PORT)), 0)
@@ -807,6 +899,9 @@ def main():
             i += 2
         elif tok == "--pid" and i + 1 < len(argv):
             cli_pid = argv[i + 1]
+            i += 2
+        elif tok == "--qemu" and i + 1 < len(argv):
+            QEMU_SOCK = argv[i + 1]
             i += 2
         elif tok == "--wifi" and i + 1 < len(argv):
             cli_wifi_ip = argv[i + 1]
@@ -1071,6 +1166,18 @@ def main():
             finally:
                 lib.libusb_release_interface(h, 0)
                 lib.libusb_close(h)
+        elif cmd == "home":
+            h, _ = open_silo(ctx, 5.0)
+            if not h:
+                print(f"ERROR: 18d1:{PID:04x} not found", file=sys.stderr)
+                return 1
+            try:
+                txt = send_payload_read_text(h, b"H", timeout_s=4.0, idle_stop_s=0.35, initial_wait_s=2.0)
+            finally:
+                lib.libusb_release_interface(h, 0)
+                lib.libusb_close(h)
+            sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
+            return 0 if "HOME: OK" in txt else 1
         elif cmd == "tap-el1":
             if len(sys.argv) < 4:
                 print("Usage: silo_ctl.py tap-el1 <x> <y>", file=sys.stderr)
@@ -1086,7 +1193,7 @@ def main():
                 lib.libusb_release_interface(h, 0)
                 lib.libusb_close(h)
             sys.stdout.write(txt if (not txt or txt.endswith("\n")) else txt + "\n")
-            return 0 if "EL1 FB TAP: x=" in txt else 1
+            return 0 if ("EL1 FB TAP: x=" in txt or "CAM TAP: x=" in txt) else 1
         elif cmd == "scroll-el1":
             if len(sys.argv) < 3:
                 print("Usage: silo_ctl.py scroll-el1 <dy>", file=sys.stderr)

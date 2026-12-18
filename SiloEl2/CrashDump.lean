@@ -561,6 +561,8 @@ def panicHandler (framePa : UInt64) : BaseIO Unit := do
 
   let report := formatCrashReport f boardTag uptimeMs heapLive heapPeak tailLines
 
+  -- Ensure UART TX is unsuppressed before dumping crash report (QEMU sim suppresses UART TX during idle loop)
+  Console.setSuppressUartTx false
   -- Print structured crash dump to UART (keep bootLog intact; 'P' streams report directly)
   let utf := report.toUTF8
   for i in [:utf.size] do

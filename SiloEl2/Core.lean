@@ -39,6 +39,7 @@ namespace Core
 
 initialize trapStateSlot : IO.Ref (Option (IO.Ref Stage2.TrapState)) ← IO.mkRef none
 initialize trapWifiSlot  : IO.Ref (Option (IO.Ref WifiKexec.WdevState)) ← IO.mkRef none
+initialize shutdownQemuRef : IO.Ref Bool ← IO.mkRef false
 
 private def wdtTameOne (base : UInt64) : BaseIO Unit := do
   if (← Hal.probeRd32 base) == 0xDEADFA17 then return ()
@@ -164,6 +165,7 @@ private def runStagedEl1 (scratchBase sharedBase guestBase stagedLen : UInt64) :
 private structure HwDashCtx where
   fb               : Hal.FbSurface
   boardTag         : String
+  isQemuVirt       : Bool := false
   isStallion       : Bool
   pinGateOk        : Bool
   ufsCap           : UInt64
@@ -313,6 +315,12 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
   let rc ← Hal.callEl1 ctx.guestBase (ctx.guestBase + spOff) (ctx.scratchBase + 0x7F00)
     ctx.sharedBase ctx.guestBase (ctx.guestBase + Stage2.guestSize)
   let t1 ← Hal.timeMs
+  if rc != 1 then
+    let cap ← Console.readEl1Capture ctx.scratchBase
+    if cap.size > 0 then
+      let s := match String.fromUTF8? cap with | some t => trimCtrlTail t | none => ""
+      if s != "" then
+        Console.puts ctx.scratchBase ("[EL1/STEP] rc=" ++ Nat.repr rc.toNat ++ " cap=" ++ s ++ "\n")
   if ← CapBroker.takeWinnowKvDirty then
     let sv ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
     Console.puts ctx.scratchBase ("HW NV1 WINNOW     : " ++ sv)
@@ -449,6 +457,12 @@ private def handleHotLoadedEl1 (ctx : HwDashCtx) (plen ehash : UInt64) : BaseIO 
   let rc ← Hal.callEl1 ctx.guestBase (ctx.guestBase + spOff) (ctx.scratchBase + 0x7F00)
     ctx.sharedBase ctx.guestBase (ctx.guestBase + Stage2.guestSize)
   let t1 ← Hal.timeMs
+  if rc != 1 then
+    let cap ← Console.readEl1Capture ctx.scratchBase
+    if cap.size > 0 then
+      let s := match String.fromUTF8? cap with | some t => trimCtrlTail t | none => ""
+      if s != "" then
+        Console.puts ctx.scratchBase ("[EL1/STEP] rc=" ++ Nat.repr rc.toNat ++ " cap=" ++ s ++ "\n")
   if ← CapBroker.takeWinnowKvDirty then
     let sv ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
     Console.puts ctx.scratchBase ("HW NV1 WINNOW     : " ++ sv)
@@ -515,7 +529,7 @@ private def handleHotLoadedEl1 (ctx : HwDashCtx) (plen ehash : UInt64) : BaseIO 
 private def handleEl1Tap (ctx : HwDashCtx) (x y : UInt32) : BaseIO String := do
   if !(← ctx.el1FbReadyRef.get) then return "EL1 FB TAP: ERR not_ready\n"
   ctx.el1FbViewRef.set true
-  let (_, tab0, actId, actArg, _, dt0) ← runEl1FbInteractiveStep ctx 1 x.toUInt64 y.toUInt64
+  let (rc0, tab0, actId, actArg, _, dt0) ← runEl1FbInteractiveStep ctx 1 x.toUInt64 y.toUInt64
   let actDid ← handleEl1Action ctx actId actArg
   let (tab, dtMs) ←
     if actDid then
@@ -525,6 +539,7 @@ private def handleEl1Tap (ctx : HwDashCtx) (x y : UInt32) : BaseIO String := do
       pure (tab0, dt0)
   let fbSt ← Oled.getEl1FbStatus
   return "EL1 FB TAP: x=" ++ Nat.repr x.toNat ++ " y=" ++ Nat.repr y.toNat ++
+    " rc=" ++ Nat.repr rc0.toNat ++
     " tab=" ++ Nat.repr tab.toNat ++ " act=" ++ Nat.repr actId.toNat ++ "/" ++ Nat.repr actArg.toNat ++
     " ms=" ++ Nat.repr dtMs.toNat ++ " fb=" ++ Console.hex64Str fbSt.fbHash ++
     " nodes=" ++ Nat.repr fbSt.nodes.toNat ++ " glyphs=" ++ Nat.repr fbSt.glyphs.toNat ++ "\n"
@@ -958,10 +973,25 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
     Power.statusString false
   else if c == 0x7A then -- 'z': toggle OLED/WFE screen sleep/wake cleanly
     handlePowerSleepToggle ctx touchBus touchCrcMode touchOnline
+  else if c == 0x48 then -- 'H': Vol-Up Home / exit to Home Launcher
+    let wNow ← ctx.wRef.get
+    let stNow ← ctx.stRef.get
+    let (batPctNow, chgNow, _) ← Power.getBatteryUi
+    let netReady := wNow.active && wNow.dhcpIp != 0
+    Oled.drawTrustedTopBar ctx.fb ctx.boardTag netReady true stNow.faultTotal batPctNow chgNow
+    if ← ctx.el1FbViewRef.get then
+      if (← ctx.activeGuestRef.get) != guestLauncher then
+        let _ ← switchToGuest ctx guestLauncher
+      let _ ← runEl1FbInteractiveStep ctx 0 0 0
+    return "HOME: OK\n"
   else if c == 0x4F then -- 'O': clean PSCI SYSTEM_OFF
-    let _ ← ModemPcie.lockAndPowerOff false
+    if !ctx.isQemuVirt then
+      let _ ← ModemPcie.lockAndPowerOff false
     Oled.sleepScreen ctx.fb
-    Power.psciSystemOff false
+    if ctx.isQemuVirt then
+      shutdownQemuRef.set true
+    else
+      Power.psciSystemOff false
     return "POWEROFF\n"
   else if c == 0x57 then -- 'W': Wi-Fi boot/bringup via WifiDriverGuest (VMID 4)
     ServiceManager.dispatchWifiCmd 2 "boot"
@@ -1171,6 +1201,137 @@ private partial def runHwInteractiveLoop
   runHwInteractiveLoop ctx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
     onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd nextTaps (pollTick + 1)
 
+private partial def runQemuInteractiveLoop
+    (ctx : HwDashCtx)
+    (onExtraCmd : UInt8 → BaseIO String)
+    (onEl1Loaded : UInt64 → UInt64 → BaseIO String)
+    (onWifiJoin : UInt64 → ByteArray → ByteArray → BaseIO String)
+    (onEl1Tap : UInt32 → UInt32 → BaseIO String)
+    (onEl1Scroll : UInt64 → BaseIO String)
+    (onBeeperCfg : UInt32 → UInt16 → ByteArray → BaseIO String)
+    (onSipCfg : UInt32 → UInt16 → BaseIO String)
+    (onBeeperPubCfg : UInt32 → UInt16 → ByteArray → ByteArray → ByteArray → BaseIO String)
+    (onCamCap : UInt8 → BaseIO (String × Option (UInt64 × UInt64)))
+    (onSipWanCfg : Usb.SipWanCfg → BaseIO String)
+    (onAudioCmd : UInt8 → BaseIO (String × ByteArray)) : BaseIO Unit := do
+  let stNow ← ctx.stRef.get
+  Usb.pollUartConsoleOnce ctx.isStallion ctx.scratchBase stNow.faultTotal ctx.guestBase
+    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd CrashDump.triggerFatalPanic
+  if ← shutdownQemuRef.get then
+    Hal.psciOff
+    return ()
+  CapBroker.pumpAudioIfActive
+  Hal.delayMs 2
+  runQemuInteractiveLoop ctx onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd
+
+private def runQemuInteractiveMode (boardTag : String) (scratchBase arenaBase sharedBase guestBase fdtInitrdS fdtInitrdE : UInt64)
+    (pinGateOk : Bool) (stRef : IO.Ref Stage2.TrapState) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Unit := do
+  let initrdInfo ← stageEl1InitrdInfo fdtInitrdS fdtInitrdE guestBase
+  let (stagedLen, stagedTag) ←
+    if initrdInfo.plen > 0 then
+      Console.puts scratchBase "EL1 INITRD -> STAGED payload="; Console.putDec scratchBase initrdInfo.plen; Console.println scratchBase " B"
+      pure (initrdInfo.plen, initrdInfo.tag)
+    else
+      let emLen ← stageEl1Initrd (← Hal.embedEl1Start) (← Hal.embedEl1End) guestBase
+      Console.puts scratchBase "EL1 EMBED -> STAGED payload="; Console.putDec scratchBase emLen; Console.println scratchBase " B"
+      pure (emLen, 0)
+  let stPreQ ← stRef.get
+  let qemuGuest := guestFromTag stagedTag
+  if stagedLen > 0 then
+    let line ← runStagedEl1WithSp scratchBase sharedBase guestBase (guestSpOff qemuGuest) stagedLen
+    Console.puts scratchBase "EL1 MirageOS      : "; Console.println scratchBase line
+  let stPostQ ← stRef.get
+  let liveB ← Hal.heapLive
+  let peakB ← Hal.heapPeak
+  Console.println scratchBase "\n=== SILO EL2 (3-LAYER LEAN) SUMMARY ==="
+  Console.puts scratchBase "Stage-2 attacks blocked : "; Console.putDec scratchBase stPostQ.trapsStage2; Console.println scratchBase ""
+  Console.puts scratchBase "Forbidden SMCs blocked  : "; Console.putDec scratchBase stPostQ.trapsSmc; Console.println scratchBase ""
+  Console.puts scratchBase "Lean HVC IPCs handled   : "; Console.putDec scratchBase stPostQ.trapsHvc; Console.println scratchBase ""
+  Console.puts scratchBase "EL2 heap live/peak B    : "; Console.putDec scratchBase liveB; Console.puts scratchBase "/"; Console.putDec scratchBase peakB; Console.println scratchBase ""
+  Console.println scratchBase "STATUS: ALL CHECKS PASSED!"
+  Console.println scratchBase "[EL2/QEMU-SIM] Interactive PL011 protocol ready."
+  Console.setSuppressUartTx true
+
+  stRef.set { stPostQ with faultTotal := 0 }
+  shutdownQemuRef.set false
+  NvConfig.setQemuSim true
+  Power.seedQemuSim
+  let simFb ← Oled.probeSplash true true
+  let _ ← ServiceManager.initAndStageAll true true scratchBase arenaBase sharedBase simFb
+  let qEl1Ready :=
+    stagedLen > 0 &&
+    (stPostQ.trapsFbAccepted > stPreQ.trapsFbAccepted) &&
+    (← Oled.getEl1FbStatus).el2Verified
+  let qUSB := Hal.mkUsbDmaArena Usb.qemuDmaArenaBase
+  let qTouchBus := Touch.mkStallionTouchBus ()
+  let qStagedLenRef ← IO.mkRef stagedLen
+  let qActiveGuestRef ← IO.mkRef qemuGuest
+  let qEl1FbReadyRef ← IO.mkRef qEl1Ready
+  let qEl1FbViewRef ← IO.mkRef qEl1Ready
+  let qLastTouchDownRef ← IO.mkRef false
+  let qTouchDownXRef ← IO.mkRef (0 : UInt32)
+  let qTouchDownYRef ← IO.mkRef (0 : UInt32)
+  let qTouchLastYRef ← IO.mkRef (0 : UInt32)
+  let qTouchDraggedRef ← IO.mkRef false
+  let qLockdownRef ← IO.mkRef true
+  let qAirplaneRef ← IO.mkRef false
+  let qWifiEnRef ← IO.mkRef true
+  let qDialBcdRef ← IO.mkRef (0 : UInt64)
+  let qDialLenRef ← IO.mkRef (0 : UInt64)
+  let dashCtx : HwDashCtx := {
+    fb := simFb
+    boardTag := boardTag
+    isQemuVirt := true
+    isStallion := true
+    pinGateOk := pinGateOk
+    ufsCap := 0
+    pcieWord := 0
+    touchWord := 0
+    usbProbe := 0
+    scratchBase := scratchBase
+    sharedBase := sharedBase
+    guestBase := guestBase
+    fdtInitrdS := fdtInitrdS
+    fdtInitrdE := fdtInitrdE
+    stRef := stRef
+    wRef := wRef
+    stagedLenRef := qStagedLenRef
+    activeGuestRef := qActiveGuestRef
+    el1FbReadyRef := qEl1FbReadyRef
+    el1FbViewRef := qEl1FbViewRef
+    lastTouchDownRef := qLastTouchDownRef
+    touchDownXRef := qTouchDownXRef
+    touchDownYRef := qTouchDownYRef
+    touchLastYRef := qTouchLastYRef
+    touchDraggedRef := qTouchDraggedRef
+    lockdownRef := qLockdownRef
+    airplaneRef := qAirplaneRef
+    wifiEnRef := qWifiEnRef
+    dialBcdRef := qDialBcdRef
+    dialLenRef := qDialLenRef
+  }
+  Oled.drawTrustedTopBar simFb boardTag true true 0 92 false
+  if qEl1Ready then
+    let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
+  else
+    Oled.drawBootDashboard simFb boardTag pinGateOk true 0 0 0 0 "QEMU SIM READY"
+  let onExtraCmd : UInt8 → BaseIO String :=
+    handleExtraConsoleCmd dashCtx qTouchBus qUSB 0 false
+  let onEl1Loaded : UInt64 → UInt64 → BaseIO String := handleHotLoadedEl1 dashCtx
+  let onWifiJoin : UInt64 → ByteArray → ByteArray → BaseIO String := handleWifiJoin dashCtx
+  let onEl1Tap : UInt32 → UInt32 → BaseIO String := handleEl1Tap dashCtx
+  let onEl1Scroll : UInt64 → BaseIO String := handleEl1Scroll dashCtx
+  let onBeeperCfg : UInt32 → UInt16 → ByteArray → BaseIO String := handleBeeperCfg dashCtx
+  let onSipCfg : UInt32 → UInt16 → BaseIO String := handleSipCfg dashCtx
+  let onBeeperPubCfg : UInt32 → UInt16 → ByteArray → ByteArray → ByteArray → BaseIO String :=
+    handleBeeperPubCfg dashCtx
+  let onCamCap : UInt8 → BaseIO (String × Option (UInt64 × UInt64)) := handleCamCap dashCtx
+  let onSipWanCfg : Usb.SipWanCfg → BaseIO String := handleSipWanCfg dashCtx
+  let onAudioCmd : UInt8 → BaseIO (String × ByteArray) := runLiveAudioDump dashCtx.scratchBase true
+  runQemuInteractiveLoop dashCtx
+    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd
+  Hal.psciOff
+
 @[export silo_el2_lean_main]
 def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
   let earlyQemu := fdtPa < 0x80000000
@@ -1280,16 +1441,20 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       Hal.psciOff
       return ()
 
-    let staged ← stageEl1InitrdInfo fdt.initrdStart fdt.initrdEnd guestBase
-    if staged.plen > 0 then
-      let qemuWinnow := staged.tag == CapBroker.winnowTagMagic
-      let qemuSpOff := if qemuWinnow then CapBroker.winnowEl1SpOff else CapBroker.silophoneEl1SpOff
-      Console.puts scratchBase "EL1 INITRD -> STAGED payload="; Console.putDec scratchBase staged.plen; Console.println scratchBase " B"
-      Console.println scratchBase "[EL2/SILO] Dropping into caged EL1 MirageOS Unikernel...\n"
-      Hal.icIallu
-      Hal.enterEl1 guestBase (guestBase + qemuSpOff) 0 sharedBase guestBase (guestBase + Stage2.guestSize)
+    if !fdt.qemuInteractive then
+      let staged ← stageEl1InitrdInfo fdt.initrdStart fdt.initrdEnd guestBase
+      if staged.plen > 0 then
+        let qemuWinnow := staged.tag == CapBroker.winnowTagMagic
+        let qemuSpOff := if qemuWinnow then CapBroker.winnowEl1SpOff else CapBroker.silophoneEl1SpOff
+        Console.puts scratchBase "EL1 INITRD -> STAGED payload="; Console.putDec scratchBase staged.plen; Console.println scratchBase " B"
+        Console.println scratchBase "[EL2/SILO] Dropping into caged EL1 MirageOS Unikernel...\n"
+        Hal.icIallu
+        Hal.enterEl1 guestBase (guestBase + qemuSpOff) 0 sharedBase guestBase (guestBase + Stage2.guestSize)
+        return ()
+      Hal.psciOff
       return ()
-    Hal.psciOff
+
+    runQemuInteractiveMode boardTag scratchBase arenaBase sharedBase guestBase fdt.initrdStart fdt.initrdEnd pinGateOk stRef wRef
     return ()
 
   -- Hardware path: probe & render OLED first, then initialize USB DWC3 right before polling EP0

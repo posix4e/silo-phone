@@ -8,8 +8,8 @@
 #define WINNOW_INIT_MAGIC    0x57494E3130303031ULL /* "WIN10001" */
 #define ACT_BACK_TO_SILO     27ULL
 
-#define WINNOW_HEAP_END_OFF  0x00480000ULL /* 3.5+ MiB Perceus heap; 512 KiB stack -> 0x00500000 */
-#define FB_ARENA_OFFSET      0x00500000ULL
+#define WINNOW_HEAP_END_OFF  0x00C80000ULL /* ~9.7 MiB Perceus heap; 512 KiB stack -> 0x00D00000 */
+#define FB_ARENA_OFFSET      0x00D00000ULL /* 13 MiB + ~18 MiB FB arena fits within 32 MiB guestSize */
 #define FB_STR_ARENA_CAP     65536u
 #define FB_GLYPH_CACHE_BYTES (1024u * 1024u)
 #define WINNOW_JSON_BUF_CAP  32768u
@@ -22,8 +22,8 @@ extern volatile uint8_t   g_winnow_exit_requested;
 extern lean_object * initialize_winnow__el1_WinnowEl1(uint8_t builtin);
 extern lean_object * ln_uk_init_state(void);
 extern lean_object * ln_uk_view_wire(lean_object * st);
-extern lean_object * ln_uk_dispatch(b_lean_obj_arg v, lean_object * path, lean_object * ev);
-extern lean_object * ln_uk_step_state(lean_object * st, b_lean_obj_arg v, lean_object * msg);
+extern lean_object * ln_uk_dispatch(lean_object * v, lean_object * path, lean_object * ev);
+extern lean_object * ln_uk_step_state(lean_object * st, lean_object * v, lean_object * msg);
 extern lean_object * ln_uk_open_kbd(lean_object * st, lean_object * path, lean_object * cur_val);
 extern uint64_t      ln_uk_boot_self_test(void);
 
@@ -287,13 +287,13 @@ static void dispatch_tap_at(int x, int y) {
         ln_uk_node_to_event(node, &path, &ev);
     }
 
+    lean_inc(g_view);
     lean_object * opt_msg = ln_uk_dispatch(g_view, path, ev);
-    lean_dec(path);
-    lean_dec(ev);
     if (!lean_is_scalar(opt_msg) && lean_obj_tag(opt_msg) == 1u) {
         lean_object * msg = lean_ctor_get(opt_msg, 0);
         lean_inc(msg);
         lean_dec_ref(opt_msg);
+        lean_inc(g_view);
         g_state = ln_uk_step_state(g_state, g_view, msg);
     } else {
         lean_dec(opt_msg);

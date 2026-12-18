@@ -473,7 +473,7 @@ def applyGuestWxFromEntry (entry : UInt64) : BaseIO Unit := do
           bssStart := off
     | none => pure ()
 
-  let mut minRwOff : UInt64 := 0x00200000
+  let mut minRwOff : UInt64 := 0x00400000
   if bssStart > 0 && bssStart < minRwOff then minRwOff := bssStart
   if relaStart > 0 && relaEnd > relaStart then
     let mut cur := relaStart
@@ -747,6 +747,7 @@ def handleTrap (stateRef : IO.Ref TrapState) (pumpNetFn : BaseIO Unit)
       let stNow ← stateRef.get
       let liveB ← Hal.heapLive
       let peakB ← Hal.heapPeak
+      Console.setSuppressUartTx false
       Console.println sc "\n=== SILO EL2 (3-LAYER LEAN) SUMMARY ==="
       Console.puts sc "Stage-2 attacks blocked : "; Console.putDec sc stNow.trapsStage2; Console.println sc ""
       Console.puts sc "Forbidden SMCs blocked  : "; Console.putDec sc stNow.trapsSmc; Console.println sc ""
@@ -765,6 +766,7 @@ def handleTrap (stateRef : IO.Ref TrapState) (pumpNetFn : BaseIO Unit)
   if retActive != 0 then
     Hal.returnEl1 0xFFFFFFFFFFFFFFFF
   else
+    Console.setSuppressUartTx false
     let elr ← Hal.rd64 (tfPa + 248)
     Console.puts sc "[EL2/SILO] UNEXPECTED TRAP ec="
     Console.putHex64 sc ec

@@ -1573,6 +1573,10 @@ private def logCpDropDiag (logStep : String → BaseIO Unit) (tag : String) (rc 
   Hal.dcacheCivac modemIpcShmemBase 64
   Hal.dcacheCivac (modemIpcShmemBase + 0x0800) 64
   let magic ← Hal.rd32LeMem modemIpcShmemBase
+  let txH   ← Hal.rd32LeMem (modemIpcShmemBase + 0x08)
+  let txT   ← Hal.rd32LeMem (modemIpcShmemBase + 0x0C)
+  let rxH   ← Hal.rd32LeMem (modemIpcShmemBase + 0x10)
+  let rxT   ← Hal.rd32LeMem (modemIpcShmemBase + 0x14)
   let cp2ap ← Hal.rd32LeMem (modemIpcShmemBase + 0x0804)
   let cpSt  ← Hal.rd32LeMem (modemIpcShmemBase + 0x080C)
   let simW  ← ModemPcie.modemProbeSimDet
@@ -1580,6 +1584,8 @@ private def logCpDropDiag (logStep : String → BaseIO Unit) (tag : String) (rc 
   let flt2  ← Hal.probeRd32 0x131F2000
   logStep ("[CELL] cp_drop(" ++ tag ++ ") rc=" ++ Nat.repr rc.toNat ++
     " magic=" ++ Console.hex64Str magic.toUInt64 ++
+    " tx=(" ++ Console.hex64Str txH.toUInt64 ++ "," ++ Console.hex64Str txT.toUInt64 ++ ")" ++
+    " rx=(" ++ Console.hex64Str rxH.toUInt64 ++ "," ++ Console.hex64Str rxT.toUInt64 ++ ")" ++
     " cp2ap=" ++ Console.hex64Str cp2ap.toUInt64 ++
     " cpSt=" ++ Console.hex64Str cpSt.toUInt64 ++
     " simdet=" ++ Console.hex64Str simW ++
@@ -1762,6 +1768,25 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
     let (r', rj', rt') ← pollAttachLoop logStep dataCh 0x0430 25 reg rej rat
     reg := r'; rej := rj'; rat := rt'
     if reg != 1 && reg != 5 && (← isCpAlive) then
+      let (csRc, csPay) ← sitStep dataCh 0x0700 0x043E (ByteArray.emptyWithCapacity 0) 3000
+      let (opRc, opPay) ← sitStep dataCh 0x0702 0x043F (ByteArray.emptyWithCapacity 0) 3000
+      let csTag :=
+        match csPay with
+        | some p =>
+          if csRc == 0 && p.size >= 4 then
+            Nat.repr (p.get! 0).toNat ++ "/" ++ Nat.repr (p.get! 1).toNat ++ "/" ++ Nat.repr (p.get! 3).toNat
+          else "rc=" ++ Nat.repr csRc.toNat
+        | none => "rc=" ++ Nat.repr csRc.toNat
+      let opTag :=
+        match opPay with
+        | some p =>
+          if opRc == 0 && p.size >= 16 then
+            let plmn := parseSitDigitsAt p 0 6
+            let shrt := parseSitStrAt p 16 (if p.size > 48 then 32 else p.size - 16)
+            (if plmn == "" then "-" else plmn) ++ "/" ++ (if shrt == "" then "-" else shrt)
+          else "rc=" ++ Nat.repr opRc.toNat ++ "/sz=" ++ Nat.repr p.size
+        | none => "rc=" ++ Nat.repr opRc.toNat
+      logStep ("[CELL] diag cs_reg=" ++ csTag ++ " op=" ++ opTag)
       let iaApn2 := if iaApn == "h2g2" then "fast.t-mobile.com" else "h2g2"
       let (d0, _) ← sitStep dataCh sitSetRadioPower 0x0440 (ByteArray.mk #[1, 0, 0, 0, 0, 0]) 15000
       Hal.delayMs (if d0 == 0 then 500 else 1500)
@@ -1830,10 +1855,19 @@ private def bringUpKomodoLte (ufsArena : @& Hal.UfsDmaArena) (modemALba0 : UInt6
   let sku   : UInt32 := if fdt.cdtValid then fdt.cdtRfSku    else 0
   let rfsub : UInt32 := if fdt.cdtValid then fdt.cdtRfSub    else 0
   let hwCfg := ModemFs.resolveHwCfgMatch plat prod sku rfsub
+  let effRfid : UInt32 := if fdt.platRfidValid && fdt.platRfid != 0 then fdt.platRfid else hwCfg.rfid
   logStep ("[CELL] fdt cdt=" ++ (if fdt.cdtValid then "1" else "0") ++
     " plat=" ++ Nat.repr plat.toNat ++
     " prod=" ++ Nat.repr prod.toNat ++
-    " rfid=" ++ Console.hex64Str (if fdt.platRfidValid then fdt.platRfid.toUInt64 else hwCfg.rfid.toUInt64) ++
+    " hwinfo=" ++ Nat.repr hwCfg.hwinfo.toNat ++
+    " rfid=" ++ Nat.repr effRfid.toNat ++
+    " stg=" ++ Nat.repr fdt.cdtStage.toNat ++
+    " maj=" ++ Nat.repr fdt.cdtMajor.toNat ++
+    " min=" ++ Nat.repr fdt.cdtMinor.toNat ++
+    " var=" ++ Nat.repr fdt.cdtVariant.toNat ++
+    " sku=" ++ Nat.repr sku.toNat ++
+    " mhw=" ++ Nat.repr fdt.cdtModemHw.toNat ++
+    " rfsub=" ++ Nat.repr rfsub.toNat ++
     " mflag=" ++ Console.hex64Str (if fdt.modemFlagValid then fdt.modemFlag.toUInt64 else 0) ++
     " imei_len=" ++ Nat.repr fdt.imei1.size ++ "/" ++ Nat.repr fdt.imei2.size)
   let mut rfRawSz : UInt32 := 0
@@ -1895,8 +1929,10 @@ private def bringUpKomodoLte (ufsArena : @& Hal.UfsDmaArena) (modemALba0 : UInt6
   if cpsig.size > 0 then
     writeHandoverBlock cpsig
     Hal.dcacheClean modemIpcShmemBase 0x4000
+  let (nvNSz, nvPSz) := match efsOpt with | some (_, nf, pf) => (nf.size, pf.size) | none => (0, 0)
   let rplSz := match udataOpt with | some (_, rf) => rf.size | none => 0
-  logStep ("[CELL] f2fs cpsig=" ++ Nat.repr cpsig.size ++ " efs=" ++ (if efsOpt.isSome then "1" else "0") ++ " udata=" ++ Nat.repr rplSz.toNat)
+  logStep ("[CELL] f2fs cpsig=" ++ Nat.repr cpsig.size ++ " efs=" ++ (if efsOpt.isSome then "1" else "0") ++
+    " nvN=" ++ Nat.repr nvNSz.toNat ++ " nvP=" ++ Nat.repr nvPSz.toNat ++ " udata=" ++ Nat.repr rplSz.toNat)
   carrierShaRef.set (ByteArray.emptyWithCapacity 0)
   logStep "[CELL] cc_sha=20(fi)"
   -- 4. Pre-load modem.bin inode & stream UDL stages [1..10, 15]
@@ -2079,8 +2115,9 @@ def bringUpModem (isQemuVirt : Bool) (scratchBase : UInt64 := 0)
         " sim=" ++ simStatusStr simSt ++ " " ++ lteDiag ++ "\n"
   let (up1, msg1) ← bringUpModemOnce isStallion scratchBase logStep
   if !isStallion && !up1 then
+    let r1 ← rmnetRef.get
     let cpAct := ((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x4
-    if cpAct == 0 then
+    if cpAct == 0 && r1.regState != 1 && r1.regState != 5 then
       logStep "[CELL] retry 1/1 after cp_drop"
       ModemPcie.powerOffS5400
       Hal.delayMs 2000

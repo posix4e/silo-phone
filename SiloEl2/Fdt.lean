@@ -108,38 +108,62 @@ private def parseHexSlice (pa off count : UInt64) : BaseIO (Option UInt32) := do
     | none => return none
   return some acc
 
+private def isDtNumTerm (b : UInt8) : Bool :=
+  b == 0 || b == 62 || b == 10 || b == 13 || b == 32
+
 private def parseDtUintProp (valPa plen : UInt64) : BaseIO (Option UInt32) := do
-  if plen == 4 then
-    return some (← Hal.rdBe32 valPa)
+  if plen == 0 then return none
   let mut p : UInt64 := 0
   while p < plen do
     let b ← Hal.rd8 (valPa + p)
-    if b != 32 && b != 9 && b != 0 then break
+    if b != 32 && b != 9 && b != 60 then break
     p := p + 1
-  if p >= plen then return none
-  let b0 ← Hal.rd8 (valPa + p)
-  let b1 ← if p + 1 < plen then Hal.rd8 (valPa + p + 1) else pure 0
-  if b0 == 48 && (b1 == 120 || b1 == 88) then
-    p := p + 2
-    let mut acc : UInt32 := 0
-    let mut any := false
-    while p < plen do
-      let b ← Hal.rd8 (valPa + p)
-      match hexNib b with
-      | some d => acc := (acc <<< 4) ||| d; any := true; p := p + 1
-      | none => break
-    return if any then some acc else none
-  else
-    let mut acc : UInt32 := 0
-    let mut any := false
-    while p < plen do
-      let b ← Hal.rd8 (valPa + p)
-      if b >= 48 && b <= 57 then
-        acc := acc * 10 + (b - 48).toUInt32
-        any := true
-        p := p + 1
-      else break
-    return if any then some acc else none
+  if p < plen then
+    let b0 ← Hal.rd8 (valPa + p)
+    let b1 ← if p + 1 < plen then Hal.rd8 (valPa + p + 1) else pure 0
+    if b0 == 48 && (b1 == 120 || b1 == 88) then
+      p := p + 2
+      let mut acc : UInt32 := 0
+      let mut any := false
+      while p < plen do
+        let b ← Hal.rd8 (valPa + p)
+        match hexNib b with
+        | some d => acc := (acc <<< 4) ||| d; any := true; p := p + 1
+        | none => break
+      let termOk ← if p == plen then pure true else do pure (isDtNumTerm (← Hal.rd8 (valPa + p)))
+      if any && termOk then return some acc
+    else if (hexNib b0).isSome then
+      let start := p
+      let mut hasAlpha := false
+      while p < plen do
+        let b ← Hal.rd8 (valPa + p)
+        match hexNib b with
+        | some _ =>
+          if (b >= 65 && b <= 70) || (b >= 97 && b <= 102) then hasAlpha := true
+          p := p + 1
+        | none => break
+      let termOk ← if p == plen then pure true else do pure (isDtNumTerm (← Hal.rd8 (valPa + p)))
+      if p > start && termOk then
+        let mut acc : UInt32 := 0
+        let mut j := start
+        while j < p do
+          let b ← Hal.rd8 (valPa + j)
+          match hexNib b with
+          | some d => acc := if hasAlpha then (acc <<< 4) ||| d else acc * 10 + d
+          | none => break
+          j := j + 1
+        return some acc
+  if plen == 4 then
+    return some (← Hal.rdBe32 valPa)
+  else if plen == 2 then
+    let hi := (← Hal.rd8 valPa).toUInt32
+    let lo := (← Hal.rd8 (valPa + 1)).toUInt32
+    return some ((hi <<< 8) ||| lo)
+  else if plen == 1 then
+    return some (← Hal.rd8 valPa).toUInt32
+  else if plen == 8 then
+    return some (← Hal.rdBe32 (valPa + 4))
+  return none
 
 private def parseCdtHwidMem (valPa plen : UInt64) (info : FdtInfo) : BaseIO FdtInfo := do
   let mut p : UInt64 := 0

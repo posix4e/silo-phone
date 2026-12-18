@@ -1281,28 +1281,397 @@ def kmHandshake (cfg : BackendConfig) : BaseIO (Option (UInt32 × UInt32 × UInt
       return some ((body.get! 0).toUInt32, (body.get! 1).toUInt32, (body.get! 2).toUInt32)
   | _ => return none
 
-/-- Feeds 32 bytes of hardware/DRBG entropy into Trusty KeyMint (`KM_ADD_RNG_ENTROPY`). -/
+/-! ### 4b. KeyMint 3.0 CBOR Port (`com.android.trusty.keymint`, `kmr_wire`) Client -/
+
+def keymintCborPortName : String := "com.android.trusty.keymint"
+
+-- `kmr_wire::types::KeyMintOperation` discriminants
+abbrev kmOpGetHwInfo     : UInt32 := 0x11
+abbrev kmOpAddRngEntropy : UInt32 := 0x12
+abbrev kmOpGenerateKey   : UInt32 := 0x13
+abbrev kmOpDeleteKey     : UInt32 := 0x17
+abbrev kmOpBegin         : UInt32 := 0x1A
+abbrev kmOpFinish        : UInt32 := 0x33
+abbrev kmOpAbort         : UInt32 := 0x34
+abbrev kmOpSetHalInfo    : UInt32 := 0x81
+abbrev kmOpSetHalVersion : UInt32 := 0x84
+
+abbrev kmDefaultVendorPatchlevel : UInt32 := 20250105
+
+/-- Minimal RFC 8949 CBOR AST for `kmr_wire` KeyMint 3.0 IPC messages (uses `List` for bare-metal EL2 runtime). -/
+inductive CborVal where
+  | uint  (v : UInt64)
+  | neg   (n : UInt64) -- represents (-1 - n)
+  | bytes (b : ByteArray)
+  | text  (utf : ByteArray)
+  | arr   (xs : List CborVal)
+  | map   (kvs : List (CborVal × CborVal))
+  | tag   (t : UInt64) (v : CborVal)
+  | bool  (b : Bool)
+  | null
+  deriving BEq, Inhabited
+
+def CborVal.i32 (w : UInt32) : CborVal :=
+  if (w &&& 0x80000000) == 0 then .uint w.toUInt64
+  else .neg (~~~w).toUInt64
+
+def CborVal.asU64 : CborVal → Option UInt64
+  | .uint v => some v
+  | _ => none
+
+def CborVal.asI32 : CborVal → Option UInt32
+  | .uint v => if v <= 0x7FFFFFFF then some v.toUInt32 else none
+  | .neg n  => if n <= 0x7FFFFFFF then some (~~~n.toUInt32) else none
+  | _ => none
+
+def CborVal.asBytes : CborVal → Option ByteArray
+  | .bytes b => some b
+  | _ => none
+
+def CborVal.asArr : CborVal → Option (List CborVal)
+  | .arr xs => some xs
+  | _ => none
+
+def CborVal.opt : Option CborVal → CborVal
+  | none   => .arr []
+  | some v => .arr [v]
+
+private def copySlice (b : @& ByteArray) (start stop : Nat) : ByteArray := Id.run do
+  let mut out := ByteArray.emptyWithCapacity (stop - start)
+  for i in [start:stop] do
+    out := out.push (b.get! i)
+  return out
+
+private def cborPushHead (out : ByteArray) (major : UInt8) (val : UInt64) : ByteArray :=
+  let m := major <<< 5
+  if val <= 23 then
+    out.push (m ||| val.toUInt8)
+  else if val <= 0xFF then
+    (out.push (m ||| 24)).push val.toUInt8
+  else if val <= 0xFFFF then
+    ((out.push (m ||| 25)).push (val >>> 8).toUInt8).push val.toUInt8
+  else if val <= 0xFFFFFFFF then
+    let b := out.push (m ||| 26)
+    let b := b.push (val >>> 24).toUInt8
+    let b := b.push (val >>> 16).toUInt8
+    let b := b.push (val >>> 8).toUInt8
+    b.push val.toUInt8
+  else
+    let b := out.push (m ||| 27)
+    let b := b.push (val >>> 56).toUInt8
+    let b := b.push (val >>> 48).toUInt8
+    let b := b.push (val >>> 40).toUInt8
+    let b := b.push (val >>> 32).toUInt8
+    let b := b.push (val >>> 24).toUInt8
+    let b := b.push (val >>> 16).toUInt8
+    let b := b.push (val >>> 8).toUInt8
+    b.push val.toUInt8
+
+partial def cborEncodeInto (out : ByteArray) : @& CborVal → ByteArray
+  | .uint v => cborPushHead out 0 v
+  | .neg n  => cborPushHead out 1 n
+  | .bytes b =>
+    let h := cborPushHead out 2 b.size.toUInt64
+    pushBytes h b
+  | .text utf =>
+    let h := cborPushHead out 3 utf.size.toUInt64
+    pushBytes h utf
+  | .arr xs => Id.run do
+    let mut b := cborPushHead out 4 xs.length.toUInt64
+    for x in xs do
+      b := cborEncodeInto b x
+    return b
+  | .map kvs => Id.run do
+    let mut b := cborPushHead out 5 kvs.length.toUInt64
+    for (k, v) in kvs do
+      b := cborEncodeInto b k
+      b := cborEncodeInto b v
+    return b
+  | .tag t v =>
+    cborEncodeInto (cborPushHead out 6 t) v
+  | .bool true  => out.push 0xF5
+  | .bool false => out.push 0xF4
+  | .null       => out.push 0xF6
+
+def cborEncode (v : @& CborVal) : ByteArray :=
+  cborEncodeInto (ByteArray.emptyWithCapacity 64) v
+
+private def cborReadArg (b : @& ByteArray) (off : Nat) (ai : UInt8) : Option (UInt64 × Nat) :=
+  if ai < 24 then
+    some (ai.toUInt64, off)
+  else if ai == 24 then
+    if off + 1 <= b.size then some ((b.get! off).toUInt64, off + 1) else none
+  else if ai == 25 then
+    if off + 2 <= b.size then
+      let v := ((b.get! off).toUInt64 <<< 8) ||| (b.get! (off + 1)).toUInt64
+      some (v, off + 2)
+    else none
+  else if ai == 26 then
+    if off + 4 <= b.size then
+      let v :=
+        ((b.get! off).toUInt64 <<< 24) |||
+        ((b.get! (off + 1)).toUInt64 <<< 16) |||
+        ((b.get! (off + 2)).toUInt64 <<< 8) |||
+        (b.get! (off + 3)).toUInt64
+      some (v, off + 4)
+    else none
+  else if ai == 27 then
+    if off + 8 <= b.size then
+      let v :=
+        ((b.get! off).toUInt64 <<< 56) |||
+        ((b.get! (off + 1)).toUInt64 <<< 48) |||
+        ((b.get! (off + 2)).toUInt64 <<< 40) |||
+        ((b.get! (off + 3)).toUInt64 <<< 32) |||
+        ((b.get! (off + 4)).toUInt64 <<< 24) |||
+        ((b.get! (off + 5)).toUInt64 <<< 16) |||
+        ((b.get! (off + 6)).toUInt64 <<< 8) |||
+        (b.get! (off + 7)).toUInt64
+      some (v, off + 8)
+    else none
+  else
+    none
+
+private def cborDecListLoop (dec : ByteArray → Nat → Option (CborVal × Nat))
+    (b : @& ByteArray) (off : Nat) : Nat → Option (List CborVal × Nat)
+  | 0 => some ([], off)
+  | n + 1 => do
+    let (v, off2) ← dec b off
+    let (rest, off3) ← cborDecListLoop dec b off2 n
+    some (v :: rest, off3)
+
+private def cborDecMapLoop (dec : ByteArray → Nat → Option (CborVal × Nat))
+    (b : @& ByteArray) (off : Nat) : Nat → Option (List (CborVal × CborVal) × Nat)
+  | 0 => some ([], off)
+  | n + 1 => do
+    let (k, off2) ← dec b off
+    let (v, off3) ← dec b off2
+    let (rest, off4) ← cborDecMapLoop dec b off3 n
+    some ((k, v) :: rest, off4)
+
+partial def cborDecodeAt (b : @& ByteArray) (off : Nat) : Option (CborVal × Nat) := do
+  if off >= b.size then none
+  else
+    let hdr := b.get! off
+    let major := hdr >>> 5
+    let ai := hdr &&& 0x1F
+    let pos := off + 1
+    if major == 7 then
+      if ai == 20 then some (.bool false, pos)
+      else if ai == 21 then some (.bool true, pos)
+      else if ai == 22 || ai == 23 then some (.null, pos)
+      else if ai == 24 && pos + 1 <= b.size then some (.null, pos + 1)
+      else if ai == 25 && pos + 2 <= b.size then some (.null, pos + 2)
+      else if ai == 26 && pos + 4 <= b.size then some (.null, pos + 4)
+      else if ai == 27 && pos + 8 <= b.size then some (.null, pos + 8)
+      else none
+    else
+      let (arg, pos2) ← cborReadArg b pos ai
+      if major == 0 then some (.uint arg, pos2)
+      else if major == 1 then some (.neg arg, pos2)
+      else if major == 2 then
+        let len := arg.toNat
+        if pos2 + len <= b.size then
+          some (.bytes (copySlice b pos2 (pos2 + len)), pos2 + len)
+        else none
+      else if major == 3 then
+        let len := arg.toNat
+        if pos2 + len <= b.size then
+          some (.text (copySlice b pos2 (pos2 + len)), pos2 + len)
+        else none
+      else if major == 4 then
+        let cnt := arg.toNat
+        if cnt > 4096 then none
+        else do
+          let (xs, pos3) ← cborDecListLoop cborDecodeAt b pos2 cnt
+          some (.arr xs, pos3)
+      else if major == 5 then
+        let cnt := arg.toNat
+        if cnt > 4096 then none
+        else do
+          let (kvs, pos3) ← cborDecMapLoop cborDecodeAt b pos2 cnt
+          some (.map kvs, pos3)
+      else if major == 6 then do
+        let (inner, pos3) ← cborDecodeAt b pos2
+        some (.tag arg inner, pos3)
+      else none
+
+def cborDecode (b : @& ByteArray) : Option CborVal := do
+  let (v, endOff) ← cborDecodeAt b 0
+  if endOff == b.size then some v else none
+
+private def kmParamToCbor : KmParam → CborVal
+  | .u32 tag v   => .arr [CborVal.i32 tag, .uint v.toUInt64]
+  | .u64 tag v   => .arr [CborVal.i32 tag, .uint v]
+  | .bool tag b  => .arr [CborVal.i32 tag, .bool b]
+  | .bytes tag v => .arr [CborVal.i32 tag, .bytes v]
+
+private def kmParamsToCborList : List KmParam → List CborVal
+  | [] => []
+  | p :: rest => kmParamToCbor p :: kmParamsToCborList rest
+
+private def kmReqCbor (opCode : UInt32) (fields : List CborVal) : ByteArray :=
+  cborEncode (.arr [CborVal.i32 opCode, .arr fields])
+
+def buildKmCborSetHalInfoReq (osVersion : UInt32 := kmDefaultOsVersion)
+    (osPatchlevel : UInt32 := kmDefaultOsPatchlevel)
+    (vendorPatchlevel : UInt32 := kmDefaultVendorPatchlevel) : ByteArray :=
+  kmReqCbor kmOpSetHalInfo [
+    .uint osVersion.toUInt64,
+    .uint osPatchlevel.toUInt64,
+    .uint vendorPatchlevel.toUInt64
+  ]
+
+def buildKmCborSetHalVersionReq (aidlVersion : UInt32 := 3) : ByteArray :=
+  kmReqCbor kmOpSetHalVersion [.uint aidlVersion.toUInt64]
+
+def buildKmCborAddRngEntropyReq (entropy : @& ByteArray) : ByteArray :=
+  kmReqCbor kmOpAddRngEntropy [.bytes entropy]
+
+def buildKmCborGenerateKeyReq (appId : String) (access : Access) (purpose : KeyPurpose) : ByteArray :=
+  let purposeParams : List KmParam :=
+    match purpose with
+    | .agree => [.u32 kmTagPurpose kmPurposeAgreeKey]
+    | .sign =>
+      [.u32 kmTagPurpose kmPurposeSign,
+       .u32 kmTagDigest kmDigestNone,
+       .u32 kmTagDigest kmDigestSha256]
+    | .agreeAndSign =>
+      [.u32 kmTagPurpose kmPurposeSign,
+       .u32 kmTagPurpose kmPurposeAgreeKey,
+       .u32 kmTagDigest kmDigestNone,
+       .u32 kmTagDigest kmDigestSha256]
+  let authParam : KmParam :=
+    match access with
+    | .unlocked     => .bool kmTagNoAuthRequired true
+    | .userPresence => .u32 kmTagUserAuthType kmUserAuthAny
+  let allParams := purposeParams ++ [
+    .u32 kmTagAlgorithm kmAlgEc,
+    .u32 kmTagKeySize 256,
+    .u32 kmTagEcCurve kmCurveP256,
+    authParam,
+    .u64 kmTagCreationDatetime kmDefaultCreationMs,
+    .u64 kmTagCertNotBefore kmDefaultCertNotBefore,
+    .u64 kmTagCertNotAfter kmDefaultCertNotAfter,
+    .bytes kmTagAppId appId.toUTF8
+  ]
+  let cborParams := kmParamsToCborList allParams
+  -- GenerateKeyRequest { key_params: Vec<KeyParam>, attestation_key: Option<AttestationKey> }
+  kmReqCbor kmOpGenerateKey [.arr cborParams, CborVal.opt none]
+
+def buildKmCborDeleteKeyReq (keyBlob : @& ByteArray) : ByteArray :=
+  kmReqCbor kmOpDeleteKey [.bytes keyBlob]
+
+def buildKmCborBeginReq (appId : String) (purpose : UInt32) (digest? : Option UInt32)
+    (keyBlob : @& ByteArray) : ByteArray :=
+  let digestParams : List KmParam :=
+    match digest? with
+    | some d => [.u32 kmTagDigest d]
+    | none   => []
+  let allParams : List KmParam := digestParams ++ [.bytes kmTagAppId appId.toUTF8]
+  let addParams := kmParamsToCborList allParams
+  -- BeginRequest { purpose: KeyPurpose, key_blob: Vec<u8>, params: Vec<KeyParam>, auth_token: Option<HardwareAuthToken> }
+  kmReqCbor kmOpBegin [CborVal.i32 purpose, .bytes keyBlob, .arr addParams, CborVal.opt none]
+
+def buildKmCborFinishReq (opHandle : CborVal) (inputData : @& ByteArray) : ByteArray :=
+  -- FinishRequest { op_handle: i64, input: Option<Vec<u8>>, signature: Option<Vec<u8>>, auth_token, timestamp_token, confirmation_token }
+  kmReqCbor kmOpFinish [
+    opHandle,
+    CborVal.opt (some (CborVal.bytes inputData)),
+    CborVal.opt none,
+    CborVal.opt none,
+    CborVal.opt none,
+    CborVal.opt none
+  ]
+
+def buildKmCborAbortReq (opHandle : CborVal) : ByteArray :=
+  kmReqCbor kmOpAbort [opHandle]
+
+/-- Decodes CBOR `PerformOpResponse` (`[ error_code (i32), Option<[ op_code (i32), rsp_struct ]> ]`)
+    checking `op_code == expectedOp`. Returns `.ok rspStructList` or `.error (errCode?, diag)`. -/
+def parseKmCborRsp (expectedOp : UInt32) (raw : @& ByteArray) :
+    Except (Option UInt32 × String) (List CborVal) :=
+  match cborDecode raw with
+  | none => .error (none, "cbor_dec=" ++ Nat.repr raw.size)
+  | some root =>
+    match root.asArr with
+    | none => .error (none, "cbor_not_arr")
+    | some [errVal, optVal] =>
+      match errVal.asI32 with
+      | none => .error (none, "cbor_bad_err")
+      | some errCode =>
+        if errCode != kmErrOk then
+          .error (some errCode, "km=" ++ fmtSignedU32 errCode)
+        else
+          match optVal.asArr with
+          | none => .error (none, "cbor_rsp_opt")
+          | some [enumVal] =>
+            match enumVal.asArr with
+            | none => .error (none, "cbor_enum_not_arr")
+            | some [opVal, bodyVal] =>
+              match opVal.asI32 with
+              | none => .error (none, "cbor_bad_op")
+              | some gotOp =>
+                if gotOp != expectedOp then
+                  .error (none, "cbor_op=" ++ Console.hex64Str gotOp.toUInt64)
+                else
+                  match bodyVal.asArr with
+                  | none => .error (none, "cbor_body_not_arr")
+                  | some bodyList => .ok bodyList
+            | some other => .error (none, "cbor_enum_sz=" ++ Nat.repr other.length)
+          | some other => .error (none, "cbor_opt_sz=" ++ Nat.repr other.length)
+    | some other => .error (none, "cbor_top=" ++ Nat.repr other.length)
+
+private def findCertPub65 : List CborVal → Option ByteArray
+  | [] => none
+  | cVal :: rest =>
+    match cVal.asArr with
+    | some [derVal] =>
+      match derVal.asBytes with
+      | some der =>
+        match extractP256Pub65FromSpki der with
+        | some pub65 => some pub65
+        | none => findCertPub65 rest
+      | none => findCertPub65 rest
+    | _ => findCertPub65 rest
+
+/-- Parses `GenerateKeyResponse { ret: KeyCreationResult { key_blob, key_characteristics, certificate_chain } }`. -/
+def extractKmCborGeneratedKey (rspBody : List CborVal) : Option (ByteArray × ByteArray) := do
+  match rspBody with
+  | [kcrVal] =>
+    match ← kcrVal.asArr with
+    | [blobVal, _charsVal, certsVal] =>
+      let keyBlob ← blobVal.asBytes
+      let certs ← certsVal.asArr
+      let pub65 ← findCertPub65 certs
+      return (keyBlob, pub65)
+    | _ => none
+  | _ => none
+
+/-- Feeds 32 bytes of hardware/DRBG entropy into Trusty KeyMint 3.0 CBOR port (`DeviceAddRngEntropy`). -/
 def kmAddRngEntropy (cfg : BackendConfig) (entropy32 : @& ByteArray) : BaseIO Bool := do
   if cfg.isQemuVirt || !cfg.useTrusty || entropy32.size == 0 then return false
-  let req := buildKmMsg kmCmdAddRngEntropy (pushBlobU32 (ByteArray.emptyWithCapacity (4 + entropy32.size)) entropy32)
-  let (metaR, rsps) ← TrustyTipc.trustyCallPortSeq cfg.isQemuVirt keymintPortName
-    cfg.trustyShmPa cfg.trustyShmSz [req] 64
+  let req := buildKmCborAddRngEntropyReq entropy32
+  let (metaR, rsps) ← TrustyTipc.trustyCallKeymintCbor cfg.isQemuVirt keymintCborPortName
+    cfg.trustyShmPa cfg.trustyShmSz [req]
   if (metaR >>> 63) == 0 then return false
   match rsps with
-  | [rsp0] => return (parseKmRsp kmCmdAddRngEntropy rsp0).isSome
+  | [rsp0] =>
+    match parseKmCborRsp kmOpAddRngEntropy rsp0 with
+    | .ok _ => return true
+    | .error _ => return false
   | _ => return false
 
 private def kmDeleteKeyBlob (cfg : BackendConfig) (keyBlob : @& ByteArray) : BaseIO Bool := do
   if cfg.isQemuVirt || !cfg.useTrusty then return false
-  let req := buildKmDeleteKeyReq keyBlob
-  let (metaD, rspsD) ← TrustyTipc.trustyCallPortSeq cfg.isQemuVirt keymintPortName
-    cfg.trustyShmPa cfg.trustyShmSz [req] 64
+  let req := buildKmCborDeleteKeyReq keyBlob
+  let (metaD, rspsD) ← TrustyTipc.trustyCallKeymintCbor cfg.isQemuVirt keymintCborPortName
+    cfg.trustyShmPa cfg.trustyShmSz [req]
   if (metaD >>> 63) == 0 then
     recordKmDiag cfg ("del:tipc=" ++ Console.hex64Str metaD)
     return false
   match rspsD with
   | [rspD] =>
-    match parseKmRspStatus kmCmdDeleteKey rspD with
+    match parseKmCborRsp kmOpDeleteKey rspD with
     | .ok _ => return true
     | .error (_, d) =>
       recordKmDiag cfg ("del:" ++ d)
@@ -1311,52 +1680,58 @@ private def kmDeleteKeyBlob (cfg : BackendConfig) (keyBlob : @& ByteArray) : Bas
     recordKmDiag cfg "del:empty"
     return false
 
-private def kmAbortOp (cfg : BackendConfig) (opHandle : UInt64) : BaseIO Unit := do
+private def kmAbortOp (cfg : BackendConfig) (opHandle : CborVal) : BaseIO Unit := do
   if cfg.isQemuVirt || !cfg.useTrusty then return ()
-  let _ ← TrustyTipc.trustyCallPortSeq cfg.isQemuVirt keymintPortName
-    cfg.trustyShmPa cfg.trustyShmSz [buildKmAbortOpReq opHandle] 64
+  let _ ← TrustyTipc.trustyCallKeymintCbor cfg.isQemuVirt keymintCborPortName
+    cfg.trustyShmPa cfg.trustyShmSz [buildKmCborAbortReq opHandle]
 
-/-- Sends `KM_GET_VERSION_2(4)` + `KM_GENERATE_KEY` on one TIPC session (automatically issuing
-    `KM_CONFIGURE` once if KeyMint returns `KM_ERROR_KEYMASTER_NOT_CONFIGURED = -64`), then
-    exports the 65-byte uncompressed P-256 public key via `KM_EXPORT_KEY` (with embedded X.509
-    certificate SPKI fallback if `KM_EXPORT_KEY` is disabled). -/
+/-- Generates a hardware-backed NIST P-256 keypair inside Trusty TEE KeyMint 3.0
+    (`com.android.trusty.keymint` CBOR AIDL IPC, `DeviceGenerateKey = 0x13`),
+    automatically issuing `SetHalInfo` + `SetHalVersion` if KeyMint returns
+    `KeymintNotConfigured (-64)`, and extracts the 65-byte uncompressed public key
+    from `KeyCreationResult.certificate_chain[0]`. -/
 private def kmGenerateAndExportP256 (cfg : BackendConfig) (appId : String) (access : Access)
     (purpose : KeyPurpose) : BaseIO (Option (ByteArray × ByteArray)) := do
   if cfg.isQemuVirt || !cfg.useTrusty then return none
-  let ver2Req := buildKmMsg kmCmdGetVersion2 (pushU32Le (ByteArray.emptyWithCapacity 4) 4)
-  let genReq  := buildKmGenerateKeyReq appId access purpose 4
-  let (metaG, rspsG) ← TrustyTipc.trustyCallPortSeq cfg.isQemuVirt keymintPortName
-    cfg.trustyShmPa cfg.trustyShmSz [ver2Req, genReq] TrustyTipc.shmMaxTipcDataLen
+  let genReq := buildKmCborGenerateKeyReq appId access purpose
+  let (metaG, rspsG) ← TrustyTipc.trustyCallKeymintCbor cfg.isQemuVirt keymintCborPortName
+    cfg.trustyShmPa cfg.trustyShmSz [genReq]
   if (metaG >>> 63) == 0 then
     recordKmDiag cfg ("gen:tipc=" ++ Console.hex64Str metaG)
     return none
-  let [_, rspG0] := rspsG
+  let [rspG0] := rspsG
     | do recordKmDiag cfg ("gen:cnt=" ++ Nat.repr rspsG.length); return none
-  let genBody? : Option ByteArray ←
-    match parseKmRspStatus kmCmdGenerateKey rspG0 with
+  let genBody? : Option (List CborVal) ←
+    match parseKmCborRsp kmOpGenerateKey rspG0 with
     | .ok body => pure (some body)
     | .error (some errCode, d) =>
       if errCode == kmErrKeymasterNotConfigured then
-        -- Bare-metal EL2 booted straight from ABL before Android HLOS called KM_CONFIGURE
-        let cfgReq := buildKmConfigureReq kmDefaultOsVersion kmDefaultOsPatchlevel
-        let (metaC, rspsC) ← TrustyTipc.trustyCallPortSeq cfg.isQemuVirt keymintPortName
-          cfg.trustyShmPa cfg.trustyShmSz [cfgReq, genReq] TrustyTipc.shmMaxTipcDataLen
+        -- Bare-metal EL2 booted straight from ABL before Android HLOS called SetHalInfo
+        let halInfoReq := buildKmCborSetHalInfoReq kmDefaultOsVersion kmDefaultOsPatchlevel kmDefaultVendorPatchlevel
+        let halVerReq  := buildKmCborSetHalVersionReq 3
+        let (metaC, rspsC) ← TrustyTipc.trustyCallKeymintCbor cfg.isQemuVirt keymintCborPortName
+          cfg.trustyShmPa cfg.trustyShmSz [halInfoReq, halVerReq, genReq]
         if (metaC >>> 63) == 0 then
           recordKmDiag cfg ("cfg:tipc=" ++ Console.hex64Str metaC)
           pure none
         else
           match rspsC with
-          | [rspC, rspG1] =>
-            match parseKmRspStatus kmCmdConfigure rspC with
-            | .error (_, dc) =>
-              recordKmDiag cfg ("cfg:" ++ dc)
+          | [rspInfo, rspVer, rspG1] =>
+            match parseKmCborRsp kmOpSetHalInfo rspInfo with
+            | .error (_, di) =>
+              recordKmDiag cfg ("cfg_info:" ++ di)
               pure none
             | .ok _ =>
-              match parseKmRspStatus kmCmdGenerateKey rspG1 with
-              | .ok body1 => pure (some body1)
-              | .error (_, dg1) =>
-                recordKmDiag cfg ("gen2:" ++ dg1)
+              match parseKmCborRsp kmOpSetHalVersion rspVer with
+              | .error (_, dv) =>
+                recordKmDiag cfg ("cfg_ver:" ++ dv)
                 pure none
+              | .ok _ =>
+                match parseKmCborRsp kmOpGenerateKey rspG1 with
+                | .ok body1 => pure (some body1)
+                | .error (_, dg1) =>
+                  recordKmDiag cfg ("gen2:" ++ dg1)
+                  pure none
           | _ =>
             recordKmDiag cfg ("cfg:cnt=" ++ Nat.repr rspsC.length)
             pure none
@@ -1367,79 +1742,46 @@ private def kmGenerateAndExportP256 (cfg : BackendConfig) (appId : String) (acce
       recordKmDiag cfg ("gen:" ++ d)
       pure none
   let some genBody := genBody? | return none
-  let some (keyBlob, _) := takeBlobU32 genBody 0
-    | do recordKmDiag cfg "gen:badBlob"; return none
-
-  -- Feed fresh hardware/DRBG entropy into KeyMint RNG pool (best-effort after configure)
-  let (_, seed32) ← SecElem.seedBlake3Drbg cfg.isQemuVirt (Hal.fnv1a64Bytes appId.toUTF8)
-  let _ ← kmAddRngEntropy cfg seed32
-
-  -- Primary export: KM_EXPORT_KEY (KM_KEY_FORMAT_X509=0) with matching KM_TAG_APPLICATION_ID
-  let expReq := buildKmExportKeyReq appId keyBlob
-  let (metaE, rspsE) ← TrustyTipc.trustyCallPortSeq cfg.isQemuVirt keymintPortName
-    cfg.trustyShmPa cfg.trustyShmSz [expReq] 1024
-  let pubFromExport? : Option ByteArray ←
-    if (metaE >>> 63) == 0 then
-      recordKmDiag cfg ("exp:tipc=" ++ Console.hex64Str metaE)
-      pure none
-    else
-      match rspsE with
-      | [rspE] =>
-        match parseKmRspStatus kmCmdExportKey rspE with
-        | .ok expBody =>
-          match takeBlobU32 expBody 0 with
-          | some (derPub, _) =>
-            match extractP256Pub65FromSpki derPub with
-            | some p65 => pure (some p65)
-            | none =>
-              recordKmDiag cfg ("exp:badSpki=" ++ Nat.repr derPub.size)
-              pure none
-          | none =>
-            recordKmDiag cfg "exp:badBlob"
-            pure none
-        | .error (_, de) =>
-          recordKmDiag cfg ("exp:" ++ de)
-          pure none
-      | _ =>
-        recordKmDiag cfg ("exp:cnt=" ++ Nat.repr rspsE.length)
-        pure none
-  match pubFromExport? with
-  | some pub65 => return some (keyBlob, pub65)
+  match extractKmCborGeneratedKey genBody with
+  | some (keyBlob, pub65) =>
+    -- Feed fresh hardware/DRBG entropy into KeyMint RNG pool (best-effort)
+    let (_, seed32) ← SecElem.seedBlake3Drbg cfg.isQemuVirt (Hal.fnv1a64Bytes appId.toUTF8)
+    let _ ← kmAddRngEntropy cfg seed32
+    return some (keyBlob, pub65)
   | none =>
-    -- Fallback for KeyMint 3.0 builds returning public key solely inside GenerateKeyResponse cert chain
-    match extractP256Pub65FromSpki genBody with
-    | some pub65 => return some (keyBlob, pub65)
-    | none =>
-      let _ ← kmDeleteKeyBlob cfg keyBlob
-      return none
+    recordKmDiag cfg "gen:badCertOrBlob"
+    return none
 
-/-- Executes a KeyMint 3.0 `KM_BEGIN_OPERATION` -> `KM_FINISH_OPERATION` sequence (`message_version = 4`).
-    Passes `inputData` in `FinishOperationRequest::input` (required by AOSP `EcdhOperation::Finish`
-    for `KM_PURPOSE_AGREE_KEY` and supported by `EcdsaSignOperation::Finish` via `UpdateForFinish`). -/
+/-- Executes a KeyMint 3.0 CBOR `DeviceBegin (0x1A)` -> `OperationFinish (0x33)` sequence on
+    `com.android.trusty.keymint` (sending `inputData` in `FinishRequest::input` for `AgreeKey`
+    and `Sign`). -/
 private def kmBeginFinish (cfg : BackendConfig) (appId : String) (purpose : UInt32)
     (digest? : Option UInt32) (keyBlob inputData : @& ByteArray) : BaseIO (Option ByteArray) := do
   if cfg.isQemuVirt || !cfg.useTrusty then return none
-  let beginReq := buildKmBeginOpReq appId purpose digest? keyBlob
-  let (metaB, rspsB) ← TrustyTipc.trustyCallPortSeq cfg.isQemuVirt keymintPortName
-    cfg.trustyShmPa cfg.trustyShmSz [beginReq] 512
+  let beginReq := buildKmCborBeginReq appId purpose digest? keyBlob
+  let (metaB, rspsB) ← TrustyTipc.trustyCallKeymintCbor cfg.isQemuVirt keymintCborPortName
+    cfg.trustyShmPa cfg.trustyShmSz [beginReq]
   if (metaB >>> 63) == 0 then
     recordKmDiag cfg ("beg:tipc=" ++ Console.hex64Str metaB)
     return none
   let [rspB] := rspsB
     | do recordKmDiag cfg ("beg:cnt=" ++ Nat.repr rspsB.length); return none
   let beginBody ←
-    match parseKmRspStatus kmCmdBeginOp rspB with
+    match parseKmCborRsp kmOpBegin rspB with
     | .ok b => pure b
     | .error (_, db) =>
       recordKmDiag cfg ("beg:" ++ db)
       return none
-  if beginBody.size < 8 then
-    recordKmDiag cfg ("beg:short=" ++ Nat.repr beginBody.size)
-    return none
-  let opHandle := SiloPlatform.read64Le beginBody 0
-  let finReq := buildKmFinishOpReq opHandle inputData
-  let (metaF, rspsF) ← TrustyTipc.trustyCallPortSeq cfg.isQemuVirt keymintPortName
-    cfg.trustyShmPa cfg.trustyShmSz [finReq] 1024
+  -- BeginResponse { ret: InternalBeginResult [ challenge, params, op_handle ] }
+  let [ibrVal] := beginBody
+    | do recordKmDiag cfg ("beg:sz=" ++ Nat.repr beginBody.length); return none
+  let some ibr := ibrVal.asArr
+    | do recordKmDiag cfg "beg:ibr"; return none
+  let [_, _, opHandle] := ibr
+    | do recordKmDiag cfg ("beg:ibrSz=" ++ Nat.repr ibr.length); return none
+  let finReq := buildKmCborFinishReq opHandle inputData
+  let (metaF, rspsF) ← TrustyTipc.trustyCallKeymintCbor cfg.isQemuVirt keymintCborPortName
+    cfg.trustyShmPa cfg.trustyShmSz [finReq]
   if (metaF >>> 63) == 0 then
     recordKmDiag cfg ("fin:tipc=" ++ Console.hex64Str metaF)
     kmAbortOp cfg opHandle
@@ -1450,18 +1792,19 @@ private def kmBeginFinish (cfg : BackendConfig) (appId : String) (purpose : UInt
       kmAbortOp cfg opHandle
       return none
   let finBody ←
-    match parseKmRspStatus kmCmdFinishOp rspF with
+    match parseKmCborRsp kmOpFinish rspF with
     | .ok b => pure b
     | .error (_, df) =>
       recordKmDiag cfg ("fin:" ++ df)
       kmAbortOp cfg opHandle
       return none
-  -- FinishOperationResponse (AOSP android_keymaster_messages.cpp:553-557):
-  -- output (Buffer: u32 len + bytes) FIRST, then output_params (AuthorizationSet)
-  match takeBlobU32 finBody 0 with
-  | some (outBlob, _) => return some outBlob
+  -- FinishResponse { ret: Vec<u8> } -> [ bstr ]
+  let [outVal] := finBody
+    | do recordKmDiag cfg ("fin:sz=" ++ Nat.repr finBody.length); return none
+  match outVal.asBytes with
+  | some outBlob => return some outBlob
   | none =>
-    recordKmDiag cfg ("fin:badOut=" ++ Nat.repr finBody.size)
+    recordKmDiag cfg "fin:notBstr"
     return none
 
 /-! ## 5. Sealed `VaultStore` Key Record Format & Unified 3-Tier API -/
@@ -1807,6 +2150,75 @@ private def fromHex (s : String) : ByteArray := Id.run do
     out := out.push (hexByte (utf.get! (2 * i)) (utf.get! (2 * i + 1)))
   return out
 
+private def selfTestKmCbor : Bool :=
+  let blob := fromHex "deadbeef"
+  let pubA := fromHex "04dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c37725811805271a0461cdb8252d61f1c456fa3e59ab1f45b33accf5f58389e0577b8990bb3"
+  let pubB := fromHex "04d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf6356fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab"
+  let dh   := fromHex "d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de"
+  let cborSample : CborVal := .arr [
+    CborVal.i32 kmOpGenerateKey,
+    .arr [
+      .arr [
+        .arr [CborVal.i32 kmTagAppId, .bytes "app".toUTF8],
+        .arr [CborVal.i32 kmTagNoAuthRequired, .bool true],
+        .arr [CborVal.i32 kmTagCertNotAfter, .uint kmDefaultCertNotAfter]
+      ],
+      CborVal.opt none
+    ]
+  ]
+  let encSample := cborEncode cborSample
+  let appTagCbor := cborEncode (CborVal.i32 kmTagAppId)
+  let err64Cbor  := cborEncode (CborVal.i32 kmErrKeymasterNotConfigured)
+  let synFakeSpki := (encodeP256Pub65ToSpki pubA).getD (ByteArray.emptyWithCapacity 0)
+  let synFakeCert := pushBytes (pushBytes (fromHex "308199a003020102") synFakeSpki) (fromHex "300a06082a8648ce3d040302")
+  let synGenRsp := cborEncode (.arr [
+    CborVal.i32 0,
+    CborVal.opt (some (.arr [
+      CborVal.i32 kmOpGenerateKey,
+      .arr [
+        .arr [
+          .bytes blob,
+          .arr [],
+          .arr [.arr [.bytes synFakeCert]]
+        ]
+      ]
+    ]))
+  ])
+  let synBeginRsp := cborEncode (.arr [
+    CborVal.i32 0,
+    CborVal.opt (some (.arr [
+      CborVal.i32 kmOpBegin,
+      .arr [.arr [.uint 0, .arr [], .neg 42]]
+    ]))
+  ])
+  let synFinishRsp := cborEncode (.arr [
+    CborVal.i32 0,
+    CborVal.opt (some (.arr [
+      CborVal.i32 kmOpFinish,
+      .arr [.bytes dh]
+    ]))
+  ])
+  let synErrRsp := cborEncode (.arr [CborVal.i32 kmErrKeymasterNotConfigured, CborVal.opt none])
+  cborDecode encSample == some cborSample &&
+  appTagCbor == fromHex "3a6ffffda6" &&
+  err64Cbor == fromHex "383f" &&
+  (buildKmCborGenerateKeyReq "app" .unlocked .agree).size > 32 &&
+  (match parseKmCborRsp kmOpGenerateKey synGenRsp with
+   | .ok bs => extractKmCborGeneratedKey bs == some (blob, pubA)
+   | .error _ => false) &&
+  (match parseKmCborRsp kmOpBegin synBeginRsp with
+   | .ok [ibrVal] =>
+     match ibrVal.asArr with
+     | some [_, _, opH] => (buildKmCborFinishReq opH pubB).get! 0 == 0x82
+     | _ => false
+   | _ => false) &&
+  (match parseKmCborRsp kmOpFinish synFinishRsp with
+   | .ok [outVal] => outVal.asBytes == some dh
+   | _ => false) &&
+  (match parseKmCborRsp kmOpGenerateKey synErrRsp with
+   | .error (some e, msg) => e == kmErrKeymasterNotConfigured && msg == "km=-64"
+   | _ => false)
+
 def selfTestKeyBackend (scratchBase : UInt64) : BaseIO Bool := do
   -- 1. NIST P-256 ECDH Known-Answer Test (2 keypairs, verify pub65 & shared secret symmetry + KAT)
   let dA := fromHex "c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433"
@@ -1923,6 +2335,9 @@ def selfTestKeyBackend (scratchBase : UInt64) : BaseIO Bool := do
     derSigToRaw64 expSigRfc == some expSigRfc &&
     (derSigToRaw64 (fromHex "30020200")).isNone
 
+  --    (e) KeyMint 3.0 CBOR AIDL (`kmr_wire`) encode/decode KATs
+  let cborOk := selfTestKmCbor
+
   -- 4. End-to-end 3-tier KeyBackend + VaultStore lifecycle & cross-app isolation on QEMU
   let (be, _) ← VaultStore.mkRamBackend
   let stRef ← VaultStore.init be
@@ -1965,10 +2380,10 @@ def selfTestKeyBackend (scratchBase : UInt64) : BaseIO Bool := do
   let probeQemu ← probeKeymint true
   let probeOk :=
     probeQemu == "km=UNSUP(qemu) agree=OK(backed=el2Vault,pub=1,agree=1,del=1) sign=OK(backed=el2Vault,pub=1,sign=1,del=1)"
-  let allOk := unlocked && ecdhOk && ecdsaOk && authSetOk && kmWireOk && spkiOk && derSigOk && backendOk && probeOk
+  let allOk := unlocked && ecdhOk && ecdsaOk && authSetOk && kmWireOk && spkiOk && derSigOk && cborOk && backendOk && probeOk
   if scratchBase != 0 then
     Console.puts scratchBase "QEMU KeyBackend : "
-    Console.println scratchBase (if allOk then "PASS (P-256 KATs + KM3 wire/SPKI/DER + VaultStore)" else "FAIL")
+    Console.println scratchBase (if allOk then "PASS (P-256 KATs + KM3 wire/CBOR/SPKI/DER + VaultStore)" else "FAIL")
   return allOk
 
 end KeyBackend

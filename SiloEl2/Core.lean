@@ -1320,11 +1320,7 @@ private partial def runHwInteractiveLoop
   if sleepingNow then
     Power.idleSleepMs false (if wNow.active then 25 else 50)
   else
-    let busyInteractive := (← ctx.lastTouchDownRef.get) || (← Camera.isViewfinderOpen) || (← VoiceCall.getCallState) == 3
-    if busyInteractive then
-      Hal.delayMs 1
-    else
-      Power.idleSleepMs false (if wNow.active then 2 else 4)
+    Hal.delayMs (if wNow.active then 1 else 2)
   runHwInteractiveLoop ctx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
     onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onMailVaultCfg onEl1Key nextTaps (pollTick + 1)
 

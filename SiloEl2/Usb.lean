@@ -290,29 +290,13 @@ private def currentBulkMps (arena : @& Hal.UsbDmaArena) : BaseIO UInt64 := do
   else if spd == 1 then return 64
   else return 512
 
-private def endEp0Active (arena : @& Hal.UsbDmaArena) : BaseIO Unit := do
-  let r0Out ← stRead arena stEp0OutRscIdx
-  if r0Out != 0 then
-    endEpXfer 0 r0Out
-    stWrite arena stEp0OutRscIdx 0
-  let r0In ← stRead arena stEp0InRscIdx
-  if r0In != 0 then
-    endEpXfer 1 r0In
-    stWrite arena stEp0InRscIdx 0
-
 private def armEp0Setup (arena : @& Hal.UsbDmaArena) : BaseIO Unit := do
-  let r0Out ← stRead arena stEp0OutRscIdx
-  if r0Out != 0 then
-    endEpXfer 0 r0Out
-    stWrite arena stEp0OutRscIdx 0
   dmaSync arena dmaSetupBufOff 64
   writeTrb arena dmaEp0TrbOff dmaSetupBufOff 8 trbCtrlSetup
-  let rsc ← startEpXfer arena 0 dmaEp0TrbOff
-  stWrite arena stEp0OutRscIdx rsc
+  let _ ← startEpXfer arena 0 dmaEp0TrbOff
   stWrite arena stEp0State ep0StateSetup
 
 private def stallAndRestartEp0 (arena : @& Hal.UsbDmaArena) : BaseIO Unit := do
-  endEp0Active arena
   let _ ← sendDepCmd 0 depCmdSetStall 0 0 0
   armEp0Setup arena
 
@@ -486,8 +470,7 @@ private def startEp0DataIn (arena : @& Hal.UsbDmaArena) (len : UInt64) : BaseIO 
 private def startEp0DataOut (arena : @& Hal.UsbDmaArena) (len : UInt64) : BaseIO Unit := do
   dmaSync arena dmaEp0DataBufOff 64
   writeTrb arena dmaEp0TrbOff dmaEp0DataBufOff len trbCtrlData
-  let rsc ← startEpXfer arena 0 dmaEp0TrbOff
-  stWrite arena stEp0OutRscIdx rsc
+  let _ ← startEpXfer arena 0 dmaEp0TrbOff
   stWrite arena stEp0State ep0StateDataOut
 
 private def handleEp0Setup (arena : @& Hal.UsbDmaArena) : BaseIO Unit := do
@@ -516,7 +499,8 @@ private def handleEp0Setup (arena : @& Hal.UsbDmaArena) : BaseIO Unit := do
       unconfigureBulkEndpoints arena
       stWrite arena stEp0State ep0StateWaitStatus2
     else if cfgVal == 1 then
-      configureBulkEndpoints arena
+      if (← stRead arena stConfigured) == 0 then
+        configureBulkEndpoints arena
       stWrite arena stEp0State ep0StateWaitStatus2
     else
       stallAndRestartEp0 arena
@@ -569,8 +553,7 @@ private def handleEp0Setup (arena : @& Hal.UsbDmaArena) : BaseIO Unit := do
 private def handleEp0Event (arena : @& Hal.UsbDmaArena) (epnum evType status : UInt64) : BaseIO Unit := do
   let st ← stRead arena stEp0State
   if evType == depEvtXferComplete then
-    if epnum == 0 then stWrite arena stEp0OutRscIdx 0
-    else if epnum == 1 then stWrite arena stEp0InRscIdx 0
+    if epnum == 1 then stWrite arena stEp0InRscIdx 0
     if st == ep0StateSetup && epnum == 0 then handleEp0Setup arena
     else if st == ep0StateDataIn && epnum == 1 then
       stWrite arena stEp0State ep0StateWaitStatus3
@@ -582,12 +565,12 @@ private def handleEp0Event (arena : @& Hal.UsbDmaArena) (epnum evType status : U
     if st == ep0StateWaitStatus2 then
       writeTrb arena dmaEp0TrbOff dmaSetupBufOff 0 trbCtrlStatus2
       let rsc ← startEpXfer arena epnum dmaEp0TrbOff
-      if epnum == 0 then stWrite arena stEp0OutRscIdx rsc else stWrite arena stEp0InRscIdx rsc
+      if epnum == 1 then stWrite arena stEp0InRscIdx rsc
       stWrite arena stEp0State ep0StateStatusActive
     else if st == ep0StateWaitStatus3 then
       writeTrb arena dmaEp0TrbOff dmaSetupBufOff 0 trbCtrlStatus3
       let rsc ← startEpXfer arena epnum dmaEp0TrbOff
-      if epnum == 0 then stWrite arena stEp0OutRscIdx rsc else stWrite arena stEp0InRscIdx rsc
+      if epnum == 1 then stWrite arena stEp0InRscIdx rsc
       stWrite arena stEp0State ep0StateStatusActive
 
 private def handleDeviceEvent (arena : @& Hal.UsbDmaArena) (evType : UInt64) : BaseIO Unit := do
@@ -597,7 +580,10 @@ private def handleDeviceEvent (arena : @& Hal.UsbDmaArena) (evType : UInt64) : B
     usbWrite32 regDcfg (dcfg0 &&& 0xFFFFFC07)
     stWrite arena stDevAddr 0
     unconfigureBulkEndpoints arena
-    endEp0Active arena
+    let r0 ← stRead arena stEp0InRscIdx
+    if r0 != 0 then
+      endEpXfer 1 r0
+      stWrite arena stEp0InRscIdx 0
     armEp0Setup arena
   else if evType == devEvtConnectDone then
     let spd := (← usbRead32 regDsts).toUInt64 &&& 0x7
@@ -614,7 +600,10 @@ private def handleDeviceEvent (arena : @& Hal.UsbDmaArena) (evType : UInt64) : B
     let dcfg0 ← usbRead32 regDcfg
     usbWrite32 regDcfg (dcfg0 &&& 0xFFFFFC07)
     stWrite arena stDevAddr 0
-    endEp0Active arena
+    let r0 ← stRead arena stEp0InRscIdx
+    if r0 != 0 then
+      endEpXfer 1 r0
+      stWrite arena stEp0InRscIdx 0
     armEp0Setup arena
   else if evType == devEvtUlstChng then
     let linkSt := ((← usbRead32 regDsts).toUInt64 >>> 18) &&& 0xF
@@ -640,15 +629,6 @@ private def handleBulkEvent (arena : @& Hal.UsbDmaArena) (epnum evType : UInt64)
         armBulkOut arena
     else if evType == depEvtXferNotReady then
       ensureBulkOutArmed arena false
-    else
-      let rOut ← stRead arena stBulkOutRscIdx
-      if rOut != 0 then endEpXfer 2 rOut
-      stWrite arena stBulkOutActive 0
-      stWrite arena stBulkOutRscIdx 0
-      bulkOutArmMsRef.set 0
-      outAbortCountRef.set ((← outAbortCountRef.get) + 1)
-      if (← stRead arena stConfigured) != 0 && (← stRead arena stBulkOutReady) == 0 then
-        armBulkOut arena
   else if epnum == 3 then
     if evType == depEvtXferComplete then
       stWrite arena stBulkInBusy 0

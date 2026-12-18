@@ -916,6 +916,54 @@ el2_hal_embed_mailvault_end:
     add  x0, x0, :lo12:silo_embedded_mailvault_end
     ret
 
+.globl el2_hal_embed_phone_start
+el2_hal_embed_phone_start:
+    adrp x0, silo_embedded_phone_start
+    add  x0, x0, :lo12:silo_embedded_phone_start
+    ret
+
+.globl el2_hal_embed_phone_end
+el2_hal_embed_phone_end:
+    adrp x0, silo_embedded_phone_end
+    add  x0, x0, :lo12:silo_embedded_phone_end
+    ret
+
+.globl el2_hal_embed_beeper_start
+el2_hal_embed_beeper_start:
+    adrp x0, silo_embedded_beeper_start
+    add  x0, x0, :lo12:silo_embedded_beeper_start
+    ret
+
+.globl el2_hal_embed_beeper_end
+el2_hal_embed_beeper_end:
+    adrp x0, silo_embedded_beeper_end
+    add  x0, x0, :lo12:silo_embedded_beeper_end
+    ret
+
+.globl el2_hal_embed_vault_start
+el2_hal_embed_vault_start:
+    adrp x0, silo_embedded_vault_start
+    add  x0, x0, :lo12:silo_embedded_vault_start
+    ret
+
+.globl el2_hal_embed_vault_end
+el2_hal_embed_vault_end:
+    adrp x0, silo_embedded_vault_end
+    add  x0, x0, :lo12:silo_embedded_vault_end
+    ret
+
+.globl el2_hal_embed_settings_start
+el2_hal_embed_settings_start:
+    adrp x0, silo_embedded_settings_start
+    add  x0, x0, :lo12:silo_embedded_settings_start
+    ret
+
+.globl el2_hal_embed_settings_end
+el2_hal_embed_settings_end:
+    adrp x0, silo_embedded_settings_end
+    add  x0, x0, :lo12:silo_embedded_settings_end
+    ret
+
 .section .rodata, "a"
 .balign 64
 .globl silo_embedded_el1_start
@@ -943,3 +991,39 @@ silo_embedded_mailvault_start:
     .incbin SILO_EMBED_MAILVAULT_IMG
 #endif
 silo_embedded_mailvault_end:
+
+.balign 64
+.globl silo_embedded_phone_start
+.globl silo_embedded_phone_end
+silo_embedded_phone_start:
+#ifdef SILO_EMBED_PHONE_IMG
+    .incbin SILO_EMBED_PHONE_IMG
+#endif
+silo_embedded_phone_end:
+
+.balign 64
+.globl silo_embedded_beeper_start
+.globl silo_embedded_beeper_end
+silo_embedded_beeper_start:
+#ifdef SILO_EMBED_BEEPER_IMG
+    .incbin SILO_EMBED_BEEPER_IMG
+#endif
+silo_embedded_beeper_end:
+
+.balign 64
+.globl silo_embedded_vault_start
+.globl silo_embedded_vault_end
+silo_embedded_vault_start:
+#ifdef SILO_EMBED_VAULT_IMG
+    .incbin SILO_EMBED_VAULT_IMG
+#endif
+silo_embedded_vault_end:
+
+.balign 64
+.globl silo_embedded_settings_start
+.globl silo_embedded_settings_end
+silo_embedded_settings_start:
+#ifdef SILO_EMBED_SETTINGS_IMG
+    .incbin SILO_EMBED_SETTINGS_IMG
+#endif
+silo_embedded_settings_end:

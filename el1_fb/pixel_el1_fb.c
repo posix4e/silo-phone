@@ -580,6 +580,7 @@ static void jb_qstr(struct jbuf * j, const char * s) {
     jb_ch(j, '"');
 }
 
+#if SILO_APP_MODE != SILO_APP_VAULT
 static void jb_u64(struct jbuf * j, uint64_t v) {
     char tmp[24];
     int n = 0;
@@ -593,6 +594,7 @@ static void jb_u64(struct jbuf * j, uint64_t v) {
     }
     while (n > 0) jb_ch(j, tmp[--n]);
 }
+#endif
 
 #if SILO_APP_MODE == SILO_APP_BEEPER
 static void jb_u2(struct jbuf * j, uint32_t v) {
@@ -649,7 +651,7 @@ static void jb_button(struct jbuf * j, const char * label, const char * role, in
     jb_raw(j, ",\"t\":\"button\"}");
 }
 
-#if SILO_APP_MODE == SILO_APP_VAULT || SILO_APP_MODE == SILO_APP_SETTINGS
+#if SILO_APP_MODE == SILO_APP_SETTINGS
 static const char * s2mpu_label(uint32_t code) {
     if (code == 1u) return "CAGED 2MB";
     if (code == 2u) return "OPEN";
@@ -785,6 +787,21 @@ static void jb_labeled_esc(struct jbuf * j, const char * label, const char * val
     jb_raw(j, "\"}");
 }
 
+#if SILO_APP_MODE == SILO_APP_BEEPER || SILO_APP_MODE == SILO_APP_SETTINGS
+static void jb_input_esc(struct jbuf * j, const char * kind, const char * label,
+                         const char * ph, const char * val, uint32_t max_len) {
+    jb_raw(j, "{\"kind\":\"");
+    jb_raw(j, kind);
+    jb_raw(j, "\",\"label\":\"");
+    jb_raw(j, label);
+    jb_raw(j, "\",\"placeholder\":\"");
+    jb_raw(j, ph);
+    jb_raw(j, "\",\"submits\":false,\"t\":\"input\",\"value\":\"");
+    jb_escaped(j, val, max_len);
+    jb_raw(j, "\"}");
+}
+#endif
+
 static void jb_button_esc(struct jbuf * j, const char * label, uint32_t max_len,
                           const char * role, int enabled) {
     jb_raw(j, "{\"disabled\":");
@@ -889,8 +906,6 @@ static void build_wifi_picker_screen(struct jbuf * j, const struct el1_wifi_shm 
     jb_raw(j, "{\"back\":true,\"c\":[{\"c\":[");
     jb_raw(j, "{\"c\":[");
     jb_raw(j, "{\"c\":[");
-    jb_button(j, "< Back", "plain", 1);
-    jb_ch(j, ',');
     jb_button(j, "Scan Wi-Fi", "primary", 1);
     if (has_wshm && wshm->booted && wshm->cur_ssid_len > 0u) {
         jb_ch(j, ',');
@@ -930,10 +945,7 @@ static void build_wifi_picker_screen(struct jbuf * j, const struct el1_wifi_shm 
 static void build_wifi_kbd_screen(struct jbuf * j, const struct el1_ui_state * st) {
     char pw_disp[72];
     if (st->wifi_pw_len == 0u) {
-        const char * ph = "Tap keys below";
-        uint32_t i = 0u;
-        while (ph[i] != '\0') { pw_disp[i] = ph[i]; i++; }
-        pw_disp[i] = '\0';
+        pw_disp[0] = '\0';
     } else {
         uint32_t n = (st->wifi_pw_len <= 64u) ? (uint32_t)st->wifi_pw_len : 64u;
         for (uint32_t i = 0u; i < n; i++) {
@@ -942,6 +954,7 @@ static void build_wifi_kbd_screen(struct jbuf * j, const struct el1_ui_state * s
         pw_disp[n] = '_';
         pw_disp[n + 1u] = '\0';
     }
+    const char * ph = st->wifi_show_pw ? "Tap keys below (Visible)" : "Tap keys below (Hidden)";
 
     int can_connect = (st->wifi_pw_len > 0u || st->wifi_sel_rsn == 0u);
 
@@ -951,11 +964,9 @@ static void build_wifi_kbd_screen(struct jbuf * j, const struct el1_ui_state * s
     jb_raw(j, "{\"c\":[");
     jb_labeled_esc(j, "Network", st->wifi_sel_ssid, 32u);
     jb_ch(j, ',');
-    jb_labeled_esc(j, "Password", pw_disp, 68u);
+    jb_input_esc(j, "plain", "Password", ph, pw_disp, 68u);
     jb_ch(j, ',');
     jb_raw(j, "{\"c\":[");
-    jb_button(j, "< Back", "plain", 1);
-    jb_ch(j, ',');
     jb_button(j, st->wifi_show_pw ? "Hide" : "Show", "secondary", 1);
     jb_ch(j, ',');
     jb_button(j, "Connect", "primary", can_connect);
@@ -1013,9 +1024,13 @@ static void build_settings_screen(struct jbuf * j, const struct el1_ui_state * s
     jb_toggle(j, "Airplane Mode", airplane);
     jb_ch(j, ',');
     if (airplane) {
-        jb_labeled(j, "Wi-Fi Radio", "Disabled (Airplane)");
+        jb_labeled(j, "Wi-Fi", "Off (Airplane Mode)");
         jb_ch(j, ',');
-        jb_labeled(j, "Cellular Radio", "Disabled (Airplane)");
+        jb_labeled(j, "Wi-Fi Status", "Disabled (Airplane)");
+        jb_ch(j, ',');
+        jb_button(j, "Wi-Fi Networks >", "secondary", 0);
+        jb_ch(j, ',');
+        jb_labeled(j, "Cellular", "Off (Airplane Mode)");
     } else {
         jb_toggle(j, "Wi-Fi", wifi_en);
         jb_ch(j, ',');
@@ -1193,10 +1208,7 @@ static void build_beeper_screen(struct jbuf * j, const struct el1_ui_state * st,
     if (st->beeper_view == 2u) {
         char to_disp[56];
         if (st->beeper_recip_len == 0u) {
-            const char * ph = "e.g. +15551234567";
-            uint32_t k = 0u;
-            while (ph[k] != '\0') { to_disp[k] = ph[k]; k++; }
-            to_disp[k] = '\0';
+            to_disp[0] = '\0';
         } else {
             uint32_t n = (st->beeper_recip_len <= 48u) ? (uint32_t)st->beeper_recip_len : 48u;
             for (uint32_t k = 0u; k < n; k++) to_disp[k] = st->beeper_recip[k];
@@ -1205,10 +1217,7 @@ static void build_beeper_screen(struct jbuf * j, const struct el1_ui_state * st,
         }
         char body_disp[128];
         if (st->beeper_msg_len == 0u) {
-            const char * ph = "Tap Body Field + type message";
-            uint32_t k = 0u;
-            while (ph[k] != '\0') { body_disp[k] = ph[k]; k++; }
-            body_disp[k] = '\0';
+            body_disp[0] = '\0';
         } else {
             uint32_t n = (st->beeper_msg_len <= 120u) ? (uint32_t)st->beeper_msg_len : 120u;
             for (uint32_t k = 0u; k < n; k++) body_disp[k] = st->beeper_msg[k];
@@ -1217,20 +1226,14 @@ static void build_beeper_screen(struct jbuf * j, const struct el1_ui_state * st,
         }
         int can_send = (st->beeper_recip_len > 0u && st->beeper_msg_len > 0u);
         jb_raw(j, "{\"back\":true,\"c\":[{\"c\":[");
-        jb_raw(j, "{\"c\":[{\"c\":[");
-        jb_button(j, "< Back", "plain", 1);
+        jb_raw(j, "{\"c\":[");
+        jb_input_esc(j, "plain", "Recipient", "Tap to enter e.g. +15551234567", to_disp, 52u);
         jb_ch(j, ',');
-        jb_button(j, "To Field", (st->beeper_compose_field == 0u) ? "primary" : "secondary", 1);
-        jb_ch(j, ',');
-        jb_button(j, "Body Field", (st->beeper_compose_field == 1u) ? "primary" : "secondary", 1);
-        jb_raw(j, "],\"t\":\"row\"},");
-        jb_labeled_esc(j, "Recipient", to_disp, 52u);
-        jb_ch(j, ',');
-        jb_labeled_esc(j, "Message", body_disp, 124u);
+        jb_input_esc(j, "plain", "Message", "Tap to type message", body_disp, 124u);
         jb_ch(j, ',');
         jb_raw(j, "{\"c\":[");
         jb_button(j, "Start Chat", "primary", can_send);
-        jb_raw(j, "],\"t\":\"row\"}],\"footer\":\"Starts new SMS/chat over Beeper/Twilio Hub\",\"header\":\"New Message\",\"t\":\"section\"},");
+        jb_raw(j, "],\"t\":\"row\"}],\"footer\":\"Tap Recipient or Message to switch fields\",\"header\":\"New Message\",\"t\":\"section\"},");
         build_kbd_section(j, st->beeper_kbd_mode, "START");
         jb_raw(j, "],\"t\":\"list\"}],\"depth\":1,\"largeTitle\":false,\"refreshable\":false,\"t\":\"screen\",\"title\":\"Compose\"}");
         return;
@@ -1242,10 +1245,7 @@ static void build_beeper_screen(struct jbuf * j, const struct el1_ui_state * st,
         if (msg_cnt > 8u) msg_cnt = 8u;
         char draft_disp[128];
         if (st->beeper_msg_len == 0u) {
-            const char * ph = "Tap keys below";
-            uint32_t k = 0u;
-            while (ph[k] != '\0') { draft_disp[k] = ph[k]; k++; }
-            draft_disp[k] = '\0';
+            draft_disp[0] = '\0';
         } else {
             uint32_t n = (st->beeper_msg_len <= 120u) ? (uint32_t)st->beeper_msg_len : 120u;
             for (uint32_t k = 0u; k < n; k++) draft_disp[k] = st->beeper_msg[k];
@@ -1254,8 +1254,6 @@ static void build_beeper_screen(struct jbuf * j, const struct el1_ui_state * st,
         }
         jb_raw(j, "{\"back\":true,\"c\":[{\"c\":[");
         jb_raw(j, "{\"c\":[{\"c\":[");
-        jb_button(j, "< Back", "plain", 1);
-        jb_ch(j, ',');
         jb_button(j, "Refresh", "secondary", 1);
         jb_raw(j, "],\"t\":\"row\"},");
         if (msg_cnt == 0u) {
@@ -1279,7 +1277,7 @@ static void build_beeper_screen(struct jbuf * j, const struct el1_ui_state * st,
         jb_raw(j, "\",\"t\":\"section\"},");
 
         jb_raw(j, "{\"c\":[");
-        jb_labeled_esc(j, "Draft", draft_disp, 124u);
+        jb_input_esc(j, "plain", "Draft", "Tap keys below", draft_disp, 124u);
         jb_ch(j, ',');
         jb_raw(j, "{\"c\":[");
         jb_button(j, "Send Reply", "primary", st->beeper_msg_len > 0u);
@@ -1344,28 +1342,37 @@ static void build_beeper_screen(struct jbuf * j, const struct el1_ui_state * st,
 #if SILO_APP_MODE == SILO_APP_VAULT
 static void build_vault_screen(struct jbuf * j, uint64_t flags, uint64_t pack70) {
     int lockdown       = (int)((flags >> 0) & 1ULL);
-    int aoc_ready      = (int)((flags >> 6) & 1ULL);
-    uint32_t bat_pct   = (uint32_t)((flags >> 24) & 0xFFULL);
-    int      bat_chg   = (int)((flags >> 12) & 1ULL);
     uint32_t s2_modem  = (uint32_t)((pack70 >> 32) & 0xFULL);
     uint32_t s2_wifi   = (uint32_t)((pack70 >> 36) & 0xFULL);
     uint32_t s2_cam    = (uint32_t)((pack70 >> 40) & 0xFULL);
     uint32_t s2_usb    = (uint32_t)((pack70 >> 44) & 0xFULL);
+    uint32_t s2_disp   = (uint32_t)((pack70 >> 48) & 0xFULL);
+
+    uint32_t gates[5] = { s2_modem, s2_wifi, s2_cam, s2_usb, s2_disp };
+    uint32_t n_deny = 0u, n_caged = 0u;
+    for (uint32_t i = 0u; i < 5u; i++) {
+        if (gates[i] == 0u) n_deny++;
+        else if (gates[i] == 1u) n_caged++;
+    }
+    char gate_sum[32];
+    uint32_t gp = 0u;
+    gate_sum[gp++] = (char)('0' + (n_deny % 10u));
+    const char * s_deny = " Locked / ";
+    for (uint32_t i = 0u; s_deny[i] != '\0'; i++) gate_sum[gp++] = s_deny[i];
+    gate_sum[gp++] = (char)('0' + (n_caged % 10u));
+    const char * s_cage = " Caged";
+    for (uint32_t i = 0u; s_cage[i] != '\0'; i++) gate_sum[gp++] = s_cage[i];
+    gate_sum[gp] = '\0';
 
     jb_raw(j, "{\"back\":true,\"c\":[{\"c\":[");
     jb_raw(j, "{\"c\":[");
-    jb_labeled(j, "Shield", lockdown ? "Lockdown OK" : "Standard"); jb_ch(j, ',');
-    jb_labeled(j, "EL1 Cage", "32 MiB (Disjoint)"); jb_ch(j, ',');
-    jb_labeled(j, "AoC Audio", aoc_ready ? "Ready" : "Muted / Init"); jb_ch(j, ',');
-    jb_raw(j, "{\"label\":\"Battery\",\"t\":\"labeled\",\"value\":\"");
-    if (bat_pct <= 100u) { jb_u64(j, bat_pct); jb_ch(j, '%'); if (bat_chg) jb_raw(j, " (CHG)"); }
-    else { jb_raw(j, "--"); }
-    jb_raw(j, "\"},");
-    jb_labeled(j, "MODEM", s2mpu_label(s2_modem)); jb_ch(j, ',');
-    jb_labeled(j, "WIFI",  s2mpu_label(s2_wifi));  jb_ch(j, ',');
-    jb_labeled(j, "CAM",   s2mpu_label(s2_cam));   jb_ch(j, ',');
-    jb_labeled(j, "USB",   s2mpu_label(s2_usb));
-    jb_raw(j, "],\"footer\":\"Hardware-enforced Stage-2 isolation summary\",\"header\":\"Hardware Vault\",\"t\":\"section\"},");
+    jb_labeled(j, "Shield", lockdown ? "Lockdown OK (Enforced)" : "Standard"); jb_ch(j, ',');
+    jb_labeled(j, "Key Store", "EL2 VaultStore + KeyMint"); jb_ch(j, ',');
+    jb_labeled(j, "BFU / PIN Gate", "Armed (Zeroized on Lock)"); jb_ch(j, ',');
+    jb_labeled(j, "EL1 Cage", "64 MiB Stage-2 Disjoint"); jb_ch(j, ',');
+    jb_labeled(j, "App Isolation", "Manifest + RAM Wipe"); jb_ch(j, ',');
+    jb_labeled(j, "S2MPU Summary", gate_sum);
+    jb_raw(j, "],\"footer\":\"Keys & session secrets never enter EL1; details in Settings\",\"header\":\"Security & Key Vault\",\"t\":\"section\"},");
 
     jb_raw(j, "{\"c\":[");
     jb_button(j, "Lock Device", "destructive", 1);
@@ -1487,9 +1494,10 @@ static void reset_el1_scroll(struct el1_ui_state * st) {
 static void dispatch_tap(struct el1_ui_state * st, volatile uint64_t * shm,
                          const struct el1_wifi_shm * wshm,
                          const struct el1_beeper_shm * bshm,
-                         int px, int py,
+                         uint64_t flags, int px, int py,
                          uint64_t * out_action_id, uint64_t * out_action_arg,
                          int * out_tab_switched) {
+    (void)flags;
     *out_action_id = 0ULL;
     *out_action_arg = 0ULL;
     *out_tab_switched = 0;
@@ -1607,18 +1615,19 @@ static void dispatch_tap(struct el1_ui_state * st, volatile uint64_t * shm,
         }
         return;
     }
+    int airplane = (int)((flags >> 1) & 1ULL);
     if (str_eq_el1(lbl, "Back"))                     { *out_action_id = 27ULL; }
     else if (str_eq_el1(lbl, "Lockdown (Shield)"))   { *out_action_id = 1ULL; }
     else if (str_eq_el1(lbl, "Airplane Mode"))       { *out_action_id = 2ULL; }
-    else if (str_eq_el1(lbl, "Wi-Fi"))               { *out_action_id = 3ULL; }
-    else if (str_eq_el1(lbl, "Wi-Fi Networks >")) {
+    else if (!airplane && str_eq_el1(lbl, "Wi-Fi"))  { *out_action_id = 3ULL; }
+    else if (!airplane && str_eq_el1(lbl, "Wi-Fi Networks >")) {
         st->wifi_view = 1u;
         reset_el1_scroll(st);
         if (!wshm || wshm->magic != EL1_WIFI_SHM_MAGIC || wshm->ap_cnt == 0u) {
             *out_action_id = 13ULL;
         }
     }
-    else if (str_eq_el1(lbl, "Cellular"))            { *out_action_id = 4ULL; }
+    else if (!airplane && str_eq_el1(lbl, "Cellular")) { *out_action_id = 4ULL; }
     else if (str_eq_el1(lbl, "Boot 5G Modem"))       { *out_action_id = 5ULL; }
     else if (str_eq_el1(lbl, "Lock Modem"))          { *out_action_id = 6ULL; }
     else if (str_eq_el1(lbl, "Fetch Web"))           { *out_action_id = 7ULL; }
@@ -1650,9 +1659,9 @@ static void dispatch_tap(struct el1_ui_state * st, volatile uint64_t * shm,
             zeroize_volatile_el1(st->beeper_msg, sizeof(st->beeper_msg));
             zeroize_volatile_el1(st->beeper_recip, sizeof(st->beeper_recip));
             reset_el1_scroll(st);
-        } else if (str_eq_el1(lbl, "To Field")) {
+        } else if (str_eq_el1(lbl, "Recipient") || str_eq_el1(lbl, "To Field")) {
             st->beeper_compose_field = 0u;
-        } else if (str_eq_el1(lbl, "Body Field")) {
+        } else if (str_eq_el1(lbl, "Message") || str_eq_el1(lbl, "Body Field")) {
             st->beeper_compose_field = 1u;
         } else if (str_eq_el1(lbl, "Aa")) {
             st->beeper_kbd_mode = 1u;
@@ -1661,7 +1670,10 @@ static void dispatch_tap(struct el1_ui_state * st, volatile uint64_t * shm,
         } else if (str_eq_el1(lbl, "SYM")) {
             st->beeper_kbd_mode = 2u;
         } else if (str_eq_el1(lbl, "SPC")) {
-            if (st->beeper_compose_field == 1u && st->beeper_msg_len < 120u) {
+            if (st->beeper_compose_field == 0u && st->beeper_recip_len < 48u) {
+                st->beeper_recip[st->beeper_recip_len++] = ' ';
+                st->beeper_recip[st->beeper_recip_len] = '\0';
+            } else if (st->beeper_compose_field == 1u && st->beeper_msg_len < 120u) {
                 st->beeper_msg[st->beeper_msg_len++] = ' ';
                 st->beeper_msg[st->beeper_msg_len] = '\0';
             }
@@ -1794,6 +1806,228 @@ static void dispatch_tap(struct el1_ui_state * st, volatile uint64_t * shm,
 #endif
 }
 
+static void dispatch_key(struct el1_ui_state * st, volatile uint64_t * shm,
+                         uint64_t flags, uint64_t pack70,
+                         const uint8_t * kbytes, uint32_t klen,
+                         uint64_t * out_action_id, uint64_t * out_action_arg) {
+    (void)st; (void)shm; (void)flags; (void)pack70;
+    *out_action_id = 0ULL;
+    *out_action_arg = 0ULL;
+    if (!kbytes || klen == 0u) return;
+    if (klen > 32u) klen = 32u;
+
+#if SILO_APP_MODE == SILO_APP_SETTINGS
+    if (st->wifi_view == 2u) {
+        for (uint32_t i = 0u; i < klen; i++) {
+            uint8_t b = kbytes[i];
+            if (b == 0x08u || b == 0x7Fu) {
+                if (st->wifi_pw_len > 0u) st->wifi_pw[--st->wifi_pw_len] = '\0';
+            } else if (b == 0x15u) {
+                st->wifi_pw_len = 0u;
+                zeroize_volatile_el1(st->wifi_pw, sizeof(st->wifi_pw));
+            } else if (b == 0x1Bu) {
+                st->wifi_pw_len = 0u;
+                zeroize_volatile_el1(st->wifi_pw, sizeof(st->wifi_pw));
+                st->wifi_view = 1u;
+                reset_el1_scroll(st);
+                return;
+            } else if (b == 0x0Du || b == 0x0Au) {
+                if (st->wifi_pw_len > 0u || st->wifi_sel_rsn == 0u) {
+                    struct el1_wifi_join_req * jr =
+                        (struct el1_wifi_join_req *)((uint8_t *)(uintptr_t)shm + EL1_WIFI_JOIN_OFF);
+                    uint32_t sl = (st->wifi_sel_ssid_len <= 32u) ? (uint32_t)st->wifi_sel_ssid_len : 32u;
+                    uint32_t pl = (st->wifi_pw_len <= 64u) ? (uint32_t)st->wifi_pw_len : 64u;
+                    jr->ssid_len = (uint8_t)sl;
+                    jr->psk_len = (uint8_t)pl;
+                    jr->rsvd[0] = 0u;
+                    jr->rsvd[1] = 0u;
+                    for (uint32_t k = 0u; k < sl; k++) jr->ssid[k] = st->wifi_sel_ssid[k];
+                    for (uint32_t k = sl; k < 32u; k++) jr->ssid[k] = '\0';
+                    for (uint32_t k = 0u; k < pl; k++) jr->psk[k] = st->wifi_pw[k];
+                    for (uint32_t k = pl; k < 64u; k++) jr->psk[k] = '\0';
+                    __asm__ __volatile__("dmb ish" ::: "memory");
+                    st->wifi_pw_len = 0u;
+                    zeroize_volatile_el1(st->wifi_pw, sizeof(st->wifi_pw));
+                    st->wifi_view = 1u;
+                    reset_el1_scroll(st);
+                    *out_action_id = 14ULL;
+                }
+                return;
+            } else if (b >= 0x20u && b <= 0x7Eu) {
+                if (st->wifi_pw_len < 64u) {
+                    st->wifi_pw[st->wifi_pw_len++] = (char)b;
+                    st->wifi_pw[st->wifi_pw_len] = '\0';
+                }
+            }
+        }
+        return;
+    }
+    if (kbytes[0] == 0x1Bu) {
+        if (st->wifi_view == 1u) {
+            st->wifi_view = 0u;
+            reset_el1_scroll(st);
+        } else {
+            *out_action_id = 27ULL;
+        }
+    }
+#elif SILO_APP_MODE == SILO_APP_BEEPER
+    if (st->beeper_view == 2u) {
+        for (uint32_t i = 0u; i < klen; i++) {
+            uint8_t b = kbytes[i];
+            if (b == 0x08u || b == 0x7Fu) {
+                if (st->beeper_compose_field == 0u) utf8_pop_last(st->beeper_recip, &st->beeper_recip_len);
+                else utf8_pop_last(st->beeper_msg, &st->beeper_msg_len);
+            } else if (b == 0x15u) {
+                if (st->beeper_compose_field == 0u) {
+                    st->beeper_recip_len = 0u;
+                    zeroize_volatile_el1(st->beeper_recip, sizeof(st->beeper_recip));
+                } else {
+                    st->beeper_msg_len = 0u;
+                    zeroize_volatile_el1(st->beeper_msg, sizeof(st->beeper_msg));
+                }
+            } else if (b == 0x09u) {
+                st->beeper_compose_field ^= 1u;
+            } else if (b == 0x1Bu) {
+                st->beeper_view = 0u;
+                st->beeper_msg_len = 0u;
+                st->beeper_recip_len = 0u;
+                zeroize_volatile_el1(st->beeper_msg, sizeof(st->beeper_msg));
+                zeroize_volatile_el1(st->beeper_recip, sizeof(st->beeper_recip));
+                reset_el1_scroll(st);
+                return;
+            } else if (b == 0x0Du || b == 0x0Au) {
+                if (st->beeper_recip_len > 0u && st->beeper_msg_len > 0u) {
+                    struct el1_beeper_req * br =
+                        (struct el1_beeper_req *)((uint8_t *)(uintptr_t)shm + EL1_BEEPER_REQ_OFF);
+                    uint32_t ml = (st->beeper_msg_len <= 120u) ? (uint32_t)st->beeper_msg_len : 120u;
+                    uint32_t rl = (st->beeper_recip_len <= 48u) ? (uint32_t)st->beeper_recip_len : 48u;
+                    br->chat_idx = 0u;
+                    br->msg_len = (uint8_t)ml;
+                    br->recip_len = (uint8_t)rl;
+                    br->kind = 1u;
+                    for (uint32_t k = 0u; k < ml; k++) br->msg[k] = st->beeper_msg[k];
+                    for (uint32_t k = ml; k < 128u; k++) br->msg[k] = '\0';
+                    for (uint32_t k = 0u; k < rl; k++) br->recip[k] = st->beeper_recip[k];
+                    for (uint32_t k = rl; k < 48u; k++) br->recip[k] = '\0';
+                    __asm__ __volatile__("dmb ish" ::: "memory");
+                    st->beeper_msg_len = 0u;
+                    st->beeper_recip_len = 0u;
+                    st->beeper_view = 0u;
+                    zeroize_volatile_el1(st->beeper_msg, sizeof(st->beeper_msg));
+                    zeroize_volatile_el1(st->beeper_recip, sizeof(st->beeper_recip));
+                    reset_el1_scroll(st);
+                    *out_action_id = 21ULL;
+                }
+                return;
+            } else if ((b >= 0x20u && b != 0x7Fu)) {
+                if (st->beeper_compose_field == 0u && st->beeper_recip_len < 48u) {
+                    st->beeper_recip[st->beeper_recip_len++] = (char)b;
+                    st->beeper_recip[st->beeper_recip_len] = '\0';
+                } else if (st->beeper_compose_field == 1u && st->beeper_msg_len < 120u) {
+                    st->beeper_msg[st->beeper_msg_len++] = (char)b;
+                    st->beeper_msg[st->beeper_msg_len] = '\0';
+                }
+            }
+        }
+        return;
+    }
+    if (st->beeper_view == 1u) {
+        for (uint32_t i = 0u; i < klen; i++) {
+            uint8_t b = kbytes[i];
+            if (b == 0x08u || b == 0x7Fu) {
+                utf8_pop_last(st->beeper_msg, &st->beeper_msg_len);
+            } else if (b == 0x15u) {
+                st->beeper_msg_len = 0u;
+                zeroize_volatile_el1(st->beeper_msg, sizeof(st->beeper_msg));
+            } else if (b == 0x1Bu) {
+                st->beeper_view = 0u;
+                st->beeper_msg_len = 0u;
+                zeroize_volatile_el1(st->beeper_msg, sizeof(st->beeper_msg));
+                reset_el1_scroll(st);
+                return;
+            } else if (b == 0x0Du || b == 0x0Au) {
+                if (st->beeper_msg_len > 0u) {
+                    struct el1_beeper_req * br =
+                        (struct el1_beeper_req *)((uint8_t *)(uintptr_t)shm + EL1_BEEPER_REQ_OFF);
+                    uint32_t ml = (st->beeper_msg_len <= 120u) ? (uint32_t)st->beeper_msg_len : 120u;
+                    br->chat_idx = st->beeper_sel_idx;
+                    br->msg_len = (uint8_t)ml;
+                    br->recip_len = 0u;
+                    br->kind = 0u;
+                    for (uint32_t k = 0u; k < ml; k++) br->msg[k] = st->beeper_msg[k];
+                    for (uint32_t k = ml; k < 128u; k++) br->msg[k] = '\0';
+                    __asm__ __volatile__("dmb ish" ::: "memory");
+                    st->beeper_msg_len = 0u;
+                    zeroize_volatile_el1(st->beeper_msg, sizeof(st->beeper_msg));
+                    *out_action_id = 18ULL;
+                    *out_action_arg = (uint64_t)st->beeper_sel_idx;
+                }
+                return;
+            } else if (b >= 0x20u && b != 0x7Fu) {
+                if (st->beeper_msg_len < 120u) {
+                    st->beeper_msg[st->beeper_msg_len++] = (char)b;
+                    st->beeper_msg[st->beeper_msg_len] = '\0';
+                }
+            }
+        }
+        return;
+    }
+    if (kbytes[0] == 0x1Bu) {
+        *out_action_id = 27ULL;
+    }
+#elif SILO_APP_MODE == SILO_APP_PHONE
+    uint8_t b = kbytes[0];
+    uint32_t in_call = (uint32_t)((flags >> 8) & 1ULL);
+    uint32_t call_state = (uint32_t)((flags >> 9) & 0x7ULL);
+    uint32_t dial_len = (uint32_t)(pack70 & 0xFFULL);
+    if (b >= '0' && b <= '9') {
+        *out_action_id = 8ULL;
+        *out_action_arg = (uint64_t)(b - '0');
+    } else if (b == 0x08u || b == 0x7Fu) {
+        if (dial_len > 0u && !in_call && call_state != 5u) *out_action_id = 9ULL;
+    } else if (b == 0x0Du || b == 0x0Au) {
+        if (call_state == 5u) *out_action_id = 19ULL;
+        else if (dial_len > 0u && !in_call) *out_action_id = 10ULL;
+    } else if (b == 0x1Bu) {
+        *out_action_id = 27ULL;
+    }
+#elif SILO_APP_MODE == SILO_APP_VAULT
+    if (kbytes[0] == 0x1Bu) *out_action_id = 27ULL;
+#else
+    (void)st;
+#endif
+}
+
+#if SILO_APP_MODE == SILO_APP_BEEPER || SILO_APP_MODE == SILO_APP_SETTINGS
+static void sync_el1_focus_by_label(struct el1_ui_state * st, const char * target_label) {
+    if (!target_label) {
+        if (st->ctx.has_focus) {
+            ln_fb_set_focus(&st->ctx, NULL, 0);
+            (void)ln_fb_render_last(&st->ctx);
+        }
+        return;
+    }
+    for (int i = 0; i < st->ctx.node_count; i++) {
+        const ln_fb_node_t * n = &st->ctx.nodes[i];
+        if ((str_eq_el1(n->role, "field") || str_eq_el1(n->role, "secureField") ||
+             str_eq_el1(n->role, "textArea") || str_eq_el1(n->role, "input")) &&
+            str_eq_el1(n->label, target_label)) {
+            int same = st->ctx.has_focus && st->ctx.focus_path_len == n->wire_path_len;
+            if (same) {
+                for (int k = 0; k < n->wire_path_len; k++) {
+                    if (st->ctx.focus_path[k] != n->wire_path[k]) { same = 0; break; }
+                }
+            }
+            if (!same) {
+                ln_fb_set_focus(&st->ctx, n->wire_path, n->wire_path_len);
+                (void)ln_fb_render_last(&st->ctx);
+            }
+            return;
+        }
+    }
+}
+#endif
+
 static void run_interactive_cmd(volatile uint64_t * shm, uint64_t guest_base, uint64_t guest_limit) {
     uint64_t ev_type  = shm[65];
     uint64_t ev_x     = shm[66];
@@ -1848,14 +2082,18 @@ static void run_interactive_cmd(volatile uint64_t * shm, uint64_t guest_base, ui
     int did_scroll_render = 0;
 
     if (ev_type == 1ULL) {
-        dispatch_tap(st, shm, wshm, bshm, (int)ev_x, (int)ev_y, &action_id, &action_arg, &tab_switched);
+        dispatch_tap(st, shm, wshm, bshm, flags, (int)ev_x, (int)ev_y, &action_id, &action_arg, &tab_switched);
     } else if (ev_type == 2ULL) {
         int prev_scroll = st->ctx.scroll_y_px;
         st->scroll_px = ln_fb_set_scroll(&st->ctx, (int)(int64_t)ev_x);
         if (st->scroll_px != prev_scroll) {
             did_scroll_render = 1;
         }
-    } else if (ev_type == 3ULL || ev_type == 4ULL) {
+    } else if (ev_type == 3ULL) {
+        uint32_t klen = (uint32_t)((ev_x <= 32ULL) ? ev_x : 32ULL);
+        const uint8_t * kbytes = (const uint8_t *)(uintptr_t)(shm + 73);
+        dispatch_key(st, shm, flags, pack70, kbytes, klen, &action_id, &action_arg);
+    } else if (ev_type == 4ULL) {
         st->wifi_view = 0u;
         st->wifi_pw_len = 0u;
         zeroize_volatile_el1(st->wifi_pw, sizeof(st->wifi_pw));
@@ -1910,6 +2148,13 @@ static void run_interactive_cmd(volatile uint64_t * shm, uint64_t guest_base, ui
             st->last_beeper_recip_len = st->beeper_recip_len;
             st->last_beeper_compose_field = st->beeper_compose_field;
             st->last_beeper_gen = cur_bgen;
+#if SILO_APP_MODE == SILO_APP_SETTINGS
+            sync_el1_focus_by_label(st, (st->wifi_view == 2u) ? "Password" : NULL);
+#elif SILO_APP_MODE == SILO_APP_BEEPER
+            sync_el1_focus_by_label(st,
+                (st->beeper_view == 2u) ? ((st->beeper_compose_field == 0u) ? "Recipient" : "Message")
+                                        : ((st->beeper_view == 1u) ? "Draft" : NULL));
+#endif
         }
     }
 

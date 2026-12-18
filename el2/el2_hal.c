@@ -216,6 +216,36 @@ LEAN_EXPORT lean_object * el2_hal_memmove(uint64_t dst, uint64_t src, uint64_t l
     return lean_box(0);
 }
 
+LEAN_EXPORT uint64_t el2_hal_fnv1a64(uint64_t pa, uint64_t len) {
+    const uint8_t * p = (const uint8_t *)(uintptr_t)pa;
+    uint64_t h = 14695981039346656037ULL;
+    const uint64_t prime = 1099511628211ULL;
+    while (len > 0ULL && (((uintptr_t)p & 7ULL) != 0ULL)) {
+        h ^= (uint64_t)(*p++);
+        h *= prime;
+        len--;
+    }
+    while (len >= 8ULL) {
+        uint64_t w = *(const uint64_t *)p;
+        h ^= (w & 0xFFULL);         h *= prime;
+        h ^= ((w >> 8)  & 0xFFULL); h *= prime;
+        h ^= ((w >> 16) & 0xFFULL); h *= prime;
+        h ^= ((w >> 24) & 0xFFULL); h *= prime;
+        h ^= ((w >> 32) & 0xFFULL); h *= prime;
+        h ^= ((w >> 40) & 0xFFULL); h *= prime;
+        h ^= ((w >> 48) & 0xFFULL); h *= prime;
+        h ^= (w >> 56);             h *= prime;
+        p += 8ULL;
+        len -= 8ULL;
+    }
+    while (len > 0ULL) {
+        h ^= (uint64_t)(*p++);
+        h *= prime;
+        len--;
+    }
+    return h;
+}
+
 /* ----------------------------------------------------------------------------
  * Static Page-Table Base PAs, Multi-VMID Pools & vCPU Telemetry
  * ---------------------------------------------------------------------------- */

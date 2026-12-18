@@ -77,7 +77,7 @@ def camDmaSize   : UInt64 := 0x00800000
 
 -- Disjoint back-buffer physical address for MediaGuest dual-scanout
 def qemuFbBackBase : UInt64 := 0x47400000
-def hwFbBackBase   : UInt64 := 0xA0000000
+def hwFbBackBase   : UInt64 := 0xA2000000
 
 inductive ServiceKind where
   | netTls
@@ -120,11 +120,11 @@ def ServiceKind.spanBytes : ServiceKind → UInt64
   | .media  => 0x00600000 -- 6 MiB
 
 def ServiceKind.slotOffsetFromArena : ServiceKind → UInt64
-  | .netTls => 0x06000000 -- 0x50000000 (QEMU) / 0x9E000000 (HW)
-  | .voice  => 0x06400000 -- 0x50400000 (QEMU) / 0x9E400000 (HW)
-  | .wifi   => 0x06600000 -- 0x50600000 (QEMU) / 0x9E600000 (HW)
-  | .modem  => 0x06C00000 -- 0x50C00000 (QEMU) / 0x9EC00000 (HW)
-  | .media  => 0x07200000 -- 0x51200000 (QEMU) / 0x9F200000 (HW)
+  | .netTls => 0x08000000 -- 0x52000000 (QEMU) / 0xA0000000 (HW)
+  | .voice  => 0x08400000 -- 0x52400000 (QEMU) / 0xA0400000 (HW)
+  | .wifi   => 0x08600000 -- 0x52600000 (QEMU) / 0xA0600000 (HW)
+  | .modem  => 0x08C00000 -- 0x52C00000 (QEMU) / 0xA0C00000 (HW)
+  | .media  => 0x09200000 -- 0x53200000 (QEMU) / 0xA1200000 (HW)
 
 def allServices : List ServiceKind := [.netTls, .voice, .wifi, .modem, .media]
 
@@ -168,6 +168,7 @@ structure ManagerState where
   deriving Inhabited
 
 initialize mgrStateRef : IO.Ref ManagerState ← IO.mkRef {}
+initialize httpProxyBusyRef : IO.Ref Bool ← IO.mkRef false
 
 private def getSvcSlot (st : ManagerState) : ServiceKind → StagedService
   | .netTls => st.netTls
@@ -783,6 +784,24 @@ def dispatchMediaCmd (subcmd : UInt8) (tag : String) : BaseIO String := do
     " seq=" ++ Nat.repr seq.toNat ++ " cam_seq=" ++ Nat.repr camSeq.toNat ++
     " rc=" ++ Nat.repr rc.toNat ++ (if ok && rOk then " OK" else " ERR") ++
     (if detail == "" then "" else " | " ++ detail) ++ "\n"
+
+/-- Pumps pending `NPRQ` -> `NPRS` HTTP proxy requests through `NetTls` (VMID 2). -/
+def pumpHttpProxy : BaseIO Unit := do
+  if ← httpProxyBusyRef.get then return ()
+  let st ← mgrStateRef.get
+  if !st.initialized then return ()
+  httpProxyBusyRef.set true
+  let _ ← dispatchNetCmd 0 "http_proxy"
+  httpProxyBusyRef.set false
+
+/-- Cooperatively ticks already-started service VMs from the EL2 interactive loop. -/
+def tickStartedServices : BaseIO Unit := do
+  let st ← mgrStateRef.get
+  if !st.initialized then return ()
+  if st.netTls.started then
+    let _ ← stepServiceVcpu .netTls
+  if st.voice.started then
+    let _ ← stepServiceVcpu .voice
 
 /-- Live audit summary for `'T'` diagnostic probe: reports all 5 service guest VMIDs,
     manifest `appId`, `enableNeon`, runs/exit codes, and live `Stage2.hasAnyRwxPte == false` check. -/

@@ -13,7 +13,7 @@ namespace Stage2
 
 def arenaGuestOff       : UInt64 := 0x04000000
 def arenaSharedOff      : UInt64 := 0x02000000
-def guestSize           : UInt64 := 0x02000000 -- 32 MiB
+def guestSize           : UInt64 := 0x04000000 -- 64 MiB
 def sharedSize          : UInt64 := 0x00200000 -- 2 MiB
 def bootSentinelBaseOff : UInt64 := 0x0020FFF0
 

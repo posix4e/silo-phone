@@ -266,7 +266,7 @@ void cap_test_el1_main(uint64_t silo_secret_addr, uint64_t shared_base,
     dcache_civac((uintptr_t)shared_base + 432u, 32u);
     CHECK(hvc3(LN_HVC_FB_FLIP, 0x00500000ULL, 1ULL, 0ULL) == 1ULL, "fb_flip_ok");
     CHECK(hvc3(LN_HVC_FB_FLIP, 0x00500004ULL, 2ULL, 0ULL) == 0xFFFFFFFFFFFFFFFFULL, "fb_flip_unaligned");
-    CHECK(hvc3(LN_HVC_FB_FLIP, 0x01F00000ULL, 3ULL, 0ULL) == 0xFFFFFFFFFFFFFFFFULL, "fb_flip_oob");
+    CHECK(hvc3(LN_HVC_FB_FLIP, 0x03F00000ULL, 3ULL, 0ULL) == 0xFFFFFFFFFFFFFFFFULL, "fb_flip_oob");
     shm[54] = 0x464C4950ULL;
     shm[55] = (40ULL << 32);
     shm[56] = (100ULL << 32) | 100ULL;

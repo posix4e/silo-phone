@@ -291,15 +291,22 @@ private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) 
     ((if charging then (1 : UInt64) else 0) <<< 12) |||
     (bUnread.toUInt64 <<< 16) |||
     ((batPct.toUInt64 &&& (0xFF : UInt64)) <<< 24)
+  let camS2 : UInt64 := if (← CameraRing.isCameraPrivacyActive) || (← Oled.isDualScanoutEnabled) then 1 else 0
+  let usbS2 : UInt64 := if ctx.usbProbe != 0xDEADFA17 || ctx.isQemuVirt then 1 else 0
+  let dispS2 : UInt64 := if ctx.fb.fbBase != 0 then 1 else 0
   let pack70 : UInt64 :=
     (dispLen &&& (0xFF : UInt64)) |||
     ((callElapsed.toUInt64 &&& (0xFFFF : UInt64)) <<< 8) |||
     ((if modemS2 == 2 then (1 : UInt64) else 0) <<< 32) |||
     ((if w.booted then (1 : UInt64) else 0) <<< 36) |||
-    ((1 : UInt64) <<< 44)
+    (camS2 <<< 40) |||
+    (usbS2 <<< 44) |||
+    (dispS2 <<< 48)
   let camShots ← CameraRing.getFrameSeq
   let snapPack : UInt64 := camShots &&& (0xFFF : UInt64)
   let pack71 : UInt64 := snapPack ||| (bHttpSt.toUInt64 <<< 16) ||| (rtpPkts.toUInt64 <<< 32)
+  if evType != 3 then
+    Hal.memzero (ctx.sharedBase + 584) 32
   Hal.wr64 (ctx.sharedBase + 512) 1
   Hal.wr64 (ctx.sharedBase + 520) evType
   Hal.wr64 (ctx.sharedBase + 528) evX
@@ -427,8 +434,23 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
     ctx.wifiEnRef.set v
     let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) v {}
     return true
+  if actId == 4 || actId == 5 then
+    let _ ← ServiceManager.dispatchModemCmd (if actId == 4 then 2 else 1) "modem"
+    return true
+  if actId == 13 || actId == 14 then
+    let _ ← ServiceManager.dispatchWifiCmd (if actId == 13 then 3 else 2) "wifi"
+    return true
+  if actId == 16 || actId == 7 || actId == 17 then
+    let _ ← ServiceManager.dispatchNetCmd (if actId == 17 then 5 else 4) "beeper"
+    return true
+  if actId == 10 || actId == 19 || actId == 20 then
+    let _ ← ServiceManager.dispatchVoiceCmd (if actId == 20 then 5 else 4) "voice"
+    return true
+  if actId == 11 then
+    let _ ← ServiceManager.dispatchMediaCmd 0 "preview"
+    return true
   if actId >= 4 then
-    let _ ← ServiceHvcs.onIpcNotifyHvc 0 1 actId actArg 0
+    let _ ← ServiceHvcs.onIpcNotifyHvc 0 ServiceManager.vmidNetTls actId actArg 0
     return true
   return false
 
@@ -451,7 +473,11 @@ private def handleHotLoadedEl1 (ctx : HwDashCtx) (plen ehash : UInt64) : BaseIO 
   Hal.dcacheCivac ctx.sharedBase 1024
   let stBefore ← ctx.stRef.get
   Console.clearEl1Capture ctx.scratchBase
-  Hal.dcacheCivac ctx.guestBase plen
+  if plen < Stage2.guestSize then
+    Hal.memzero (ctx.guestBase + plen) (Stage2.guestSize - plen)
+    Hal.dcacheCivac ctx.guestBase Stage2.guestSize
+  else
+    Hal.dcacheCivac ctx.guestBase plen
   Hal.icIallu
   let t0 ← Hal.timeMs
   let rc ← Hal.callEl1 ctx.guestBase (ctx.guestBase + spOff) (ctx.scratchBase + 0x7F00)
@@ -552,6 +578,24 @@ private def handleEl1Scroll (ctx : HwDashCtx) (dyU64 : UInt64) : BaseIO String :
   return "EL1 FB SCROLL: dy=" ++ fmtInt64Str dyU64 ++
     " scroll=" ++ fmtInt64Str scrPx ++ " tab=" ++ Nat.repr tab.toNat ++
     " ms=" ++ Nat.repr dtMs.toNat ++ " fb=" ++ Console.hex64Str fbSt.fbHash ++ "\n"
+
+private def handleEl1Key (ctx : HwDashCtx) (keyBuf klen : UInt64) : BaseIO String := do
+  if !(← ctx.el1FbReadyRef.get) then return "EL1 FB KEY: ERR not_ready\n"
+  if klen == 0 || klen > 32 then return "EL1 FB KEY: ERR len\n"
+  ctx.el1FbViewRef.set true
+  Hal.memzero (ctx.sharedBase + 584) 32
+  Hal.memmove (ctx.sharedBase + 584) keyBuf klen
+  let (_, tab0, actId, actArg, _, dt0) ← runEl1FbInteractiveStep ctx 3 klen 0
+  Hal.memzero (ctx.sharedBase + 584) 32
+  let actDid ← handleEl1Action ctx actId actArg
+  let (tab, dtMs) ←
+    if actDid then
+      let (_, tab1, _, _, _, dt1) ← runEl1FbInteractiveStep ctx 0 0 0
+      pure (tab1, dt0 + dt1)
+    else
+      pure (tab0, dt0)
+  return "EL1 FB KEY: tab=" ++ Nat.repr tab.toNat ++
+    " len=" ++ Nat.repr klen.toNat ++ " ms=" ++ Nat.repr dtMs.toNat ++ "\n"
 
 private def fmtOptSpan (opt : Option (UInt64 × UInt64)) : String :=
   match opt with
@@ -1091,10 +1135,11 @@ private partial def runHwInteractiveLoop
     (onCamCap : UInt8 → BaseIO (String × Option (UInt64 × UInt64)))
     (onSipWanCfg : Usb.SipWanCfg → BaseIO String)
     (onAudioCmd : UInt8 → BaseIO (String × ByteArray))
+    (onEl1Key : UInt64 → UInt64 → BaseIO String)
     (taps pollTick : UInt64) : BaseIO Unit := do
   let stNow ← ctx.stRef.get
   Usb.pollConsoleOnce usbArena false ctx.isStallion ctx.scratchBase stNow.faultTotal ctx.guestBase
-    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd CrashDump.triggerFatalPanic
+    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd CrashDump.triggerFatalPanic onEl1Key
   let wNow ← ctx.wRef.get
   CapBroker.pumpAudioIfActive
   if wNow.active && wNow.booted then
@@ -1194,12 +1239,14 @@ private partial def runHwInteractiveLoop
         pure taps
     else
       pure taps
+  if !sleepingNow && (pollTick &&& 63) == 0 then
+    ServiceManager.tickStartedServices
   if sleepingNow then
     Power.idleSleepMs false (if wNow.active then 25 else 50)
   else
     Power.waitTimerMs false (if wNow.active then 1 else 2)
   runHwInteractiveLoop ctx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
-    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd nextTaps (pollTick + 1)
+    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onEl1Key nextTaps (pollTick + 1)
 
 private partial def runQemuInteractiveLoop
     (ctx : HwDashCtx)
@@ -1213,16 +1260,17 @@ private partial def runQemuInteractiveLoop
     (onBeeperPubCfg : UInt32 → UInt16 → ByteArray → ByteArray → ByteArray → BaseIO String)
     (onCamCap : UInt8 → BaseIO (String × Option (UInt64 × UInt64)))
     (onSipWanCfg : Usb.SipWanCfg → BaseIO String)
-    (onAudioCmd : UInt8 → BaseIO (String × ByteArray)) : BaseIO Unit := do
+    (onAudioCmd : UInt8 → BaseIO (String × ByteArray))
+    (onEl1Key : UInt64 → UInt64 → BaseIO String) : BaseIO Unit := do
   let stNow ← ctx.stRef.get
   Usb.pollUartConsoleOnce ctx.isStallion ctx.scratchBase stNow.faultTotal ctx.guestBase
-    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd CrashDump.triggerFatalPanic
+    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd CrashDump.triggerFatalPanic onEl1Key
   if ← shutdownQemuRef.get then
     Hal.psciOff
     return ()
   CapBroker.pumpAudioIfActive
   Hal.delayMs 2
-  runQemuInteractiveLoop ctx onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd
+  runQemuInteractiveLoop ctx onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onEl1Key
 
 private def runQemuInteractiveMode (boardTag : String) (scratchBase arenaBase sharedBase guestBase fdtInitrdS fdtInitrdE : UInt64)
     (pinGateOk : Bool) (stRef : IO.Ref Stage2.TrapState) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO Unit := do
@@ -1258,6 +1306,7 @@ private def runQemuInteractiveMode (boardTag : String) (scratchBase arenaBase sh
   Power.seedQemuSim
   let simFb ← Oled.probeSplash true true
   let _ ← ServiceManager.initAndStageAll true true scratchBase arenaBase sharedBase simFb
+  CapBroker.setHttpProxyPumpHook (some ServiceManager.pumpHttpProxy)
   let qEl1Ready :=
     stagedLen > 0 &&
     (stPostQ.trapsFbAccepted > stPreQ.trapsFbAccepted) &&
@@ -1328,8 +1377,9 @@ private def runQemuInteractiveMode (boardTag : String) (scratchBase arenaBase sh
   let onCamCap : UInt8 → BaseIO (String × Option (UInt64 × UInt64)) := handleCamCap dashCtx
   let onSipWanCfg : Usb.SipWanCfg → BaseIO String := handleSipWanCfg dashCtx
   let onAudioCmd : UInt8 → BaseIO (String × ByteArray) := runLiveAudioDump dashCtx.scratchBase true
+  let onEl1Key : UInt64 → UInt64 → BaseIO String := handleEl1Key dashCtx
   runQemuInteractiveLoop dashCtx
-    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd
+    onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onEl1Key
   Hal.psciOff
 
 @[export silo_el2_lean_main]
@@ -1594,6 +1644,8 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       if usbProbe != 0xDEADFA17 then Usb.usbInit usbArena false isStallion
       else pure 0xDEADFA17
     Console.puts scratchBase "HW Usb DWC3       : "; Console.putHex64 scratchBase usbInitWord; Console.println scratchBase ""
+    if usbProbe != 0xDEADFA17 then
+      Hal.setUsbKeepAliveHook (some (Usb.pollEventsAndVbus usbArena false))
     SecElem.enableSlowHwSeed
     if usbProbe != 0xDEADFA17 then
       let _ ← settleUsbEnum usbArena ((← Hal.timeMs) + 1200)
@@ -1609,6 +1661,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       Console.puts scratchBase "HW NV1 Config     : "
       Console.puts scratchBase (← NvConfig.statusString)
     let svcStagedOk ← ServiceManager.initAndStageAll false isStallion scratchBase arenaBase sharedBase fb
+    CapBroker.setHttpProxyPumpHook (some ServiceManager.pumpHttpProxy)
     Console.puts scratchBase "HW ServiceMgr     : "
     Console.println scratchBase (if svcStagedOk then "5/5 STAGED (VMID 2..6, W^X 0-RWX)" else "PARTIAL")
     Console.puts scratchBase (← ServiceManager.auditSummary)
@@ -1627,8 +1680,9 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     let onSipWanCfg : Usb.SipWanCfg → BaseIO String := handleSipWanCfg dashCtx
     let onWifiJoin : UInt64 → ByteArray → ByteArray → BaseIO String := handleWifiJoin dashCtx
     let onAudioCmd : UInt8 → BaseIO (String × ByteArray) := runLiveAudioDump dashCtx.scratchBase isStallion
+    let onEl1Key : UInt64 → UInt64 → BaseIO String := handleEl1Key dashCtx
     runHwInteractiveLoop dashCtx touchBus usbArena touchCrcMode touchMaxX touchMaxY touchOnline
-      onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd 0 0
+      onExtraCmd onEl1Loaded onWifiJoin onEl1Tap onEl1Scroll onBeeperCfg onSipCfg onBeeperPubCfg onCamCap onSipWanCfg onAudioCmd onEl1Key 0 0
     return ()
 
   let w ← wRef.get

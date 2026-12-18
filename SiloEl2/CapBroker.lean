@@ -1360,8 +1360,8 @@ private def proxyHttpViaSvcRing (sharedBase : UInt64) (appId method : String) (u
   Hal.dmb
   Hal.dcacheCivac (reqRing + 0x00) 64
 
-  -- Wake NetGuest (VMID 1) and run synchronous pump iterations if registered
-  let _ ← ServiceHvcs.onIpcNotifyHvc 0 1 1 reqId 0
+  -- Wake NetTls (VMID 2) and run synchronous pump iterations if registered
+  let _ ← ServiceHvcs.onIpcNotifyHvc 0 2 1 reqId 0
   for _ in [:24] do
     if let some pumpFn ← httpProxyPumpHookRef.get then
       pumpFn
@@ -2099,7 +2099,7 @@ private def testMediaBleAndFlip (sharedBase guestBase : UInt64) (mGood : @& Byte
   Hal.dcacheCivac (sharedBase + 432) 32
   let flipGood ← handleHvcFbFlip guestBase sharedBase 0x00500000 1
   let flipUnaligned ← handleHvcFbFlip guestBase sharedBase 0x00500004 2
-  let flipOob ← handleHvcFbFlip guestBase sharedBase 0x01F00000 3
+  let flipOob ← handleHvcFbFlip guestBase sharedBase 0x03F00000 3
   Hal.wr64 (sharedBase + 432) 0x464C4950
   Hal.wr64 (sharedBase + 440) ((40 : UInt64) <<< 32)
   Hal.wr64 (sharedBase + 448) (((100 : UInt64) <<< 32) ||| 100)

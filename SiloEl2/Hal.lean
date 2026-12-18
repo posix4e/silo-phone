@@ -18,6 +18,7 @@ namespace Hal
 @[extern "el2_hal_write_bytes"] opaque writeBytes (pa : UInt64) (ba : @& ByteArray) (off len : UInt32) : BaseIO Unit
 @[extern "el2_hal_memzero"]     opaque memzero    (pa len : UInt64) : BaseIO Unit
 @[extern "el2_hal_memmove"]     opaque memmove    (dst src len : UInt64) : BaseIO Unit
+@[extern "el2_hal_fnv1a64"]     private opaque fnv1a64MemU64 (pa len : UInt64) : BaseIO UInt64
 
 @[extern "el2_hal_mmu_l1_pa"]      opaque mmuL1Pa      : BaseIO UInt64
 @[extern "el2_hal_mmu_l2_gb3_pa"]  opaque mmuL2Gb3Pa   : BaseIO UInt64
@@ -277,18 +278,47 @@ def smc8Allowlisted (isQemuVirt : Bool) (regsPa : UInt64) : BaseIO UInt64 := do
 @[inline] def withBcmWindow (win : @* BcmBarWin) (fn : (@& BcmBarWin) → BaseIO UInt64) : BaseIO UInt64 :=
   fn win
 
+initialize usbKeepAliveHookRef : IO.Ref (Option (BaseIO Unit)) ← IO.mkRef none
+initialize usbKeepAliveBusyRef : IO.Ref Bool ← IO.mkRef false
+
+def setUsbKeepAliveHook (fn? : Option (BaseIO Unit)) : BaseIO Unit :=
+  usbKeepAliveHookRef.set fn?
+
+def pumpUsbKeepAlive : BaseIO Unit := do
+  if ← usbKeepAliveBusyRef.get then return ()
+  if let some fn ← usbKeepAliveHookRef.get then
+    usbKeepAliveBusyRef.set true
+    fn
+    usbKeepAliveBusyRef.set false
+
 def timeMs : BaseIO UInt64 := do
   let cnt ← cntpct
   let frq ← cntfrq
   return (cnt * 1000) / frq
 
-def delayMs (ms : UInt64) : BaseIO Unit := do
-  let frq ← cntfrq
+private def waitTicksRaw (ticks : UInt64) : BaseIO Unit := do
   let start ← cntpct
-  let ticks := (frq * ms) / 1000
   for _ in [:2000000000] do
     let now ← cntpct
     if now - start >= ticks then return ()
+
+def delayMs (ms : UInt64) : BaseIO Unit := do
+  let frq ← cntfrq
+  let totalTicks := (frq * ms) / 1000
+  if totalTicks == 0 then return ()
+  let hasHook := (← usbKeepAliveHookRef.get).isSome && !(← usbKeepAliveBusyRef.get)
+  if !hasHook || ms <= 8 then
+    waitTicksRaw totalTicks
+    return ()
+  let start ← cntpct
+  let sliceTicks := (frq * 5) / 1000
+  for _ in [:2000000000] do
+    let now ← cntpct
+    let elapsed := now - start
+    if elapsed >= totalTicks then return ()
+    let rem := totalTicks - elapsed
+    waitTicksRaw (if sliceTicks > 0 && rem > sliceTicks then sliceTicks else rem)
+    pumpUsbKeepAlive
 
 def rdBe32 (pa : UInt64) : BaseIO UInt32 := do
   let b0 ← rd8 pa
@@ -302,13 +332,8 @@ def rdBe64 (pa : UInt64) : BaseIO UInt64 := do
   let lo ← rdBe32 (pa + 4)
   return (hi.toUInt64 <<< 32) ||| lo.toUInt64
 
-def fnv1a64Mem (pa : UInt64) (len : Nat) : BaseIO UInt64 := do
-  let mut h : UInt64 := 14695981039346656037
-  let prime : UInt64 := 1099511628211
-  for i in [:len] do
-    let b ← rd8 (pa + i.toUInt64)
-    h := (h ^^^ b.toUInt64) * prime
-  return h
+def fnv1a64Mem (pa : UInt64) (len : Nat) : BaseIO UInt64 :=
+  fnv1a64MemU64 pa len.toUInt64
 
 def fnv1a64Bytes (ba : @& ByteArray) (len : Nat := ba.size) : UInt64 := Id.run do
   let n := if len < ba.size then len else ba.size

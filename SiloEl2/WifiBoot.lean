@@ -154,6 +154,8 @@ private partial def streamFileToBcmRamLoop
     (ufsArena : @& Hal.UfsDmaArena) (partLba : UInt64) (sb : @& Ext4.SuperInfo)
     (bus : @& Hal.Pcie1Bus) (fwIno fileOff ramBase totalLen done : UInt64) : BaseIO UInt64 := do
   if done >= totalLen then return done
+  if (done &&& 0xFFFF) == 0 then
+    Hal.pumpUsbKeepAlive
   let rem := totalLen - done
   let want := if rem <= 4096 then rem else 4096
   Hal.memzero stageBlkPa 4096
@@ -552,6 +554,8 @@ private def loadClmBlob
   let mut off : UInt64 := 0
   let mut chunks : UInt32 := 0
   while off < clmSize do
+    if (chunks &&& 3) == 0 then
+      Hal.pumpUsbKeepAlive
     let rem := clmSize - off
     let clen := if rem <= 1400 then rem else 1400
     let flg0 : UInt16 := 0x1001 ||| (if off == 0 then 0x0002 else 0) ||| (if off + clen >= clmSize then 0x0004 else 0)

@@ -1129,7 +1129,7 @@ private def handlePostHandoffTick (fb : Hal.FbSurface) (isStallion touchOnline :
       let _ ← Touch.pushUiRingEvent sharedBase Touch.uiEvTap px py
 
 private partial def settleUsbEnum (arena : @& Hal.UsbDmaArena) (deadlineMs : UInt64) : BaseIO Bool := do
-  Usb.pollEventsAndVbus arena false
+  Usb.pollEventsKeepAlive arena false
   if ← Usb.isUsbConfigured arena then return true
   if (← Hal.timeMs) >= deadlineMs then return false
   Hal.delayMs 2
@@ -1734,10 +1734,10 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       else pure 0xDEADFA17
     Console.puts scratchBase "HW Usb DWC3       : "; Console.putHex64 scratchBase usbInitWord; Console.println scratchBase ""
     if usbProbe != 0xDEADFA17 then
-      Hal.setUsbKeepAliveHook (some (Usb.pollEventsAndVbus usbArena false))
+      Hal.setUsbKeepAliveHook (some (Usb.pollEventsKeepAlive usbArena false))
     SecElem.enableSlowHwSeed
     if usbProbe != 0xDEADFA17 then
-      let _ ← settleUsbEnum usbArena ((← Hal.timeMs) + 1200)
+      let _ ← settleUsbEnum usbArena ((← Hal.timeMs) + 4000)
     match ← NvConfig.loadFromUfs scratchBase with
     | some nvCfg =>
       let (lk, ap, we, _) ← NvConfig.applyToRuntime scratchBase sharedBase isStallion wRef stRef nvCfg

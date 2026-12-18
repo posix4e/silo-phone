@@ -198,8 +198,9 @@ def smc8Allowlisted (isQemuVirt : Bool) (regsPa : UInt64) : BaseIO UInt64 := do
 @[inline] def withBcmWindow (win : @* BcmBarWin) (fn : (@& BcmBarWin) → BaseIO UInt64) : BaseIO UInt64 :=
   fn win
 
-initialize usbKeepAliveHookRef : IO.Ref (Option (BaseIO Unit)) ← IO.mkRef none
-initialize usbKeepAliveBusyRef : IO.Ref Bool ← IO.mkRef false
+initialize usbKeepAliveHookRef     : IO.Ref (Option (BaseIO Unit)) ← IO.mkRef none
+initialize usbKeepAliveBusyRef     : IO.Ref Bool ← IO.mkRef false
+initialize usbKeepAliveLastTickRef : IO.Ref UInt64 ← IO.mkRef 0
 
 def setUsbKeepAliveHook (fn? : Option (BaseIO Unit)) : BaseIO Unit :=
   usbKeepAliveHookRef.set fn?
@@ -209,7 +210,16 @@ def pumpUsbKeepAlive : BaseIO Unit := do
   if let some fn ← usbKeepAliveHookRef.get then
     usbKeepAliveBusyRef.set true
     fn
+    usbKeepAliveLastTickRef.set (← cntpct)
     usbKeepAliveBusyRef.set false
+
+def pumpUsbKeepAliveIfDue (minTicks : UInt64) : BaseIO Unit := do
+  if ← usbKeepAliveBusyRef.get then return ()
+  if (← usbKeepAliveHookRef.get).isNone then return ()
+  let now ← cntpct
+  let last ← usbKeepAliveLastTickRef.get
+  if last == 0 || now - last >= minTicks then
+    pumpUsbKeepAlive
 
 def timeMs : BaseIO UInt64 := do
   let cnt ← cntpct
@@ -226,12 +236,16 @@ def delayMs (ms : UInt64) : BaseIO Unit := do
   let frq ← cntfrq
   let totalTicks := (frq * ms) / 1000
   if totalTicks == 0 then return ()
+  let sliceTicks := (frq * 4) / 1000
   let hasHook := (← usbKeepAliveHookRef.get).isSome && !(← usbKeepAliveBusyRef.get)
-  if !hasHook || ms <= 8 then
+  if !hasHook then
     waitTicksRaw totalTicks
     return ()
+  if ms <= 8 then
+    waitTicksRaw totalTicks
+    pumpUsbKeepAliveIfDue sliceTicks
+    return ()
   let start ← cntpct
-  let sliceTicks := (frq * 5) / 1000
   for _ in [:2000000000] do
     let now ← cntpct
     let elapsed := now - start

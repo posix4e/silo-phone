@@ -1171,6 +1171,11 @@ def usbRxByteTimeoutPublic (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool)
     (t0 timeoutMs : UInt64) : BaseIO (Option UInt8) :=
   usbRxByteTimeout arena isQemuVirt t0 timeoutMs
 
+def pollEventsKeepAlive (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool) : BaseIO Unit := do
+  if !isQemuVirt then
+    let _ ← pollEventsLoop arena 64 0
+    ensureBulkOutArmed arena false
+
 def pollEventsAndVbus (arena : @& Hal.UsbDmaArena) (isQemuVirt : Bool) : BaseIO Unit := do
   if !isQemuVirt then
     let _ ← pollEventsLoop arena 256 0

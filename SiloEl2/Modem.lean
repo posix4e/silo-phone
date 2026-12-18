@@ -1539,7 +1539,20 @@ private def sitStep (ch : UInt8) (msgId : UInt16) (token : UInt32) (pay : @& Byt
       return (0, some rspPay)
     | none => return (5, none)
 
-private partial def pollAttachLoop (dataCh : UInt8) (tokBase : UInt32) (pollsLeft : Nat)
+private def sitStepErr (ch : UInt8) (msgId : UInt16) (token : UInt32) (pay : @& ByteArray) (tmo : UInt32 := 6000)
+    : BaseIO (UInt32 × UInt8 × Option ByteArray) := do
+  let (rc, rcmOpt) ← fmtSendAndWait ch msgId token pay tmo
+  if rc != 0 then return (rc, 0, none)
+  match rcmOpt with
+  | none => return (1, 0, none)
+  | some rcm =>
+    match parseExynosRcmResp rcm with
+    | some (_, _, _, err, rspPay) =>
+      if err != 0 then return (6, err, some rspPay)
+      return (0, 0, some rspPay)
+    | none => return (5, 0, none)
+
+private partial def pollAttachLoop (logStep : String → BaseIO Unit) (dataCh : UInt8) (tokBase : UInt32) (pollsLeft : Nat)
     (lastReg lastRej lastRat : UInt8) : BaseIO (UInt8 × UInt8 × UInt8) := do
   if pollsLeft == 0 then return (lastReg, lastRej, lastRat)
   let (rc, payOpt) ← sitStep dataCh sitGetPsRegState tokBase (ByteArray.emptyWithCapacity 0) 5000
@@ -1552,13 +1565,21 @@ private partial def pollAttachLoop (dataCh : UInt8) (tokBase : UInt32) (pollsLef
       match parsePsRegPay p with
       | some (rg, rj, rt) =>
         reg := rg; rej := rj; rat := rt
+        if reg != lastReg || rat != lastRat || (pollsLeft % 5 == 0) then
+          let b2 := if p.size > 2 then (p.get! 2).toNat else 255
+          let b4 := if p.size > 4 then (p.get! 4).toNat else 255
+          logStep ("[CELL] poll rem=" ++ Nat.repr pollsLeft ++ " reg=" ++ Nat.repr reg.toNat ++
+            " rej=" ++ Nat.repr rej.toNat ++ " b2=" ++ Nat.repr b2 ++ " rat=" ++ Nat.repr rat.toNat ++
+            " b4=" ++ Nat.repr b4 ++ " sz=" ++ Nat.repr p.size)
         if reg == 1 || reg == 5 then return (reg, rej, rat)
       | none => pure ()
     | none => pure ()
   else if rc == 3 then
     return (reg, rej, rat)
+  else if pollsLeft % 5 == 0 then
+    logStep ("[CELL] poll rem=" ++ Nat.repr pollsLeft ++ " rc=" ++ Nat.repr rc.toNat)
   Hal.delayMs 1000
-  pollAttachLoop dataCh (tokBase + 1) (pollsLeft - 1) reg rej rat
+  pollAttachLoop logStep dataCh (tokBase + 1) (pollsLeft - 1) reg rej rat
 
 private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt32)
     : BaseIO (UInt8 × SimStatus × RmnetState × String) := do
@@ -1671,7 +1692,7 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
     let _ ← sitStep exynosFmtCh0 sitSetAllowedNtw 0x041B (payLe32 0x00000080) 6000
     let _ ← sitStep exynosFmtCh0 0x0704 0x041C (ByteArray.emptyWithCapacity 0) 10000
   -- 9. PS Reg poll + Radio cycle (`cyc1` LTE `0x00000080` + `cyc2` all-RAT `0x000403FE`)
-  let (reg0, rej0, rat0) ← pollAttachLoop dataCh 0x0420 5 0 0 0
+  let (reg0, rej0, rat0) ← pollAttachLoop logStep dataCh 0x0420 12 0 0 0
   logStep ("[CELL] pre_cyc reg=" ++ Nat.repr reg0.toNat ++ " rej=" ++ Nat.repr rej0.toNat ++ " rat=" ++ Nat.repr rat0.toNat ++ " m4601=" ++ Nat.repr (← seen4601MaskRef.get).toNat)
   let mut reg := reg0
   let mut rej := rej0
@@ -1686,18 +1707,19 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
     Hal.delayMs 500
     let (cy4, _) ← sitStep dataCh sitSetPsService 0x042C (ByteArray.mk #[1]) 8000
     logStep ("[CELL] cyc1=" ++ Nat.repr cy0.toNat ++ "/" ++ Nat.repr cy1.toNat ++ "/" ++ Nat.repr cy2.toNat ++ "/" ++ Nat.repr cy3.toNat ++ "/" ++ Nat.repr cy4.toNat)
-    let (r', rj', rt') ← pollAttachLoop dataCh 0x0430 25 reg rej rat
+    let (r', rj', rt') ← pollAttachLoop logStep dataCh 0x0430 25 reg rej rat
     reg := r'; rej := rj'; rat := rt'
     if reg != 1 && reg != 5 then
       let (d0, _) ← sitStep dataCh sitSetRadioPower 0x0440 (ByteArray.mk #[1, 0, 0, 0, 0, 0]) 15000
       Hal.delayMs (if d0 == 0 then 500 else 1500)
-      let _ ← sitStep dataCh sitSetAllowedNtw 0x0441 (payLe32 0x000403FE) 12000
-      let _ ← sitStep dataCh sitSetDataProfile 0x044F (payDataProfile iaApn 0 3 3) 8000
-      let _ ← sitStep dataCh sitSetIaApn 0x0442 (payIaApn dataCid 3 3 iaApn) 12000
-      let _ ← sitStep dataCh sitSetRadioPower 0x0443 (ByteArray.mk #[2, 0, 0, 0, 0, 0]) 25000
+      let (d1, _) ← sitStep dataCh sitSetAllowedNtw 0x0441 (payLe32 0x000403FE) 12000
+      let (d2, _) ← sitStep dataCh sitSetDataProfile 0x044F (payDataProfile iaApn 0 3 3) 8000
+      let (d3, _) ← sitStep dataCh sitSetIaApn 0x0442 (payIaApn dataCid 3 3 iaApn) 12000
+      let (d4, _) ← sitStep dataCh sitSetRadioPower 0x0443 (ByteArray.mk #[2, 0, 0, 0, 0, 0]) 25000
       Hal.delayMs 500
-      let _ ← sitStep dataCh sitSetPsService 0x0444 (ByteArray.mk #[1]) 8000
-      let (r2, rj2, rt2) ← pollAttachLoop dataCh 0x0445 15 reg rej rat
+      let (d5, _) ← sitStep dataCh sitSetPsService 0x0444 (ByteArray.mk #[1]) 8000
+      logStep ("[CELL] cyc2=" ++ Nat.repr d0.toNat ++ "/" ++ Nat.repr d1.toNat ++ "/" ++ Nat.repr d2.toNat ++ "/" ++ Nat.repr d3.toNat ++ "/" ++ Nat.repr d4.toNat ++ "/" ++ Nat.repr d5.toNat)
+      let (r2, rj2, rt2) ← pollAttachLoop logStep dataCh 0x0445 20 reg rej rat
       reg := r2; rej := rj2; rat := rt2
   -- 10. Activate PDP Call (`0x0600`) -> real carrier IPv4 + DNS
   logStep ("[CELL] attach reg=" ++ Nat.repr reg.toNat ++ " rej=" ++ Nat.repr rej.toNat ++ " rat=" ++ Nat.repr rat.toNat)
@@ -1708,7 +1730,7 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
   let mut dataUp := false
   for (apn, pdpT, apnIdx) in [("h2g2", (1 : UInt8), (0 : UInt32)), ("h2g2", 3, 1), ("fast.t-mobile.com", 3, 2), ("wholesale", 3, 3), ("reseller", 3, 4), ("", 3, 5)] do
     if !dataUp then
-      let (dcRc, dcPayOpt) ← sitStep dataCh sitSetupDataCall (0x0450 + apnIdx) (paySetupDataCall dataCid callRat pdpT 1 apn) 15000
+      let (dcRc, dcErr, dcPayOpt) ← sitStepErr dataCh sitSetupDataCall (0x0450 + apnIdx) (paySetupDataCall dataCid callRat pdpT 1 apn) 15000
       if dcRc == 0 then
         match dcPayOpt with
         | some p =>
@@ -1724,7 +1746,7 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
         | none =>
           logStep ("[CELL] pdp none apn=" ++ (if apn == "" then "<empty>" else apn))
       else
-        logStep ("[CELL] pdp rc=" ++ Nat.repr dcRc.toNat ++ " apn=" ++ (if apn == "" then "<empty>" else apn))
+        logStep ("[CELL] pdp rc=" ++ Nat.repr dcRc.toNat ++ " err=" ++ Nat.repr dcErr.toNat ++ " apn=" ++ (if apn == "" then "<empty>" else apn))
   let rmState : RmnetState := {
     up := dataUp, radioOn := true, cid := dataCidOut, slot := activeSlot,
     regState := reg, rat := rat, ipv4Be := ipBe, dnsBe := dnsBe, simStatus := if dataUp then simReady else simSt

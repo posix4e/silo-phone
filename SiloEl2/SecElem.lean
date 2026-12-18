@@ -739,21 +739,9 @@ def readCplc48Safe (isQemuVirt : Bool) : BaseIO (Option UInt64) := do
   spi15PrepMode0
   let rs ← tryResyncLrcNoPrep t1NadStH2S
   let txNad := if (rs >>> 63) != 0 then t1NadStH2S else t1NadStS2H
-  let mut ns : UInt64 := 0
-  let (c0, ns1) ← apduExchangeLrcWithNs txNad ns 0x80 0xCA 0x9F 0x7F 0x00 1
-  ns := ns1
-  let cFinal ←
-    if (c0 >>> 48) == 0x9000 then
-      pure c0
-    else do
-      let (selR, ns2) ← apduExchangeLrcWithNs txNad ns 0x00 0xA4 0x04 0x00 0x00 2
-      if (selR >>> 48) == 0x9000 then
-        let (c1, _) ← apduExchangeLrcWithNs txNad ns2 0x80 0xCA 0x9F 0x7F 0x00 1
-        pure c1
-      else
-        pure c0
-  if (cFinal >>> 48) == 0x9000 then
-    let v := cFinal &&& 0xFFFFFFFFFFFF
+  let (c0, _) ← apduExchangeLrcWithNs txNad 0 0x80 0xCA 0x9F 0x7F 0x00 1
+  if (c0 >>> 48) == 0x9000 then
+    let v := c0 &&& 0xFFFFFFFFFFFF
     eseCplcCacheRef.set (true, v)
     return some v
   else

@@ -874,6 +874,8 @@ private def initShmemIpc (cpsig : @& ByteArray) : BaseIO Unit := do
   Hal.dcacheClean modemMsiRmemBase 0x1000
   initPktprocUl false
   Hal.memzero modemIpcShmemBase 0x4000
+  Hal.memzero (modemIpcShmemBase + 0x00400000) 0x1000
+  Hal.dcacheClean (modemIpcShmemBase + 0x00400000) 0x1000
   Hal.wr32LeMem (modemIpcShmemBase + 0x0000) 0x0000BDBD
   Hal.wr32LeMem (modemIpcShmemBase + 0x0004) 1
   Hal.wr32LeMem (modemIpcShmemBase + 0x0064) 0x00400000
@@ -1569,6 +1571,56 @@ private def sitStepErr (ch : UInt8) (msgId : UInt16) (token : UInt32) (pay : @& 
       return (0, 0, some rspPay)
     | none => return (5, 0, none)
 
+private def sanitizeSrinfoBytes (raw : @& ByteArray) : String := Id.run do
+  let mut out := ByteArray.emptyWithCapacity 170
+  let mut digitBuf := ByteArray.emptyWithCapacity 16
+  let mut lastSpace := true
+  let flushDigits := fun (o : ByteArray) (d : ByteArray) => Id.run do
+    if d.size == 0 then return o
+    if d.size >= 8 then
+      return (((o.push 0x3C).push 0x4E).push 0x3E) -- "<N>"
+    let mut acc := o
+    for j in [:d.size] do
+      if acc.size < 160 then acc := acc.push (d.get! j)
+    return acc
+  for i in [:raw.size] do
+    if out.size >= 160 then break
+    let b := raw.get! i
+    if b >= 0x30 && b <= 0x39 then
+      digitBuf := digitBuf.push b
+    else
+      if digitBuf.size > 0 then
+        out := flushDigits out digitBuf
+        digitBuf := ByteArray.emptyWithCapacity 16
+        lastSpace := false
+      if b > 0x20 && b <= 0x7E then
+        out := out.push b
+        lastSpace := false
+      else
+        if !lastSpace && out.size > 0 && out.size < 160 then
+          out := out.push 0x20
+          lastSpace := true
+  if digitBuf.size > 0 && out.size < 160 then
+    out := flushDigits out digitBuf
+  let mut endLen := out.size
+  while endLen > 0 && out.get! (endLen - 1) == 0x20 do
+    endLen := endLen - 1
+  if endLen > 160 then endLen := 160
+  if endLen == 0 then return "<empty>"
+  match String.fromUTF8? (extractBytes out 0 endLen) with
+  | some s => return s
+  | none => return "<invalid>"
+
+private def readSrinfoSafe : BaseIO (UInt32 × UInt32 × UInt32 × UInt64 × String) := do
+  let srBase := modemIpcShmemBase + 0x00400000
+  Hal.dcacheCivac srBase 0x400
+  let sr0 ← Hal.rd32LeMem srBase
+  let sr1 ← Hal.rd32LeMem (srBase + 4)
+  let flt830 ← Hal.rd32LeMem (modemIpcShmemBase + 0x0830)
+  let pcieP ← ModemPcie.modemProbeSafe
+  let raw ← Hal.readBytes srBase 384
+  return (sr0, sr1, flt830, pcieP, sanitizeSrinfoBytes raw)
+
 private def logCpDropDiag (logStep : String → BaseIO Unit) (tag : String) (rc : UInt32) : BaseIO Unit := do
   Hal.dcacheCivac modemIpcShmemBase 64
   Hal.dcacheCivac (modemIpcShmemBase + 0x0800) 64
@@ -1591,6 +1643,12 @@ private def logCpDropDiag (logStep : String → BaseIO Unit) (tag : String) (rc 
     " simdet=" ++ Console.hex64Str simW ++
     " s2h1=" ++ Console.hex64Str flt1.toUInt64 ++
     " s2h2=" ++ Console.hex64Str flt2.toUInt64)
+  let (sr0, sr1, flt830, pcieP, srTxt) ← readSrinfoSafe
+  logStep ("[CELL] srinfo sr0=" ++ Console.hex64Str sr0.toUInt64 ++
+    " sr1=" ++ Console.hex64Str sr1.toUInt64 ++
+    " flt830=" ++ Console.hex64Str flt830.toUInt64 ++
+    " pcieP=" ++ Console.hex64Str pcieP ++
+    " txt=" ++ srTxt)
 
 private partial def pollAttachLoop (logStep : String → BaseIO Unit) (dataCh : UInt8) (tokBase : UInt32) (pollsLeft : Nat)
     (lastReg lastRej lastRat : UInt8) : BaseIO (UInt8 × UInt8 × UInt8) := do
@@ -1608,9 +1666,13 @@ private partial def pollAttachLoop (logStep : String → BaseIO Unit) (dataCh : 
         if reg != lastReg || rat != lastRat || (pollsLeft % 5 == 0) then
           let b2 := if p.size > 2 then (p.get! 2).toNat else 255
           let b4 := if p.size > 4 then (p.get! 4).toNat else 255
+          let b5 := if p.size > 5 then (p.get! 5).toNat else 255
+          let b6 := if p.size > 6 then (p.get! 6).toNat else 255
+          let b7 := if p.size > 7 then (p.get! 7).toNat else 255
           logStep ("[CELL] poll rem=" ++ Nat.repr pollsLeft ++ " reg=" ++ Nat.repr reg.toNat ++
             " rej=" ++ Nat.repr rej.toNat ++ " b2=" ++ Nat.repr b2 ++ " rat=" ++ Nat.repr rat.toNat ++
-            " b4=" ++ Nat.repr b4 ++ " sz=" ++ Nat.repr p.size)
+            " b4=" ++ Nat.repr b4 ++ " b5=" ++ Nat.repr b5 ++ " b6=" ++ Nat.repr b6 ++
+            " b7=" ++ Nat.repr b7 ++ " sz=" ++ Nat.repr p.size)
         if reg == 1 || reg == 5 then return (reg, rej, rat)
       | none => pure ()
     | none => pure ()
@@ -1743,6 +1805,10 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
   let mut reg := reg0
   let mut rej := rej0
   let mut rat := rat0
+  let mut earlyDataUp := false
+  let mut earlyCid : UInt8 := dataCid
+  let mut earlyIp : UInt32 := 0
+  let mut earlyDns : UInt32 := 0
   let iaApn := if useSlot0 then "fast.t-mobile.com" else "h2g2"
   let isCpAlive : BaseIO Bool := do
     let frq ← Hal.cntfrq
@@ -1770,6 +1836,8 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
     if reg != 1 && reg != 5 && (← isCpAlive) then
       let (csRc, csPay) ← sitStep dataCh 0x0700 0x043E (ByteArray.emptyWithCapacity 0) 3000
       let (opRc, opPay) ← sitStep dataCh 0x0702 0x043F (ByteArray.emptyWithCapacity 0) 3000
+      let (smRc, smPay) ← sitStep dataCh sitGetSimStatus 0x043C (ByteArray.emptyWithCapacity 0) 3000
+      let (dclRc, dclPay) ← sitStep dataCh 0x0602 0x043D (ByteArray.emptyWithCapacity 0) 3000
       let csTag :=
         match csPay with
         | some p =>
@@ -1786,48 +1854,71 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
             (if plmn == "" then "-" else plmn) ++ "/" ++ (if shrt == "" then "-" else shrt)
           else "rc=" ++ Nat.repr opRc.toNat ++ "/sz=" ++ Nat.repr p.size
         | none => "rc=" ++ Nat.repr opRc.toNat
-      logStep ("[CELL] diag cs_reg=" ++ csTag ++ " op=" ++ opTag)
-      let iaApn2 := if iaApn == "h2g2" then "fast.t-mobile.com" else "h2g2"
-      let (d0, _) ← sitStep dataCh sitSetRadioPower 0x0440 (ByteArray.mk #[1, 0, 0, 0, 0, 0]) 15000
-      Hal.delayMs (if d0 == 0 then 500 else 1500)
-      let (d1, _) ← sitStep dataCh sitSetAllowedNtw 0x0441 (payLe32 0x000403FE) 12000
-      let (d2, _) ← sitStep dataCh sitSetDataProfile 0x044F (payDataProfile iaApn2 0 3 3) 8000
-      let (d3, _) ← sitStep dataCh sitSetIaApn 0x0442 (payIaApn dataCid 3 3 iaApn2) 12000
-      let (d4, _) ← sitStep dataCh sitSetRadioPower 0x0443 (ByteArray.mk #[2, 0, 0, 0, 0, 0]) 25000
-      Hal.delayMs 500
-      let (d5, _) ← sitStep dataCh sitSetPsService 0x0444 (ByteArray.mk #[1]) 8000
-      logStep ("[CELL] cyc2=" ++ Nat.repr d0.toNat ++ "/" ++ Nat.repr d1.toNat ++ "/" ++ Nat.repr d2.toNat ++ "/" ++ Nat.repr d3.toNat ++ "/" ++ Nat.repr d4.toNat ++ "/" ++ Nat.repr d5.toNat)
-      let (r2, rj2, rt2) ← pollAttachLoop logStep dataCh 0x0445 20 reg rej rat
-      reg := r2; rej := rj2; rat := rt2
-  -- 10. Activate PDP Call (`0x0600`) -> real carrier IPv4 + DNS
-  logStep ("[CELL] attach reg=" ++ Nat.repr reg.toNat ++ " rej=" ++ Nat.repr rej.toNat ++ " rat=" ++ Nat.repr rat.toNat)
-  let callRat : UInt8 := if rat == 14 || rat == 20 || rat == 21 then rat else 14
-  let mut dataCidOut : UInt8 := dataCid
-  let mut ipBe : UInt32 := 0
-  let mut dnsBe : UInt32 := 0
-  let mut dataUp := false
-  if !(← isCpAlive) then
-    logCpDropDiag logStep "pre_pdp" 8
-  else
-    for (apn, pdpT, apnIdx) in [("h2g2", (1 : UInt8), (0 : UInt32)), ("h2g2", 3, 1), ("fast.t-mobile.com", 3, 2), ("wholesale", 3, 3), ("reseller", 3, 4), ("", 3, 5)] do
-      if !dataUp then
-        let (dcRc, dcErr, dcPayOpt) ← sitStepErr dataCh sitSetupDataCall (0x0450 + apnIdx) (paySetupDataCall dataCid callRat pdpT 1 apn) 15000
-        if dcRc == 0 then
-          match dcPayOpt with
+      let dclSz := match dclPay with | some p => p.size | none => 0
+      logStep ("[CELL] diag cs_reg=" ++ csTag ++ " op=" ++ opTag ++
+        " sim=" ++ simTag smRc smPay ++ " dcl=" ++ Nat.repr dclRc.toNat ++ "/" ++ Nat.repr dclSz)
+      if ← isCpAlive then
+        let earlyRat : UInt8 := if rat == 14 || rat == 20 || rat == 21 then rat else 14
+        let (ecRc, ecErr, ecPayOpt) ← sitStepErr dataCh sitSetupDataCall 0x043B (paySetupDataCall dataCid earlyRat 1 1 iaApn) 10000
+        if ecRc == 0 then
+          match ecPayOpt with
           | some p =>
             match parseSitDataCallRsp p with
             | some (c, ip, dns) =>
-              dataCidOut := c; ipBe := ip; dnsBe := dns; dataUp := true
-              logStep ("[CELL] pdp UP apn=" ++ (if apn == "" then "<empty>" else apn) ++ " cid=" ++ Nat.repr c.toNat)
+              earlyCid := c; earlyIp := ip; earlyDns := dns; earlyDataUp := true
+              logStep ("[CELL] pre_cyc2_pdp UP apn=" ++ iaApn ++ " cid=" ++ Nat.repr c.toNat)
             | none =>
               let st16 := if p.size >= 2 then (readLe16At p 0).toNat else 999
               let act8 := if p.size >= 4 then (p.get! 3).toNat else 999
               let pt8  := if p.size >= 5 then (p.get! 4).toNat else 999
-              logStep ("[CELL] pdp FAIL apn=" ++ (if apn == "" then "<empty>" else apn) ++ " sz=" ++ Nat.repr p.size ++ " st=" ++ Nat.repr st16 ++ " act=" ++ Nat.repr act8 ++ " pt=" ++ Nat.repr pt8)
+              logStep ("[CELL] pre_cyc2_pdp FAIL apn=" ++ iaApn ++ " sz=" ++ Nat.repr p.size ++ " st=" ++ Nat.repr st16 ++ " act=" ++ Nat.repr act8 ++ " pt=" ++ Nat.repr pt8)
           | none =>
-            logStep ("[CELL] pdp none apn=" ++ (if apn == "" then "<empty>" else apn))
+            logStep ("[CELL] pre_cyc2_pdp none apn=" ++ iaApn)
         else
-          logStep ("[CELL] pdp rc=" ++ Nat.repr dcRc.toNat ++ " err=" ++ Nat.repr dcErr.toNat ++ " apn=" ++ (if apn == "" then "<empty>" else apn))
+          logStep ("[CELL] pre_cyc2_pdp rc=" ++ Nat.repr ecRc.toNat ++ " err=" ++ Nat.repr ecErr.toNat ++ " apn=" ++ iaApn)
+      if !earlyDataUp && (← isCpAlive) then
+        let iaApn2 := if iaApn == "h2g2" then "fast.t-mobile.com" else "h2g2"
+        let (d0, _) ← sitStep dataCh sitSetRadioPower 0x0440 (ByteArray.mk #[1, 0, 0, 0, 0, 0]) 15000
+        Hal.delayMs (if d0 == 0 then 500 else 1500)
+        let (d1, _) ← sitStep dataCh sitSetAllowedNtw 0x0441 (payLe32 0x000403FE) 12000
+        let (d2, _) ← sitStep dataCh sitSetDataProfile 0x044F (payDataProfile iaApn2 0 3 3) 8000
+        let (d3, _) ← sitStep dataCh sitSetIaApn 0x0442 (payIaApn dataCid 3 3 iaApn2) 12000
+        let (d4, _) ← sitStep dataCh sitSetRadioPower 0x0443 (ByteArray.mk #[2, 0, 0, 0, 0, 0]) 25000
+        Hal.delayMs 500
+        let (d5, _) ← sitStep dataCh sitSetPsService 0x0444 (ByteArray.mk #[1]) 8000
+        logStep ("[CELL] cyc2=" ++ Nat.repr d0.toNat ++ "/" ++ Nat.repr d1.toNat ++ "/" ++ Nat.repr d2.toNat ++ "/" ++ Nat.repr d3.toNat ++ "/" ++ Nat.repr d4.toNat ++ "/" ++ Nat.repr d5.toNat)
+        let (r2, rj2, rt2) ← pollAttachLoop logStep dataCh 0x0445 20 reg rej rat
+        reg := r2; rej := rj2; rat := rt2
+  -- 10. Activate PDP Call (`0x0600`) -> real carrier IPv4 + DNS
+  logStep ("[CELL] attach reg=" ++ Nat.repr reg.toNat ++ " rej=" ++ Nat.repr rej.toNat ++ " rat=" ++ Nat.repr rat.toNat)
+  let callRat : UInt8 := if rat == 14 || rat == 20 || rat == 21 then rat else 14
+  let mut dataCidOut : UInt8 := earlyCid
+  let mut ipBe : UInt32 := earlyIp
+  let mut dnsBe : UInt32 := earlyDns
+  let mut dataUp := earlyDataUp
+  if !dataUp then
+    if !(← isCpAlive) then
+      logCpDropDiag logStep "pre_pdp" 8
+    else
+      for (apn, pdpT, apnIdx) in [("h2g2", (1 : UInt8), (0 : UInt32)), ("h2g2", 3, 1), ("fast.t-mobile.com", 3, 2), ("wholesale", 3, 3), ("reseller", 3, 4), ("", 3, 5)] do
+        if !dataUp then
+          let (dcRc, dcErr, dcPayOpt) ← sitStepErr dataCh sitSetupDataCall (0x0450 + apnIdx) (paySetupDataCall dataCid callRat pdpT 1 apn) 15000
+          if dcRc == 0 then
+            match dcPayOpt with
+            | some p =>
+              match parseSitDataCallRsp p with
+              | some (c, ip, dns) =>
+                dataCidOut := c; ipBe := ip; dnsBe := dns; dataUp := true
+                logStep ("[CELL] pdp UP apn=" ++ (if apn == "" then "<empty>" else apn) ++ " cid=" ++ Nat.repr c.toNat)
+              | none =>
+                let st16 := if p.size >= 2 then (readLe16At p 0).toNat else 999
+                let act8 := if p.size >= 4 then (p.get! 3).toNat else 999
+                let pt8  := if p.size >= 5 then (p.get! 4).toNat else 999
+                logStep ("[CELL] pdp FAIL apn=" ++ (if apn == "" then "<empty>" else apn) ++ " sz=" ++ Nat.repr p.size ++ " st=" ++ Nat.repr st16 ++ " act=" ++ Nat.repr act8 ++ " pt=" ++ Nat.repr pt8)
+            | none =>
+              logStep ("[CELL] pdp none apn=" ++ (if apn == "" then "<empty>" else apn))
+          else
+            logStep ("[CELL] pdp rc=" ++ Nat.repr dcRc.toNat ++ " err=" ++ Nat.repr dcErr.toNat ++ " apn=" ++ (if apn == "" then "<empty>" else apn))
   let rmState : RmnetState := {
     up := dataUp, radioOn := true, cid := dataCidOut, slot := activeSlot,
     regState := reg, rat := rat, ipv4Be := ipBe, dnsBe := dnsBe, simStatus := if dataUp then simReady else simSt
@@ -1931,8 +2022,25 @@ private def bringUpKomodoLte (ufsArena : @& Hal.UfsDmaArena) (modemALba0 : UInt6
     Hal.dcacheClean modemIpcShmemBase 0x4000
   let (nvNSz, nvPSz) := match efsOpt with | some (_, nf, pf) => (nf.size, pf.size) | none => (0, 0)
   let rplSz := match udataOpt with | some (_, rf) => rf.size | none => 0
+  let countNonZero4k := fun (fs : ModemFs.F2fsCtx) (f : ModemFs.F2fsFile) => do
+    let raw ← ModemFs.f2fsReadBytes false ufsArena fs f 0 4096
+    let mut nz : Nat := 0
+    for i in [:raw.size] do
+      let b := raw.get! i
+      if b != 0 && b != 0xFF then nz := nz + 1
+    return nz
+  let (nzN, nzP) ← match efsOpt with
+    | some (fs, nf, pf) => do
+      let a ← countNonZero4k fs nf
+      let b ← countNonZero4k fs pf
+      pure (a, b)
+    | none => pure (0, 0)
+  let nzR ← match udataOpt with
+    | some (fs, rf) => countNonZero4k fs rf
+    | none => pure 0
   logStep ("[CELL] f2fs cpsig=" ++ Nat.repr cpsig.size ++ " efs=" ++ (if efsOpt.isSome then "1" else "0") ++
-    " nvN=" ++ Nat.repr nvNSz.toNat ++ " nvP=" ++ Nat.repr nvPSz.toNat ++ " udata=" ++ Nat.repr rplSz.toNat)
+    " nvN=" ++ Nat.repr nvNSz.toNat ++ " nvP=" ++ Nat.repr nvPSz.toNat ++ " udata=" ++ Nat.repr rplSz.toNat ++
+    " nvNz=" ++ Nat.repr nzN ++ "/" ++ Nat.repr nzP ++ "/" ++ Nat.repr nzR)
   carrierShaRef.set (ByteArray.emptyWithCapacity 0)
   logStep "[CELL] cc_sha=20(fi)"
   -- 4. Pre-load modem.bin inode & stream UDL stages [1..10, 15]

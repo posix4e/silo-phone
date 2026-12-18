@@ -702,7 +702,7 @@ private partial def pollDataRspBytesLoopV5
     (shmPhys vr0UsedOff vr0Num vdevNotify rxNotify lastUsed expectLocal expectRemote rspCap rem : UInt64) :
     BaseIO (UInt64 × UInt64 × ByteArray) := do
   if rem == 0 then
-    return (packHwmgrReplyMeta 0 expectRemote 0 errRxTimeout, lastUsed, ByteArray.emptyWithCapacity 0)
+    return ((errRxTimeout <<< 48) ||| (expectRemote &&& 0xFFFF), lastUsed, ByteArray.emptyWithCapacity 0)
   let _ ← trustyStdCall smcScNop 0 0 0
   let vr0Pa := shmPhys + shmVring0Off
   let usedIdx ← dmaRead16 (vr0Pa + vr0UsedOff + 2)

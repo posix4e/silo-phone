@@ -255,24 +255,36 @@ private def isActionAllowedForGuest (g : UInt8) (actId : UInt64) : Bool :=
     actId == 27
   else false
 
+private def syncWinnowNetShm (ctx : HwDashCtx) : BaseIO Unit := do
+  let wNow0 ← ctx.wRef.get
+  let wifiOk := wNow0.active && wNow0.dhcpIp != 0
+  let rmIp ← Modem.getRmnetIpv4
+  let rmOk ← Modem.isRmnetReady
+  let netIp := if wifiOk then wNow0.dhcpIp else rmIp
+  let netUp := wifiOk || rmOk
+  if ctx.sharedBase != 0 then
+    Hal.wr32LeMem (ctx.sharedBase + 1024) 0x57494649
+    Hal.wr32LeMem (ctx.sharedBase + 1028) netIp
+    Hal.wr32LeMem (ctx.sharedBase + 1032) 0
+    Hal.wr8 (ctx.sharedBase + 1036) (if netUp then 1 else 0)
+    Hal.dcacheCivac (ctx.sharedBase + 1024) 64
+
+private def refreshTrustedTopBar (ctx : HwDashCtx) : BaseIO Unit := do
+  let w ← ctx.wRef.get
+  let st ← ctx.stRef.get
+  let (batPct, charging, sleeping) ← Power.getBatteryUi
+  if !sleeping then
+    let wifiUp := w.active && w.dhcpIp != 0
+    let usbUp := ctx.usbProbe != 0xDEADFA17
+    Oled.drawTrustedTopBar ctx.fb ctx.boardTag wifiUp usbUp st.faultTotal batPct charging
+
 private def runEl1FbInteractiveStep (ctx : HwDashCtx) (evType evX evY : UInt64) :
     BaseIO (UInt64 × UInt64 × UInt64 × UInt64 × UInt64 × UInt64) := do
   let curGuest ← ctx.activeGuestRef.get
   if curGuest == guestSettings then
     WifiBoot.syncEl1WifiShm ctx.sharedBase ctx.wRef
-  else if curGuest == guestWinnow then do
-    let wNow0 ← ctx.wRef.get
-    let wifiOk := wNow0.active && wNow0.dhcpIp != 0
-    let rmIp ← Modem.getRmnetIpv4
-    let rmOk ← Modem.isRmnetReady
-    let netIp := if wifiOk then wNow0.dhcpIp else rmIp
-    let netUp := wifiOk || rmOk
-    if ctx.sharedBase != 0 then
-      Hal.wr32LeMem (ctx.sharedBase + 1024) 0x57494649
-      Hal.wr32LeMem (ctx.sharedBase + 1028) netIp
-      Hal.wr32LeMem (ctx.sharedBase + 1032) 0
-      Hal.wr8 (ctx.sharedBase + 1036) (if netUp then 1 else 0)
-      Hal.dcacheCivac (ctx.sharedBase + 1024) 64
+  else if curGuest == guestWinnow then
+    syncWinnowNetShm ctx
   if curGuest == guestBeeper then
     Beeper.syncEl1BeeperShm ctx.sharedBase
   let w ← ctx.wRef.get
@@ -381,6 +393,8 @@ private def switchToGuest (ctx : HwDashCtx) (target : UInt8) : BaseIO Bool := do
   Hal.wr64 (ctx.sharedBase + 512) 0
   Hal.wr64 (ctx.sharedBase + 576) ((ctx.fb.width.toUInt64 <<< 16) ||| ctx.fb.height.toUInt64)
   Hal.dcacheCivac ctx.sharedBase 1024
+  if target == guestWinnow then
+    syncWinnowNetShm ctx
   let _ ← runStagedEl1WithSp ctx.scratchBase ctx.sharedBase ctx.guestBase (guestSpOff target) gLen
   Console.println ctx.scratchBase ("[EL2/SILO] Switched guest -> " ++ guestName target ++ " (" ++ Nat.repr gLen.toNat ++ " B)")
   return true
@@ -422,6 +436,7 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
     let _ ← WifiBoot.joinWifiFromEl1Shm ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef ctx.stRef
     if (← ctx.wRef.get).active && (← ctx.wRef.get).dhcpIp != 0 then
       let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) (← ctx.wifiEnRef.get) {}
+    refreshTrustedTopBar ctx
     return true
   if actId == 15 then
     WifiBoot.syncEl1WifiShm ctx.sharedBase ctx.wRef
@@ -440,12 +455,15 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
     return true
   if actId == 4 then
     let _ ← Modem.toggleCellular ctx.isQemuVirt ctx.scratchBase
+    refreshTrustedTopBar ctx
     return true
   if actId == 5 then
     let _ ← Modem.bringUpModem ctx.isQemuVirt ctx.scratchBase
+    refreshTrustedTopBar ctx
     return true
   if actId == 6 then
     let _ ← Modem.lockAndPowerOff ctx.isQemuVirt
+    refreshTrustedTopBar ctx
     return true
   if actId == 8 then
     let len ← ctx.dialLenRef.get
@@ -485,6 +503,7 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
       ctx.wRef.set { (← ctx.wRef.get) with active := false, dhcpIp := 0 }
       let _ ← Modem.lockAndPowerOff ctx.isQemuVirt
     let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get) v (← ctx.wifiEnRef.get) {}
+    refreshTrustedTopBar ctx
     return true
   if actId == 3 then
     let v := !(← ctx.wifiEnRef.get)
@@ -493,6 +512,7 @@ private def handleEl1Action (ctx : HwDashCtx) (actId actArg : UInt64) : BaseIO B
       ctx.wRef.set { (← ctx.wRef.get) with active := false, dhcpIp := 0 }
       WifiBoot.syncEl1WifiShm ctx.sharedBase ctx.wRef
     let _ ← NvConfig.saveSnapshot ctx.scratchBase (← ctx.lockdownRef.get) (← ctx.airplaneRef.get) v {}
+    refreshTrustedTopBar ctx
     return true
   return false
 
@@ -1688,6 +1708,7 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
     | none =>
       Console.puts scratchBase "HW NV1 Config     : "
       Console.puts scratchBase (← NvConfig.statusString)
+    refreshTrustedTopBar dashCtx
     if bootEl1FbOk then
       let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
     let onExtraCmd : UInt8 → BaseIO String :=

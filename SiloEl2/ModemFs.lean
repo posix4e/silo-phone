@@ -433,9 +433,12 @@ def f2fsResetCache : BaseIO Unit :=
 
 private def f2fsReadBlk (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     (partLba blk dstPa : UInt64) : BaseIO Bool := do
-  if partLba == 0 then return false
-  let res ← Ufs.readBlocks isQemuVirt arena dstPa 0 (partLba + blk) 1
-  return (res >>> 32) == 1 && ((res >>> 8) &&& 0xFF) == 0 && ((res >>> 16) &&& 0xFF) == 0
+  if partLba == 0 || isQemuVirt then return false
+  let res ← Ufs.readBlock false arena 0 (partLba + blk)
+  if (res >>> 32) != 1 || ((res >>> 8) &&& 0xFF) != 0 || ((res >>> 16) &&& 0xFF) != 0 then
+    return false
+  Hal.memmove dstPa (Ufs.arenaDataPa arena) 4096
+  return true
 
 private def f2fsParseNj (jhdrPa : UInt64) : BaseIO (Array F2fsNatJournalEntry) := do
   let nRaw ← Hal.rd16LeMem jhdrPa

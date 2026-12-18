@@ -201,6 +201,9 @@ initialize seen4601MaskRef : IO.Ref UInt8 ← IO.mkRef 0
 initialize simCarrier0Ref : IO.Ref String ← IO.mkRef ""
 initialize simCarrier1Ref : IO.Ref String ← IO.mkRef ""
 initialize carrierShaRef : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCapacity 0)
+initialize indLogRef : IO.Ref (List String) ← IO.mkRef []
+initialize indLogCntRef : IO.Ref Nat ← IO.mkRef 0
+initialize ind0906CntRef : IO.Ref Nat ← IO.mkRef 0
 
 def sitOemInd4602      : UInt16 := 0x4602
 def sitSetSimCardPower : UInt16 := 0x024C
@@ -1249,8 +1252,80 @@ private def parseSitCarrierInfoSafe (p : @& ByteArray) : String := Id.run do
   let s3 := if pnn == "" then "-" else pnn
   return s1 ++ "/" ++ s2 ++ "/" ++ s3
 
+private def hexNibChar (n : UInt8) : UInt8 :=
+  if n < 10 then 0x30 + n else 0x57 + n
+
+private def hex16Str (v : UInt16) : String :=
+  let b := ByteArray.emptyWithCapacity 4
+  let b := b.push (hexNibChar ((v >>> 12).toUInt8 &&& 0xF))
+  let b := b.push (hexNibChar ((v >>> 8).toUInt8 &&& 0xF))
+  let b := b.push (hexNibChar ((v >>> 4).toUInt8 &&& 0xF))
+  let b := b.push (hexNibChar (v.toUInt8 &&& 0xF))
+  match String.fromUTF8? b with | some s => s | none => "0000"
+
+private def flushIndLog (logStep : String → BaseIO Unit) (tag : String) : BaseIO Unit := do
+  let items := (← indLogRef.get).reverse
+  let n906 ← ind0906CntRef.get
+  indLogRef.set []
+  indLogCntRef.set 0
+  ind0906CntRef.set 0
+  if items.isEmpty && n906 == 0 then return ()
+  if items.isEmpty then
+    logStep ("[CELL] inds(" ++ tag ++ ",n906=" ++ Nat.repr n906 ++ ")")
+    return ()
+  let mut line := ""
+  let mut cnt : Nat := 0
+  let mut first := true
+  for s in items do
+    line := if cnt == 0 then s else line ++ " " ++ s
+    cnt := cnt + 1
+    if cnt >= 8 then
+      let hdr := if first then "[CELL] inds(" ++ tag ++ ",n906=" ++ Nat.repr n906 ++ ") "
+                 else "[CELL] inds(" ++ tag ++ "+) "
+      logStep (hdr ++ line)
+      first := false
+      line := ""
+      cnt := 0
+  if cnt > 0 then
+    let hdr := if first then "[CELL] inds(" ++ tag ++ ",n906=" ++ Nat.repr n906 ++ ") "
+               else "[CELL] inds(" ++ tag ++ "+) "
+    logStep (hdr ++ line)
+
+private def ipcExtraDiag : BaseIO String := do
+  Hal.dcacheCivac modemIpcShmemBase 0x100
+  Hal.dcacheCivac modemPktprocUlBase 64
+  Hal.dcacheCivac modemMsiRmemBase 64
+  let rawTxH ← Hal.rd32LeMem (modemIpcShmemBase + 0x18)
+  let rawTxT ← Hal.rd32LeMem (modemIpcShmemBase + 0x1C)
+  let rawRxH ← Hal.rd32LeMem (modemIpcShmemBase + 0x20)
+  let rawRxT ← Hal.rd32LeMem (modemIpcShmemBase + 0x24)
+  let cpCap0 ← Hal.rd32LeMem (modemIpcShmemBase + 0xA4)
+  let cpCap1 ← Hal.rd32LeMem (modemIpcShmemBase + 0xAC)
+  let ul0    ← Hal.rd32LeMem (modemPktprocUlBase + 0)
+  let ul1    ← Hal.rd32LeMem (modemPktprocUlBase + 4)
+  let msi0   ← Hal.rd32LeMem (modemMsiRmemBase + 0)
+  return "rawTx=(" ++ Console.hex64Str rawTxH.toUInt64 ++ "," ++ Console.hex64Str rawTxT.toUInt64 ++ ")" ++
+    " rawRx=(" ++ Console.hex64Str rawRxH.toUInt64 ++ "," ++ Console.hex64Str rawRxT.toUInt64 ++ ")" ++
+    " cpCap=(" ++ Console.hex64Str cpCap0.toUInt64 ++ "," ++ Console.hex64Str cpCap1.toUInt64 ++ ")" ++
+    " ul=(" ++ Console.hex64Str ul0.toUInt64 ++ "," ++ Console.hex64Str ul1.toUInt64 ++ ")" ++
+    " msi0=" ++ Console.hex64Str msi0.toUInt64
+
 private def recordSitInd (fch rtype : UInt8) (rmid : UInt16) (rlen : UInt32) : BaseIO Bool := do
   if rtype != 2 then return false
+  if rmid == sitIndSignalFlood then
+    ind0906CntRef.set ((← ind0906CntRef.get) + 1)
+    return false
+  let curCnt ← indLogCntRef.get
+  if curCnt < 48 then
+    let mut entry := Nat.repr fch.toNat ++ ":" ++ hex16Str rmid ++ "(" ++ Nat.repr rlen.toNat ++ ")"
+    if rlen >= 24 && rmid < 0x4000 && rmid != 0x0905 && (rmid < 0x0200 || rmid >= 0x0300) then
+      let b0 ← Hal.rd8 (udlFramePa + 20)
+      let b1 ← Hal.rd8 (udlFramePa + 21)
+      let b2 ← Hal.rd8 (udlFramePa + 22)
+      let b3 ← Hal.rd8 (udlFramePa + 23)
+      entry := entry ++ "=" ++ Nat.repr b0.toNat ++ "/" ++ Nat.repr b1.toNat ++ "/" ++ Nat.repr b2.toNat ++ "/" ++ Nat.repr b3.toNat
+    indLogRef.set (entry :: (← indLogRef.get))
+    indLogCntRef.set (curCnt + 1)
   if rmid == sitOemInd4601 then
     let bit : UInt8 := if fch == exynosFmtCh0 then 1 else if fch == exynosFmtCh1 then 2 else 4
     seen4601MaskRef.set ((← seen4601MaskRef.get) ||| bit)
@@ -1291,7 +1366,8 @@ private def fmtDrainInd (waitMs quietMs : UInt32) : BaseIO Bool := do
         Hal.delayMs 1
         continue
       if rlen >= 20 then
-        ringCopyOut rxBase qSz (circAdvance qSz rxT 12) (udlFramePa + 12) 8
+        let hdrCopy : UInt32 := if rlen >= 24 then 12 else 8
+        ringCopyOut rxBase qSz (circAdvance qSz rxT 12) (udlFramePa + 12) hdrCopy
         let fch ← Hal.rd8 (udlFramePa + 8)
         let rtype ← Hal.rd8 (udlFramePa + 12)
         let rmid ← Hal.rd16LeMem (udlFramePa + 14)
@@ -1649,6 +1725,42 @@ private def logCpDropDiag (logStep : String → BaseIO Unit) (tag : String) (rc 
     " flt830=" ++ Console.hex64Str flt830.toUInt64 ++
     " pcieP=" ++ Console.hex64Str pcieP ++
     " txt=" ++ srTxt)
+  let extra ← ipcExtraDiag
+  logStep ("[CELL] ipc_extra " ++ extra)
+  flushIndLog logStep "drop"
+
+private def simTagStr (rc : UInt32) (pOpt : Option ByteArray) : String :=
+  match pOpt with
+  | none => "rc=" ++ Nat.repr rc.toNat ++ "(none)"
+  | some p => "rc=" ++ Nat.repr rc.toNat ++ "/sz=" ++ Nat.repr p.size ++
+      "/b0=" ++ Nat.repr (if p.size > 0 then (p.get! 0).toNat else 255) ++
+      "/n=" ++ Nat.repr (if p.size > 2 then (p.get! 2).toNat else 255) ++
+      "/a=" ++ Nat.repr (if p.size > 4 then (p.get! 4).toNat else 255)
+
+private def logReg20Snap (logStep : String → BaseIO Unit) (dataCh : UInt8) (tokBase : UInt32) : BaseIO Unit := do
+  let (smRc, smPay) ← sitStep dataCh sitGetSimStatus (tokBase + 0x100) (ByteArray.emptyWithCapacity 0) 3000
+  let (csRc, csPay) ← sitStep dataCh 0x0700 (tokBase + 0x101) (ByteArray.emptyWithCapacity 0) 3000
+  let (opRc, opPay) ← sitStep dataCh 0x0702 (tokBase + 0x102) (ByteArray.emptyWithCapacity 0) 3000
+  let (dcRc, dcPay) ← sitStep dataCh 0x0602 (tokBase + 0x103) (ByteArray.emptyWithCapacity 0) 3000
+  let csTag :=
+    match csPay with
+    | some p =>
+      if csRc == 0 && p.size >= 4 then
+        Nat.repr (p.get! 0).toNat ++ "/" ++ Nat.repr (p.get! 1).toNat ++ "/" ++ Nat.repr (p.get! 3).toNat
+      else "rc=" ++ Nat.repr csRc.toNat
+    | none => "rc=" ++ Nat.repr csRc.toNat
+  let opTag :=
+    match opPay with
+    | some p =>
+      if opRc == 0 && p.size >= 16 then
+        let plmn := parseSitDigitsAt p 0 6
+        let shrt := parseSitStrAt p 16 (if p.size > 48 then 32 else p.size - 16)
+        (if plmn == "" then "-" else plmn) ++ "/" ++ (if shrt == "" then "-" else shrt)
+      else "rc=" ++ Nat.repr opRc.toNat ++ "/sz=" ++ Nat.repr p.size
+    | none => "rc=" ++ Nat.repr opRc.toNat
+  let dcSz := match dcPay with | some p => p.size | none => 0
+  logStep ("[CELL] on_reg20 sim=" ++ simTagStr smRc smPay ++ " cs=" ++ csTag ++
+    " op=" ++ opTag ++ " dcl=" ++ Nat.repr dcRc.toNat ++ "/" ++ Nat.repr dcSz)
 
 private partial def pollAttachLoop (logStep : String → BaseIO Unit) (dataCh : UInt8) (tokBase : UInt32) (pollsLeft : Nat)
     (lastReg lastRej lastRat : UInt8) : BaseIO (UInt8 × UInt8 × UInt8) := do
@@ -1673,6 +1785,8 @@ private partial def pollAttachLoop (logStep : String → BaseIO Unit) (dataCh : 
             " rej=" ++ Nat.repr rej.toNat ++ " b2=" ++ Nat.repr b2 ++ " rat=" ++ Nat.repr rat.toNat ++
             " b4=" ++ Nat.repr b4 ++ " b5=" ++ Nat.repr b5 ++ " b6=" ++ Nat.repr b6 ++
             " b7=" ++ Nat.repr b7 ++ " sz=" ++ Nat.repr p.size)
+        if reg == 20 && lastReg != 20 then
+          logReg20Snap logStep dataCh tokBase
         if reg == 1 || reg == 5 then return (reg, rej, rat)
       | none => pure ()
     | none => pure ()
@@ -1691,14 +1805,11 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
   seen4601MaskRef.set 0
   simCarrier0Ref.set ""
   simCarrier1Ref.set ""
+  indLogRef.set []
+  indLogCntRef.set 0
+  ind0906CntRef.set 0
   let _ ← fmtDrainInd 1500 400
-  let simTag := fun (rc : UInt32) (pOpt : Option ByteArray) =>
-    match pOpt with
-    | none => "rc=" ++ Nat.repr rc.toNat ++ "(none)"
-    | some p => "rc=" ++ Nat.repr rc.toNat ++ "/sz=" ++ Nat.repr p.size ++
-        "/b0=" ++ Nat.repr (if p.size > 0 then (p.get! 0).toNat else 255) ++
-        "/n=" ++ Nat.repr (if p.size > 2 then (p.get! 2).toNat else 255) ++
-        "/a=" ++ Nat.repr (if p.size > 4 then (p.get! 4).toNat else 255)
+  let simTag := simTagStr
   -- 7. Exact interleaved DSDS init on Slot 0 (ch=245) + Slot 1 (ch=246 eSIM) + Carrier Config
   let rtcOpt ← readLiveRtcYmdHms
   let (r0_0, r1_0) ← match rtcOpt with
@@ -1789,6 +1900,7 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
     let c1Tag ← simCarrier1Ref.get
     let c0Tag ← simCarrier0Ref.get
     logStep ("[CELL] sim1=" ++ simStatusStr sim1St ++ "(" ++ simTag s1Rc sim1PayOpt ++ ") sim0=" ++ simStatusStr sim0St ++ "(" ++ simTag s0Rc sim0PayOpt ++ ") ntw=" ++ Nat.repr ntwRc.toNat ++ "/" ++ Nat.repr nwAutoRc.toNat ++ " m4601=" ++ Nat.repr (← seen4601MaskRef.get).toNat ++ " car1=" ++ (if c1Tag == "" then "none" else c1Tag) ++ " car0=" ++ (if c0Tag == "" then "none" else c0Tag))
+  flushIndLog logStep "cc"
   let useSlot0 := sim1St == simNoSim && sim0St == simReady
   let mut activeSlot : UInt8 := if useSlot0 then 0 else 1
   let mut dataCh     : UInt8 := if useSlot0 then exynosFmtCh0 else exynosFmtCh1
@@ -1836,6 +1948,7 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
     Hal.delayMs 500
     let (cy4, _) ← sitStep dataCh sitSetPsService 0x042C (ByteArray.mk #[1]) 8000
     logStep ("[CELL] cyc1=" ++ Nat.repr cy0.toNat ++ "/" ++ Nat.repr cy1.toNat ++ "/" ++ Nat.repr cy2.toNat ++ "/" ++ Nat.repr cy3.toNat ++ "/" ++ Nat.repr cy4.toNat)
+    flushIndLog logStep "cyc1"
     let (r', rj', rt') ← pollAttachLoop logStep dataCh 0x0430 25 reg rej rat
     reg := r'; rej := rj'; rat := rt'
     if reg != 1 && reg != 5 && (← isCpAlive) then
@@ -1967,6 +2080,7 @@ private def bringUpKomodoLte (ufsArena : @& Hal.UfsDmaArena) (modemALba0 : UInt6
     " mflag=" ++ Console.hex64Str (if fdt.modemFlagValid then fdt.modemFlag.toUInt64 else 0) ++
     " imei_len=" ++ Nat.repr fdt.imei1.size ++ "/" ++ Nat.repr fdt.imei2.size)
   let mut rfRawSz : UInt32 := 0
+  let mut rfRawCrc : UInt32 := 0
   let rfPath := if dirPath == "" then hwCfg.rfCfgName else dirPath ++ "/" ++ hwCfg.rfCfgName
   for cand in [rfPath, rfPath ++ ".gz"] do
     if rfRawSz == 0 then
@@ -1977,11 +2091,13 @@ private def bringUpKomodoLte (ufsArena : @& Hal.UfsDmaArena) (modemALba0 : UInt6
           if rfSz >= 18 && rfSz <= rfCfgGzMax then
             let got ← Ext4.readLoadedInodeSliceFast false ufsArena 0 modemALba0 modemExt4WorkPa modemUfsStagePa rfCfgGzPa 0 rfSz
             if got == rfSz then
-              let (gErr, gLen, _) ← ModemFs.gunzipMem rfCfgGzPa rfSz rfCfgRawPa rfCfgRawMax
-              if gErr == 0 && gLen > 0 then rfRawSz := gLen
+              let (gErr, gLen, gCrc) ← ModemFs.gunzipMem rfCfgGzPa rfSz rfCfgRawPa rfCfgRawMax
+              if gErr == 0 && gLen > 0 then
+                rfRawSz := gLen
+                rfRawCrc := gCrc
         | none => pure ()
       | none => pure ()
-  logStep ("[CELL] rfcfg_raw=" ++ Nat.repr rfRawSz.toNat)
+  logStep ("[CELL] rfcfg_raw=" ++ Nat.repr rfRawSz.toNat ++ " crc=" ++ Console.hex64Str rfRawCrc.toUInt64)
   -- 3. Mount F2FS efs / modem_userdata / persist for NV_NORM, NV_PROT, REPLAY, and handover cpsha
   let mut efsOpt : Option (ModemFs.F2fsCtx × ModemFs.F2fsFile × ModemFs.F2fsFile) := none
   let mut udataOpt : Option (ModemFs.F2fsCtx × ModemFs.F2fsFile) := none
@@ -2027,25 +2143,35 @@ private def bringUpKomodoLte (ufsArena : @& Hal.UfsDmaArena) (modemALba0 : UInt6
     Hal.dcacheClean modemIpcShmemBase 0x4000
   let (nvNSz, nvPSz) := match efsOpt with | some (_, nf, pf) => (nf.size, pf.size) | none => (0, 0)
   let rplSz := match udataOpt with | some (_, rf) => rf.size | none => 0
-  let countNonZero4k := fun (fs : ModemFs.F2fsCtx) (f : ModemFs.F2fsFile) => do
-    let raw ← ModemFs.f2fsReadBytes false ufsArena fs f 0 4096
-    let mut nz : Nat := 0
-    for i in [:raw.size] do
-      let b := raw.get! i
-      if b != 0 && b != 0xFF then nz := nz + 1
-    return nz
-  let (nzN, nzP) ← match efsOpt with
+  let countNonZeroBlks := fun (fs : ModemFs.F2fsCtx) (f : ModemFs.F2fsFile) => do
+    let totalRaw := ((f.size + 4095) / 4096).toNat
+    let total := if totalRaw > 128 then 128 else totalRaw
+    let mut nzBlks : Nat := 0
+    let mut nz0 : Nat := 0
+    for blk in [:total] do
+      let raw ← ModemFs.f2fsReadBytes false ufsArena fs f (blk.toUInt64 * 4096) 4096
+      let mut blkNz : Nat := 0
+      for i in [:raw.size] do
+        let b := raw.get! i
+        if b != 0 && b != 0xFF then blkNz := blkNz + 1
+      if blk == 0 then nz0 := blkNz
+      if blkNz > 0 then nzBlks := nzBlks + 1
+    return (nz0, nzBlks, total)
+  let ((nzN, nbN, tbN), (nzP, nbP, tbP)) ← match efsOpt with
     | some (fs, nf, pf) => do
-      let a ← countNonZero4k fs nf
-      let b ← countNonZero4k fs pf
+      let a ← countNonZeroBlks fs nf
+      let b ← countNonZeroBlks fs pf
       pure (a, b)
-    | none => pure (0, 0)
-  let nzR ← match udataOpt with
-    | some (fs, rf) => countNonZero4k fs rf
-    | none => pure 0
+    | none => pure ((0, 0, 0), (0, 0, 0))
+  let (nzR, nbR, tbR) ← match udataOpt with
+    | some (fs, rf) => countNonZeroBlks fs rf
+    | none => pure (0, 0, 0)
   logStep ("[CELL] f2fs cpsig=" ++ Nat.repr cpsig.size ++ " efs=" ++ (if efsOpt.isSome then "1" else "0") ++
     " nvN=" ++ Nat.repr nvNSz.toNat ++ " nvP=" ++ Nat.repr nvPSz.toNat ++ " udata=" ++ Nat.repr rplSz.toNat ++
-    " nvNz=" ++ Nat.repr nzN ++ "/" ++ Nat.repr nzP ++ "/" ++ Nat.repr nzR)
+    " nvNz=" ++ Nat.repr nzN ++ "/" ++ Nat.repr nzP ++ "/" ++ Nat.repr nzR ++
+    " nvBlks=" ++ Nat.repr nbN ++ "/" ++ Nat.repr tbN ++ "," ++
+    Nat.repr nbP ++ "/" ++ Nat.repr tbP ++ "," ++
+    Nat.repr nbR ++ "/" ++ Nat.repr tbR)
   carrierShaRef.set (ByteArray.emptyWithCapacity 0)
   logStep "[CELL] cc_sha=20(fi)"
   -- 4. Pre-load modem.bin inode & stream UDL stages [1..10, 15]
@@ -2067,7 +2193,9 @@ private def bringUpKomodoLte (ufsArena : @& Hal.UfsDmaArena) (modemALba0 : UInt6
   Hal.dcacheCivac (modemIpcShmemBase + 0x00400000) 64
   let sr0Boot ← Hal.rd32LeMem (modemIpcShmemBase + 0x00400000)
   let sr1Boot ← Hal.rd32LeMem (modemIpcShmemBase + 0x00400004)
-  logStep ("[CELL] online_hs_ok sr0=" ++ Console.hex64Str sr0Boot.toUInt64 ++ " sr1=" ++ Console.hex64Str sr1Boot.toUInt64)
+  let extraBoot ← ipcExtraDiag
+  logStep ("[CELL] online_hs_ok sr0=" ++ Console.hex64Str sr0Boot.toUInt64 ++
+    " sr1=" ++ Console.hex64Str sr1Boot.toUInt64 ++ " " ++ extraBoot)
   -- 6. Settle 13s for boot carrier-config & drain initial IND messages
   logStep "[CELL] settle_13s"
   Hal.delayMs 6500

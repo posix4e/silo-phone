@@ -1736,7 +1736,12 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
   let ccHead := match ccPay with | some p => if p.size > 0 then (p.get! 0).toNat else 255 | none => 255
   let r0Tag := Nat.repr r0_0.toNat ++ "/" ++ Nat.repr r0_1.toNat ++ "/" ++ Nat.repr r0_2.toNat ++ "/" ++ Nat.repr r0_3.toNat ++ "/" ++ Nat.repr r0_4.toNat ++ "/" ++ Nat.repr r0_5.toNat
   let r1Tag := Nat.repr r1_0.toNat ++ "/" ++ Nat.repr r1_1.toNat ++ "/" ++ Nat.repr r1_2.toNat ++ "/" ++ Nat.repr r1_3.toNat ++ "/" ++ Nat.repr uiccRc.toNat ++ "/" ++ Nat.repr r1_5.toNat ++ "/" ++ Nat.repr r1_6.toNat ++ "/" ++ Nat.repr rpRc.toNat ++ "/" ++ Nat.repr sgcRc.toNat ++ "/" ++ Nat.repr ccRc.toNat
-  logStep ("[CELL] cc rtc=" ++ (if rtcOpt.isSome then "1" else "0") ++ " cc_sha=20(fi) r0=" ++ r0Tag ++ " r1=" ++ r1Tag ++ " m=" ++ Nat.repr ccHead ++ " 4601=" ++ (if seen4601 then "1" else "0") ++ "/" ++ Nat.repr (← seen4601MaskRef.get).toNat ++ " cpSt=" ++ Console.hex64Str ccCpSt.toUInt64 ++ " gpa5=" ++ Nat.repr ccGpa5.toNat)
+  let rtcTag := match rtcOpt with
+    | some (y, m, d, h, mi, s) =>
+      "1(" ++ Nat.repr (1900 + y.toNat) ++ "-" ++ Nat.repr (m.toNat + 1) ++ "-" ++ Nat.repr d.toNat ++
+      "_" ++ Nat.repr h.toNat ++ ":" ++ Nat.repr mi.toNat ++ ":" ++ Nat.repr s.toNat ++ ")"
+    | none => "0"
+  logStep ("[CELL] cc rtc=" ++ rtcTag ++ " cc_sha=20(fi) r0=" ++ r0Tag ++ " r1=" ++ r1Tag ++ " m=" ++ Nat.repr ccHead ++ " 4601=" ++ (if seen4601 then "1" else "0") ++ "/" ++ Nat.repr (← seen4601MaskRef.get).toNat ++ " cpSt=" ++ Console.hex64Str ccCpSt.toUInt64 ++ " gpa5=" ++ Nat.repr ccGpa5.toNat)
   -- 8. Allowed Network Type (`0x00000080` LTE) + Auto Network Mode (`0x0704`), avoiding SIM churn if carrier info already arrived
   let (ntwRc, _) ← sitStep exynosFmtCh1 sitSetAllowedNtw 0x041B (payLe32 0x00000080) 6000
   let (nwAutoRc, _) ← sitStep exynosFmtCh1 0x0704 0x041C (ByteArray.emptyWithCapacity 0) 10000
@@ -2059,6 +2064,10 @@ private def bringUpKomodoLte (ufsArena : @& Hal.UfsDmaArena) (modemALba0 : UInt6
   logStep "[CELL] online_hs"
   if !(← modemOnlineHandshake 15000) then
     return (3, simEseReady, {}, "online_hs_fail")
+  Hal.dcacheCivac (modemIpcShmemBase + 0x00400000) 64
+  let sr0Boot ← Hal.rd32LeMem (modemIpcShmemBase + 0x00400000)
+  let sr1Boot ← Hal.rd32LeMem (modemIpcShmemBase + 0x00400004)
+  logStep ("[CELL] online_hs_ok sr0=" ++ Console.hex64Str sr0Boot.toUInt64 ++ " sr1=" ++ Console.hex64Str sr1Boot.toUInt64)
   -- 6. Settle 13s for boot carrier-config & drain initial IND messages
   logStep "[CELL] settle_13s"
   Hal.delayMs 6500
@@ -2224,8 +2233,28 @@ def bringUpModem (isQemuVirt : Bool) (scratchBase : UInt64 := 0)
   let (up1, msg1) ← bringUpModemOnce isStallion scratchBase logStep
   if !isStallion && !up1 then
     let r1 ← rmnetRef.get
-    let cpAct := ((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x4
-    if cpAct == 0 && r1.regState != 1 && r1.regState != 5 then
+    Hal.dcacheCivac modemIpcShmemBase 64
+    let magic1 ← Hal.rd32LeMem modemIpcShmemBase
+    let s2h1 ← Hal.probeRd32 0x12092000
+    let mut gpa5 := ((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x7
+    if magic1 == 0x000000AA && s2h1 == 0 && (gpa5 &&& 4) == 0 then
+      ModemPcie.modemWriteBar0 0 0x00010000
+      let _ ← ModemPcie.modemReadBar0 0
+      for _ in [:20] do
+        Hal.delayMs 50
+        gpa5 := ((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x7
+        if (gpa5 &&& 4) != 0 then break
+      logStep ("[CELL] wake_probe gpa5=" ++ Nat.repr gpa5.toNat)
+    if magic1 == 0x000000AA && s2h1 == 0 && (gpa5 &&& 4) != 0 && r1.regState != 1 && r1.regState != 5 then
+      logStep "[CELL] soft_retry 1/1 after wake_probe"
+      Hal.delayMs 500
+      let (fwSt, simSt, rmState, lteDiag) ← sitBringUpKomodo logStep 3309444
+      let mCur ← modemRef.get
+      modemRef.set { mCur with simStatus := simSt, fwStage := fwSt }
+      rmnetRef.set rmState
+      return "MODEM UP: OK soft_retry fw=" ++ Nat.repr fwSt.toNat ++
+        " sim=" ++ simStatusStr simSt ++ " " ++ lteDiag ++ "\n"
+    else if (gpa5 &&& 4) == 0 && r1.regState != 1 && r1.regState != 5 then
       logStep "[CELL] retry 1/1 after cp_drop"
       ModemPcie.powerOffS5400
       Hal.delayMs 2000

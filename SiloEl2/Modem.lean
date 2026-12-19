@@ -1859,12 +1859,13 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
   let _ ← fmtDrainInd 400 200
   let isRealCar := fun (c : String) => c != "" && !(c.startsWith "999")
   let c1Pre ← simCarrier1Ref.get
+  let c0Pre ← simCarrier0Ref.get
   let m4601Pre ← seen4601MaskRef.get
   let mut sim1St : SimStatus := simUnknown
   let mut sim0St : SimStatus := simUnknown
   if isRealCar c1Pre || m4601Pre != 0 then
     sim1St := simReady
-    logStep ("[CELL] sim1=ready(cc) ntw=" ++ Nat.repr ntwRc.toNat ++ "/" ++ Nat.repr nwAutoRc.toNat ++ " m4601=" ++ Nat.repr m4601Pre.toNat ++ " car1=" ++ (if c1Pre == "" then "none" else c1Pre))
+    logStep ("[CELL] sim1=ready(cc) ntw=" ++ Nat.repr ntwRc.toNat ++ "/" ++ Nat.repr nwAutoRc.toNat ++ " m4601=" ++ Nat.repr m4601Pre.toNat ++ " car1=" ++ (if c1Pre == "" then "none" else c1Pre) ++ " car0=" ++ (if c0Pre == "" then "none" else c0Pre))
   else
     let (s1Rc0, sim1Pay0) ← sitStep exynosFmtCh1 sitGetSimStatus 0x0201 (ByteArray.emptyWithCapacity 0) 5000
     let (s1RcInit, sim1PayInit) ← if s1Rc0 == 0 then pure (s1Rc0, sim1Pay0) else do
@@ -2037,6 +2038,73 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
               logStep ("[CELL] pdp none apn=" ++ (if apn == "" then "<empty>" else apn))
           else
             logStep ("[CELL] pdp rc=" ++ Nat.repr dcRc.toNat ++ " err=" ++ Nat.repr dcErr.toNat ++ " apn=" ++ (if apn == "" then "<empty>" else apn))
+  -- 11. Automatic DSDS Slot 0 (`ch=245`, `cid=1`) fallback when Slot 1 did not attach
+  if !dataUp && !useSlot0 && (← isCpAlive) then
+    let (s0Rc, s0Pay) ← sitStep exynosFmtCh0 sitGetSimStatus 0x0500 (ByteArray.emptyWithCapacity 0) 5000
+    let s0St0 := match s0Pay with | some p => parseSitSimStatusRsp p | none => simUnknown
+    let s0B0 : UInt8 := match s0Pay with | some p => if p.size > 0 then p.get! 0 else 0 | none => 0
+    let c0Now ← simCarrier0Ref.get
+    logStep ("[CELL] slot0_probe sim0=" ++ simStatusStr s0St0 ++ "(" ++ simTag s0Rc s0Pay ++ ") car0=" ++ (if c0Now == "" then "none" else c0Now))
+    if s0Rc == 0 && (s0St0 == simReady || s0B0 == 1 || isRealCar c0Now) then
+      let (p0, _) ← sitStep exynosFmtCh0 sitSetPrefData 0x0501 (ByteArray.mk #[0]) 5000
+      if s0St0 != simReady then
+        let _ ← sitStep exynosFmtCh0 sitSetSimCardPower 0x0502 (ByteArray.mk #[1]) 6000
+        let _ ← fmtDrainInd 1500 400
+      let (p1, _) ← sitStep exynosFmtCh0 sitSetUiccSub 0x0503 (ByteArray.mk #[1]) 6000
+      let (p2, _) ← sitStep exynosFmtCh0 sitSetPsService 0x0504 (ByteArray.mk #[1]) 5000
+      let (p3, _) ← sitStep exynosFmtCh0 sitSetMobileData 0x0505 (ByteArray.mk #[1, 1]) 5000
+      let (p4, _) ← sitStep exynosFmtCh0 sitSetRadioPower 0x0506 (ByteArray.mk #[2, 0, 0, 0, 0, 0]) 25000
+      let (p5, _) ← sitStep exynosFmtCh0 sitSetAllowedNtw 0x0507 (payLe32 0x00000080) 6000
+      let (p6, _) ← sitStep exynosFmtCh0 0x0704 0x0508 (ByteArray.emptyWithCapacity 0) 10000
+      let _ ← fmtDrainInd 1500 400
+      let (s0Rc2, s0Pay2) ← sitStep exynosFmtCh0 sitGetSimStatus 0x0509 (ByteArray.emptyWithCapacity 0) 5000
+      let s0St2 := match s0Pay2 with | some p => parseSitSimStatusRsp p | none => simUnknown
+      let c0After ← simCarrier0Ref.get
+      logStep ("[CELL] slot0_init sim0=" ++ simStatusStr s0St2 ++ "(" ++ simTag s0Rc2 s0Pay2 ++ ") car0=" ++
+        (if c0After == "" then "none" else c0After) ++ " rc=" ++
+        Nat.repr p0.toNat ++ "/" ++ Nat.repr p1.toNat ++ "/" ++ Nat.repr p2.toNat ++ "/" ++
+        Nat.repr p3.toNat ++ "/" ++ Nat.repr p4.toNat ++ "/" ++ Nat.repr p5.toNat ++ "/" ++ Nat.repr p6.toNat)
+      flushIndLog logStep "slot0"
+      if (s0St2 == simReady || isRealCar c0After) && (← isCpAlive) then
+        let (r0a, rj0a, rt0a) ← pollAttachLoop logStep exynosFmtCh0 0x0520 15 0 0 0
+        let mut regS0 := r0a
+        let mut rejS0 := rj0a
+        let mut ratS0 := rt0a
+        if regS0 != 1 && regS0 != 5 && (← isCpAlive) then
+          let (sc0, _) ← sitStep exynosFmtCh0 sitSetRadioPower 0x0530 (ByteArray.mk #[1, 0, 0, 0, 0, 0]) 15000
+          Hal.delayMs (if sc0 == 0 then 500 else 1500)
+          let (sc1, _) ← sitStep exynosFmtCh0 sitSetAllowedNtw 0x0531 (payLe32 0x000403FE) 12000
+          let (sc2, _) ← sitStep exynosFmtCh0 sitSetIaApn 0x0532 (payIaApn 1 3 3 "") 12000
+          let (sc3, _) ← sitStep exynosFmtCh0 sitSetRadioPower 0x0533 (ByteArray.mk #[2, 0, 0, 0, 0, 0]) 25000
+          Hal.delayMs 500
+          let (sc4, _) ← sitStep exynosFmtCh0 sitSetPsService 0x0534 (ByteArray.mk #[1]) 8000
+          logStep ("[CELL] slot0_cyc=" ++ Nat.repr sc0.toNat ++ "/" ++ Nat.repr sc1.toNat ++ "/" ++
+            Nat.repr sc2.toNat ++ "/" ++ Nat.repr sc3.toNat ++ "/" ++ Nat.repr sc4.toNat)
+          let (r0b, rj0b, rt0b) ← pollAttachLoop logStep exynosFmtCh0 0x0535 15 regS0 rejS0 ratS0
+          regS0 := r0b; rejS0 := rj0b; ratS0 := rt0b
+        logStep ("[CELL] slot0_attach reg=" ++ Nat.repr regS0.toNat ++ " rej=" ++ Nat.repr rejS0.toNat ++ " rat=" ++ Nat.repr ratS0.toNat)
+        if ← isCpAlive then
+          let s0Rat : UInt8 := if ratS0 == 14 || ratS0 == 20 || ratS0 == 21 then ratS0 else 14
+          for (apn, pdpT, apnIdx) in [("", (3 : UInt8), (0 : UInt32)), ("h2g2", 1, 1), ("fast.t-mobile.com", 3, 2), ("vzwinternet", 3, 3), ("broadband", 3, 4), ("nxtgenphone", 3, 5)] do
+            if !dataUp then
+              let (dcRc, dcErr, dcPayOpt) ← sitStepErr exynosFmtCh0 sitSetupDataCall (0x0550 + apnIdx) (paySetupDataCall 1 s0Rat pdpT 1 apn) 15000
+              if dcRc == 0 then
+                match dcPayOpt with
+                | some p =>
+                  match parseSitDataCallRsp p with
+                  | some (c, ip, dns) =>
+                    activeSlot := 0; dataCidOut := c; ipBe := ip; dnsBe := dns; dataUp := true
+                    reg := regS0; rej := rejS0; rat := ratS0; simSt := simReady
+                    logStep ("[CELL] slot0 pdp UP apn=" ++ (if apn == "" then "<empty>" else apn) ++ " cid=" ++ Nat.repr c.toNat)
+                  | none =>
+                    let st16 := if p.size >= 2 then (readLe16At p 0).toNat else 999
+                    let act8 := if p.size >= 4 then (p.get! 3).toNat else 999
+                    let pt8  := if p.size >= 5 then (p.get! 4).toNat else 999
+                    logStep ("[CELL] slot0 pdp FAIL apn=" ++ (if apn == "" then "<empty>" else apn) ++ " sz=" ++ Nat.repr p.size ++ " st=" ++ Nat.repr st16 ++ " act=" ++ Nat.repr act8 ++ " pt=" ++ Nat.repr pt8)
+                | none =>
+                  logStep ("[CELL] slot0 pdp none apn=" ++ (if apn == "" then "<empty>" else apn))
+              else
+                logStep ("[CELL] slot0 pdp rc=" ++ Nat.repr dcRc.toNat ++ " err=" ++ Nat.repr dcErr.toNat ++ " apn=" ++ (if apn == "" then "<empty>" else apn))
   let rmState : RmnetState := {
     up := dataUp, radioOn := true, cid := dataCidOut, slot := activeSlot,
     regState := reg, rat := rat, ipv4Be := ipBe, dnsBe := dnsBe, simStatus := if dataUp then simReady else simSt
@@ -2365,7 +2433,8 @@ def bringUpModem (isQemuVirt : Bool) (scratchBase : UInt64 := 0)
     let magic1 ← Hal.rd32LeMem modemIpcShmemBase
     let s2h1 ← Hal.probeRd32 0x12092000
     let mut gpa5 := ((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x7
-    if magic1 == 0x000000AA && s2h1 == 0 && (gpa5 &&& 4) == 0 then
+    let wasCpDropped := (gpa5 &&& 4) == 0
+    if magic1 == 0x000000AA && s2h1 == 0 && wasCpDropped then
       ModemPcie.modemWriteBar0 0 0x00010000
       let _ ← ModemPcie.modemReadBar0 0
       for _ in [:20] do
@@ -2373,7 +2442,7 @@ def bringUpModem (isQemuVirt : Bool) (scratchBase : UInt64 := 0)
         gpa5 := ((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x7
         if (gpa5 &&& 4) != 0 then break
       logStep ("[CELL] wake_probe gpa5=" ++ Nat.repr gpa5.toNat)
-    if magic1 == 0x000000AA && s2h1 == 0 && (gpa5 &&& 4) != 0 && r1.regState != 1 && r1.regState != 5 then
+    if wasCpDropped && magic1 == 0x000000AA && s2h1 == 0 && (gpa5 &&& 4) != 0 && r1.regState != 1 && r1.regState != 5 then
       logStep "[CELL] soft_retry 1/1 after wake_probe"
       Hal.delayMs 500
       let (fwSt, simSt, rmState, lteDiag) ← sitBringUpKomodo logStep 3309444

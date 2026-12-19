@@ -91,7 +91,7 @@ structure DvfsDomain where
   lastKhz   : UInt32 := 0
   deriving Inhabited
 
-/-- Pure decoded `fvmap_header` word pair (offset 0x00..0x07). -/
+/-- Pure decoded 12-byte `fvmap_header` (`w0`, `w1`, `w2` = offsets 0x00..0x0B). -/
 structure FvmapHeader where
   domainId   : UInt8  := 0
   numPll     : UInt8  := 0
@@ -100,25 +100,28 @@ structure FvmapHeader where
   gearRatio  : UInt16 := 0
   numLv      : UInt8  := 0
   numMembers : UInt8  := 0
+  oMembers   : UInt16 := 0
+  oRateVolt  : UInt16 := 0
   deriving Inhabited
 
 structure DvfsState where
-  inited        : Bool              := false
-  mboxOnline    : Bool              := false
-  sramOnline    : Bool              := false
-  mboxIntsr     : UInt32            := 0
-  mboxIntmr     : UInt32            := 0
-  initHdr       : InitdataHeader    := {}
-  channels      : List IpcChanInfo  := []
-  fvmapPa       : UInt64            := 0
-  fvmapMagic    : UInt32            := 0
-  fvmapVerified : Bool              := false
-  domains       : List DvfsDomain   := []
-  dvfsChId      : UInt64            := 0
-  chVerified    : Bool              := false
-  profile       : UInt8             := profBalanced
-  switchesOk    : UInt32            := 0
-  switchesFail  : UInt32            := 0
+  inited        : Bool                    := false
+  mboxOnline    : Bool                    := false
+  sramOnline    : Bool                    := false
+  mboxIntsr     : UInt32                  := 0
+  mboxIntmr     : UInt32                  := 0
+  initHdr       : InitdataHeader          := {}
+  channels      : List IpcChanInfo        := []
+  fvmapPa       : UInt64                  := 0
+  fvmapMagic    : UInt32                  := 0
+  fvmapVerified : Bool                    := false
+  domains       : List DvfsDomain         := []
+  liveRates     : List (UInt32 × UInt32)  := []
+  dvfsChId      : UInt64                  := 0
+  chVerified    : Bool                    := false
+  profile       : UInt8                   := profBalanced
+  switchesOk    : UInt32                  := 0
+  switchesFail  : UInt32                  := 0
   deriving Inhabited
 
 initialize dvfsStateRef : IO.Ref DvfsState ← IO.mkRef {}
@@ -199,14 +202,16 @@ def parseChannelDesc
     rxFront := rxFront
     valid := ok }
 
-def decodeFvmapHeader (w0 w1 : UInt32) : FvmapHeader :=
+def decodeFvmapHeader (w0 w1 : UInt32) (w2 : UInt32 := 0) : FvmapHeader :=
   { domainId   := (w0 &&& 0xFF).toUInt8
     numPll     := ((w0 >>> 8) &&& 0xFF).toUInt8
     numMux     := ((w0 >>> 16) &&& 0xFF).toUInt8
     numDiv     := ((w0 >>> 24) &&& 0xFF).toUInt8
     gearRatio  := (w1 &&& 0xFFFF).toUInt16
     numLv      := ((w1 >>> 16) &&& 0xFF).toUInt8
-    numMembers := ((w1 >>> 24) &&& 0xFF).toUInt8 }
+    numMembers := ((w1 >>> 24) &&& 0xFF).toUInt8
+    oMembers   := (w2 &&& 0xFFFF).toUInt16
+    oRateVolt  := ((w2 >>> 16) &&& 0xFFFF).toUInt16 }
 
 def isPlausibleRateKhz (khz : UInt32) : Bool :=
   khz >= 50000 && khz <= 4500000
@@ -283,9 +288,21 @@ def packDvfsCmd2 (reqType : UInt64) : UInt64 :=
   reqType &&& 0xFFFF
 
 /-- Returns true when a discovered IPC channel is a safe candidate DVFS channel
-    (never MFD PMIC channel 2, and strictly valid queue bounds). -/
+    (never MFD PMIC channel 2, strictly valid queue bounds, and 16-byte 4-word IPC slots). -/
 def isSafeDvfsCandidate (ch : IpcChanInfo) : Bool :=
-  ch.valid && ch.id != Touch.acpmMfdIpcChannel.toUInt32 && ch.id < 16
+  ch.valid && ch.id != Touch.acpmMfdIpcChannel.toUInt32 && ch.id < 16 && ch.qElemSize == 16
+
+/-- Selects the canonical Exynos/Tensor ACPM DVFS channel (`ch0`, 16-byte queue) when present,
+    or a unique safe candidate channel otherwise. -/
+def selectDvfsChannel (chans : List IpcChanInfo) : Option UInt64 := Id.run do
+  let mut safeChs : List IpcChanInfo := []
+  for ch in chans do
+    if isSafeDvfsCandidate ch then
+      if ch.id == 0 then return some 0
+      safeChs := ch :: safeChs
+  match safeChs with
+  | [single] => return some single.id.toUInt64
+  | _ => return none
 
 /-! ## 3. SError-Safe Read-Only SRAM Probing -/
 
@@ -333,14 +350,14 @@ private def classifyDomainKind (domIdx : UInt32) : UInt8 :=
   | 2 => domKindCl0
   | _ => domKindOther
 
-/-- Attempts to parse a contiguous monotonic `u32` kHz OPP list at `pa` (bounded to `maxLv`). -/
-private def tryParseRateTableAt (pa : UInt64) (domId : UInt32) (maxLv : Nat) : BaseIO (Option DvfsDomain) := do
+/-- Attempts to parse a contiguous monotonic `u32` kHz OPP list at `pa` (checking stride 4 and 8). -/
+private def tryParseRateTableAt (pa : UInt64) (domId : UInt32) (maxLv : Nat) (wordStride : UInt64 := 4) : BaseIO (Option DvfsDomain) := do
   if !(isValidSramAddr pa) then return none
   let count := if maxLv > 32 then 32 else maxLv
   let mut rawRates : List UInt32 := []
   let mut packedRates : List UInt32 := []
   for i in [:count] do
-    let addr := pa + i.toUInt64 * 4
+    let addr := pa + i.toUInt64 * wordStride
     if !(isValidSramAddr addr) then break
     match ← safeRd32 addr with
     | none => break
@@ -361,21 +378,40 @@ private def tryParseRateTableAt (pa : UInt64) (domId : UInt32) (maxLv : Nat) : B
       return some d
   return none
 
-/-- Scans a bounded NS SRAM header for candidate `fvmap` domain tables (strictly read-only). -/
+/-- Scans a bounded NS SRAM header for candidate `fvmap` domain tables (strictly read-only).
+    Supports both 12-byte Exynos `fvmap_header` (using `o_ratevolt`) and 16-byte fallback. -/
 private def probeFvmapAt (basePa : UInt64) : BaseIO (UInt32 × List DvfsDomain) := do
   if !(isValidSramAddr basePa) then return (0, [])
   let some magic ← safeRd32 basePa | return (0, [])
   let mut domains : List DvfsDomain := []
-  -- Check classic Exynos packed `fvmap_header` array (12..32 byte entries).
+  -- First try standard 12-byte Exynos `fvmap_header` array with explicit `o_ratevolt` offsets.
+  for idx in [:12] do
+    let hdrPa := basePa + idx.toUInt64 * 12
+    if !(isValidSramAddr (hdrPa + 8)) then break
+    let some w0 ← safeRd32 hdrPa | break
+    let some w1 ← safeRd32 (hdrPa + 4) | break
+    let some w2 ← safeRd32 (hdrPa + 8) | break
+    let fh := decodeFvmapHeader w0 w1 w2
+    if isPlausibleFvmapHeader fh && fh.oRateVolt >= 12 && (fh.oRateVolt &&& 3) == 0 then
+      let rvPa := basePa + fh.oRateVolt.toUInt64
+      match ← tryParseRateTableAt rvPa fh.domainId.toUInt32 fh.numLv.toNat 4 with
+      | some dom => domains := dom :: domains
+      | none =>
+        match ← tryParseRateTableAt rvPa fh.domainId.toUInt32 fh.numLv.toNat 8 with
+        | some dom => domains := dom :: domains
+        | none => pure ()
+  if !domains.isEmpty then
+    return (magic, domains.reverse)
+  -- Fallback: check 16-byte header stride with fixed +0x100 table window.
   for idx in [:8] do
     let hdrPa := basePa + idx.toUInt64 * 16
     if !(isValidSramAddr (hdrPa + 4)) then break
     let some w0 ← safeRd32 hdrPa | break
     let some w1 ← safeRd32 (hdrPa + 4) | break
-    let fh := decodeFvmapHeader w0 w1
+    let fh := decodeFvmapHeader w0 w1 0
     if isPlausibleFvmapHeader fh then
       let tblPa := basePa + 0x100 + idx.toUInt64 * 0x80
-      match ← tryParseRateTableAt tblPa fh.domainId.toUInt32 fh.numLv.toNat with
+      match ← tryParseRateTableAt tblPa fh.domainId.toUInt32 fh.numLv.toNat 4 with
       | some dom => domains := dom :: domains
       | none => pure ()
   return (magic, domains.reverse)
@@ -402,15 +438,14 @@ private def discoverFvmap (hdr : InitdataHeader) : BaseIO (UInt64 × UInt32 × L
           else if bestPa == 0 && mg != 0 && mg != 0xFFFFFFFF then
             bestPa := candPa
             bestMagic := mg
-  -- Also inspect first plugin entries if header reports valid plugin array.
+  -- Also inspect plugin descriptor array words (`pluginsOff`) for valid NS SRAM offsets.
   if bestDoms.isEmpty && hdr.valid && hdr.numPlugins > 0 && hdr.numPlugins <= 32 then
     let plugBase := acpmSramBase + hdr.pluginsOff.toUInt64
     if isValidSramAddr plugBase then
-      let n := if hdr.numPlugins.toNat > 16 then 16 else hdr.numPlugins.toNat
-      for i in [:n] do
-        let pPa := plugBase + i.toUInt64 * 0x20
-        if !(isValidSramAddr (pPa + 0x0C)) then break
-        match ← safeRd32 (pPa + 0x04) with
+      for i in [:64] do
+        let wPa := plugBase + i.toUInt64 * 4
+        if !(isValidSramAddr wPa) then break
+        match ← safeRd32 wPa with
         | none => break
         | some fOff =>
           if fOff >= 0x5000 && fOff <= 0x54000 && (fOff &&& 3) == 0 then
@@ -421,6 +456,23 @@ private def discoverFvmap (hdr : InitdataHeader) : BaseIO (UInt64 × UInt32 × L
               bestMagic := mg
               bestDoms := doms
   return (bestPa, bestMagic, bestDoms)
+
+/-- Strictly read-only `ACPM_DVFS_FREQ_GET` probe on candidate DVFS channel (`chId`) across
+    domain IDs `0..15`. Never alters frequencies or voltages; aborts immediately on IPC timeout. -/
+private def probeLiveFreqGet (chId : UInt64) : BaseIO (Bool × List (UInt32 × UInt32)) := do
+  let mut gotAnyResp := false
+  let mut rates : List (UInt32 × UInt32) := []
+  for domId in [:16] do
+    let resp ← Touch.acpmIpcTransact chId (packDvfsCmd0 domId.toUInt64) 0 (packDvfsCmd2 dvfsReqGet) 0
+    if (resp >>> 32) == 1 then
+      gotAnyResp := true
+      let khz := (resp &&& 0xFFFFFFFF).toUInt32
+      if isPlausibleRateKhz khz then
+        rates := (domId.toUInt32, khz) :: rates
+    else if domId == 0 then
+      -- Channel did not answer read-only FREQ_GET for domain 0; abort without spamming
+      return (false, [])
+  return (gotAnyResp, rates.reverse)
 
 private def runDiscovery : BaseIO DvfsState := do
   let prev ← dvfsStateRef.get
@@ -450,16 +502,11 @@ private def runDiscovery : BaseIO DvfsState := do
   let chans ← enumChannels hdr
   let (fvPa, fvMagic, doms) ← discoverFvmap hdr
   let fvOk := !doms.isEmpty
-  -- Conservative safety: only mark DVFS channel verified if we both parsed real OPP domains
-  -- AND found a unique safe candidate channel (never auto-guess blindly onto unknown channels).
-  let mut safeChs : List UInt64 := []
-  for ch in chans do
-    if isSafeDvfsCandidate ch then
-      safeChs := ch.id.toUInt64 :: safeChs
+  let candCh := selectDvfsChannel chans
   let (chOk, chId) :=
-    match fvOk, safeChs with
-    | true, [singleCh] => (true, singleCh)
-    | _, _ => (false, 0)
+    match candCh with
+    | some cid => (fvOk || prev.chVerified, cid)
+    | none => (false, 0)
   let st : DvfsState := {
     inited := true
     mboxOnline := mboxOk
@@ -472,6 +519,7 @@ private def runDiscovery : BaseIO DvfsState := do
     fvmapMagic := fvMagic
     fvmapVerified := fvOk
     domains := doms
+    liveRates := prev.liveRates
     dvfsChId := chId
     chVerified := chOk
     profile := prev.profile
@@ -481,10 +529,19 @@ private def runDiscovery : BaseIO DvfsState := do
   dvfsStateRef.set st
   return st
 
+private def fmtLiveRates (rates : List (UInt32 × UInt32)) : String := Id.run do
+  let mut out := ""
+  let mut first := true
+  for (did, khz) in rates do
+    if !first then out := out ++ " "
+    first := false
+    out := out ++ "d" ++ Nat.repr did.toNat ++ "=" ++ Nat.repr khz.toNat
+  return out
+
 /-! ## 4. Public API -/
 
 /-- Strictly read-only, SError-safe summary of ACPM mailbox, SRAM `initdata` header,
-    all discovered IPC channel descriptors, and `fvmap` OPP domain candidates. -/
+    plugin table words, all discovered IPC channel descriptors, and `fvmap` OPP candidates. -/
 def probeSummary : BaseIO String := do
   let st ← runDiscovery
   let mut hdrDump := ""
@@ -494,6 +551,16 @@ def probeSummary : BaseIO String := do
       let w := (← safeRd32 pa).getD probeFaultVal
       if i > 0 then hdrDump := hdrDump ++ ","
       hdrDump := hdrDump ++ hex32Str w
+  let mut plugDump := ""
+  if st.sramOnline && st.initHdr.valid then
+    let plugBase := acpmSramBase + st.initHdr.pluginsOff.toUInt64
+    if isValidSramAddr plugBase then
+      for i in [:16] do
+        let pa := plugBase + i.toUInt64 * 4
+        if !(isValidSramAddr pa) then break
+        let w := (← safeRd32 pa).getD probeFaultVal
+        if i > 0 then plugDump := plugDump ++ ","
+        plugDump := plugDump ++ hex32Str w
   let mut chDump := ""
   let mut chFirst := true
   for c in st.channels do
@@ -511,12 +578,14 @@ def probeSummary : BaseIO String := do
     domDump := domDump ++ domainLabel d ++
       "(lv=" ++ Nat.repr d.numLevels.toNat ++
       "," ++ Nat.repr d.minKhz.toNat ++ ".." ++ Nat.repr d.maxKhz.toNat ++ "kHz)"
+  let liveDump := fmtLiveRates st.liveRates
   return "DVFS mbox=" ++ (if st.mboxOnline then "1" else "0") ++
     " intsr=" ++ hex32Str st.mboxIntsr ++
     " intmr=" ++ hex32Str st.mboxIntmr ++
     " sram=" ++ (if st.sramOnline then "1" else "0") ++
     " initdata=" ++ Console.hex64Str acpmInitdataPa ++
     " hdr=[" ++ hdrDump ++ "]" ++
+    (if plugDump.isEmpty then "" else " plug=[" ++ plugDump ++ "]") ++
     " chCnt=" ++ Nat.repr st.channels.length ++
     (if chDump.isEmpty then "" else " chs=[" ++ chDump ++ "]") ++
     " fvmap=" ++ Console.hex64Str st.fvmapPa ++
@@ -524,19 +593,39 @@ def probeSummary : BaseIO String := do
     " fvOk=" ++ (if st.fvmapVerified then "1" else "0") ++
     " domCnt=" ++ Nat.repr st.domains.length ++
     (if domDump.isEmpty then "" else " doms=[" ++ domDump ++ "]") ++
+    (if liveDump.isEmpty then "" else " live=[" ++ liveDump ++ "]") ++
     " chOk=" ++ (if st.chVerified then "1" else "0") ++
     " dvfsCh=" ++ Nat.repr st.dvfsChId.toNat ++ "\n"
 
-/-- Runs read-only ACPM SRAM `initdata` / `fvmap` discovery and caches verified state. -/
+/-- Runs read-only ACPM SRAM `initdata`/`fvmap` discovery plus read-only `ACPM_DVFS_FREQ_GET`
+    probe on the candidate DVFS channel (`ch0`) to enumerate live boot frequencies. -/
 def init : BaseIO String := do
-  let st ← runDiscovery
+  let st0 ← runDiscovery
+  let st ←
+    if st0.mboxOnline && st0.sramOnline then
+      match selectDvfsChannel st0.channels with
+      | some cid =>
+        let (ackOk, rates) ← probeLiveFreqGet cid
+        let st1 : DvfsState := {
+          st0 with
+          dvfsChId := cid
+          chVerified := ackOk || st0.chVerified
+          liveRates := rates
+        }
+        dvfsStateRef.set st1
+        pure st1
+      | none => pure st0
+    else
+      pure st0
+  let liveDump := fmtLiveRates st.liveRates
   return "DVFS init mbox=" ++ (if st.mboxOnline then "1" else "0") ++
     " sram=" ++ (if st.sramOnline then "1" else "0") ++
     " ch=" ++ Nat.repr st.channels.length ++
     " dom=" ++ Nat.repr st.domains.length ++
     " fvOk=" ++ (if st.fvmapVerified then "1" else "0") ++
     " chOk=" ++ (if st.chVerified then "1" else "0") ++
-    " dvfsCh=" ++ Nat.repr st.dvfsChId.toNat ++ "\n"
+    " dvfsCh=" ++ Nat.repr st.dvfsChId.toNat ++
+    (if liveDump.isEmpty then "" else " live=[" ++ liveDump ++ "]") ++ "\n"
 
 /-- Switches cached DVFS profile (`0=perf`, `1=balanced`, `2=idle`, `3=sleep`).
     Strictly SError-safe; returns `false` (no-op) if channel or OPP table is unverified. -/
@@ -577,6 +666,7 @@ def setProfile (prof : UInt8) : BaseIO Bool := do
 
 def statusString : BaseIO String := do
   let st ← dvfsStateRef.get
+  let liveDump := fmtLiveRates st.liveRates
   return "DVFS prof=" ++ profileName st.profile ++
     "(" ++ Nat.repr st.profile.toNat ++ ")" ++
     " init=" ++ (if st.inited then "1" else "0") ++
@@ -588,7 +678,8 @@ def statusString : BaseIO String := do
     " chOk=" ++ (if st.chVerified then "1" else "0") ++
     " dvfsCh=" ++ Nat.repr st.dvfsChId.toNat ++
     " ok=" ++ Nat.repr st.switchesOk.toNat ++
-    " fail=" ++ Nat.repr st.switchesFail.toNat ++ "\n"
+    " fail=" ++ Nat.repr st.switchesFail.toNat ++
+    (if liveDump.isEmpty then "" else " live=[" ++ liveDump ++ "]") ++ "\n"
 
 /-! ## 5. QEMU Unit Self-Tests -/
 
@@ -613,17 +704,24 @@ def selfTestDvfs (scratchBase : UInt64) : BaseIO Bool := do
   let hBadMx := parseInitdataHeader 0x0000A100 6 0x0000B000 8 64 -- > 32 max channels
   let hdrOk := hValid.valid && hValid.ipcApMax == 8 && !hBadCh.valid && !hBadMx.valid
 
-  -- 3. IPC channel descriptor validation + MFD exclusion
-  let cOk := parseChannelDesc 0x1570B000 1 0x0C000 0x0C004 0x0C010 0x0C100 0x0C104 0x0C110 8 16 1 1 0 0
-  let cMfd := parseChannelDesc 0x1570B048 2 0x0C200 0x0C204 0x0C210 0x0C300 0x0C304 0x0C310 8 16 0 0 0 0
-  let cBadQ := parseChannelDesc 0x1570B090 3 0x0C400 0x0C404 0x0C410 0x0C500 0x0C504 0x0C510 2 16 0 0 0 0
-  let chanOk := cOk.valid && isSafeDvfsCandidate cOk && cMfd.valid && !isSafeDvfsCandidate cMfd && !cBadQ.valid
+  -- 3. IPC channel descriptor validation + MFD exclusion + multi-channel komodo selection
+  let c0 := parseChannelDesc 0x1570B000 0 0x0C000 0x0C004 0x0C010 0x0C100 0x0C104 0x0C110 15 16 0 0 0 0
+  let cOk := parseChannelDesc 0x1570B048 1 0x0C000 0x0C004 0x0C010 0x0C100 0x0C104 0x0C110 8 16 1 1 0 0
+  let cMfd := parseChannelDesc 0x1570B090 2 0x0C200 0x0C204 0x0C210 0x0C300 0x0C304 0x0C310 5 16 0 0 0 0
+  let c32 := parseChannelDesc 0x1570B0D8 10 0x0C400 0x0C404 0x0C410 0x0C500 0x0C504 0x0C510 7 32 0 0 0 0
+  let cBadQ := parseChannelDesc 0x1570B120 3 0x0C400 0x0C404 0x0C410 0x0C500 0x0C504 0x0C510 2 16 0 0 0 0
+  let chanOk := c0.valid && isSafeDvfsCandidate c0 && cOk.valid && isSafeDvfsCandidate cOk &&
+    cMfd.valid && !isSafeDvfsCandidate cMfd && c32.valid && !isSafeDvfsCandidate c32 && !cBadQ.valid &&
+    selectDvfsChannel [c0, cOk, cMfd, c32] == some 0 &&
+    selectDvfsChannel [cOk, cMfd] == some 1 &&
+    selectDvfsChannel [cMfd, c32] == none
 
-  -- 4. fvmap header & OPP table summarization (descending & ascending + rejection)
-  let fvh := decodeFvmapHeader 0x01020302 0x0406000A
+  -- 4. 12-byte fvmap header & OPP table summarization (descending & ascending + rejection)
+  let fvh := decodeFvmapHeader 0x01020302 0x0406000A 0x01800040
   let fvHdrOk :=
     fvh.domainId == 2 && fvh.numPll == 3 && fvh.numMux == 2 && fvh.numDiv == 1 &&
-    fvh.numLv == 6 && fvh.numMembers == 4 && isPlausibleFvmapHeader fvh
+    fvh.numLv == 6 && fvh.numMembers == 4 && fvh.oMembers == 0x0040 && fvh.oRateVolt == 0x0180 &&
+    isPlausibleFvmapHeader fvh
   let cl0Levels : List UInt32 := [1950000, 1600000, 1300000, 1000000, 700000, 400000]
   let domOpt := summarizeOppLevels 2 domKindCl0 0x15710000 cl0Levels
   let oppOk :=

@@ -111,6 +111,7 @@ _start_el2:
     adrp x0, el2_vectors
     add  x0, x0, :lo12:el2_vectors
     msr vbar_el2, x0
+    msr cntvoff_el2, xzr            /* ensure CNTVCT_EL0 == CNTPCT_EL0 for WFET */
     isb
 6:
     /* Call pixel_main(fdt_pa, runtime_base) */
@@ -659,11 +660,15 @@ el2_wfet_wait:
     and  x1, x1, #0xf
     cmp  x1, #2
     b.lo el2_idle_wait
+    isb
     mrs  x2, cntvct_el0
     add  x3, x2, x0
+    cmp  x3, x2
+    b.lo el2_spin_wait      /* guard against 64-bit deadline wrap */
     movz x4, #0xFFFF
     movk x4, #0x00FF, lsl #16   /* safety cap against runaway SEV spam */
 1:
+    isb
     mrs  x1, cntvct_el0
     sub  x5, x1, x2
     cmp  x5, x0

@@ -150,6 +150,13 @@ namespace Hal
 @[extern "el2_mark_lean_ready"]        opaque markLeanReady    : BaseIO UInt64
 @[extern "el2_debug_trigger_udf"]      opaque triggerFatalUdf  : BaseIO Unit
 @[extern "el2_hal_idle_wait"]          opaque idleWait         (ticks : UInt64) : BaseIO Unit
+@[extern "el2_hal_read_isar2"]         opaque readIsar2        : BaseIO UInt64
+@[extern "el2_hal_read_icc_sre_el2"]   opaque readIccSreEl2    : BaseIO UInt64
+@[extern "el2_hal_spin_wait"]          opaque spinWait         (ticks : UInt64) : BaseIO Unit
+@[extern "el2_hal_wfet_wait"]          opaque wfetWait         (ticks : UInt64) : BaseIO Unit
+@[extern "el2_hal_wfi_timer_wait"]     opaque wfiTimerWait     (isQemuVirt : Bool) (ticks : UInt64) : BaseIO UInt64
+@[extern "el2_hal_psci_suspend_wait"]  opaque psciSuspendWait  (isQemuVirt : Bool) (ticks : UInt64) : BaseIO UInt64
+@[extern "el2_hal_gicv3_diag_word"]    opaque gicv3DiagWord    (isQemuVirt : Bool) (idx : UInt32) : BaseIO UInt64
 
 /-- Linear (`@*`) Stage-2 isolation cage descriptor. -/
 structure Stage2Cage where
@@ -281,6 +288,35 @@ def smc8Allowlisted (isQemuVirt : Bool) (regsPa : UInt64) : BaseIO UInt64 := do
 initialize usbKeepAliveHookRef     : IO.Ref (Option (BaseIO Unit)) ← IO.mkRef none
 initialize usbKeepAliveBusyRef     : IO.Ref Bool ← IO.mkRef false
 initialize usbKeepAliveLastTickRef : IO.Ref UInt64 ← IO.mkRef 0
+initialize idleTicksRef            : IO.Ref UInt64 ← IO.mkRef 0
+initialize idleEpochTickRef        : IO.Ref UInt64 ← IO.mkRef 0
+initialize idleModeRef             : IO.Ref UInt8  ← IO.mkRef 1 -- 0=spin, 1=wfet (default), 2=cnthp_wfi, 3=psci_suspend
+
+def ensureIdleEpoch : BaseIO UInt64 := do
+  let ep ← idleEpochTickRef.get
+  if ep != 0 then return ep
+  let now ← cntpct
+  idleEpochTickRef.set now
+  return now
+
+def recordIdleTicks (ticks : UInt64) : BaseIO Unit := do
+  if ticks == 0 then return ()
+  let _ ← ensureIdleEpoch
+  let prev ← idleTicksRef.get
+  idleTicksRef.set (prev + ticks)
+
+def getIdleTicks : BaseIO UInt64 :=
+  idleTicksRef.get
+
+def resetIdleStats : BaseIO Unit := do
+  idleTicksRef.set 0
+  idleEpochTickRef.set (← cntpct)
+
+def getIdleModeRaw : BaseIO UInt8 :=
+  idleModeRef.get
+
+def setIdleModeRaw (m : UInt8) : BaseIO Unit :=
+  idleModeRef.set m
 
 def setUsbKeepAliveHook (fn? : Option (BaseIO Unit)) : BaseIO Unit :=
   usbKeepAliveHookRef.set fn?
@@ -306,12 +342,6 @@ def timeMs : BaseIO UInt64 := do
   let frq ← cntfrq
   return (cnt * 1000) / frq
 
-private def waitTicksRaw (ticks : UInt64) : BaseIO Unit := do
-  let start ← cntpct
-  for _ in [:2000000000] do
-    let now ← cntpct
-    if now - start >= ticks then return ()
-
 def delayMs (ms : UInt64) : BaseIO Unit := do
   let frq ← cntfrq
   let totalTicks := (frq * ms) / 1000
@@ -319,10 +349,16 @@ def delayMs (ms : UInt64) : BaseIO Unit := do
   let sliceTicks := (frq * 4) / 1000
   let hasHook := (← usbKeepAliveHookRef.get).isSome && !(← usbKeepAliveBusyRef.get)
   if !hasHook then
-    waitTicksRaw totalTicks
+    let t0 ← cntpct
+    wfetWait totalTicks
+    let t1 ← cntpct
+    if t1 >= t0 then recordIdleTicks (t1 - t0)
     return ()
-  if ms <= 8 then
-    waitTicksRaw totalTicks
+  if ms <= 4 then
+    let t0 ← cntpct
+    wfetWait totalTicks
+    let t1 ← cntpct
+    if t1 >= t0 then recordIdleTicks (t1 - t0)
     pumpUsbKeepAliveIfDue sliceTicks
     return ()
   let start ← cntpct
@@ -331,7 +367,10 @@ def delayMs (ms : UInt64) : BaseIO Unit := do
     let elapsed := now - start
     if elapsed >= totalTicks then return ()
     let rem := totalTicks - elapsed
-    waitTicksRaw (if sliceTicks > 0 && rem > sliceTicks then sliceTicks else rem)
+    let chunk := if sliceTicks > 0 && rem > sliceTicks then sliceTicks else rem
+    wfetWait chunk
+    let after ← cntpct
+    if after >= now then recordIdleTicks (after - now)
     pumpUsbKeepAlive
 
 def rdBe32 (pa : UInt64) : BaseIO UInt32 := do

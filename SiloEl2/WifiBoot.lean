@@ -74,6 +74,14 @@ private structure CtrlRingState where
 
 initialize ctrlRef : IO.Ref CtrlRingState ← IO.mkRef {}
 initialize promiscFallbackRef : IO.Ref Bool ← IO.mkRef false
+initialize pmModeRef : IO.Ref UInt32 ← IO.mkRef 0
+initialize pmSetOkRef : IO.Ref Bool ← IO.mkRef false
+initialize pmLastStRef : IO.Ref UInt32 ← IO.mkRef 0
+initialize pm2RetOkRef : IO.Ref Bool ← IO.mkRef false
+initialize pm2RetStRef : IO.Ref UInt32 ← IO.mkRef 0
+initialize allmultiOffRef : IO.Ref Bool ← IO.mkRef false
+initialize promiscActiveRef : IO.Ref Bool ← IO.mkRef false
+initialize promiscClearedAfterDhcpRef : IO.Ref Bool ← IO.mkRef false
 
 def setPromiscFallback (en : Bool) : BaseIO Unit :=
   promiscFallbackRef.set en
@@ -513,7 +521,10 @@ private def setIoctl32 (w : WifiKexec.WdevState) (cmd v : UInt32) (timeoutMs : U
 
 private def enableRadioEvents (w : WifiKexec.WdevState) : BaseIO Bool := do
   let (_, mpcSt) ← setIovarStr32St w "mpc" 0
-  let (_, pmSt) ← setIoctl32St w 86 0 -- WLC_SET_PM = 0 (PM_OFF)
+  let (pmOk, pmSt) ← setIoctl32St w 86 0 -- WLC_SET_PM = 0 (PM_OFF)
+  pmModeRef.set 0
+  pmSetOkRef.set pmOk
+  pmLastStRef.set pmSt
   let ctryExact := (((((((("country".toUTF8.push 0).push 85).push 83).push 0).push 0)
     |> fun b => WifiWpa.pushLe32 b 0xFFFFFFFF).push 85).push 83).push 0 |>.push 0
   let (_, ctrySt, _) ← ioctlRaw w WifiWpa.wlcSetVar ctryExact ctryExact.size.toUInt32 400
@@ -976,6 +987,85 @@ def bootWifiFromUfs (_scratchBase : UInt64) (isStallion : Bool)
   ctrlRef.set { cEnd with macHi := macHi, macLo := macLo, fwVer := verStr, bootSummary := line, scanGen := cEnd.scanGen + 1, statusMsg := "Wi-Fi Ready" }
   return line
 
+/-- Sets Broadcom Wi-Fi power-save mode via `WLC_SET_PM` (ioctl 86):
+    `0 = PM_OFF` (active bulk transfers/joins), `1 = PM_MAX`, `2 = PM_FAST` (idle/sleeping).
+    When entering `PM_FAST (2)`, also tunes `pm2_sleep_ret = 100` ms and disables `allmulti`
+    (best-effort) so LAN multicast chatter does not defeat radio doze.
+    When booted but unassociated, toggles `mpc` (Minimum Power Consumption).
+    Returns `false` as a no-op if Wi-Fi is not booted. -/
+def setPowerSave (wRef : IO.Ref WifiKexec.WdevState) (pmMode : UInt32) : BaseIO Bool := do
+  let c ← ctrlRef.get
+  let w ← wRef.get
+  if !c.booted || !w.booted then
+    return false
+  let mode : UInt32 := if pmMode > 2 then 2 else pmMode
+  if ← qemuSimRef.get then
+    pmModeRef.set mode
+    pmSetOkRef.set true
+    pmLastStRef.set 0
+    if mode == 2 then
+      pm2RetOkRef.set true
+      pm2RetStRef.set 0
+      allmultiOffRef.set true
+    return true
+  if !w.active then
+    let mpcVal : UInt32 := if mode >= 1 then 1 else 0
+    let (mOk, mSt) ← setIovarStr32St w "mpc" mpcVal 300
+    pmLastStRef.set mSt
+    pmSetOkRef.set mOk
+    if mOk then pmModeRef.set mode
+    return mOk
+  if mode == 2 then
+    let (rOk, rSt) ← setIovarStr32St w "pm2_sleep_ret" 100 300
+    pm2RetOkRef.set rOk
+    pm2RetStRef.set rSt
+    let (amOk, _) ← setIovarStr32St w "allmulti" 0 300
+    if amOk then allmultiOffRef.set true
+  else if mode == 1 then
+    let (amOk, _) ← setIovarStr32St w "allmulti" 0 300
+    if amOk then allmultiOffRef.set true
+  let (ok, st) ← setIoctl32St w 86 mode 400
+  pmLastStRef.set st
+  pmSetOkRef.set ok
+  if ok then
+    pmModeRef.set mode
+  return ok
+
+/-- Toggles Broadcom `WLC_SET_PROMISC` (ioctl 10) safely after boot. -/
+def setPromisc (wRef : IO.Ref WifiKexec.WdevState) (enable : Bool) : BaseIO Bool := do
+  let c ← ctrlRef.get
+  let w ← wRef.get
+  if !c.booted || !w.booted then return false
+  if ← qemuSimRef.get then
+    promiscActiveRef.set enable
+    return true
+  let (ok, _) ← setIoctl32St w 10 (if enable then 1 else 0) 300
+  if ok then
+    promiscActiveRef.set enable
+  return ok
+
+/-- Privacy-safe summary of Wi-Fi power-save and promiscuous-filter state. -/
+def getPowerSaveStatus : BaseIO String := do
+  let c ← ctrlRef.get
+  let pm ← pmModeRef.get
+  let ok ← pmSetOkRef.get
+  let st ← pmLastStRef.get
+  let rOk ← pm2RetOkRef.get
+  let rSt ← pm2RetStRef.get
+  let amOff ← allmultiOffRef.get
+  let pr ← promiscActiveRef.get
+  let prClr ← promiscClearedAfterDhcpRef.get
+  let modeStr := if pm == 2 then "PM_FAST" else if pm == 1 then "PM_MAX" else "PM_OFF"
+  return "wifi_pm(boot=" ++ (if c.booted then "1" else "0") ++
+    ",up=" ++ (if c.isUp then "1" else "0") ++
+    ",mode=" ++ Nat.repr pm.toNat ++ "(" ++ modeStr ++ ")" ++
+    ",ok=" ++ (if ok then "1" else "0") ++
+    ",st=" ++ Nat.repr st.toNat ++
+    ",pm2ret=" ++ (if rOk then "100" else "err:" ++ Nat.repr rSt.toNat) ++
+    ",amOff=" ++ (if amOff then "1" else "0") ++
+    ",promisc=" ++ (if pr then "1" else "0") ++
+    ",promisc_clr=" ++ (if prClr then "1" else "0") ++ ")"
+
 def scanWifiForUi (scratchBase sharedBase : UInt64) (isStallion : Bool) (wRef : IO.Ref WifiKexec.WdevState) : BaseIO String := do
   let c0 ← ctrlRef.get
   let w0 ← wRef.get
@@ -1292,7 +1382,10 @@ def joinWifiAndDhcp
   let _ ← setIovarStr32 w "allmulti" 1 300
   let _ ← setIovarStr32 w "eap_restrict" 0 300
   let promiscVal : UInt32 := if !isStallion || (← promiscFallbackRef.get) then 1 else 0
-  let _ ← setIoctl32 w 10 promiscVal 300 -- WLC_SET_PROMISC (BCM4390 uses 1; BCM4383 defaults to 0)
+  let (promOk, _) ← setIoctl32St w 10 promiscVal 300 -- WLC_SET_PROMISC (BCM4390 uses 1; BCM4383 defaults to 0)
+  let mut promiscOn := promiscVal != 0 && promOk
+  promiscActiveRef.set promiscOn
+  promiscClearedAfterDhcpRef.set false
 
   let (flOk, flSt) ← createTxFlowring2 wRef bhi blo c1.macHi c1.macLo
   if !flOk then
@@ -1307,7 +1400,10 @@ def joinWifiAndDhcp
       for _ in [:32] do
         if (← WifiKexec.pollRxEth wRef).isNone then break
       if promiscVal == 0 then
-        let _ ← setIoctl32 w 10 1 300 -- WLC_SET_PROMISC = 1 retry fallback
+        let (pRetryOk, _) ← setIoctl32St w 10 1 300 -- WLC_SET_PROMISC = 1 retry fallback
+        if pRetryOk then
+          promiscOn := true
+          promiscActiveRef.set true
         Hal.delayMs 20
       runDhcpClient wRef c1.macHi.toUInt16 c1.macLo
     else
@@ -1316,6 +1412,12 @@ def joinWifiAndDhcp
     setFail "DHCP timeout"
     return "WIFI JOIN: ERR dhcp rx=" ++ Nat.repr rxCnt.toNat ++ " txc=" ++ Nat.repr txCnt.toNat ++
       " MAC=" ++ formatMac c1.macHi c1.macLo ++ " BSSID=" ++ formatMac bhi blo ++ "\n"
+
+  if promiscOn then
+    let (clrOk, _) ← setIoctl32St w 10 0 300 -- Clear WLC_SET_PROMISC after DHCP succeeds
+    if clrOk then
+      promiscActiveRef.set false
+      promiscClearedAfterDhcpRef.set true
 
   let wNow ← wRef.get
   let effMask := if maskIp != 0 then maskIp else 0xFFFFFF00
@@ -1341,6 +1443,7 @@ def joinWifiAndDhcp
   let _ ← WifiKexec.drainTxCmpl wRef
   let cDone ← ctrlRef.get
   ctrlRef.set { cDone with curSsid := ssid, joinState := 3, statusMsg := "Connected", scanGen := cDone.scanGen + 1 }
+  let _ ← setPowerSave wRef 2
   setSavedCreds true devKey ssid psk
   syncEl1WifiShm effShared wRef
 

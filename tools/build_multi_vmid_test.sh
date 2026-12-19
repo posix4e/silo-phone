@@ -552,6 +552,7 @@ MV_OBJS=(
   build/el2/SiloEl2_Console.o
   build/el2/SiloEl2_Gicv3.o
   build/el2/SiloEl2_Power.o
+  build/el2/SiloEl2_DsiPanel.o
   build/el2/SiloEl2_Oled.o
   build/el2/SiloEl2_Stage2.o
   build/el2/SiloEl2_Scheduler.o

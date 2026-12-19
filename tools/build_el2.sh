@@ -102,8 +102,10 @@ MOD_CS=(
   ".lake/build/ir/SiloEl2/Console.c"
   ".lake/build/ir/SiloEl2/Gicv3.c"
   ".lake/build/ir/SiloEl2/Power.c"
+  ".lake/build/ir/SiloEl2/DsiPanel.c"
   ".lake/build/ir/SiloEl2/Oled.c"
   ".lake/build/ir/SiloEl2/Touch.c"
+  ".lake/build/ir/SiloEl2/Dvfs.c"
   ".lake/build/ir/SiloEl2/Usb.c"
   ".lake/build/ir/SiloEl2/Ufs.c"
   ".lake/build/ir/SiloEl2/Ext4.c"
@@ -948,6 +950,7 @@ P1_TEST_OBJS=(
   build/el2/SiloEl2_Console.o
   build/el2/SiloEl2_Vault.o
   build/el2/SiloEl2_Gicv3.o
+  build/el2/SiloEl2_DsiPanel.o
   build/el2/SiloEl2_Oled.o
   build/el2/SiloEl2_Power.o
   build/el2/SiloEl2_Stage2.o
@@ -1051,6 +1054,13 @@ void * el2_hal_probe_wr32(uint64_t a, uint32_t v) { (void)a;(void)v; return 0; }
 void * el2_hal_memzero(uint64_t a, uint64_t s) { (void)a;(void)s; return 0; }
 uint8_t el2_hal_read_bytes(uint64_t a, void * p, uint64_t n) { (void)a;(void)p;(void)n; return 0; }
 void * el2_hal_write_bytes(uint64_t a, void * p) { (void)a;(void)p; return 0; }
+uint64_t el2_hal_read_isar2(void) { return 0; }
+uint64_t el2_hal_read_icc_sre_el2(void) { return 0; }
+void * el2_hal_spin_wait(uint64_t t) { (void)t; return 0; }
+void * el2_hal_wfet_wait(uint64_t t) { (void)t; return 0; }
+uint64_t el2_hal_wfi_timer_wait(uint8_t q, uint64_t t) { (void)q;(void)t; return 0; }
+uint64_t el2_hal_psci_suspend_wait(uint8_t q, uint64_t t) { (void)q;(void)t; return 0; }
+uint64_t el2_hal_gicv3_diag_word(uint8_t q, uint32_t i) { (void)q;(void)i; return 0; }
 void _start(void) {
   (void)initialize_silo_SiloEl2_KeyBackend(1);
   (void)silo_sec_self_test(0);

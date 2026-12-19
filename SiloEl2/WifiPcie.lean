@@ -819,9 +819,12 @@ def wifiProbeSafe (isQemuVirt : Bool) : BaseIO UInt64 := do
 /-- Full Tensor G4 `pcie_1` (`BLK_HSI2`) + `BCM4390` link-up and CFG0 VID:DID discovery.
     Releases PMU `0x15463EC8` via `Hal.smc4Allowlisted` (`0x82000504`), ungates clocks, calibrates PHY,
     trains Gen1 link to `S_L0 (0x11)`, and programs iATU OB0 for `CFG0`. Gated on `!isQemuVirt`. -/
+initialize pcie1AspmEnabledRef : IO.Ref Bool ← IO.mkRef false
+
 def pcie1Powerup (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) : BaseIO UInt64 := do
   if isQemuVirt then
     return packWifiDiagWord stageOkLinkCfg0 ltssmStateL0 pciVidBroadcom bcmDid4390D11be
+  pcie1AspmEnabledRef.set false
   let s2v ← Hal.rd32 (WifiS2mpu.s2mpuHsi2Base + WifiS2mpu.s2RegVersion)
   if (s2v.toUInt64 >>> 28) != 9 then
     return packWifiDiagWord stageErrHsi2Offline 0 0 0
@@ -890,11 +893,290 @@ def pcie1Powerup (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) : BaseIO UInt64 := 
   let idWord := (← Hal.rd32 bus.cfg0Base).toUInt64
   return packWifiDiagWord stageOkLinkCfg0 ltssm (decodePciVid idWord) (decodePciDid idWord)
 
+private def isLtssmL0OrL1 (st : UInt64) : Bool :=
+  st == ltssmStateL0 || st == 0x12 || st == 0x13 || st == 0x14
+
+private def isLtssmRecovery (st : UInt64) : Bool :=
+  st >= 0x0C && st <= 0x10
+
+/-- Decodes PCIe L1SS `Port T_POWER_ON` (us) from L1SS Cap register (`+0x04`):
+    `[17:16]` = scale (`0`=2us, `1`=10us, `2`=100us), `[23:19]` = value (`0..31`). -/
+def decodeL1ssTpoUs (s1Cap : UInt64) : UInt64 :=
+  let scale := (s1Cap >>> 16) &&& 0x3
+  let val   := (s1Cap >>> 19) &&& 0x1F
+  let unit  : UInt64 := if scale == 0 then 2 else if scale == 1 then 10 else if scale == 2 then 100 else 0
+  val * unit
+
+/-- Selects the larger `T_POWER_ON` encoding (`(val << 3) | scale`) for L1SS Control 2 (`+0x0C`). -/
+def selectMaxL1ssS2Ctl (rcS1Cap epS1Cap : UInt64) : UInt32 :=
+  let rcUs := decodeL1ssTpoUs rcS1Cap
+  let epUs := decodeL1ssTpoUs epS1Cap
+  let chosen := if rcUs >= epUs then rcS1Cap else epS1Cap
+  (((chosen >>> 16) &&& 0xFB)).toUInt32
+
+/-- Selects the larger `T_COMMON_MODE` (`[15:8]`, us) across RC and EP L1SS capabilities. -/
+def selectMaxL1ssTcm (rcS1Cap epS1Cap : UInt64) : UInt64 :=
+  let rcTcm := (rcS1Cap >>> 8) &&& 0xFF
+  let epTcm := (epS1Cap >>> 8) &&& 0xFF
+  if rcTcm >= epTcm then rcTcm else epTcm
+
+/-- Computes PCIe L1SS Control 1 `LTR_L1.2_THRESHOLD` (`scale=2 (1024ns)` in `[31:29]`,
+    `value` in `[25:16]`), guaranteed >= `T_POWER_ON + T_COMMON_MODE + 32` us (min 160 us). -/
+def calcL1ssLtrThreshold (rcS1Cap epS1Cap : UInt64) : UInt32 :=
+  let tpoUs := let r := decodeL1ssTpoUs rcS1Cap; let e := decodeL1ssTpoUs epS1Cap; if r >= e then r else e
+  let tcmUs := selectMaxL1ssTcm rcS1Cap epS1Cap
+  let raw := tpoUs + tcmUs + 32
+  let clamped := if raw < 160 then 160 else if raw > 1023 then 1023 else raw
+  ((2 : UInt64) <<< 29 ||| (clamped <<< 16)).toUInt32
+
+theorem pcie1_l1ss_timing_exact :
+    decodeL1ssTpoUs 0x0079461F = 150 ∧
+    decodeL1ssTpoUs 0x0029081F = 50 ∧
+    selectMaxL1ssS2Ctl 0x0079461F 0x0029081F = 0x79 ∧
+    selectMaxL1ssTcm 0x0079461F 0x0029081F = 0x46 ∧
+    calcL1ssLtrThreshold 0x0079461F 0x0029081F = 0x40FC0000 := by
+  decide
+
+private partial def pollPcie1L0OrL1Loop (bus : @& Hal.Pcie1Bus) (fuel : UInt32) : BaseIO Bool := do
+  let ltssm := (← Hal.rd32 (bus.elbiBase + elbiRdlhLinkup)).toUInt64 &&& ltssmStateMask
+  if isLtssmL0OrL1 ltssm then return true
+  if fuel == 0 || !isLtssmRecovery ltssm then return false
+  Hal.delayMs 1
+  pollPcie1L0OrL1Loop bus (fuel - 1)
+
 private def isPcie1LinkedL0 (bus : @& Hal.Pcie1Bus) : BaseIO Bool := do
   let pmu ← Hal.rd32 pmuPcie1PhyCtrl
   if (pmu.toUInt64 &&& 1) == 0 then return false
   let ltssm := (← Hal.rd32 (bus.elbiBase + elbiRdlhLinkup)).toUInt64 &&& ltssmStateMask
-  return ltssm == ltssmStateL0
+  if ltssm == ltssmStateL0 then return true
+  if ← pcie1AspmEnabledRef.get then
+    if isLtssmL0OrL1 ltssm then return true
+    if isLtssmRecovery ltssm then return ← pollPcie1L0OrL1Loop bus 5
+  return false
+
+private def hexNibPcie1 (n : UInt64) : Char :=
+  let v := (n &&& 0xF).toNat
+  Char.ofNat (if v < 10 then 48 + v else 87 + v)
+
+private def hexFixedPcie1 (v : UInt64) (digits : Nat) : String := Id.run do
+  let mut cs : List Char := []
+  let mut x := v
+  for _ in [:digits] do
+    cs := hexNibPcie1 x :: cs
+    x := x >>> 4
+  return "0x" ++ String.ofList cs
+
+private def fmtProbe32Pcie1 (v : UInt32) : String :=
+  if v == 0xDEADFA17 then "FAULT" else hexFixedPcie1 v.toUInt64 8
+
+private partial def findPciCapLoop (base off targetId : UInt64) (fuel : Nat) : BaseIO UInt64 := do
+  if fuel == 0 || off < 0x40 || off >= 0x100 || (off &&& 3) != 0 then return 0
+  let hdr ← Hal.probeRd32 (base + off)
+  if hdr == 0xDEADFA17 || hdr == 0 || hdr == 0xFFFFFFFF then return 0
+  let cid := hdr.toUInt64 &&& 0xFF
+  if cid == targetId then return off
+  let nxt := (hdr.toUInt64 >>> 8) &&& 0xFC
+  findPciCapLoop base nxt targetId (fuel - 1)
+
+private def findPciCap (base targetId : UInt64) : BaseIO UInt64 := do
+  let ptr ← Hal.probeRd32 (base + 0x34)
+  if ptr == 0xDEADFA17 then return 0
+  findPciCapLoop base (ptr.toUInt64 &&& 0xFC) targetId 32
+
+private partial def findPciExtCapLoop (base off targetId : UInt64) (fuel : Nat) : BaseIO UInt64 := do
+  if fuel == 0 || off < 0x100 || off >= 0x1000 || (off &&& 3) != 0 then return 0
+  let hdr ← Hal.probeRd32 (base + off)
+  if hdr == 0xDEADFA17 || hdr == 0 || hdr == 0xFFFFFFFF then return 0
+  let cid := hdr.toUInt64 &&& 0xFFFF
+  if cid == targetId then return off
+  let nxt := (hdr.toUInt64 >>> 20) &&& 0xFFC
+  findPciExtCapLoop base nxt targetId (fuel - 1)
+
+private def findPciExtCap (base targetId : UInt64) : BaseIO UInt64 :=
+  findPciExtCapLoop base 0x100 targetId 32
+
+private def isPcie1MmioReady : BaseIO Bool := do
+  let pmu ← Hal.probeRd32 pmuPcie1PhyCtrl
+  if pmu == 0xDEADFA17 || (pmu.toUInt64 &&& 1) == 0 then return false
+  let dbiClk ← Hal.probeRd32 cmuGatDbiAclk
+  if dbiClk == 0xDEADFA17 || (dbiClk.toUInt64 &&& 0x10200000) == 0 then return false
+  return true
+
+/-- Returns whether PCIe1 ASPM L1/L1.2 is currently enabled by `setAspmL1`. -/
+def isAspmL1Enabled : BaseIO Bool :=
+  pcie1AspmEnabledRef.get
+
+/-- Read-only SError-safe dump of PCIe1 RC+EP Link Cap/Ctrl, L1SS caps/ctl, and ELBI L1 exit regs. -/
+def probeAspmL1 : BaseIO String := do
+  let aspmEn ← pcie1AspmEnabledRef.get
+  let pmu ← Hal.probeRd32 pmuPcie1PhyCtrl
+  if pmu == 0xDEADFA17 then
+    return "pcie1_aspm(UNSUP/mmio_fault)"
+  let dbiClk ← Hal.probeRd32 cmuGatDbiAclk
+  if (pmu.toUInt64 &&& 1) == 0 || dbiClk == 0xDEADFA17 || (dbiClk.toUInt64 &&& 0x10200000) == 0 then
+    return "pcie1_aspm(offline,pmu=" ++ fmtProbe32Pcie1 pmu ++ ",clk=" ++ fmtProbe32Pcie1 dbiClk ++
+      ",en=" ++ (if aspmEn then "1" else "0") ++ ")"
+  let link ← Hal.probeRd32 (pcie1ElbiBase + elbiRdlhLinkup)
+  let xfer ← Hal.probeRd32 (pcie1ElbiBase + elbiAppXferPending)
+  let exL1 ← Hal.probeRd32 (pcie1ElbiBase + elbiAppReqExitL1)
+  let dbiDis ← Hal.probeRd32 (pcie1ElbiBase + elbiDbiL1ExitDis)
+  let pmDst ← Hal.probeRd32 (pcie1ElbiBase + elbiPmDstate)
+  let rcExp ← findPciCap pcie1DbiBase 0x10
+  let rcLcap ← if rcExp != 0 then Hal.probeRd32 (pcie1DbiBase + rcExp + 0x0C) else pure 0xDEADFA17
+  let rcLctl ← if rcExp != 0 then Hal.probeRd32 (pcie1DbiBase + rcExp + 0x10) else pure 0xDEADFA17
+  let rcDctl2 ← if rcExp != 0 then Hal.probeRd32 (pcie1DbiBase + rcExp + 0x28) else pure 0xDEADFA17
+  let rcL1ss ← findPciExtCap pcie1DbiBase 0x001E
+  let rcS1Cap ← if rcL1ss != 0 then Hal.probeRd32 (pcie1DbiBase + rcL1ss + 0x04) else pure 0xDEADFA17
+  let rcS1Ctl ← if rcL1ss != 0 then Hal.probeRd32 (pcie1DbiBase + rcL1ss + 0x08) else pure 0xDEADFA17
+  let rcS2Ctl ← if rcL1ss != 0 then Hal.probeRd32 (pcie1DbiBase + rcL1ss + 0x0C) else pure 0xDEADFA17
+  let ltssm := if link == 0xDEADFA17 then 0xFF else link.toUInt64 &&& ltssmStateMask
+  let epOk := isLtssmL0OrL1 ltssm
+  let epExp ← if epOk then findPciCap pcie1Cfg0Base 0x10 else pure 0
+  let epLcap ← if epExp != 0 then Hal.probeRd32 (pcie1Cfg0Base + epExp + 0x0C) else pure 0xDEADFA17
+  let epLctl ← if epExp != 0 then Hal.probeRd32 (pcie1Cfg0Base + epExp + 0x10) else pure 0xDEADFA17
+  let epDctl2 ← if epExp != 0 then Hal.probeRd32 (pcie1Cfg0Base + epExp + 0x28) else pure 0xDEADFA17
+  let epL1ss ← if epOk then findPciExtCap pcie1Cfg0Base 0x001E else pure 0
+  let epS1Cap ← if epL1ss != 0 then Hal.probeRd32 (pcie1Cfg0Base + epL1ss + 0x04) else pure 0xDEADFA17
+  let epS1Ctl ← if epL1ss != 0 then Hal.probeRd32 (pcie1Cfg0Base + epL1ss + 0x08) else pure 0xDEADFA17
+  let epS2Ctl ← if epL1ss != 0 then Hal.probeRd32 (pcie1Cfg0Base + epL1ss + 0x0C) else pure 0xDEADFA17
+  let rcLtr := if rcDctl2 != 0xDEADFA17 && (rcDctl2 &&& 0x0400) != 0 then "1" else "0"
+  let epLtr := if epDctl2 != 0xDEADFA17 && (epDctl2 &&& 0x0400) != 0 then "1" else "0"
+  return "pcie1_aspm(en=" ++ (if aspmEn then "1" else "0") ++
+    ",ltssm=" ++ hexFixedPcie1 ltssm 2 ++
+    ",elbi={xfer=" ++ fmtProbe32Pcie1 xfer ++ ",exL1=" ++ fmtProbe32Pcie1 exL1 ++
+    ",dis=" ++ fmtProbe32Pcie1 dbiDis ++ ",pmd=" ++ fmtProbe32Pcie1 pmDst ++ "}" ++
+    ",rc={cap@" ++ hexFixedPcie1 rcExp 2 ++ ",lcap=" ++ fmtProbe32Pcie1 rcLcap ++
+    ",lctl=" ++ fmtProbe32Pcie1 rcLctl ++ ",ltr=" ++ rcLtr ++ ",l1ss@" ++ hexFixedPcie1 rcL1ss 3 ++
+    ",s1cap=" ++ fmtProbe32Pcie1 rcS1Cap ++ ",s1ctl=" ++ fmtProbe32Pcie1 rcS1Ctl ++
+    ",s2ctl=" ++ fmtProbe32Pcie1 rcS2Ctl ++ "}" ++
+    ",ep={cap@" ++ hexFixedPcie1 epExp 2 ++ ",lcap=" ++ fmtProbe32Pcie1 epLcap ++
+    ",lctl=" ++ fmtProbe32Pcie1 epLctl ++ ",ltr=" ++ epLtr ++ ",l1ss@" ++ hexFixedPcie1 epL1ss 3 ++
+    ",s1cap=" ++ fmtProbe32Pcie1 epS1Cap ++ ",s1ctl=" ++ fmtProbe32Pcie1 epS1Ctl ++
+    ",s2ctl=" ++ fmtProbe32Pcie1 epS2Ctl ++ "})"
+
+/-- Alias for `probeAspmL1` providing read-only SError-safe PCIe1 PM/ASPM/L1SS status. -/
+def probePmStatus : BaseIO String := probeAspmL1
+
+private def restorePcie1L0 (rcExp rcL1ss epExp epL1ss origExL1 : UInt64) : BaseIO Bool := do
+  -- Restore ELBI first so DBI/CFG0 accesses wake reliably
+  let _ ← Hal.probeWr32 (pcie1ElbiBase + elbiAppXferPending) 0x01
+  let _ ← Hal.probeWr32 (pcie1ElbiBase + elbiAppReqExitL1) ((origExL1 ||| 0x11).toUInt32)
+  let _ ← Hal.probeWr32 (pcie1ElbiBase + elbiDbiL1ExitDis) 0x01
+  if epExp != 0 then
+    let v ← Hal.probeRd32 (pcie1Cfg0Base + epExp + 0x10)
+    if v != 0xDEADFA17 then
+      let _ ← Hal.probeWr32 (pcie1Cfg0Base + epExp + 0x10) (v &&& 0xFFFFFEFC)
+  if rcExp != 0 then
+    let v ← Hal.probeRd32 (pcie1DbiBase + rcExp + 0x10)
+    if v != 0xDEADFA17 then
+      let _ ← Hal.probeWr32 (pcie1DbiBase + rcExp + 0x10) (v &&& 0xFFFFFFFC)
+  if epL1ss != 0 then
+    let v ← Hal.probeRd32 (pcie1Cfg0Base + epL1ss + 0x08)
+    if v != 0xDEADFA17 then
+      let _ ← Hal.probeWr32 (pcie1Cfg0Base + epL1ss + 0x08) (v &&& 0xFFFFFFF0)
+  if rcL1ss != 0 then
+    let v ← Hal.probeRd32 (pcie1DbiBase + rcL1ss + 0x08)
+    if v != 0xDEADFA17 then
+      let _ ← Hal.probeWr32 (pcie1DbiBase + rcL1ss + 0x08) (v &&& 0xFFFFFFF0)
+  pcie1AspmEnabledRef.set false
+  let bus := mkStallionPcie1Bus ()
+  let st ← pollLtssmL0 bus 10
+  return st == ltssmStateL0
+
+/-- Guarded PCIe1 RC+EP ASPM L1/L1.2 enable/disable with automatic L0 fallback if link degrades
+    or MMIO is unavailable. Clears `elbiDbiL1ExitDis` / `elbiAppReqExitL1` / `elbiAppXferPending`
+    when enabling. -/
+def setAspmL1 (enable : Bool) : BaseIO Bool := do
+  if !(← isPcie1MmioReady) then
+    pcie1AspmEnabledRef.set false
+    return false
+  let link0 ← Hal.probeRd32 (pcie1ElbiBase + elbiRdlhLinkup)
+  if link0 == 0xDEADFA17 then
+    pcie1AspmEnabledRef.set false
+    return false
+  let ltssm0 := link0.toUInt64 &&& ltssmStateMask
+  if !isLtssmL0OrL1 ltssm0 then
+    pcie1AspmEnabledRef.set false
+    return false
+  let exL1Orig0 ← Hal.probeRd32 (pcie1ElbiBase + elbiAppReqExitL1)
+  let origExL1 := if exL1Orig0 == 0xDEADFA17 then 0x11 else exL1Orig0.toUInt64
+  let rcExp ← findPciCap pcie1DbiBase 0x10
+  let rcL1ss ← findPciExtCap pcie1DbiBase 0x001E
+  let epExp ← findPciCap pcie1Cfg0Base 0x10
+  let epL1ss ← findPciExtCap pcie1Cfg0Base 0x001E
+  if !enable then
+    return ← restorePcie1L0 rcExp rcL1ss epExp epL1ss origExL1
+  -- Require valid RC+EP PCIe Express Capability with ASPM L1 support (LNKCAP bit 11)
+  if rcExp == 0 || epExp == 0 then return false
+  let rcLcap ← Hal.probeRd32 (pcie1DbiBase + rcExp + 0x0C)
+  let epLcap ← Hal.probeRd32 (pcie1Cfg0Base + epExp + 0x0C)
+  if rcLcap == 0xDEADFA17 || epLcap == 0xDEADFA17 then return false
+  if (rcLcap.toUInt64 &&& 0x0800) == 0 || (epLcap.toUInt64 &&& 0x0800) == 0 then
+    return false
+  -- Program spec-compliant L1SS timing (T_POWER_ON, Common_Mode_Restore_Time, LTR_EN,
+  -- LTR_L1.2_THRESHOLD) and enable common L1SS bits BEFORE enabling ASPM L1 in LNKCTL
+  if rcL1ss != 0 && epL1ss != 0 then
+    let rcS1Cap ← Hal.probeRd32 (pcie1DbiBase + rcL1ss + 0x04)
+    let epS1Cap ← Hal.probeRd32 (pcie1Cfg0Base + epL1ss + 0x04)
+    if rcS1Cap != 0xDEADFA17 && epS1Cap != 0xDEADFA17 then
+      let bothCap := rcS1Cap.toUInt64 &&& epS1Cap.toUInt64
+      if (bothCap &&& 0x10) != 0 then
+        -- Check DEVCAP2 (+0x24) bit 11 (LTR supported) and enable DEVCTL2 (+0x28) bit 10 (LTR_EN)
+        let rcDcap2 ← Hal.probeRd32 (pcie1DbiBase + rcExp + 0x24)
+        let epDcap2 ← Hal.probeRd32 (pcie1Cfg0Base + epExp + 0x24)
+        let mut ltrReady := false
+        if rcDcap2 != 0xDEADFA17 && epDcap2 != 0xDEADFA17 &&
+           (rcDcap2 &&& 0x0800) != 0 && (epDcap2 &&& 0x0800) != 0 then
+          let rcDctl2 ← Hal.probeRd32 (pcie1DbiBase + rcExp + 0x28)
+          let epDctl2 ← Hal.probeRd32 (pcie1Cfg0Base + epExp + 0x28)
+          if rcDctl2 != 0xDEADFA17 && epDctl2 != 0xDEADFA17 then
+            let wRcLtr ← Hal.probeWr32 (pcie1DbiBase + rcExp + 0x28) (rcDctl2 ||| 0x0400)
+            let wEpLtr ← Hal.probeWr32 (pcie1Cfg0Base + epExp + 0x28) (epDctl2 ||| 0x0400)
+            ltrReady := wRcLtr == 0 && wEpLtr == 0
+        -- Program T_POWER_ON (L1SS_CTL2 +0x0C) on both RC and EP before enabling L1.2
+        let s2Val := selectMaxL1ssS2Ctl rcS1Cap.toUInt64 epS1Cap.toUInt64
+        let _ ← Hal.probeWr32 (pcie1Cfg0Base + epL1ss + 0x0C) s2Val
+        let _ ← Hal.probeWr32 (pcie1DbiBase + rcL1ss + 0x0C) s2Val
+        -- Only enable L1.2 bits (0x05) when LTR_EN + LTR_L1.2_THRESHOLD are armed; else L1.1 only (0x0A)
+        let enMask : UInt64 := if ltrReady then 0x0F else 0x0A
+        let enBits := (bothCap &&& enMask).toUInt32
+        if enBits != 0 then
+          let epS1Ctl ← Hal.probeRd32 (pcie1Cfg0Base + epL1ss + 0x08)
+          let rcS1Ctl ← Hal.probeRd32 (pcie1DbiBase + rcL1ss + 0x08)
+          if epS1Ctl != 0xDEADFA17 && rcS1Ctl != 0xDEADFA17 then
+            let maxTcm := ((selectMaxL1ssTcm rcS1Cap.toUInt64 epS1Cap.toUInt64) <<< 8).toUInt32
+            let ltrThr := if ltrReady then calcL1ssLtrThreshold rcS1Cap.toUInt64 epS1Cap.toUInt64 else 0
+            let epNew := (epS1Ctl &&& 0x1C00FFF0) ||| ltrThr ||| enBits
+            let rcNew := (rcS1Ctl &&& 0x1C0000F0) ||| ltrThr ||| maxTcm ||| enBits
+            let _ ← Hal.probeWr32 (pcie1Cfg0Base + epL1ss + 0x08) epNew
+            let _ ← Hal.probeWr32 (pcie1DbiBase + rcL1ss + 0x08) rcNew
+  -- Program ASPM L1 (0x2) on RC and EP (plus CLKPM bit 8 on EP if supported)
+  let rcLctl0 ← Hal.probeRd32 (pcie1DbiBase + rcExp + 0x10)
+  let epLctl0 ← Hal.probeRd32 (pcie1Cfg0Base + epExp + 0x10)
+  if rcLctl0 == 0xDEADFA17 || epLctl0 == 0xDEADFA17 then
+    let _ ← restorePcie1L0 rcExp rcL1ss epExp epL1ss origExL1
+    return false
+  let epClkPm : UInt32 := if (epLcap.toUInt64 &&& 0x40000) != 0 then 0x00000100 else 0
+  let wRc := Hal.probeWr32 (pcie1DbiBase + rcExp + 0x10) ((rcLctl0 &&& 0xFFFFFFFC) ||| 0x00000002)
+  let wEp := Hal.probeWr32 (pcie1Cfg0Base + epExp + 0x10) ((epLctl0 &&& 0xFFFFFEFC) ||| 0x00000002 ||| epClkPm)
+  if (← wRc) != 0 || (← wEp) != 0 then
+    let _ ← restorePcie1L0 rcExp rcL1ss epExp epL1ss origExL1
+    return false
+  -- Release ELBI L1-exit override gates so link can enter/exit L1 cleanly
+  let _ ← Hal.probeWr32 (pcie1ElbiBase + elbiDbiL1ExitDis) 0x00
+  let _ ← Hal.probeWr32 (pcie1ElbiBase + elbiAppReqExitL1) ((origExL1 &&& (~~~(0x11 : UInt64))).toUInt32)
+  let _ ← Hal.probeWr32 (pcie1ElbiBase + elbiAppXferPending) 0x00
+  Hal.delayMs 2
+  -- Verify link remained healthy in L0 or L1 and EP config space still responds as Broadcom
+  let link1 ← Hal.probeRd32 (pcie1ElbiBase + elbiRdlhLinkup)
+  let ltssm1 := if link1 == 0xDEADFA17 then 0xFF else link1.toUInt64 &&& ltssmStateMask
+  let epId ← Hal.probeRd32 pcie1Cfg0Base
+  let epOk := epId != 0xDEADFA17 && epId != 0xFFFFFFFF && decodePciVid epId.toUInt64 == pciVidBroadcom
+  if !isLtssmL0OrL1 ltssm1 || !epOk then
+    let _ ← restorePcie1L0 rcExp rcL1ss epExp epL1ss origExL1
+    return false
+  pcie1AspmEnabledRef.set true
+  return true
 
 def pcie1ReadCfg (isQemuVirt : Bool) (bus : @& Hal.Pcie1Bus) (regOff : UInt32) : BaseIO UInt32 := do
   let off := regOff.toUInt64

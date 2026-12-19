@@ -36,12 +36,21 @@ def gpioGpn0Dat    : UInt64 := 0x15060004
 def stallionWidth  : UInt64 := 1080
 def stallionHeight : UInt64 := 2424
 
-def ftsReadCmdCrc  : UInt64 := 0xA0
-def ftsReadCmdRaw  : UInt64 := 0x80
-def ftsCmdTouch    : UInt64 := 0x01
-def ftsRegChipIdH  : UInt64 := 0xA3
-def ftsRegChipIdL  : UInt64 := 0x9F
-def ftsRegFwMajor  : UInt64 := 0xA6
+def ftsReadCmdCrc    : UInt64 := 0xA0
+def ftsReadCmdRaw    : UInt64 := 0x80
+def ftsWriteCmdCrc   : UInt64 := 0x20
+def ftsWriteCmdRaw   : UInt64 := 0x00
+def ftsCmdTouch      : UInt64 := 0x01
+def ftsRegChipIdH    : UInt64 := 0xA3
+def ftsRegChipIdL    : UInt64 := 0x9F
+def ftsRegFwMajor    : UInt64 := 0xA6
+def ftsRegPowerMode  : UInt64 := 0xA5
+def ftsPowerModeAct  : UInt64 := 0x00
+def ftsPowerModeSlp  : UInt64 := 0x03
+
+initialize touchSleepingRef      : IO.Ref Bool   ← IO.mkRef false
+initialize touchLastSleepRespRef : IO.Ref UInt64 ← IO.mkRef 0
+initialize touchLastWakeRespRef  : IO.Ref UInt64 ← IO.mkRef 0
 
 def uiRingOff      : UInt64 := 0x1000
 def uiRingCap      : UInt32 := 32
@@ -213,14 +222,20 @@ private partial def scanChannels (descAddr targetCh : UInt64) (rem : UInt32) : B
   if id32.toUInt64 == targetCh then return descAddr
   scanChannels (descAddr + ipcChStride) targetCh (rem - 1)
 
-private def findIpcChannelDesc (targetCh : UInt64) : BaseIO UInt64 := do
+def findIpcChannelDesc (targetCh : UInt64) : BaseIO UInt64 := do
   let initdataAddr := acpmSramBase + acpmInitdataOff
-  let chArrayOff := (← Hal.rd32 (initdataAddr + fwOffIpcChannels)).toUInt64
-  let ipcApMax   := (← Hal.rd32 (initdataAddr + fwOffIpcApMax)).toUInt64
+  let chOffProbe ← Hal.probeRd32 (initdataAddr + fwOffIpcChannels)
+  let maxProbe   ← Hal.probeRd32 (initdataAddr + fwOffIpcApMax)
+  if chOffProbe == 0xDEADFA17 || maxProbe == 0xDEADFA17 then return 0
+  let chArrayOff := chOffProbe.toUInt64
+  let ipcApMax   := maxProbe.toUInt64
   if ipcApMax == 0 || ipcApMax > 32 then return 0
   let firstDesc := acpmSramBase + chArrayOff
   if !(isValidSramAddr firstDesc) then return 0
   scanChannels firstDesc targetCh ipcApMax.toUInt32
+
+def acpmFindChannelDesc (targetCh : UInt64) : BaseIO UInt64 :=
+  findIpcChannelDesc targetCh
 
 private partial def waitTxReady (txFrontAddr txRearAddr rxFrontAddr qLen : UInt64) (fuel : UInt32) : BaseIO UInt64 := do
   if fuel == 0 then return 0
@@ -259,8 +274,10 @@ private partial def pollRxResponse
     if (res >>> 32) == 1 then return res
   pollRxResponse chMask rxBaseAddr rxRearAddr rxFrontAddr qLen qElemSize seqNum (fuel - 1)
 
-private def acpmIpcTransact (chId cmd0 cmd1 cmd2 cmd3 : UInt64) : BaseIO UInt64 := do
+def acpmIpcTransact (chId cmd0 cmd1 cmd2 cmd3 : UInt64) : BaseIO UInt64 := do
   if chId >= 16 then return errTag ||| 0x00010000
+  if (← Hal.probeRd32 (acpmMboxBase + mboxApIntsr)) == 0xDEADFA17 then
+    return errTag ||| 0x00001000
   let desc ← findIpcChannelDesc chId
   if desc == 0 then return errTag ||| 0x00020000
   let txRearAddr  := acpmSramBase + (← Hal.rd32 (desc + chOffTxRear)).toUInt64
@@ -532,11 +549,13 @@ def tcmStatusContRead   : UInt64 := 0x03
 def tcmReportIdentify   : UInt64 := 0x10
 def tcmReportTouch      : UInt64 := 0x11
 def tcmCmdContinueWrite : UInt64 := 0x01
-def tcmCmdIdentify      : UInt64 := 0x02
-def tcmCmdEnableReport  : UInt64 := 0x05
-def tcmCmdGetAppInfo    : UInt64 := 0x20
-def tcmCmdSetTouchCfg   : UInt64 := 0x26
-def tcmCmdExitDeepSleep : UInt64 := 0x2D
+def tcmCmdIdentify       : UInt64 := 0x02
+def tcmCmdEnableReport   : UInt64 := 0x05
+def tcmCmdDisableReport  : UInt64 := 0x06
+def tcmCmdGetAppInfo     : UInt64 := 0x20
+def tcmCmdSetTouchCfg    : UInt64 := 0x26
+def tcmCmdEnterDeepSleep : UInt64 := 0x2C
+def tcmCmdExitDeepSleep  : UInt64 := 0x2D
 
 @[inline] private def tcmCsAssert (spiBase : UInt64) : BaseIO Unit := do
   Hal.wr32 (spiBase + regSlaveSel) 0
@@ -694,8 +713,9 @@ private def tcmV1EnableTouchReport (spiBase : UInt64) : BaseIO UInt64 := do
   let _ ← spiXferByte spiBase 0x00
   let _ ← spiXferByte spiBase 0x00
   tcmCsDeassert spiBase
-  let _ ← tcmV1WaitResp spiBase 15
-  Hal.delayMs 5
+  let _ ← tcmV1WaitResp spiBase 25
+  -- Give S3908 MCU & analog frontend 15ms to exit deep sleep cleanly
+  Hal.delayMs 15
   tcmCsAssert spiBase
   let _ ← spiXferByte spiBase tcmCmdEnableReport
   let _ ← spiXferByte spiBase 0x01
@@ -769,9 +789,26 @@ def s3908Init (isQemuVirt : Bool) (bus : @& Hal.SpiTouchBus) : BaseIO UInt64 := 
   Hal.delayMs 60
   tryS3908Identify bus.spiBase
 
-def s3908Poll (isQemuVirt : Bool) (bus : @& Hal.SpiTouchBus)
-    (maxX maxY fbW fbH : UInt64) (forcePoll : Bool := false) : BaseIO UInt64 := do
-  if isQemuVirt then return 0
+private partial def s3908DrainStaleReports (bus : @& Hal.SpiTouchBus) (rem : UInt32) : BaseIO Unit := do
+  if rem == 0 then return ()
+  let intDat ← Hal.rd32 bus.intDatPa
+  if (intDat &&& 1) != 0 then return ()
+  let hdr ← tcmReadHdr4 bus.spiBase
+  let marker := hdr &&& 0xFF
+  let b2     := (hdr >>> 16) &&& 0xFF
+  let b3     := (hdr >>> 24) &&& 0xFF
+  let len    := b2 ||| (b3 <<< 8)
+  if marker != tcmV1Marker || len == 0 || len == 0xFFFF then return ()
+  spinDelay bus.spiBase 500
+  tcmCsAssert bus.spiBase
+  let drainCap : UInt64 := if len + 3 <= 259 then len + 3 else 259
+  tcmDrainBytes bus.spiBase drainCap.toUInt32
+  tcmCsDeassert bus.spiBase
+  s3908DrainStaleReports bus (rem - 1)
+
+private partial def s3908PollLoop (bus : @& Hal.SpiTouchBus)
+    (maxX maxY fbW fbH : UInt64) (forcePoll : Bool) (rem : UInt32) : BaseIO UInt64 := do
+  if rem == 0 then return 0
   if !forcePoll then
     let intDat ← Hal.rd32 bus.intDatPa
     if (intDat &&& 1) != 0 then return 0
@@ -801,10 +838,21 @@ def s3908Poll (isQemuVirt : Bool) (bus : @& Hal.SpiTouchBus)
     let drainCap : UInt64 := if len + 1 <= 256 then len + 1 else 256
     tcmDrainBytes bus.spiBase drainCap.toUInt32
     tcmCsDeassert bus.spiBase
-    if code == tcmReportTouch then return ((2 : UInt64) <<< 32) else return 0
+    if code == tcmReportTouch then
+      return ((2 : UInt64) <<< 32)
+    else
+      -- Non-touch report drained; check ATTN immediately so 40ms idle cadence adds zero extra lag
+      s3908PollLoop bus maxX maxY fbW fbH false (rem - 1)
+
+def s3908Poll (isQemuVirt : Bool) (bus : @& Hal.SpiTouchBus)
+    (maxX maxY fbW fbH : UInt64) (forcePoll : Bool := false) : BaseIO UInt64 := do
+  if isQemuVirt then return 0
+  if ← touchSleepingRef.get then return 0
+  s3908PollLoop bus maxX maxY fbW fbH forcePoll 3
 
 def focalPoll (isQemuVirt : Bool) (bus : @& Hal.SpiTouchBus) (crcMode : UInt64) : BaseIO UInt64 := do
   if isQemuVirt then return 0
+  if ← touchSleepingRef.get then return 0
   let spiBase := bus.spiBase
   let useCrc : UInt64 := if crcMode == 2 then 0 else 1
   let ctrl := if useCrc != 0 then ftsReadCmdCrc else ftsReadCmdRaw
@@ -840,15 +888,109 @@ def focalPoll (isQemuVirt : Bool) (bus : @& Hal.SpiTouchBus) (crcMode : UInt64) 
     return decodeFocalFrame b1 b3 b4 b5 b6 b7 b8
   return 0
 
-/-- Restores clean SPI20 FIFO state and drains any stale touch report on screen wake. -/
-def wakeTouch (isQemuVirt isStallion : Bool) (bus : @& Hal.SpiTouchBus) (crcMode : UInt64) : BaseIO Unit := do
-  if isQemuVirt then return ()
+private def ftsWriteReg1 (spiBase addr val useCrc : UInt64) : BaseIO UInt64 := do
+  let ctrl := if useCrc != 0 then ftsWriteCmdCrc else ftsWriteCmdRaw
+  let d := val &&& 0xFF
+  Hal.wr32 (spiBase + regSlaveSel) 0
+  spinDelay spiBase 64
+  let _ ← spiXferByte spiBase addr
+  let _ ← spiXferByte spiBase ctrl
+  let _ ← spiXferByte spiBase 0x00
+  let r3 ← spiXferByte spiBase 0x01
+  let _ ← spiXferByte spiBase d
+  if useCrc != 0 then
+    let crc := crcKermitByte 0xFFFF d
+    let _ ← spiXferByte spiBase (crc &&& 0xFF)
+    let _ ← spiXferByte spiBase ((crc >>> 8) &&& 0xFF)
+  Hal.wr32 (spiBase + regSlaveSel) 1
+  spinDelay spiBase 1500
+  let rx3 := r3 &&& 0xFF
+  if (r3 >>> 8) == 1 && (rx3 &&& 0xA0) == 0 then return 1 else return 0
+
+private def tcmV1DisableTouchReport (spiBase : UInt64) : BaseIO UInt64 := do
+  tcmCsAssert spiBase
+  let _ ← spiXferByte spiBase tcmCmdDisableReport
+  let _ ← spiXferByte spiBase 0x01
+  let _ ← spiXferByte spiBase 0x00
+  let _ ← spiXferByte spiBase tcmReportTouch
+  tcmCsDeassert spiBase
+  tcmV1WaitResp spiBase 15
+
+private def tcmV1EnterDeepSleep (spiBase : UInt64) : BaseIO UInt64 := do
+  let _ ← tcmV1DisableTouchReport spiBase
+  Hal.delayMs 2
+  tcmCsAssert spiBase
+  let _ ← spiXferByte spiBase tcmCmdEnterDeepSleep
+  let _ ← spiXferByte spiBase 0x00
+  let _ ← spiXferByte spiBase 0x00
+  tcmCsDeassert spiBase
+  tcmV1WaitResp spiBase 20
+
+/-- Returns whether the touch controller is currently tracked as sleeping. -/
+def isSleeping : BaseIO Bool :=
+  touchSleepingRef.get
+
+/-- Concise read-only touch power status string for USB telemetry. -/
+def statusString : BaseIO String := do
+  let slp ← touchSleepingRef.get
+  let sResp ← touchLastSleepRespRef.get
+  let wResp ← touchLastWakeRespRef.get
+  return "touch slp=" ++ (if slp then "1" else "0") ++
+    " slpResp=" ++ Console.hex64Str sResp ++
+    " wkResp=" ++ Console.hex64Str wResp ++ "\n"
+
+/-- Puts FT3683U (`stallion`) or S3908 (`komodo`) touch controller into low-power sleep
+    during screen-off. SError-safe, idempotent, and non-fatal if SPI20/controller is offline. -/
+def sleepTouch (isQemuVirt isStallion : Bool) (bus : @& Hal.SpiTouchBus) : BaseIO Unit := do
+  if ← touchSleepingRef.get then return ()
+  if isQemuVirt then
+    touchSleepingRef.set true
+    return ()
+  if (← Hal.probeRd32 (bus.spiBase + regStatus)) == 0xDEADFA17 then return ()
   spiFlushFifo bus.spiBase
   Hal.wr32 (bus.spiBase + regSlaveSel) 1
   if isStallion then
-    let _ ← focalPoll false bus crcMode
+    let okCrc ← ftsWriteReg1 bus.spiBase ftsRegPowerMode ftsPowerModeSlp 1
+    let resp ← if okCrc == 0 then ftsWriteReg1 bus.spiBase ftsRegPowerMode ftsPowerModeSlp 0 else pure okCrc
+    touchLastSleepRespRef.set resp
+    touchSleepingRef.set true
   else
-    let _ ← tcmV1EnableTouchReport bus.spiBase
+    let resp ← tcmV1EnterDeepSleep bus.spiBase
+    touchLastSleepRespRef.set resp
+    touchSleepingRef.set true
+  Hal.wr32 (bus.spiBase + regSlaveSel) 1
+
+/-- Restores clean SPI20 FIFO state, exits controller sleep if previously slept, and drains
+    any stale touch report on screen wake. SError-safe if SPI20/controller is offline. -/
+def wakeTouch (isQemuVirt isStallion : Bool) (bus : @& Hal.SpiTouchBus) (crcMode : UInt64) : BaseIO Unit := do
+  let wasSleeping ← touchSleepingRef.get
+  touchSleepingRef.set false
+  if isQemuVirt then return ()
+  if (← Hal.probeRd32 (bus.spiBase + regStatus)) == 0xDEADFA17 then return ()
+  spiFlushFifo bus.spiBase
+  Hal.wr32 (bus.spiBase + regSlaveSel) 1
+  if isStallion then
+    if wasSleeping then
+      let useCrc : UInt64 := if crcMode == 2 then 0 else 1
+      let _ ← ftsWriteReg1 bus.spiBase ftsRegPowerMode ftsPowerModeAct useCrc
+      if (← Hal.probeRd32 bus.resetConPa) != 0xDEADFA17 &&
+         (← Hal.probeRd32 bus.resetDatPa) != 0xDEADFA17 then
+        let con ← Hal.rd32 bus.resetConPa
+        Hal.wr32 bus.resetConPa ((con &&& 0xFFFFFF0F) ||| 0x00000010)
+        let dat0 ← Hal.rd32 bus.resetDatPa
+        Hal.wr32 bus.resetDatPa (dat0 &&& 0xFFFFFFFD)
+        Hal.delayMs 2
+        Hal.wr32 bus.resetDatPa (dat0 ||| 0x00000002)
+        Hal.delayMs 60
+    let _ ← focalPoll false bus crcMode
+    touchLastWakeRespRef.set 1
+  else
+    let resp ← tcmV1EnableTouchReport bus.spiBase
+    let finalResp ←
+      if (resp &&& 0xFF) == tcmV1Marker then pure resp
+      else tryS3908Identify bus.spiBase
+    touchLastWakeRespRef.set finalResp
+    s3908DrainStaleReports bus 4
 
 /-! ## 5. `ln_uk_ui_ring` (`sharedBase + 0x1000`) SPSC Push -/
 
@@ -904,7 +1046,14 @@ def selfTestTouch (sharedBase scratchBase : UInt64) : BaseIO Bool := do
   Hal.wr32 (ring + 4) 0
   let ringOk := pushed && headAfter == 1 && evTypeRead == uiEvTap && evXRead == 540 && evYRead == 1200
 
-  let ok := crcOk && decOk && ringOk
+  let qBus := mkStallionTouchBus ()
+  sleepTouch true false qBus
+  let slp1 ← isSleeping
+  wakeTouch true false qBus 1
+  let slp2 ← isSleeping
+  let slpOk := slp1 && (!slp2)
+
+  let ok := crcOk && decOk && ringOk && slpOk
   Console.puts scratchBase "QEMU Touch      : "
   if ok then Console.println scratchBase "PASS (FT3683U/CRC16/ui_ring)"
   else Console.println scratchBase "FAIL"

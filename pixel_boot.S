@@ -31,6 +31,27 @@
 .global el2_tlbi_vmid
 .global el2_call_vcpu
 .global el2_wfi_wait
+.global el2_read_isar2
+.global el2_read_icc_sre_el2
+.global el2_read_icc_pmr_el1
+.global el2_write_icc_pmr_el1
+.global el2_read_icc_igrpen1_el1
+.global el2_write_icc_igrpen1_el1
+.global el2_read_icc_hppir1_el1
+.global el2_read_mpidr_el1
+.global el2_read_cnthp_ctl
+.global el2_write_cnthp_ctl
+.global el2_write_cnthp_cval
+.global el2_enable_icc_sre_el2
+.global el2_spin_wait
+.global el2_wfet_wait
+.global el2_wfi_once
+.global el2_wfit_once
+.global el2_read_hcr_el2
+.global el2_write_hcr_el2
+.global el2_read_daif
+.global el2_write_daif
+.global el2_read_cntvct
 
 /* ============================================================================
  * Standard 64-byte ARM64 Linux Image Header (required by Pixel ABL & QEMU -kernel)
@@ -102,6 +123,7 @@ _start_el2:
     adrp x0, el2_vectors
     add  x0, x0, :lo12:el2_vectors
     msr vbar_el2, x0
+    msr cntvoff_el2, xzr            /* ensure CNTVCT_EL0 == CNTPCT_EL0 for WFET */
     isb
 6:
     /* Call pixel_main(fdt_pa, runtime_base) */
@@ -703,6 +725,163 @@ el2_idle_wait:
 4:
     msr  cnthctl_el2, x3
     isb
+    ret
+
+/* uint64_t el2_read_isar2(void) — reads ID_AA64ISAR2_EL1 (S3_0_C0_C6_2) */
+el2_read_isar2:
+    .inst 0xd5380640        /* mrs x0, id_aa64isar2_el1 */
+    ret
+
+/* uint64_t el2_read_mpidr_el1(void) */
+el2_read_mpidr_el1:
+    mrs  x0, mpidr_el1
+    ret
+
+/* uint64_t el2_read_icc_sre_el2(void) */
+el2_read_icc_sre_el2:
+    .inst 0xd53cc9a0        /* mrs x0, icc_sre_el2 */
+    ret
+
+/* uint64_t el2_enable_icc_sre_el2(void) — sets SRE=1 (bit 0) and reads back */
+el2_enable_icc_sre_el2:
+    .inst 0xd53cc9a0        /* mrs x0, icc_sre_el2 */
+    orr  x0, x0, #1
+    .inst 0xd51cc9a0        /* msr icc_sre_el2, x0 */
+    isb
+    .inst 0xd53cc9a0        /* mrs x0, icc_sre_el2 */
+    ret
+
+/* uint64_t el2_read_icc_pmr_el1(void) */
+el2_read_icc_pmr_el1:
+    .inst 0xd5384600        /* mrs x0, icc_pmr_el1 */
+    ret
+
+/* void el2_write_icc_pmr_el1(uint64_t v) */
+el2_write_icc_pmr_el1:
+    .inst 0xd5184600        /* msr icc_pmr_el1, x0 */
+    isb
+    ret
+
+/* uint64_t el2_read_icc_igrpen1_el1(void) */
+el2_read_icc_igrpen1_el1:
+    .inst 0xd538cce0        /* mrs x0, icc_igrpen1_el1 */
+    ret
+
+/* void el2_write_icc_igrpen1_el1(uint64_t v) */
+el2_write_icc_igrpen1_el1:
+    .inst 0xd518cce0        /* msr icc_igrpen1_el1, x0 */
+    isb
+    ret
+
+/* uint64_t el2_read_icc_hppir1_el1(void) */
+el2_read_icc_hppir1_el1:
+    .inst 0xd538cc40        /* mrs x0, icc_hppir1_el1 */
+    ret
+
+/* uint64_t el2_read_cnthp_ctl(void) */
+el2_read_cnthp_ctl:
+    .inst 0xd53ce220        /* mrs x0, cnthp_ctl_el2 */
+    ret
+
+/* void el2_write_cnthp_ctl(uint64_t v) */
+el2_write_cnthp_ctl:
+    .inst 0xd51ce220        /* msr cnthp_ctl_el2, x0 */
+    isb
+    ret
+
+/* void el2_write_cnthp_cval(uint64_t v) */
+el2_write_cnthp_cval:
+    .inst 0xd51ce240        /* msr cnthp_cval_el2, x0 */
+    isb
+    ret
+
+/* void el2_wfi_once(void) — single WFI with barrier (caller must arm wake timer + HCR_EL2.IMO=1!) */
+el2_wfi_once:
+    dsb  sy
+    isb
+    .inst 0xd503207f        /* wfi */
+    isb
+    ret
+
+/* void el2_wfit_once(uint64_t vct_deadline) — WFIT with unconditional CNTVCT timeout backstop (FEAT_WFxT) */
+el2_wfit_once:
+    dsb  sy
+    isb
+    .inst 0xd5031020        /* wfit x0 */
+    isb
+    ret
+
+/* uint64_t el2_read_hcr_el2(void) */
+el2_read_hcr_el2:
+    mrs  x0, hcr_el2
+    ret
+
+/* void el2_write_hcr_el2(uint64_t v) */
+el2_write_hcr_el2:
+    msr  hcr_el2, x0
+    isb
+    ret
+
+/* uint64_t el2_read_daif(void) */
+el2_read_daif:
+    mrs  x0, daif
+    ret
+
+/* void el2_write_daif(uint64_t v) */
+el2_write_daif:
+    msr  daif, x0
+    isb
+    ret
+
+/* uint64_t el2_read_cntvct(void) */
+el2_read_cntvct:
+    isb
+    mrs  x0, cntvct_el0
+    ret
+
+/* void el2_spin_wait(uint64_t ticks) — baseline busy-spin wait (idleMode=0) */
+el2_spin_wait:
+    cbz  x0, 2f
+    mrs  x1, cntpct_el0
+    movz x3, #0xFFFF
+    movk x3, #0x0FFF, lsl #16   /* safety cap so spin can never hang */
+1:
+    mrs  x2, cntpct_el0
+    sub  x2, x2, x1
+    cmp  x2, x0
+    b.hs 2f
+    subs x3, x3, #1
+    b.ne 1b
+2:
+    ret
+
+/* void el2_wfet_wait(uint64_t ticks)
+ * ARMv9.2 FEAT_WFxT low-power timed wait when ID_AA64ISAR2_EL1.WFxT[3:0] >= 2;
+ * falls back cleanly to el2_idle_wait (CNTHCTL_EL2.EVNTEN + WFE) if absent.
+ * Uses CNTVCT_EL0 because WFET architecturally compares against CNTVCT_EL0. */
+el2_wfet_wait:
+    cbz  x0, 2f
+    .inst 0xd5380641        /* mrs x1, id_aa64isar2_el1 */
+    and  x1, x1, #0xf
+    cmp  x1, #2
+    b.lo el2_idle_wait
+    isb
+    mrs  x2, cntvct_el0
+    add  x3, x2, x0
+    cmp  x3, x2
+    b.lo el2_spin_wait      /* guard against 64-bit deadline wrap */
+    movz x4, #0xFFFF
+    movk x4, #0x00FF, lsl #16   /* safety cap against runaway SEV spam */
+1:
+    isb
+    mrs  x1, cntvct_el0
+    sub  x5, x1, x2
+    cmp  x5, x0
+    b.hs 2f
+    .inst 0xd5031003        /* wfet x3 */
+    subs x4, x4, #1
+    b.ne 1b
+2:
     ret
 
 /* ============================================================================

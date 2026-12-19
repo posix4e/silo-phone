@@ -204,6 +204,35 @@ initialize carrierShaRef : IO.Ref ByteArray ← IO.mkRef (ByteArray.emptyWithCap
 initialize indLogRef : IO.Ref (List String) ← IO.mkRef []
 initialize indLogCntRef : IO.Ref Nat ← IO.mkRef 0
 initialize ind0906CntRef : IO.Ref Nat ← IO.mkRef 0
+initialize screenStateRef : IO.Ref Bool ← IO.mkRef true
+initialize unsolFilterRef : IO.Ref UInt32 ← IO.mkRef 0x1E
+initialize screenTokRef : IO.Ref UInt32 ← IO.mkRef 0x09020000
+
+private def ensureCpAwakeForDoorbell : BaseIO Unit := do
+  if !(← ModemPcie.isAspmL1Enabled) then return ()
+  ModemPcie.setAp2CpWakeup true
+  let simW0 ← ModemPcie.modemProbeSimDet
+  let cpAct0 := ((simW0 >>> 8) &&& 0x4) != 0
+  let cpWake0 ← ModemPcie.readCp2ApWakeup
+  let rawL0 ← Hal.probeRd32 (ModemPcie.pcie0ElbiBase + ModemPcie.elbiRdlhLinkup)
+  let st0 := if rawL0 == 0xDEADFA17 then 0xFF else rawL0 &&& 0x3F
+  let l0Ok := st0 == ModemPcie.ltssmStateL0.toUInt32
+  let inRec0 := st0 >= 0x0C && st0 <= 0x10
+  if cpAct0 && !inRec0 && (l0Ok || (cpWake0 && st0 == 0x14)) then return ()
+  let frq ← Hal.cntfrq
+  let t0 ← Hal.cntpct
+  let maxTicks := (frq / 1000) * 20
+  while true do
+    let simW ← ModemPcie.modemProbeSimDet
+    let cpAct := ((simW >>> 8) &&& 0x4) != 0
+    let cpWake ← ModemPcie.readCp2ApWakeup
+    let rawL ← Hal.probeRd32 (ModemPcie.pcie0ElbiBase + ModemPcie.elbiRdlhLinkup)
+    let st := if rawL == 0xDEADFA17 then 0xFF else rawL &&& 0x3F
+    let lOk := st == ModemPcie.ltssmStateL0.toUInt32
+    let inRec := st >= 0x0C && st <= 0x10
+    if cpAct && !inRec && (lOk || (cpWake && st == 0x14)) then break
+    if (← Hal.cntpct) - t0 >= maxTicks then break
+    Hal.delayMs 1
 
 def sitOemInd4602      : UInt16 := 0x4602
 def sitSetSimCardPower : UInt16 := 0x024C
@@ -492,6 +521,7 @@ def rmnetTxIpPacket (isQemuVirt : Bool) (ipv4 : @& ByteArray) : BaseIO Bool := d
   Hal.dcacheClean ulInfoPa 0x1000
   Hal.wr32LeMem (modemIpcShmemBase + 0x0800) 0x0081
   Hal.dcacheCivac (modemIpcShmemBase + 0x0800) 64
+  ensureCpAwakeForDoorbell
   ModemPcie.modemWriteBar0 0 0x00010000
   let _ ← ModemPcie.modemReadBar0 0
   rmnetRef.set { r with txPkts := r.txPkts + 1, txSeq := r.txSeq + 1 }
@@ -1439,6 +1469,7 @@ private def fmtSendAndWait (ch : UInt8) (msgId : UInt16) (token : UInt32)
   Hal.dcacheCivac modemIpcShmemBase 64
   Hal.wr32LeMem (modemIpcShmemBase + 0x0800) 0x0082
   Hal.dcacheCivac (modemIpcShmemBase + 0x0800) 64
+  ensureCpAwakeForDoorbell
   ModemPcie.modemWriteBar0 0 0x00010000
   let _ ← ModemPcie.modemReadBar0 0
   let rxBase := modemIpcShmemBase + shmemFmtRxBaseOff
@@ -2592,6 +2623,47 @@ def getUiStatus : BaseIO (Bool × Bool × UInt8) := do
   let m ← modemRef.get
   let r ← rmnetRef.get
   return (m.cellEn, m.pcieUp && r.up, m.s2mpuMode)
+
+/-- Sends `SIT_SET_UNSOL_FILTER (0x0928)` (`0x00` on sleep to suppress signal-strength wake floods,
+    `0x1E` on wake) and `SIT_SET_SCREEN_STATE (0x0902)` (`1` on wake, `0` on sleep) on the active
+    and secondary Exynos FMT channels (`exynosFmtCh0`/`exynosFmtCh1`) to enable Exynos 5400 DRX
+    screen-off power saving. Strictly gated on `fwStage >= 4`, `magic == 0xAA`, and `CP_ACTIVE == 1`;
+    non-disruptive to `rmnet0`, bounded 1500 ms per step. -/
+def setScreenState (screenOn : Bool) : BaseIO Bool := do
+  let m ← modemRef.get
+  if m.fwStage < 4 || !m.cellEn || !m.pcieUp then
+    return false
+  Hal.dcacheCivac modemIpcShmemBase 64
+  let magic ← Hal.rd32LeMem modemIpcShmemBase
+  if magic != 0x000000AA then
+    return false
+  let cpAct := ((← ModemPcie.modemProbeSimDet) >>> 8) &&& 0x4
+  if cpAct == 0 then
+    return false
+  if ← ModemPcie.isAspmL1Enabled then
+    ensureCpAwakeForDoorbell
+  let r ← rmnetRef.get
+  let primCh : UInt8 := if r.slot == 0 then exynosFmtCh0 else exynosFmtCh1
+  let secCh  : UInt8 := if r.slot == 0 then exynosFmtCh1 else exynosFmtCh0
+  let scrVal : UInt32 := if screenOn then 1 else 0
+  let filVal : UInt32 := if screenOn then 0x1E else 0x00
+  let tBase ← screenTokRef.get
+  screenTokRef.set (tBase + 4)
+  let _ ← sitStep primCh sitSetUnsolFilter tBase (payLe32 filVal) 1500
+  let _ ← sitStep secCh sitSetUnsolFilter (tBase + 1) (payLe32 filVal) 1500
+  let (rPrim, _) ← sitStep primCh sitSetScreenState (tBase + 2) (payLe32 scrVal) 1500
+  let (rSec, _) ← sitStep secCh sitSetScreenState (tBase + 3) (payLe32 scrVal) 1500
+  let ok := rPrim == 0 || rSec == 0
+  if ok then
+    screenStateRef.set screenOn
+    unsolFilterRef.set filVal
+  return ok
+
+def getScreenState : BaseIO Bool :=
+  screenStateRef.get
+
+def getUnsolFilter : BaseIO UInt32 :=
+  unsolFilterRef.get
 
 def statusString : BaseIO String := do
   let m ← modemRef.get

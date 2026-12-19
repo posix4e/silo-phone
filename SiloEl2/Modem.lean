@@ -1703,6 +1703,38 @@ private def readSrinfoSafe : BaseIO (UInt32 × UInt32 × UInt32 × UInt64 × Str
   let raw ← Hal.readBytes srBase 384
   return (sr0, sr1, flt830, pcieP, sanitizeSrinfoBytes raw)
 
+private def dumpRawRxqSafe : BaseIO String := do
+  Hal.dcacheCivac modemIpcShmemBase 64
+  let rawH ← Hal.rd32LeMem (modemIpcShmemBase + 0x20)
+  let rawT ← Hal.rd32LeMem (modemIpcShmemBase + 0x24)
+  let qSz := shmemRawRxQSize.toUInt32
+  let usage := circUsage qSz rawH rawT
+  if usage < 12 then return "empty"
+  let take := if usage > 448 then 448 else usage
+  ringCopyOut (modemIpcShmemBase + shmemRawRxBaseOff) qSz rawT udlFramePa take
+  let sync ← Hal.rd16LeMem udlFramePa
+  let flen ← Hal.rd16LeMem (udlFramePa + 6)
+  let fch  ← Hal.rd8 (udlFramePa + 8)
+  let cseq ← Hal.rd8 (udlFramePa + 9)
+  let pLen := if take > 12 then take - 12 else 0
+  let pRaw ← Hal.readBytes (udlFramePa + 12) pLen
+  let mut hdrHex := ""
+  let hLim := if pRaw.size > 16 then 16 else pRaw.size
+  for i in [:hLim] do
+    let b := pRaw.get! i
+    let hi := hexNibChar (b >>> 4)
+    let lo := hexNibChar (b &&& 0xF)
+    let bs := (ByteArray.emptyWithCapacity 2).push hi |>.push lo
+    let pair := match String.fromUTF8? bs with | some s => s | none => "00"
+    hdrHex := if i == 0 then pair else hdrHex ++ " " ++ pair
+  return "use=" ++ Nat.repr usage.toNat ++
+    " sync=" ++ hex16Str sync ++
+    " flen=" ++ Nat.repr flen.toNat ++
+    " ch=" ++ Nat.repr fch.toNat ++
+    " cseq=" ++ Nat.repr cseq.toNat ++
+    " hex=[" ++ hdrHex ++ "]" ++
+    " txt=" ++ sanitizeSrinfoBytes pRaw
+
 private def logCpDropDiag (logStep : String → BaseIO Unit) (tag : String) (rc : UInt32) : BaseIO Unit := do
   Hal.dcacheCivac modemIpcShmemBase 64
   Hal.dcacheCivac (modemIpcShmemBase + 0x0800) 64
@@ -1733,6 +1765,8 @@ private def logCpDropDiag (logStep : String → BaseIO Unit) (tag : String) (rc 
     " txt=" ++ srTxt)
   let extra ← ipcExtraDiag
   logStep ("[CELL] ipc_extra " ++ extra)
+  let rawDiag ← dumpRawRxqSafe
+  logStep ("[CELL] raw_rxq " ++ rawDiag)
   flushIndLog logStep "drop"
 
 private def simTagStr (rc : UInt32) (pOpt : Option ByteArray) : String :=
@@ -2267,9 +2301,8 @@ private def bringUpKomodoLte (ufsArena : @& Hal.UfsDmaArena) (modemALba0 : UInt6
     " nvBlks=" ++ Nat.repr nbN ++ "/" ++ Nat.repr tbN ++ "," ++
     Nat.repr nbP ++ "/" ++ Nat.repr tbP ++ "," ++
     Nat.repr nbR ++ "/" ++ Nat.repr tbR)
-  let vSha ← readVendorCarrierSha ufsArena
   carrierShaRef.set (ByteArray.emptyWithCapacity 0)
-  logStep ("[CELL] cc_sha=20(fi) vsha=" ++ Nat.repr vSha.size)
+  logStep "[CELL] cc_sha=20(fi)"
   -- 4. Pre-load modem.bin inode & stream UDL stages [1..10, 15]
   if (← Ext4.prepareInodeFast false ufsArena 0 modemALba0 sb binIno modemExt4WorkPa).isNone then
     return (3, simEseReady, {}, "udl=no_bin_inode")

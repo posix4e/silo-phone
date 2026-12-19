@@ -40,6 +40,12 @@
 .global el2_spin_wait
 .global el2_wfet_wait
 .global el2_wfi_once
+.global el2_wfit_once
+.global el2_read_hcr_el2
+.global el2_write_hcr_el2
+.global el2_read_daif
+.global el2_write_daif
+.global el2_read_cntvct
 
 /* ============================================================================
  * Standard 64-byte ARM64 Linux Image Header (required by Pixel ABL & QEMU -kernel)
@@ -626,12 +632,48 @@ el2_write_cnthp_cval:
     isb
     ret
 
-/* void el2_wfi_once(void) — single WFI with barrier (caller must arm wake timer!) */
+/* void el2_wfi_once(void) — single WFI with barrier (caller must arm wake timer + HCR_EL2.IMO=1!) */
 el2_wfi_once:
     dsb  sy
     isb
     .inst 0xd503207f        /* wfi */
     isb
+    ret
+
+/* void el2_wfit_once(uint64_t vct_deadline) — WFIT with unconditional CNTVCT timeout backstop (FEAT_WFxT) */
+el2_wfit_once:
+    dsb  sy
+    isb
+    .inst 0xd5031020        /* wfit x0 */
+    isb
+    ret
+
+/* uint64_t el2_read_hcr_el2(void) */
+el2_read_hcr_el2:
+    mrs  x0, hcr_el2
+    ret
+
+/* void el2_write_hcr_el2(uint64_t v) */
+el2_write_hcr_el2:
+    msr  hcr_el2, x0
+    isb
+    ret
+
+/* uint64_t el2_read_daif(void) */
+el2_read_daif:
+    mrs  x0, daif
+    ret
+
+/* void el2_write_daif(uint64_t v) */
+el2_write_daif:
+    msr  daif, x0
+    isb
+    ret
+
+/* uint64_t el2_read_cntvct(void) */
+el2_read_cntvct:
+    isb
+    mrs  x0, cntvct_el0
     ret
 
 /* void el2_spin_wait(uint64_t ticks) — baseline busy-spin wait (idleMode=0) */

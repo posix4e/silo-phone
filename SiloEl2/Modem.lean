@@ -1597,10 +1597,10 @@ private def readVendorCarrierSha (ufsArena : @& Hal.UfsDmaArena) : BaseIO (ByteA
     if isEnd then
       if i > ls then
         let line := match String.fromUTF8? (extractBytes bs ls i) with | some s => s | none => ""
-        if containsCi line "fi" || containsCi line "google" || containsCi line "b4194948" || containsCi line "310240" || containsCi line "tmo" then
+        if containsCi line "us_tmo_fi" || containsCi line "google_fi" || containsCi line "googlefi" || containsCi line "us_tmo" || containsCi line "b4194948" then
           if hitLines.length < 8 then
             hitLines := line :: hitLines
-          if fiHash.size == 0 && (containsCi line "googlefi" || containsCi line "google_fi" || containsCi line "fi_" || containsCi line "_fi" || containsCi line "fi." || containsCi line "fi/") then
+          if fiHash.size == 0 && (containsCi line "us_tmo_fi" || containsCi line "google_fi" || containsCi line "googlefi") then
             let h := parseHex40 line
             if h.size == 20 then fiHash := h
       ls := i + 1

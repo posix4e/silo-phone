@@ -51,7 +51,9 @@ initialize shutdownQemuRef : IO.Ref Bool ← IO.mkRef false
 initialize lastTouchMsRef : IO.Ref UInt64 ← IO.mkRef 0
 initialize lastTouchPollMsRef : IO.Ref UInt64 ← IO.mkRef 0
 initialize lastBurstMsRef : IO.Ref UInt64 ← IO.mkRef 0
-initialize autoPcieL1OnSleepRef : IO.Ref Bool ← IO.mkRef false
+initialize autoPcieL1OnSleepRef : IO.Ref Bool ← IO.mkRef true
+initialize autoDvfsRef : IO.Ref Bool ← IO.mkRef true
+initialize lastDvfsProfileRef : IO.Ref UInt8 ← IO.mkRef 0
 
 private def wdtTameOne (base : UInt64) : BaseIO Unit := do
   if (← Hal.probeRd32 base) == 0xDEADFA17 then return ()
@@ -968,6 +970,7 @@ private def enterSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
   let _ ← WifiBoot.setPowerSave ctx.wRef 2
   let _ ← Modem.setScreenState false
   let _ ← Dvfs.setProfile 3
+  lastDvfsProfileRef.set 3
   if ← autoPcieL1OnSleepRef.get then
     let _ ← WifiPcie.setAspmL1 true
     let _ ← ModemPcie.setAspmL1 true
@@ -978,10 +981,12 @@ private def exitSystemSleep (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
   Power.recordActivity nowMs
   lastTouchMsRef.set nowMs
   lastBurstMsRef.set nowMs
+  autoDvfsRef.set true
   if ← autoPcieL1OnSleepRef.get then
     let _ ← ModemPcie.setAspmL1 false
     let _ ← WifiPcie.setAspmL1 false
   let _ ← Dvfs.setProfile 0
+  lastDvfsProfileRef.set 0
   let _ ← Modem.setScreenState true
   Oled.wakeScreen ctx.fb
   if touchOnline then
@@ -1055,11 +1060,14 @@ private def handlePowerDiagCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
   else if sub == 0x4D then -- 'EM': Modem ScreenState(1)
     let ok ← Modem.setScreenState true
     return "MODEM_SCREEN=1 ok=" ++ (if ok then "1" else "0") ++ "\n"
-  else if sub == 0x49 then -- 'EI': DVFS discovery/init
+  else if sub == 0x49 then -- 'EI': DVFS discovery/init (and re-enable auto DVFS)
+    autoDvfsRef.set true
     Dvfs.init
-  else if sub == 0x66 || sub == 0x67 || sub == 0x68 || sub == 0x69 then -- 'Ef'..'Ei': DVFS profile 0..3
+  else if sub == 0x66 || sub == 0x67 || sub == 0x68 || sub == 0x69 then -- 'Ef'..'Ei': manual DVFS profile 0..3
     let prof : UInt8 := sub - 0x66
+    autoDvfsRef.set false
     let ok ← Dvfs.setProfile prof
+    lastDvfsProfileRef.set prof
     return "DVFS_PROF=" ++ Nat.repr prof.toNat ++ " ok=" ++ (if ok then "1" else "0") ++ " " ++ (← Dvfs.statusString)
   else if sub == 0x6C then -- 'El': PCIe1 (Wi-Fi) ASPM L1 OFF
     let ok ← WifiPcie.setAspmL1 false
@@ -1099,9 +1107,11 @@ private def handlePowerDiagCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchBus)
     let wpm ← WifiBoot.getPowerSaveStatus
     let autoS ← Power.isAutoSleepEnabled
     let autoL1 ← autoPcieL1OnSleepRef.get
+    let autoD ← autoDvfsRef.get
     return pwr ++ dvfsS ++ dsiS ++ tchS ++ wpm ++
       "PWR_CFG autoSleep=" ++ (if autoS then "1" else "0") ++
-      " autoPcieL1=" ++ (if autoL1 then "1" else "0") ++ "\n"
+      " autoPcieL1=" ++ (if autoL1 then "1" else "0") ++
+      " autoDvfs=" ++ (if autoD then "1" else "0") ++ "\n"
   else if sub == 0x75 then -- 'Eu': read-only MAX77779 CHGIN + FG dump
     Power.measureBatteryDraw ctx.isQemuVirt
   else if sub == 0x55 then -- 'EU': live 4s CHGIN-suspend true battery draw measurement
@@ -1126,10 +1136,18 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
   else if c == 0x77 then -- 'w'
     runLivePcieProbe ctx.scratchBase
   else if c == 0x57 then -- 'W'
+    lastBurstMsRef.set (← Hal.timeMs)
+    if (← lastDvfsProfileRef.get) != 0 then
+      let _ ← Dvfs.setProfile 0
+      lastDvfsProfileRef.set 0
     let msg ← WifiBoot.bootWifiFromUfs ctx.scratchBase ctx.isStallion ctx.wRef
     WifiBoot.syncEl1WifiShm ctx.sharedBase ctx.wRef
     return msg
   else if c == 0x53 then -- 'S'
+    lastBurstMsRef.set (← Hal.timeMs)
+    if (← lastDvfsProfileRef.get) != 0 then
+      let _ ← Dvfs.setProfile 0
+      lastDvfsProfileRef.set 0
     let _ ← WifiBoot.setPowerSave ctx.wRef 0
     let msg ← WifiBoot.scanWifiDiag ctx.scratchBase ctx.sharedBase ctx.isStallion ctx.wRef
     let wPost ← ctx.wRef.get
@@ -1146,6 +1164,10 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
     refreshTrustedTopBar ctx
     return "WIFI DOWN: OK (ram-only)\n"
   else if c == 0x42 then -- 'B'
+    lastBurstMsRef.set (← Hal.timeMs)
+    if (← lastDvfsProfileRef.get) != 0 then
+      let _ ← Dvfs.setProfile 0
+      lastDvfsProfileRef.set 0
     let _ ← WifiBoot.setPowerSave ctx.wRef 0
     let msg ← Beeper.syncChats ctx.sharedBase ctx.wRef
     let wPost ← ctx.wRef.get
@@ -1157,6 +1179,11 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
   else if c == 0x62 then -- 'b'
     Beeper.statusString
   else if c == 0x63 then -- 'c'
+    lastBurstMsRef.set (← Hal.timeMs)
+    let _ ← WifiPcie.setAspmL1 false
+    if (← lastDvfsProfileRef.get) != 0 then
+      let _ ← Dvfs.setProfile 0
+      lastDvfsProfileRef.set 0
     let logCell : String → BaseIO Unit := fun s => do
       modemOledStep ctx s
       if !ctx.isQemuVirt then
@@ -1165,6 +1192,7 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
     if !sleeping then
       Oled.drawTrustedProgressBar ctx.fb "5G MODEM BRING-UP" "STARTING 5G MODEM..." 5
     let msg ← Modem.bringUpModem ctx.isQemuVirt ctx.scratchBase logCell
+    lastBurstMsRef.set (← Hal.timeMs)
     refreshTrustedTopBar ctx
     if !ctx.isQemuVirt then
       let hLive ← Hal.heapLive
@@ -1562,7 +1590,12 @@ private partial def runHwInteractiveLoop
       pure taps
   let lastBurstMs ← lastBurstMsRef.get
   let inBurst := touchActive || (← VoiceCall.getCallState) != 0 || (← Camera.isViewfinderOpen) ||
-    (nowMs >= lastBurstMs && nowMs - lastBurstMs < 1500)
+    (nowMs >= lastBurstMs && nowMs - lastBurstMs < 2000)
+  if !sleepingNow && (← autoDvfsRef.get) then
+    let wantDvfs : UInt8 := if inBurst then 0 else 2
+    if (← lastDvfsProfileRef.get) != wantDvfs then
+      let _ ← Dvfs.setProfile wantDvfs
+      lastDvfsProfileRef.set wantDvfs
   let sleepMs : UInt64 :=
     if sleepingNow then (if wNow.active then 50 else 100)
     else if inBurst then (if wNow.active then 1 else 2)
@@ -2001,6 +2034,9 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       Console.puts scratchBase "HW NV1 Config     : "
       Console.puts scratchBase (← NvConfig.statusString)
     refreshTrustedTopBar dashCtx
+    let dvfsBoot ← Dvfs.init
+    lastDvfsProfileRef.set 0
+    Console.puts scratchBase "HW ACPM DVFS      : "; Console.puts scratchBase dvfsBoot
     if bootEl1FbOk then
       let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
     let onExtraCmd : UInt8 → BaseIO String :=

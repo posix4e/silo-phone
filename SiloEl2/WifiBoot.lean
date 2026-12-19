@@ -150,6 +150,8 @@ private partial def streamFileToBcmRamLoop
     (ufsArena : @& Hal.UfsDmaArena) (partLba : UInt64) (sb : @& Ext4.SuperInfo)
     (bus : @& Hal.Pcie1Bus) (fwIno fileOff ramBase totalLen done : UInt64) : BaseIO UInt64 := do
   if done >= totalLen then return done
+  if (done &&& 0xFFFF) == 0 then
+    Hal.pumpUsbKeepAlive
   let rem := totalLen - done
   let want := if rem <= 4096 then rem else 4096
   Hal.memzero stageBlkPa 4096
@@ -548,6 +550,8 @@ private def loadClmBlob
   let mut off : UInt64 := 0
   let mut chunks : UInt32 := 0
   while off < clmSize do
+    if (chunks &&& 3) == 0 then
+      Hal.pumpUsbKeepAlive
     let rem := clmSize - off
     let clen := if rem <= 1400 then rem else 1400
     let flg0 : UInt16 := 0x1001 ||| (if off == 0 then 0x0002 else 0) ||| (if off + clen >= clmSize then 0x0004 else 0)
@@ -1068,10 +1072,11 @@ private def runDhcpClient (wRef : IO.Ref WifiKexec.WdevState) (macHi : UInt16) (
   let mut txCmpls : UInt32 := 0
   for ms in [:6000] do
     if stage >= 2 then break
-    if (stage == 0 && (ms == 0 || ms == 1500 || ms == 3000)) ||
-       (stage == 1 && (ms == 0 || (ms % 1200) == 0)) then
+    if (stage == 0 && (ms == 0 || ms == 1000 || ms == 2500 || ms == 4200)) ||
+       (stage == 1 && (ms == 0 || (ms % 1000) == 0)) then
       let mtype := if stage == 0 then Dhcp.dhcpMsgDiscover else Dhcp.dhcpMsgRequest
-      let _ ← sendDhcpPacket wRef mtype macHi macLo xid offerIp srvIp (ms < 2500 || stage == 1)
+      let clearBcast := (stage == 1) || (ms == 0 || ms == 2500)
+      let _ ← sendDhcpPacket wRef mtype macHi macLo xid offerIp srvIp clearBcast
     txCmpls := txCmpls + (← WifiKexec.drainTxCmpl wRef)
     drainCtrlEvents (← wRef.get) 0
     for _ in [:8] do
@@ -1297,9 +1302,13 @@ def joinWifiAndDhcp
   let (dhcpOk0, myIp0, maskIp0, gwIp0, dnsIp0, rxCnt0, txCnt0) ←
     runDhcpClient wRef c1.macHi.toUInt16 c1.macLo
   let (dhcpOk, myIp, maskIp, gwIp, dnsIp, rxCnt, txCnt) ←
-    if (!dhcpOk0 || myIp0 == 0) && rxCnt0 == 0 && promiscVal == 0 then do
-      let _ ← setIoctl32 w 10 1 300 -- WLC_SET_PROMISC = 1 fallback for BCM4390
-      Hal.delayMs 20
+    if !dhcpOk0 || myIp0 == 0 then do
+      Hal.delayMs 400
+      for _ in [:32] do
+        if (← WifiKexec.pollRxEth wRef).isNone then break
+      if promiscVal == 0 then
+        let _ ← setIoctl32 w 10 1 300 -- WLC_SET_PROMISC = 1 retry fallback
+        Hal.delayMs 20
       runDhcpClient wRef c1.macHi.toUInt16 c1.macLo
     else
       pure (dhcpOk0, myIp0, maskIp0, gwIp0, dnsIp0, rxCnt0, txCnt0)

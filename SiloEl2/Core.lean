@@ -1047,6 +1047,11 @@ private def handleExtraConsoleCmd (ctx : HwDashCtx) (touchBus : @& Hal.SpiTouchB
     ServiceManager.dispatchNetCmd 4 "beeper_sync"
   else if c == 0x62 then -- 'b': Beeper poll via NetTls (VMID 2)
     ServiceManager.dispatchNetCmd 5 "beeper_poll"
+  else if c == 0x64 then -- 'd': RAM-only Wi-Fi OFF for cellular-only failover testing
+    let w0 ← ctx.wRef.get
+    ctx.wRef.set { w0 with active := false, dhcpIp := 0 }
+    ctx.wifiEnRef.set false
+    return "WIFI DOWN: OK (ram-only)\n"
   else if c == 0x63 then -- 'c': Modem bringup/status via ModemDriverGuest (VMID 5)
     ServiceManager.dispatchModemCmd 1 "bringup"
   else if c == 0x43 then -- 'C': Camera preview/status via MediaGuest (VMID 6, NEON)
@@ -1645,10 +1650,12 @@ def el2LeanMain (fdtPa runtimeBase : UInt64) : BaseIO Unit := do
       else pure 0xDEADFA17
     Console.puts scratchBase "HW Usb DWC3       : "; Console.putHex64 scratchBase usbInitWord; Console.println scratchBase ""
     if usbProbe != 0xDEADFA17 then
-      Hal.setUsbKeepAliveHook (some (Usb.pollEventsAndVbus usbArena false))
+      Hal.setUsbKeepAliveHook (some (Usb.pollEventsKeepAlive usbArena false))
     SecElem.enableSlowHwSeed
     if usbProbe != 0xDEADFA17 then
-      let _ ← settleUsbEnum usbArena ((← Hal.timeMs) + 1200)
+      let _ ← settleUsbEnum usbArena ((← Hal.timeMs) + 4000)
+    if bootEl1FbOk then
+      let _ ← runEl1FbInteractiveStep dashCtx 0 0 0
     match ← NvConfig.loadFromUfs scratchBase with
     | some nvCfg =>
       let (lk, ap, we, _) ← NvConfig.applyToRuntime scratchBase sharedBase isStallion wRef stRef nvCfg

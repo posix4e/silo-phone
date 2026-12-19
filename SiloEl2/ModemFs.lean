@@ -433,9 +433,12 @@ def f2fsResetCache : BaseIO Unit :=
 
 private def f2fsReadBlk (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena)
     (partLba blk dstPa : UInt64) : BaseIO Bool := do
-  if partLba == 0 then return false
-  let res ← Ufs.readBlocks isQemuVirt arena dstPa 0 (partLba + blk) 1
-  return (res >>> 32) == 1 && ((res >>> 8) &&& 0xFF) == 0 && ((res >>> 16) &&& 0xFF) == 0
+  if partLba == 0 || isQemuVirt then return false
+  let res ← Ufs.readBlock false arena 0 (partLba + blk)
+  if (res >>> 32) != 1 || ((res >>> 8) &&& 0xFF) != 0 || ((res >>> 16) &&& 0xFF) != 0 then
+    return false
+  Hal.memmove dstPa (Ufs.arenaDataPa arena) 4096
+  return true
 
 private def f2fsParseNj (jhdrPa : UInt64) : BaseIO (Array F2fsNatJournalEntry) := do
   let nRaw ← Hal.rd16LeMem jhdrPa
@@ -715,7 +718,7 @@ private def f2fsMapBlock (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (fs : 
       | some (_, nblk) =>
         if nblk == 0 || nblk.toUInt64 >= fs.totalBlocks then return 0
         if !(← f2fsReadBlk isQemuVirt arena fs.partLba nblk.toUInt64 f2fsDnodeBlkPa) then return 0
-        f2fsCacheRef.set { st with dnid }
+        f2fsCacheRef.set { (← f2fsCacheRef.get) with dnid }
     return ← Hal.rd32LeMem (f2fsDnodeBlkPa + slot.toUInt64 * 4)
   rem := rem - 2 * 1018
   let indSpan : UInt64 := 1018 * 1018
@@ -733,7 +736,7 @@ private def f2fsMapBlock (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (fs : 
       | some (_, nblk) =>
         if nblk == 0 || nblk.toUInt64 >= fs.totalBlocks then return 0
         if !(← f2fsReadBlk isQemuVirt arena fs.partLba nblk.toUInt64 f2fsIndBlkPa) then return 0
-        f2fsCacheRef.set { st with inid }
+        f2fsCacheRef.set { (← f2fsCacheRef.get) with inid }
     let dnid ← Hal.rd32LeMem (f2fsIndBlkPa + dslot.toUInt64 * 4)
     if dnid == 0 then return 0
     let st2 ← f2fsCacheRef.get
@@ -743,7 +746,7 @@ private def f2fsMapBlock (isQemuVirt : Bool) (arena : @& Hal.UfsDmaArena) (fs : 
       | some (_, nblk) =>
         if nblk == 0 || nblk.toUInt64 >= fs.totalBlocks then return 0
         if !(← f2fsReadBlk isQemuVirt arena fs.partLba nblk.toUInt64 f2fsDnodeBlkPa) then return 0
-        f2fsCacheRef.set { st2 with dnid }
+        f2fsCacheRef.set { (← f2fsCacheRef.get) with dnid }
     return ← Hal.rd32LeMem (f2fsDnodeBlkPa + slot.toUInt64 * 4)
   return 0
 

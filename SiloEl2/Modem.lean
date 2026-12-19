@@ -1553,25 +1553,58 @@ private def readVendorCarrierSha (ufsArena : @& Hal.UfsDmaArena) : BaseIO (ByteA
   if !(← Ext4.readPartitionBlock false ufsArena 0 va0 0 modemExt4WorkPa) then return (empty, "rd_err", "")
   let sbVa ← Ext4.parseSuperInfo modemExt4WorkPa
   if !sbVa.isValid then return (empty, "bad_sb", "")
-  let mList ← Ext4.listDirSummary false ufsArena 0 va0 modemExt4WorkPa "firmware/carrierconfig/manifests" 8 ""
-  let some (_, fIno) ← Ext4.resolvePathInode false ufsArena 0 va0 "firmware/carrierconfig/cfg.sha2" modemExt4WorkPa
-    | return (empty, "no_cfg_sha2", mList)
-  let n ← Ext4.readFileRange false ufsArena 0 va0 sbVa fIno 0 128 rfCfgGzPa modemExt4WorkPa
+  let some (_, fIno) ← Ext4.resolvePathInode false ufsArena 0 va0 "firmware/carrierconfig/manifests_symbolic_link_mapping" modemExt4WorkPa
+    | return (empty, "no_map", "")
+  let n ← Ext4.readFileRange false ufsArena 0 va0 sbVa fIno 0 32768 rfCfgGzPa modemExt4WorkPa
   let bs ← Hal.readBytes rfCfgGzPa n.toUInt32
-  let mut ascii := ByteArray.emptyWithCapacity 80
-  for i in [:bs.size] do
-    if ascii.size >= 80 then break
-    let b := bs.get! i
-    if b == 10 || b == 13 || b == 0 then break
-    if b >= 32 && b < 127 then ascii := ascii.push b
-  let rawTxt := match String.fromUTF8? ascii with | some s => s | none => ""
-  let mut out := ByteArray.emptyWithCapacity 32
-  let mut i : Nat := 0
-  while i + 1 < bs.size && out.size < 32 do
-    match hexNibByte (bs.get! i), hexNibByte (bs.get! (i + 1)) with
-    | some hi, some lo => out := out.push ((hi <<< 4) ||| lo); i := i + 2
-    | _, _ => break
-  return (out, rawTxt, mList)
+  let mut hitLines : List String := []
+  let mut fiHash := empty
+  let mut ls : Nat := 0
+  let containsCi := fun (s needle : String) => Id.run do
+    let hb := s.toUTF8
+    let nb := needle.toUTF8
+    if nb.size == 0 || nb.size > hb.size then return false
+    for i in [:hb.size - nb.size + 1] do
+      let mut ok := true
+      for j in [:nb.size] do
+        let a := hb.get! (i + j)
+        let b := nb.get! j
+        let al := if a >= 65 && a <= 90 then a + 32 else a
+        let bl := if b >= 65 && b <= 90 then b + 32 else b
+        if al != bl then ok := false; break
+      if ok then return true
+    return false
+  let parseHex40 := fun (s : String) => Id.run do
+    let sb := s.toUTF8
+    if sb.size < 40 then return empty
+    for start in [:sb.size - 39] do
+      let mut ok := true
+      for k in [:40] do
+        if (hexNibByte (sb.get! (start + k))).isNone then ok := false; break
+      if ok then
+        let prevOk := if start == 0 then true else (hexNibByte (sb.get! (start - 1))).isNone
+        let nextOk := if start + 40 >= sb.size then true else (hexNibByte (sb.get! (start + 40))).isNone
+        if prevOk && nextOk then
+          let mut out := ByteArray.emptyWithCapacity 20
+          for k in [:20] do
+            match hexNibByte (sb.get! (start + k * 2)), hexNibByte (sb.get! (start + k * 2 + 1)) with
+            | some hi, some lo => out := out.push ((hi <<< 4) ||| lo)
+            | _, _ => pure ()
+          if out.size == 20 then return out
+    return empty
+  for i in [:bs.size + 1] do
+    let isEnd := if i == bs.size then true else (bs.get! i == 10 || bs.get! i == 13)
+    if isEnd then
+      if i > ls then
+        let line := match String.fromUTF8? (extractBytes bs ls i) with | some s => s | none => ""
+        if containsCi line "fi" || containsCi line "google" || containsCi line "b4194948" || containsCi line "310240" || containsCi line "tmo" then
+          if hitLines.length < 8 then
+            hitLines := line :: hitLines
+          if fiHash.size == 0 && (containsCi line "googlefi" || containsCi line "google_fi" || containsCi line "fi_" || containsCi line "_fi" || containsCi line "fi." || containsCi line "fi/") then
+            let h := parseHex40 line
+            if h.size == 20 then fiHash := h
+      ls := i + 1
+  return (fiHash, "sz=" ++ Nat.repr bs.size, String.intercalate " | " hitLines.reverse)
 
 private def payCarrierManifestFi (hash : @& ByteArray := ByteArray.emptyWithCapacity 0) : ByteArray := Id.run do
   let mut b := ByteArray.emptyWithCapacity 520
@@ -1719,30 +1752,34 @@ private def dumpRawRxqSafe : BaseIO String := do
   let qSz := shmemRawRxQSize.toUInt32
   let usage := circUsage qSz rawH rawT
   if usage < 12 then return "empty"
-  let take := if usage > 448 then 448 else usage
+  let take := if usage > 512 then 512 else usage
   ringCopyOut (modemIpcShmemBase + shmemRawRxBaseOff) qSz rawT udlFramePa take
-  let sync ← Hal.rd16LeMem udlFramePa
-  let flen ← Hal.rd16LeMem (udlFramePa + 6)
-  let fch  ← Hal.rd8 (udlFramePa + 8)
-  let cseq ← Hal.rd8 (udlFramePa + 9)
-  let pLen := if take > 12 then take - 12 else 0
-  let pRaw ← Hal.readBytes (udlFramePa + 12) pLen
-  let mut hdrHex := ""
-  let hLim := if pRaw.size > 16 then 16 else pRaw.size
-  for i in [:hLim] do
-    let b := pRaw.get! i
-    let hi := hexNibChar (b >>> 4)
-    let lo := hexNibChar (b &&& 0xF)
-    let bs := (ByteArray.emptyWithCapacity 2).push hi |>.push lo
-    let pair := match String.fromUTF8? bs with | some s => s | none => "00"
-    hdrHex := if i == 0 then pair else hdrHex ++ " " ++ pair
-  return "use=" ++ Nat.repr usage.toNat ++
-    " sync=" ++ hex16Str sync ++
-    " flen=" ++ Nat.repr flen.toNat ++
-    " ch=" ++ Nat.repr fch.toNat ++
-    " cseq=" ++ Nat.repr cseq.toNat ++
-    " hex=[" ++ hdrHex ++ "]" ++
-    " txt=" ++ sanitizeSrinfoBytes pRaw
+  let mut pos : UInt32 := 0
+  let mut frames : List String := []
+  let mut idx : Nat := 0
+  while pos + 12 <= take && idx < 6 do
+    let sync ← Hal.rd16LeMem (udlFramePa + pos.toUInt64)
+    let flen := (← Hal.rd16LeMem (udlFramePa + pos.toUInt64 + 6)).toUInt32
+    let fch  ← Hal.rd8 (udlFramePa + pos.toUInt64 + 8)
+    let cseq ← Hal.rd8 (udlFramePa + pos.toUInt64 + 9)
+    if sync != 0xABCD || flen < 12 || pos + flen > take then
+      frames := ("@off=" ++ Nat.repr pos.toNat ++ ":sync=" ++ hex16Str sync ++ ",len=" ++ Nat.repr flen.toNat) :: frames
+      break
+    let pLen := flen - 12
+    let pRaw ← Hal.readBytes (udlFramePa + pos.toUInt64 + 12) (if pLen > 120 then 120 else pLen)
+    let mut hdrHex := ""
+    let hLim := if pRaw.size > 16 then 16 else pRaw.size
+    for i in [:hLim] do
+      let b := pRaw.get! i
+      let bs := (ByteArray.emptyWithCapacity 2).push (hexNibChar (b >>> 4)) |>.push (hexNibChar (b &&& 0xF))
+      let pair := match String.fromUTF8? bs with | some s => s | none => "00"
+      hdrHex := if i == 0 then pair else hdrHex ++ " " ++ pair
+    let txt := if pLen > 16 then " txt=" ++ sanitizeSrinfoBytes pRaw else ""
+    frames := ("#" ++ Nat.repr idx ++ "(ch=" ++ Nat.repr fch.toNat ++ ",seq=" ++ Nat.repr cseq.toNat ++
+      ",len=" ++ Nat.repr flen.toNat ++ ",hex=[" ++ hdrHex ++ "]" ++ txt ++ ")") :: frames
+    pos := pos + flen + exynosPad8 flen
+    idx := idx + 1
+  return "use=" ++ Nat.repr usage.toNat ++ " " ++ String.intercalate " ; " frames.reverse
 
 private def logCpDropDiag (logStep : String → BaseIO Unit) (tag : String) (rc : UInt32) : BaseIO Unit := do
   Hal.dcacheCivac modemIpcShmemBase 64
@@ -2315,7 +2352,7 @@ private def bringUpKomodoLte (ufsArena : @& Hal.UfsDmaArena) (modemALba0 : UInt6
     Nat.repr nbR ++ "/" ++ Nat.repr tbR)
   let (vSha, vRaw, mList) ← readVendorCarrierSha ufsArena
   carrierShaRef.set vSha
-  logStep ("[CELL] cc_sha=" ++ Nat.repr vSha.size ++ " raw=" ++ vRaw ++ " manifests=[" ++ mList ++ "]")
+  logStep ("[CELL] cc_map=" ++ vRaw ++ " fi_sha=" ++ Nat.repr vSha.size ++ " hits=[" ++ mList ++ "]")
   -- 4. Pre-load modem.bin inode & stream UDL stages [1..10, 15]
   if (← Ext4.prepareInodeFast false ufsArena 0 modemALba0 sb binIno modemExt4WorkPa).isNone then
     return (3, simEseReady, {}, "udl=no_bin_inode")

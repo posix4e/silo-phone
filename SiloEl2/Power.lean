@@ -46,11 +46,15 @@ private def regFgCurrent    : UInt64 := 0x1C
 private def regFgAvgCurrent : UInt64 := 0x1D
 private def regChgDetails01 : UInt64 := 0xB8
 private def regChgDetails02 : UInt64 := 0xB9
+private def regChgCnfg00    : UInt64 := 0xBC -- MAX77779_CHG_CNFG_00 (MODE[3:0]: 0x05=CHGR_BUCK_ON, 0x00=ALL_OFF)
+private def regChgCnfg06    : UInt64 := 0xC2 -- MAX77779_CHG_CNFG_06 (CHGPROT[3:2])
+private def regChgCnfg09    : UInt64 := 0xC5 -- MAX77779_CHG_CNFG_09 (CHGIN_ILIM[6:0])
+private def regChgCnfg12    : UInt64 := 0xC8 -- MAX77779_CHG_CNFG_12 (CHGINSEL bit 5)
 private def regTcpcPwrStat  : UInt64 := 0x1E
 
 private def okBit : UInt64 := (1 : UInt64) <<< 63
 
-def dimTimeoutMs   : UInt64 := 45000
+def dimTimeoutMs   : UInt64 := 30000
 def sleepTimeoutMs : UInt64 := 60000
 
 inductive PowerScreenState where
@@ -628,10 +632,32 @@ def statusString (isQemuVirt : Bool) : BaseIO String := do
     " idleMode=" ++ Nat.repr mode.toNat ++
     " idle=" ++ idleModeName mode ++ "\n"
 
-/-- Safe timed 8-second MAX77779 CHGIN input-suspend battery-draw measurement.
-    Temporarily writes `suspendVal` to `addrChg` register `cnfgReg`, samples FG for 8s
-    in 1s USB-keep-alive slices, and ALWAYS unconditionally restores `orig` before returning. -/
-def measureBatteryDrawSuspended (isQemuVirt : Bool) (cnfgReg suspendVal : UInt64) : BaseIO String := do
+/-- Pure helper computing MAX77779 `CHG_CNFG_00` (`0xBC`) CHGIN-suspend value:
+    clears `MODE[3:0]` to `0x00` (`MAX77779_CHGR_MODE_ALL_OFF`) while preserving upper bits `[7:4]`. -/
+def chginSuspendVal (origCnfg00 : UInt64) : UInt64 :=
+  origCnfg00 &&& 0xF0
+
+/-- Pure signed-16 to biased unsigned (`+32768`) decoder (`-32768..+32767` -> `0..65535`).
+    Avoids `Int` runtime helpers (`lean_int_add`/`lean_int_ediv`) in bare-metal EL2. -/
+def s16ToBiased (v : UInt64) : UInt64 :=
+  (v &&& 0xFFFF) ^^^ 0x8000
+
+/-- Pure biased unsigned (`0..65535`) to signed-16 (`UInt64` low 16 bits) encoder. -/
+def biasedToS16 (b : UInt64) : UInt64 :=
+  (b &&& 0xFFFF) ^^^ 0x8000
+
+/-- Pure signed-16 integer mean from `(sumBiased, count)` using pure `UInt64` arithmetic. -/
+def meanBiased16 (sumBiased count : UInt64) : UInt64 :=
+  if count == 0 then 0
+  else biasedToS16 (sumBiased / count)
+
+/-- Safe timed MAX77779 CHGIN input-suspend battery-draw measurement.
+    Temporarily writes `suspendVal` to `addrChg` register `cnfgReg`, samples MAX77779 FG
+    `Current(0x1C)` & `AvgCurrent(0x1D)` for `durationMs` (clamped to `1500..10000` ms) using
+    `idleSleepMs` slices (preserving active CPU idle mode + USB keep-alive!), computes settled
+    mean battery draw after the first 1s buck-off transient, and ALWAYS unconditionally restores
+    `orig` before returning. -/
+def measureBatteryDrawSuspendedMs (isQemuVirt : Bool) (cnfgReg suspendVal durationMs : UInt64) : BaseIO String := do
   if isQemuVirt then
     return "BATT_DRAW qemu=1 skipped\n"
   if (← Hal.probeRd32 hsi2c6Base) == 0xDEADFA17 then
@@ -641,6 +667,11 @@ def measureBatteryDrawSuspended (isQemuVirt : Bool) (cnfgReg suspendVal : UInt64
     return "BATT_DRAW err=read_orig reg=" ++ fmtHex cnfgReg 2 ++ " raw=" ++ fmtHex origRaw 8 ++ "\n"
   let orig := origRaw &&& 0xFF
   let susp := suspendVal &&& 0xFF
+  let clampedMs :=
+    if durationMs < 1500 then 1500
+    else if durationMs > 10000 then 10000
+    else durationMs
+  let steps : Nat := (clampedMs / 500).toNat
   let wrRes ← hsi2c6WriteReg false addrChg cnfgReg susp
   let rbSusp ← hsi2c6ReadReg false addrChg cnfgReg false
   let suspOk := (wrRes &&& okBit) != 0 && (rbSusp &&& okBit) != 0 && (rbSusp &&& 0xFF) == susp
@@ -651,9 +682,15 @@ def measureBatteryDrawSuspended (isQemuVirt : Bool) (cnfgReg suspendVal : UInt64
   let mut lastD1 : UInt64 := 0
   let mut lastD2 : UInt64 := 0
   let mut samples : Nat := 0
+  let mut settledSumBiased : UInt64 := 0
+  let mut settledCnt : UInt64 := 0
+  let mut minCurBiased : UInt64 := 0xFFFF
+  let mut maxCurBiased : UInt64 := 0
   if suspOk then
-    for _ in [:8] do
-      Hal.delayMs 1000
+    for idx in [:steps] do
+      -- Use active CPU idle mode in 250ms slices so we measure TRUE idle draw (not busy-spin!)
+      idleSleepMs false 250
+      idleSleepMs false 250
       let rVcl ← hsi2c6ReadReg false addrFg regFgVCell true
       let rCur ← hsi2c6ReadReg false addrFg regFgCurrent true
       let rAvg ← hsi2c6ReadReg false addrFg regFgAvgCurrent true
@@ -661,7 +698,15 @@ def measureBatteryDrawSuspended (isQemuVirt : Bool) (cnfgReg suspendVal : UInt64
       let rD1 ← hsi2c6ReadReg false addrChg regChgDetails01 false
       let rD2 ← hsi2c6ReadReg false addrChg regChgDetails02 false
       if (rVcl &&& okBit) != 0 then lastVc := scaleVcellMv rVcl
-      if (rCur &&& okBit) != 0 then lastCur := scaleCurrMaSigned16 rCur
+      if (rCur &&& okBit) != 0 then
+        lastCur := scaleCurrMaSigned16 rCur
+        -- Skip first 2 ticks (1000ms) so CHGIN buck-off transient settles cleanly
+        if idx >= 2 then
+          let cb := s16ToBiased lastCur
+          settledSumBiased := settledSumBiased + cb
+          settledCnt := settledCnt + 1
+          if cb < minCurBiased then minCurBiased := cb
+          if cb > maxCurBiased then maxCurBiased := cb
       if (rAvg &&& okBit) != 0 then lastAvg := scaleCurrMaSigned16 rAvg
       if (rTmp &&& okBit) != 0 then lastTmp := scaleTempDeciCSigned16 rTmp
       if (rD1 &&& okBit) != 0 then lastD1 := rD1 &&& 0xFF
@@ -678,31 +723,62 @@ def measureBatteryDrawSuspended (isQemuVirt : Bool) (cnfgReg suspendVal : UInt64
       if restoredVal == orig then
         restoreOk := true
         break
+  let meanCur := if settledCnt > 0 then meanBiased16 settledSumBiased settledCnt else lastCur
+  let minCur := if settledCnt > 0 then biasedToS16 minCurBiased else lastCur
+  let maxCur := if settledCnt > 0 then biasedToS16 maxCurBiased else lastCur
+  let mode ← getIdleMode
+  let scSt ← getScreenState
   return "BATT_DRAW reg=" ++ fmtHex cnfgReg 2 ++
     " orig=" ++ fmtHex orig 2 ++
     " susp=" ++ fmtHex susp 2 ++
     " suspOk=" ++ (if suspOk then "1" else "0") ++
-    " wrRes=" ++ fmtHex wrRes 8 ++
-    " rbSusp=" ++ fmtHex (rbSusp &&& 0xFF) 2 ++
+    " ms=" ++ Nat.repr clampedMs.toNat ++
     " samples=" ++ Nat.repr samples ++
+    " screen=" ++ screenStateName scSt ++
+    " idle=" ++ idleModeName mode ++
     " vcell=" ++ Nat.repr lastVc.toNat ++ "mV" ++
+    " meanCurr=" ++ fmtSigned16 meanCur ++ "mA" ++
     " curr=" ++ fmtSigned16 lastCur ++ "mA" ++
+    " minCurr=" ++ fmtSigned16 minCur ++ "mA" ++
+    " maxCurr=" ++ fmtSigned16 maxCur ++ "mA" ++
     " avgCurr=" ++ fmtSigned16 lastAvg ++ "mA" ++
-    " pwr=" ++ fmtPowerMw lastVc (if lastAvg != 0 then lastAvg else lastCur) ++ "mW" ++
+    " pwr=" ++ fmtPowerMw lastVc meanCur ++ "mW" ++
     " temp01=" ++ fmtSigned16 lastTmp ++
     " d01=" ++ fmtHex lastD1 2 ++ " d02=" ++ fmtHex lastD2 2 ++
     " restored=" ++ fmtHex restoredVal 2 ++
     " restoreOk=" ++ (if restoreOk then "1" else "0") ++ "\n"
 
-/-- Probes MAX77779 charger configuration registers (`0xB0..0xC4`) read-only first,
-    then reports safe CHGIN suspend readiness without blindly writing unverified registers. -/
+/-- Backwards-compatible 8-second explicit-register CHGIN-suspend measurement. -/
+def measureBatteryDrawSuspended (isQemuVirt : Bool) (cnfgReg suspendVal : UInt64) : BaseIO String :=
+  measureBatteryDrawSuspendedMs isQemuVirt cnfgReg suspendVal 8000
+
+/-- Safe timed CHGIN-suspend true battery-draw measurement using verified Pixel 9 `MAX77779_CHG_CNFG_00` (`0xBC`).
+    Reads `orig` from `0xBC`, sets `MODE[3:0] = 0x00` (`ALL_OFF`), samples FG for `durationMs`
+    (default 4000ms) in `idleSleepMs` slices, and unconditionally restores `orig`. -/
+def measureBatteryDrawMs (isQemuVirt : Bool) (durationMs : UInt64 := 4000) : BaseIO String := do
+  if isQemuVirt then
+    return "BATT_DRAW qemu=1 skipped\n"
+  if (← Hal.probeRd32 hsi2c6Base) == 0xDEADFA17 then
+    return "BATT_DRAW err=i2c_fault\n"
+  let origRaw ← hsi2c6ReadReg false addrChg regChgCnfg00 false
+  if (origRaw &&& okBit) == 0 then
+    return "BATT_DRAW err=read_cnfg00 raw=" ++ fmtHex origRaw 8 ++ "\n"
+  let orig := origRaw &&& 0xFF
+  measureBatteryDrawSuspendedMs false regChgCnfg00 (chginSuspendVal orig) durationMs
+
+/-- Default 4-second live CHGIN-suspend true battery-draw measurement (suitable for console `'EU'`). -/
+def measureBatteryDrawLive (isQemuVirt : Bool) : BaseIO String :=
+  measureBatteryDrawMs isQemuVirt 4000
+
+/-- Probes MAX77779 charger configuration registers (`0xB0..0xC8`) read-only,
+    reporting CHGIN/FG state without writing any charger register. -/
 def measureBatteryDraw (isQemuVirt : Bool) : BaseIO String := do
   if isQemuVirt then
     return "BATT_DRAW qemu=1 skipped (no MAX77779)\n"
   if (← Hal.probeRd32 hsi2c6Base) == 0xDEADFA17 then
     return "BATT_DRAW err=i2c_fault\n"
   let mut dump := "BATT_DRAW probe chg(0x69):"
-  for off in [:21] do
+  for off in [:25] do
     let reg := 0xB0 + off.toUInt64
     let r ← hsi2c6ReadReg false addrChg reg false
     if (r &&& okBit) != 0 then
@@ -726,7 +802,7 @@ def measureBatteryDraw (isQemuVirt : Bool) : BaseIO String := do
     " pwr=" ++ fmtPowerMw vc (if avg != 0 then avg else cur) ++ "mW" ++
     " temp01=" ++ fmtSigned16 tmp ++
     " vbus=" ++ vbus ++
-    " suspend=probe_only(call measureBatteryDrawSuspended after verifying CNFG_00)\n"
+    " cnfg00=0xbc(ready)\n"
 
 def selfTestPower (scratchBase : UInt64) : BaseIO Bool := do
   let btnOk :=
@@ -758,8 +834,8 @@ def selfTestPower (scratchBase : UInt64) : BaseIO Bool := do
     Hal.isSmcAllowlisted psciSystemOffFid 0 0
   let inactOk :=
     let i0 : InactivityState := { screenState := .awake, lastActivityMs := 1000, autoSleepEnabled := true }
-    let (i1, ia1) := stepInactivityState i0 45999
-    let (i2, ia2) := stepInactivityState i1 46000
+    let (i1, ia1) := stepInactivityState i0 30999
+    let (i2, ia2) := stepInactivityState i1 31000
     let (i3, ia3) := stepInactivityState i2 60999
     let (i4, ia4) := stepInactivityState i3 61000
     let (i5, ia5) := stepInactivityState i0 90000
@@ -791,7 +867,13 @@ def selfTestPower (scratchBase : UInt64) : BaseIO Bool := do
     calcPowerMwSigned 4200 500 == (false, 2100) &&
     calcPowerMwSigned 4000 0 == (false, 0) &&
     fmtPowerMw 4000 0xFEE0 == "-1152" &&
-    fmtPowerMw 4200 500 == "+2100"
+    fmtPowerMw 4200 500 == "+2100" &&
+    chginSuspendVal 0x05 == 0x00 &&
+    chginSuspendVal 0xA5 == 0xA0 &&
+    s16ToBiased 0xFECE == 32462 &&
+    biasedToS16 32462 == 0xFECE &&
+    meanBiased16 (s16ToBiased 0xFED4 * 3) 3 == 0xFED4 &&
+    meanBiased16 (s16ToBiased 200 * 3) 3 == 200
   let t0 ← Hal.timeMs
   setIdleMode 1
   idleSleepMs true 5
@@ -800,8 +882,9 @@ def selfTestPower (scratchBase : UInt64) : BaseIO Bool := do
   let pStrT ← statusString true
   let pStrF ← statusString false
   let drawQ ← measureBatteryDraw true
+  let drawLiveQ ← measureBatteryDrawLive true
   let strOk := pStrT.startsWith "PWR bat=" && pStrF.startsWith "PWR bat=" &&
-    drawQ.startsWith "BATT_DRAW qemu=1"
+    drawQ.startsWith "BATT_DRAW qemu=1" && drawLiveQ.startsWith "BATT_DRAW qemu=1"
   let ok := btnOk && shortSleepOk && longOffOk && volOk && scaleOk &&
     inactOk && modeOk && mathOk && wfiSleepOk && strOk
   Console.puts scratchBase "QEMU Power/FG   : "

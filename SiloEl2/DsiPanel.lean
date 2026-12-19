@@ -1,15 +1,16 @@
 import SiloEl2.Hal
 import SiloEl2.Console
 
-/-! Pure Lean 4 Exynos DSIM0 (`0x19400000` / `zumapro` `cal_9865`) MIPI-DSI Panel Driver.
+/-! Pure Lean 4 Exynos DSIM0 (`0x19440000` / `zumapro` `cal_9865`) MIPI-DSI Panel Driver.
 
 - Strictly SError-safe MMIO via `Hal.probeRd32` / `Hal.probeWr32`.
-- Read-only probe checks both `0x19400000` (primary `zumapro` DSIM0) and `0x19440000`
-  (alternate `drmdsim` base) plus `DECON0` (`0x19470000`).
-- Guarded MIPI-DSI DCS packet TX with bounded `cntpct` timeout and safe abort:
+- Read-only probe checks `0x19440000` (live-verified `zumapro` `19440000.drmdsim.0`) first
+  with fallback to `0x19400000`, plus `DECON0` (`0x19470000`).
+- Guarded MIPI-DSI DCS packet TX with bounded `cntpct` timeout (80ms, pumping USB keepalive
+  every 4ms) and safe abort:
   * DCS `0x51` (`WRDISBV`) 12-bit big-endian long write (`0x39`) for brightness dimming
-  * DCS `0x28` (`DISPOFF`) + `0x10` (`SLPIN`) short writes (`0x05`) for panel sleep
-  * DCS `0x11` (`SLPOUT`) + `0x51` (restore) + `0x29` (`DISPON`) for clean wake
+  * DCS `0x28` (`DISPOFF`) + 20ms + `0x10` (`SLPIN`) short writes (`0x05`) for panel sleep
+  * DCS `0x11` (`SLPOUT`) + 120ms + `0x51` (restore) + `0x29` (`DISPON`) for clean wake
 - Runtime `setEnabled` toggle lets live benchmarks compare pure-black vs DSI-sleep.
 - Zero `ByteArray.extract` or `ByteArray ++` (bare-metal `ln_unikernel_rt.c` safe).
 -/
@@ -20,8 +21,8 @@ namespace DsiPanel
 
 /-! ## 1. Hardware Register Map (`cal_9845` / `cal_9865` `regs-dsim.h`) -/
 
-def dsim0Base    : UInt64 := 0x19400000
-def dsim0AltBase : UInt64 := 0x19440000
+def dsim0Base    : UInt64 := 0x19440000
+def dsim0AltBase : UInt64 := 0x19400000
 def decon0Base   : UInt64 := 0x19470000
 
 def regVersion    : UInt64 := 0x0000  -- DSIM_VERSION
@@ -34,6 +35,7 @@ def regIntSrc     : UInt64 := 0x0050  -- DSIM_INTSRC (W1C)
 def regIntMsk     : UInt64 := 0x0054  -- DSIM_INTMSK
 def regPktHdr     : UInt64 := 0x0058  -- DSIM_PKTHDR
 def regPayload    : UInt64 := 0x005C  -- DSIM_PAYLOAD
+def regFifoCtrl   : UInt64 := 0x0068  -- DSIM_FIFOCTRL
 def regFifoStatus : UInt64 := 0x011C  -- DSIM_FIFO_STATUS
 
 def deconRegCtl   : UInt64 := 0x0000
@@ -154,6 +156,15 @@ def isEnabled : BaseIO Bool :=
 def isSleeping : BaseIO Bool :=
   return (← dsiStateRef.get).sleeping
 
+/-- Returns current tracked panel brightness percentage (`0..100`). -/
+def getBrightnessPct : BaseIO UInt8 :=
+  return (← dsiStateRef.get).brightnessPct
+
+/-- Returns whether the panel is awake and dimmed below 100%. -/
+def isDimmed : BaseIO Bool := do
+  let st ← dsiStateRef.get
+  return !st.sleeping && st.brightnessPct < 100
+
 /-! ## 4. SError-Safe Probing & Guarded Packet TX -/
 
 private def recordErr (err : String) : BaseIO Unit := do
@@ -178,19 +189,46 @@ private def ensureProbed (isQemuVirt : Bool) : BaseIO DsiState := do
   dsiStateRef.set st'
   return st'
 
-private partial def pollIntSrcMask (addr : UInt64) (wantMask : UInt32) (t0 limit : UInt64) (fuel : UInt32) : BaseIO UInt8 := do
+private partial def pollIntSrcMask
+    (addr : UInt64) (wantMask : UInt32) (t0 limit sliceTicks : UInt64) (fuel : UInt32) : BaseIO UInt8 := do
   let v ← Hal.probeRd32 addr
   if v == probeFailVal then return 2
   if (v &&& wantMask) == wantMask then return 1
   if fuel == 0 then return 0
   let now ← Hal.cntpct
   if now - t0 >= limit then return 0
-  pollIntSrcMask addr wantMask t0 limit (fuel - 1)
+  if (fuel &&& 0x3FF) == 0 && sliceTicks > 0 then
+    Hal.pumpUsbKeepAliveIfDue sliceTicks
+  pollIntSrcMask addr wantMask t0 limit sliceTicks (fuel - 1)
+
+private partial def waitFifoSpace
+    (base : UInt64) (t0 limit sliceTicks : UInt64) (fuel : UInt32) : BaseIO UInt8 := do
+  let fifo ← Hal.probeRd32 (base + regFifoStatus)
+  if fifo == probeFailVal then return 2
+  let phRem := (fifo >>> 16) &&& 0x3F
+  let plRem := fifo &&& 0xFFFF
+  if phRem >= 4 && plRem >= 16 then return 1
+  if fuel == 0 then return 0
+  let now ← Hal.cntpct
+  if now - t0 >= limit then return 0
+  if (fuel &&& 0x3FF) == 0 && sliceTicks > 0 then
+    Hal.pumpUsbKeepAliveIfDue sliceTicks
+  waitFifoSpace base t0 limit sliceTicks (fuel - 1)
 
 private def txPacketGuarded (base : UInt64) (hdr : UInt32) (payload? : Option UInt32) (wantMask : UInt32) : BaseIO Bool := do
   let ver ← Hal.probeRd32 (base + regVersion)
   if !isValidDsimVersion ver then
     recordErr "bad_ver"
+    return false
+  let frq ← Hal.cntfrq
+  let sliceTicks : UInt64 := if frq > 0 then (frq * 4) / 1000 else 100000
+  let fifoLimit : UInt64 := if frq > 0 then (frq * 40) / 1000 else 1000000 -- 40 ms pre-TX FIFO space guard
+  let spRc ← waitFifoSpace base (← Hal.cntpct) fifoLimit sliceTicks 4000000
+  if spRc == 2 then
+    recordErr "fifo_se"
+    return false
+  if spRc == 0 then
+    recordErr "fifo_full"
     return false
   let int0 ← Hal.probeRd32 (base + regIntSrc)
   if int0 == probeFailVal then
@@ -211,10 +249,10 @@ private def txPacketGuarded (base : UInt64) (hdr : UInt32) (payload? : Option UI
     recordErr "ph_se"
     return false
   Hal.dmb
-  let frq ← Hal.cntfrq
   let t0 ← Hal.cntpct
-  let limit : UInt64 := if frq > 0 then frq / 200 else 125000 -- 5 ms timeout guard
-  let rc ← pollIntSrcMask (base + regIntSrc) wantMask t0 limit 200000
+  -- 80 ms timeout covers in-flight DECON0 TE-synced 1344x2992 RAMWR frame (~16-33ms) cleanly
+  let limit : UInt64 := if frq > 0 then (frq * 80) / 1000 else 2000000
+  let rc ← pollIntSrcMask (base + regIntSrc) wantMask t0 limit sliceTicks 8000000
   if rc == 2 then
     recordErr "poll_se"
     return false
@@ -240,7 +278,7 @@ private def sendLong3Cmd (base : UInt64) (hdr pl : UInt32) : BaseIO Bool :=
 
 /-! ## 5. Public Panel Control API -/
 
-/-- Read-only SError-safe probe of Exynos DSIM0 (`0x19400000` / `0x19440000`) and
+/-- Read-only SError-safe probe of Exynos DSIM0 (`0x19440000`, fallback `0x19400000`) and
     DECON0 (`0x19470000`) registers. Safe to invoke on any hardware state. -/
 def probeSummary : BaseIO String := do
   let a0 := dsim0Base
@@ -253,14 +291,25 @@ def probeSummary : BaseIO String := do
   let d0Int  ← Hal.probeRd32 (a0 + regIntSrc)
   let d0Msk  ← Hal.probeRd32 (a0 + regIntMsk)
   let d0Ph   ← Hal.probeRd32 (a0 + regPktHdr)
+  let d0Fc   ← Hal.probeRd32 (a0 + regFifoCtrl)
   let d0Fifo ← Hal.probeRd32 (a0 + regFifoStatus)
 
-  let a1 := dsim0AltBase
-  let d1Ver  ← Hal.probeRd32 (a1 + regVersion)
-  let d1Ls0  ← Hal.probeRd32 (a1 + regLinkStatus0)
-  let d1Int  ← Hal.probeRd32 (a1 + regIntSrc)
-  let d1Ph   ← Hal.probeRd32 (a1 + regPktHdr)
-  let d1Fifo ← Hal.probeRd32 (a1 + regFifoStatus)
+  let altSeg ←
+    if isValidDsimVersion d0Ver then
+      pure ""
+    else do
+      let a1 := dsim0AltBase
+      let d1Ver  ← Hal.probeRd32 (a1 + regVersion)
+      let d1Ls0  ← Hal.probeRd32 (a1 + regLinkStatus0)
+      let d1Int  ← Hal.probeRd32 (a1 + regIntSrc)
+      let d1Ph   ← Hal.probeRd32 (a1 + regPktHdr)
+      let d1Fifo ← Hal.probeRd32 (a1 + regFifoStatus)
+      pure (" | dsimAlt@" ++ hex64ShortStr a1 ++
+        " ver=" ++ hex32Str d1Ver ++
+        " ls0=" ++ hex32Str d1Ls0 ++
+        " int=" ++ hex32Str d1Int ++
+        " ph=" ++ hex32Str d1Ph ++
+        " fifo=" ++ hex32Str d1Fifo)
 
   let dcCtl  ← Hal.probeRd32 (decon0Base + deconRegCtl)
   let dcTrig ← Hal.probeRd32 (decon0Base + deconRegTrig)
@@ -277,13 +326,9 @@ def probeSummary : BaseIO String := do
     " int=" ++ hex32Str d0Int ++
     " msk=" ++ hex32Str d0Msk ++
     " ph=" ++ hex32Str d0Ph ++
+    " fc=" ++ hex32Str d0Fc ++
     " fifo=" ++ hex32Str d0Fifo ++
-    " | dsimAlt@" ++ hex64ShortStr a1 ++
-    " ver=" ++ hex32Str d1Ver ++
-    " ls0=" ++ hex32Str d1Ls0 ++
-    " int=" ++ hex32Str d1Int ++
-    " ph=" ++ hex32Str d1Ph ++
-    " fifo=" ++ hex32Str d1Fifo ++
+    altSeg ++
     " | decon0@" ++ hex64ShortStr decon0Base ++
     " ctl=" ++ hex32Str dcCtl ++
     " trig=" ++ hex32Str dcTrig ++
@@ -295,7 +340,7 @@ def probeSummary : BaseIO String := do
     " br=" ++ Nat.repr st.brightnessPct.toNat ++
     " tx=" ++ Nat.repr st.txCount.toNat ++
     " fail=" ++ Nat.repr st.failCount.toNat ++
-    " err=" ++ st.lastErr
+    " err=" ++ st.lastErr ++ "\n"
 
 /-- Sets panel OLED brightness (`0..100%`) via MIPI-DSI DCS `0x51` (`WRDISBV`).
     Safe no-op returning `false` when disabled, sleeping, or DSIM0 is unavailable. -/
@@ -349,13 +394,19 @@ def enterSleep (isQemuVirt : Bool) : BaseIO Bool := do
     return true
   if !st.ready || st.base == 0 then return false
   let okOff ← sendShortCmd st.base offHdr
-  if !okOff then return false
-  Hal.delayMs 2
+  if !okOff then
+    -- Safe abort: ensure DISPON is restored in case DISPOFF drained late
+    Hal.delayMs 20
+    let _ ← sendShortCmd st.base (encodeDcsShort0 dcsDispOn)
+    return false
+  -- Wait 1 frame (~20ms) so panel completes active scanout before DDIC booster sleep
+  Hal.delayMs 20
   let okSlp ← sendShortCmd st.base slpHdr
   if !okSlp then
     -- Safe abort: try restoring DISPON so the panel is never left stuck off
     let _ ← sendShortCmd st.base (encodeDcsShort0 dcsDispOn)
     return false
+  Hal.delayMs 10
   let st' ← dsiStateRef.get
   dsiStateRef.set {
     st' with
@@ -365,8 +416,9 @@ def enterSleep (isQemuVirt : Bool) : BaseIO Bool := do
   }
   return true
 
-/-- Exits MIPI-DSI panel sleep via DCS `0x11` (`SLPOUT`) + brightness restore (`0x51` 100%)
-    + `0x29` (`DISPON`). Clears `sleeping` even if DSI was disabled so wake never wedges. -/
+/-- Exits MIPI-DSI panel sleep via DCS `0x11` (`SLPOUT`) + 120ms DDIC booster settle +
+    brightness restore (`0x51` 100%) + `0x29` (`DISPON`). Clears `sleeping` even if DSI
+    was disabled so wake never wedges. -/
 def exitSleep (isQemuVirt : Bool) : BaseIO Bool := do
   let st ← ensureProbed isQemuVirt
   if !st.enabled then
@@ -394,11 +446,17 @@ def exitSleep (isQemuVirt : Bool) : BaseIO Bool := do
     return false
   let okOut ← sendShortCmd st.base outHdr
   if !okOut then
-    dsiStateRef.set { (← dsiStateRef.get) with sleeping := false }
-    return false
-  -- Allow DDIC charge pumps to stabilize (Hal.delayMs pumps USB keepalive)
-  Hal.delayMs 20
+    -- Retry SLPOUT once after brief settle so wake never leaves panel asleep
+    Hal.delayMs 20
+    let okOut2 ← sendShortCmd st.base outHdr
+    if !okOut2 then
+      dsiStateRef.set { (← dsiStateRef.get) with sleeping := false }
+      return false
+  -- MIPI DCS spec minimum tSLPOUT (120ms) for AMOLED DDIC charge pumps & oscillator
+  -- (Hal.delayMs pumps USB keepalive every 4ms so USB console stays alive)
+  Hal.delayMs 120
   let _ ← sendLong3Cmd st.base brHdr brPl
+  Hal.delayMs 2
   let okOn ← sendShortCmd st.base onHdr
   let st' ← dsiStateRef.get
   dsiStateRef.set {
@@ -408,6 +466,21 @@ def exitSleep (isQemuVirt : Bool) : BaseIO Bool := do
     savedPct := 100
   }
   return okOn
+
+/-- Ensures panel is visibly lit at 100% brightness when awake (handles dim-to-awake
+    and recovers `DISPON` if a prior sleep attempt recorded an error). -/
+def ensureDisplayOn (isQemuVirt : Bool) : BaseIO Bool := do
+  let st ← ensureProbed isQemuVirt
+  if !st.enabled then return false
+  if st.sleeping then
+    return ← exitSleep isQemuVirt
+  if isQemuVirt then
+    return ← setBrightness true 100
+  if !st.ready || st.base == 0 then return false
+  let okBr ← setBrightness false 100
+  if st.lastErr != "none" then
+    let _ ← sendShortCmd st.base (encodeDcsShort0 dcsDispOn)
+  return okBr
 
 /-- Concise privacy-safe runtime status string for USB telemetry (`'E'` / `'?'`). -/
 def statusString : BaseIO String := do
@@ -421,7 +494,7 @@ def statusString : BaseIO String := do
     " tx=" ++ Nat.repr st.txCount.toNat ++
     " fail=" ++ Nat.repr st.failCount.toNat ++
     " ver=" ++ hex32Str st.version ++
-    " err=" ++ st.lastErr
+    " err=" ++ st.lastErr ++ "\n"
 
 /-! ## 6. QEMU Self-Test -/
 
@@ -470,9 +543,15 @@ def selfTestDsiPanel (scratchBase : UInt64) : BaseIO Bool := do
   -- 5. Verify QEMU state-machine transitions & runtime toggle
   dsiStateRef.set {}
   let brDim ← setBrightness true 15
+  let isDim1 ← isDimmed
   let s1 ← dsiStateRef.get
-  let dimOk := brDim && s1.brightnessPct == 15 && !s1.sleeping && s1.lastPayload == 0x00660251
+  let dimOk := brDim && isDim1 && s1.brightnessPct == 15 && !s1.sleeping && s1.lastPayload == 0x00660251
 
+  let ensOk ← ensureDisplayOn true
+  let isDimAfter ← isDimmed
+  let undimOk := ensOk && !isDimAfter && (← getBrightnessPct) == 100
+
+  let _ ← setBrightness true 15
   let slpOk1 ← enterSleep true
   let slpDup ← enterSleep true
   let brWhileSlp ← setBrightness true 50
@@ -499,7 +578,7 @@ def selfTestDsiPanel (scratchBase : UInt64) : BaseIO Bool := do
   -- Restore clean state
   dsiStateRef.set { saved with enabled := true, sleeping := false, brightnessPct := 100 }
 
-  let ok := shortOk && scaleOk && longOk && verOk && dimOk && sleepOk && wakeOk && toggleOk && safeDisableOk
+  let ok := shortOk && scaleOk && longOk && verOk && dimOk && undimOk && sleepOk && wakeOk && toggleOk && safeDisableOk
   Console.puts scratchBase "QEMU DsiPanel   : "
   if ok then Console.println scratchBase "PASS (dcs/dbv12/ver-guard/fsm)"
   else Console.println scratchBase "FAIL"

@@ -158,6 +158,7 @@ structure ActiveSurface where
 
 initialize activeSurfaceRef : IO.Ref (Option ActiveSurface) ← IO.mkRef none
 initialize cameraPrivacyRef : IO.Ref Bool ← IO.mkRef false
+initialize dimmedRef        : IO.Ref Bool ← IO.mkRef false
 
 private def recordSurface (fbBase : UInt64) (w h stride : UInt32) (maxBytes : UInt64) : BaseIO Unit :=
   activeSurfaceRef.set (some { fbBase := fbBase, width := w, height := h, stride := stride, maxBytes := maxBytes })
@@ -221,9 +222,11 @@ private partial def pollDeconShdClear (t0 limit : UInt64) (fuel : UInt32) : Base
   pollDeconShdClear t0 limit (fuel - 1)
 
 /-- Triggers `DECON0 (0x19470000)` MIPI-DSI command-mode shadow register update so OLED panel
-    GRAM refreshes from `0xFAC00000` (exact `cal_9865/decon_reg.c` TE + SW fallback sequence). -/
+    GRAM refreshes from `0xFAC00000` (exact `cal_9865/decon_reg.c` TE + SW fallback sequence).
+    Skips triggering while the MIPI-DSI panel is in `SLPIN` so sleeping GRAM stays quiet. -/
 def deconTriggerUpdate (fbBase : UInt64) : BaseIO Unit := do
   if fbBase < 0x80000000 then return ()
+  if ← DsiPanel.isSleeping then return ()
   if (← Hal.probeRd32 (deconBase + 0x0050)) == 0xDEADFA17 then return ()
   Hal.wr32 (deconBase + 0x0050) 0x80003FFF
   Hal.dmb
@@ -385,28 +388,55 @@ def blankScreen (fb : @& Hal.FbSurface) : BaseIO Unit := do
   fillRect fb 0 0 fb.width fb.height colTrueBlack
   flushRows fb.fbBase fb.stride 0 fb.height
 
+/-- Returns whether the OLED panel is currently dimmed (30s inactivity dim state). -/
+def isDimmed : BaseIO Bool :=
+  dimmedRef.get
+
+/-- Sets OLED dim state via MIPI-DSI DCS `0x51` (`15%` dimmed / `100%` awake) on hardware.
+    Safe no-op on QEMU or when DSI panel control is disabled/unavailable. -/
+def setDimmed (fb : @& Hal.FbSurface) (dimmed : Bool) : BaseIO Unit := do
+  dimmedRef.set dimmed
+  if fb.fbBase < 0x80000000 then return ()
+  if dimmed then
+    let _ ← DsiPanel.setBrightness false 15
+  else if !(← DsiPanel.isSleeping) then
+    let _ ← DsiPanel.setBrightness false 100
+
+/-- Fast O(1) undim helper for `Core.lean` activity handlers (touch, buttons, alerts). -/
+def undimIfDimmed (fb : @& Hal.FbSurface) : BaseIO Unit := do
+  if ← dimmedRef.get then
+    setDimmed fb false
+
 /-- Dims the OLED panel via MIPI-DSI DCS `0x51` (15%) when on hardware and DSI is ready;
     safe no-op on QEMU or when DSI panel control is disabled/unavailable. -/
-def dimScreen (fb : @& Hal.FbSurface) : BaseIO Unit := do
-  if fb.fbBase < 0x80000000 then return ()
-  let _ ← DsiPanel.setBrightness false 15
+def dimScreen (fb : @& Hal.FbSurface) : BaseIO Unit :=
+  setDimmed fb true
 
 /-- Blanks OLED pixels to true black (`0xFF000000`) for low-power AMOLED screen sleep
     and enters MIPI-DSI panel sleep (DCS `0x28` DISPOFF + `0x10` SLPIN) when enabled on
-    hardware. Always preserves pure-black fallback so sleep/wake never wedges. -/
+    hardware. Waits one frame (~20ms) after `blankScreen` so DECON0's black-frame RAMWR
+    clears DSIM0 before DCS sleep commands are queued. Always preserves pure-black fallback
+    so sleep/wake never wedges. -/
 def sleepScreen (fb : @& Hal.FbSurface) : BaseIO Unit := do
+  dimmedRef.set false
   blankScreen fb
   if fb.fbBase >= 0x80000000 then
+    Hal.delayMs 20
     let _ ← DsiPanel.enterSleep false
 
-/-- Exits MIPI-DSI panel sleep (DCS `0x11` SLPOUT + `0x29` DISPON), restores brightness
-    to 100%, and triggers a `DECON0` update so screen wake never wedges. -/
+/-- Exits MIPI-DSI panel sleep (DCS `0x11` SLPOUT + 120ms + `0x51` 100% + `0x29` DISPON),
+    restores brightness to 100%, and triggers a `DECON0` update so screen wake never wedges. -/
 def wakeScreen (fb : @& Hal.FbSurface) : BaseIO Unit := do
+  dimmedRef.set false
   if fb.fbBase < 0x80000000 then return ()
   let wokeFromSleep ← DsiPanel.exitSleep false
   if !wokeFromSleep then
-    let _ ← DsiPanel.setBrightness false 100
+    let _ ← DsiPanel.ensureDisplayOn false
   deconTriggerUpdate fb.fbBase
+
+/-- Read-only SError-safe MIPI-DSI + DECON0 status probe (alias to `DsiPanel.probeSummary`). -/
+def probeDsiStatus : BaseIO String :=
+  DsiPanel.probeSummary
 
 /-- Draws the immutable EL2-trusted Beeper incoming message banner strictly inside `y in [0, trustedTopY)`. -/
 def drawBeeperNotifBar (fb : @& Hal.FbSurface) (_boardTag title preview : String) (unread : UInt8) : BaseIO Unit := do
@@ -660,7 +690,13 @@ def selfTestOled (fb : @& Hal.FbSurface) (guestBase scratchBase : UInt64) : Base
   let pEl1After ← readPixel fb 100 200
   let clipOk := (!denied) && accepted && (pBarAfter == colBarBg) && (pEl1After == colGreen)
 
-  let ok := barOk && pinDrawn && pinWiped && clipOk
+  setDimmed fb true
+  let d1 ← isDimmed
+  undimIfDimmed fb
+  let d2 ← isDimmed
+  let dimOk := d1 && (!d2)
+
+  let ok := barOk && pinDrawn && pinWiped && clipOk && dimOk
   Console.puts scratchBase "QEMU Oled       : "
   if ok then Console.println scratchBase "PASS (bar/pin-wipe/split-trust<176)"
   else Console.println scratchBase "FAIL"

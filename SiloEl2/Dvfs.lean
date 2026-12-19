@@ -751,9 +751,29 @@ def selfTestDvfs (scratchBase : UInt64) : BaseIO Bool := do
   let unverifiedNoop ← setProfile profIdle
   let noopOk := !unverifiedNoop
 
-  let ok := clampOk && hdrOk && chanOk && fvHdrOk && oppOk && badOppOk && packedOk && cmdOk && noopOk
+  -- 7. Live QEMU CPU-idle WFI timer self-test (verifies HCR_EL2.IMO=1 wake on GICv3, safe 0x10 fallback on GICv2)
+  let frq ← Hal.cntfrq
+  let wfiTicks := (frq * 5) / 1000
+  let wfiT0 ← Hal.timeMs
+  let wfiRc ← Hal.wfiTimerWait true wfiTicks
+  let wfiT1 ← Hal.timeMs
+  let wfiCnt ← Hal.gicv3DiagWord true 13
+  let wfiOk :=
+    if wfiRc == 0 then
+      wfiCnt > 0 && wfiT1 >= wfiT0 + 3
+    else
+      wfiRc == 0x10 -- GICv3 absent on GICv2 QEMU virt
+
+  let ok := clampOk && hdrOk && chanOk && fvHdrOk && oppOk && badOppOk && packedOk && cmdOk && noopOk && wfiOk
   Console.puts scratchBase "QEMU Dvfs       : "
-  Console.println scratchBase (if ok then "PASS (initdata/fvmap/clamp/guard)" else "FAIL")
+  if ok then
+    Console.puts scratchBase "PASS (initdata/fvmap/clamp/guard wfiRc="
+    Console.putDec scratchBase wfiRc
+    Console.puts scratchBase " wfiCnt="
+    Console.putDec scratchBase wfiCnt
+    Console.println scratchBase ")"
+  else
+    Console.println scratchBase "FAIL"
   return ok
 
 end Dvfs

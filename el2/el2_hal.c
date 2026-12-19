@@ -44,6 +44,12 @@ extern void     el2_write_cnthp_cval(uint64_t v);
 extern void     el2_spin_wait(uint64_t ticks);
 extern void     el2_wfet_wait(uint64_t ticks);
 extern void     el2_wfi_once(void);
+extern void     el2_wfit_once(uint64_t vct_deadline);
+extern uint64_t el2_read_hcr_el2(void);
+extern void     el2_write_hcr_el2(uint64_t v);
+extern uint64_t el2_read_daif(void);
+extern void     el2_write_daif(uint64_t v);
+extern uint64_t el2_read_cntvct(void);
 
 /* Pure-Lean EL2 entrypoints (compiled from SiloEl2.Core via Lake) */
 extern lean_object * initialize_silo_SiloEl2_Core(uint8_t builtin);
@@ -282,6 +288,9 @@ struct gic_timer_save {
     uint64_t orig_pmr;
     uint64_t orig_igrp1;
     uint64_t orig_cnthp_ctl;
+    uint64_t orig_hcr_el2;
+    uint64_t orig_daif;
+    uint32_t hcr_modified;
 };
 
 static uint64_t el2_gic_find_self_gicr(uint64_t gicr_start) {
@@ -339,6 +348,9 @@ static uint64_t el2_gic_timer_prepare(uint8_t is_qemu, struct gic_timer_save * s
     s->sgi_base = 0ULL;
     s->gicd_modified = 0u;
     s->igmod_valid = 0u;
+    s->hcr_modified = 0u;
+    s->orig_hcr_el2 = 0ULL;
+    s->orig_daif = 0ULL;
 
     uint32_t gicd_ctlr = el2_probe_read32(s->gicd_base + 0x0000ULL);
     if (gicd_ctlr == PROBE_FAULT) return 0x12ULL;
@@ -407,6 +419,16 @@ static uint64_t el2_gic_timer_prepare(uint8_t is_qemu, struct gic_timer_save * s
     }
     el2_write_icc_pmr_el1(0xFFULL);
     el2_write_icc_igrpen1_el1(1ULL);
+    /* Architecturally at Non-Secure EL2, physical Group 1 NS IRQs only wake EL2 WFI
+     * when targeted to EL2 (HCR_EL2.IMO == 1). Keep DAIF.I/F masked so WFI wakes cleanly
+     * to the next instruction without jumping into el2_unexpected_irq! */
+    s->orig_daif = el2_read_daif();
+    el2_write_daif(s->orig_daif | 0xC0ULL); /* mask I (bit 7) + F (bit 6) */
+    s->orig_hcr_el2 = el2_read_hcr_el2();
+    if ((s->orig_hcr_el2 & (1ULL << 4)) == 0ULL) {
+        el2_write_hcr_el2(s->orig_hcr_el2 | (1ULL << 4)); /* HCR_EL2.IMO = 1 */
+        s->hcr_modified = 1u;
+    }
     __asm__ __volatile__("dsb sy\n isb" ::: "memory");
 
     /* One-time hardware self-check: verify CNTHP_EL2 PPI 26 reaches ICC_HPPIR1_EL1
@@ -460,6 +482,12 @@ static void el2_gic_timer_restore(const struct gic_timer_save * s) {
     }
     el2_write_icc_igrpen1_el1(s->orig_igrp1);
     el2_write_icc_pmr_el1(s->orig_pmr);
+    if (s->hcr_modified) {
+        el2_write_hcr_el2(s->orig_hcr_el2);
+    }
+    if (s->orig_daif != 0ULL) {
+        el2_write_daif(s->orig_daif);
+    }
     if (s->gicd_modified) {
         (void)el2_probe_write32(s->gicd_base + 0x0000ULL, s->orig_gicd_ctlr);
     }
@@ -474,14 +502,28 @@ LEAN_EXPORT uint64_t el2_hal_wfi_timer_wait(uint8_t is_qemu, uint64_t ticks) {
         if (sv.sgi_base != 0ULL) el2_gic_timer_restore(&sv);
         return rc;
     }
+    uint32_t has_wfxt = ((el2_read_isar2() & 0xFULL) >= 2ULL) ? 1u : 0u;
+    uint64_t margin = el2_hal_cntfrq() / 100ULL; /* 10ms WFIT safety backstop beyond CNTHP deadline */
+    if (margin == 0ULL) margin = 245760ULL;
     uint64_t start = el2_hal_cntpct();
     uint64_t deadline = start + ticks;
     for (uint32_t tries = 0u; tries < 16u; tries++) {
         uint64_t now = el2_hal_cntpct();
         if (now - start >= ticks) break;
+        uint64_t rem = ticks - (now - start);
         el2_write_cnthp_cval(deadline);
         el2_write_cnthp_ctl(1ULL);
-        el2_wfi_once();
+        if (has_wfxt != 0u) {
+            uint64_t vnow = el2_read_cntvct();
+            uint64_t vdl = vnow + rem + margin;
+            if (vdl >= vnow) {
+                el2_wfit_once(vdl);
+            } else {
+                el2_wfi_once();
+            }
+        } else {
+            el2_wfi_once();
+        }
         el2_write_cnthp_ctl(0ULL);
         (void)el2_probe_write32(sv.sgi_base + 0x0280ULL, GIC_PPI_MASK);
         g_wfi_count++;

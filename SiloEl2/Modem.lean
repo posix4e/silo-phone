@@ -1546,23 +1546,32 @@ private def hexNibByte (b : UInt8) : Option UInt8 :=
   else if b >= 97 && b <= 102 then some (b - 87)
   else none
 
-private def readVendorCarrierSha (ufsArena : @& Hal.UfsDmaArena) : BaseIO ByteArray := do
+private def readVendorCarrierSha (ufsArena : @& Hal.UfsDmaArena) : BaseIO (ByteArray × String × String) := do
   let empty := ByteArray.emptyWithCapacity 0
-  let some (sup0, _) ← Ufs.findGptPartition false ufsArena "super" | return empty
-  let some (va0, _) ← Ufs.lpFindPartition false ufsArena sup0 "vendor_a" | return empty
-  if !(← Ext4.readPartitionBlock false ufsArena 0 va0 0 modemExt4WorkPa) then return empty
+  let some (sup0, _) ← Ufs.findGptPartition false ufsArena "super" | return (empty, "no_super", "")
+  let some (va0, _) ← Ufs.lpFindPartition false ufsArena sup0 "vendor_a" | return (empty, "no_vendor_a", "")
+  if !(← Ext4.readPartitionBlock false ufsArena 0 va0 0 modemExt4WorkPa) then return (empty, "rd_err", "")
   let sbVa ← Ext4.parseSuperInfo modemExt4WorkPa
-  if !sbVa.isValid then return empty
-  let some (_, fIno) ← Ext4.resolvePathInode false ufsArena 0 va0 "firmware/carrierconfig/cfg.sha2" modemExt4WorkPa | return empty
-  let n ← Ext4.readFileRange false ufsArena 0 va0 sbVa fIno 0 128 modemStageBufPa modemExt4WorkPa
-  let bs ← Hal.readBytes modemStageBufPa n.toUInt32
+  if !sbVa.isValid then return (empty, "bad_sb", "")
+  let mList ← Ext4.listDirSummary false ufsArena 0 va0 modemExt4WorkPa "firmware/carrierconfig/manifests" 8 ""
+  let some (_, fIno) ← Ext4.resolvePathInode false ufsArena 0 va0 "firmware/carrierconfig/cfg.sha2" modemExt4WorkPa
+    | return (empty, "no_cfg_sha2", mList)
+  let n ← Ext4.readFileRange false ufsArena 0 va0 sbVa fIno 0 128 rfCfgGzPa modemExt4WorkPa
+  let bs ← Hal.readBytes rfCfgGzPa n.toUInt32
+  let mut ascii := ByteArray.emptyWithCapacity 80
+  for i in [:bs.size] do
+    if ascii.size >= 80 then break
+    let b := bs.get! i
+    if b == 10 || b == 13 || b == 0 then break
+    if b >= 32 && b < 127 then ascii := ascii.push b
+  let rawTxt := match String.fromUTF8? ascii with | some s => s | none => ""
   let mut out := ByteArray.emptyWithCapacity 32
   let mut i : Nat := 0
   while i + 1 < bs.size && out.size < 32 do
     match hexNibByte (bs.get! i), hexNibByte (bs.get! (i + 1)) with
     | some hi, some lo => out := out.push ((hi <<< 4) ||| lo); i := i + 2
     | _, _ => break
-  return out
+  return (out, rawTxt, mList)
 
 private def payCarrierManifestFi (hash : @& ByteArray := ByteArray.emptyWithCapacity 0) : ByteArray := Id.run do
   let mut b := ByteArray.emptyWithCapacity 520
@@ -1799,8 +1808,10 @@ private def logReg20Snap (logStep : String → BaseIO Unit) (dataCh : UInt8) (to
       else "rc=" ++ Nat.repr opRc.toNat ++ "/sz=" ++ Nat.repr p.size
     | none => "rc=" ++ Nat.repr opRc.toNat
   let dcSz := match dcPay with | some p => p.size | none => 0
+  let rawDiag ← dumpRawRxqSafe
   logStep ("[CELL] on_reg20 sim=" ++ simTagStr smRc smPay ++ " cs=" ++ csTag ++
     " op=" ++ opTag ++ " dcl=" ++ Nat.repr dcRc.toNat ++ "/" ++ Nat.repr dcSz)
+  logStep ("[CELL] on_reg20_raw " ++ rawDiag)
 
 private partial def pollAttachLoop (logStep : String → BaseIO Unit) (dataCh : UInt8) (tokBase : UInt32) (pollsLeft : Nat)
     (lastReg lastRej lastRat : UInt8) : BaseIO (UInt8 × UInt8 × UInt8) := do
@@ -1876,7 +1887,8 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
   let (r1_6, _) ← sitStep exynosFmtCh1 sitSetMobileData 0x0417 (ByteArray.mk #[1, 1]) 5000
   let (rpRc, _) ← sitStep exynosFmtCh1 sitSetRadioPower 0x0418 (ByteArray.mk #[2, 0, 0, 0, 0, 0]) 25000
   let (sgcRc, _) ← sitStep exynosFmtCh1 sitOemSetSgcVal 0x0419 ("01".toUTF8) 10000
-  let (ccRc, ccPay) ← sitStep exynosFmtCh1 sitOemSetCarrierCfg 0x041A (payCarrierManifestFi (ByteArray.emptyWithCapacity 0)) 10000
+  let ccHash ← carrierShaRef.get
+  let (ccRc, ccPay) ← sitStep exynosFmtCh1 sitOemSetCarrierCfg 0x041A (payCarrierManifestFi ccHash) 10000
   let s4601a ← fmtDrainInd 400 400
   let s4601b ← fmtDrainInd 400 400
   let s4601c ← fmtDrainInd 400 400
@@ -1892,7 +1904,7 @@ private def sitBringUpKomodo (logStep : String → BaseIO Unit) (rfRawSz : UInt3
       "1(" ++ Nat.repr (1900 + y.toNat) ++ "-" ++ Nat.repr (m.toNat + 1) ++ "-" ++ Nat.repr d.toNat ++
       "_" ++ Nat.repr h.toNat ++ ":" ++ Nat.repr mi.toNat ++ ":" ++ Nat.repr s.toNat ++ ")"
     | none => "0"
-  logStep ("[CELL] cc rtc=" ++ rtcTag ++ " cc_sha=20(fi) r0=" ++ r0Tag ++ " r1=" ++ r1Tag ++ " m=" ++ Nat.repr ccHead ++ " 4601=" ++ (if seen4601 then "1" else "0") ++ "/" ++ Nat.repr (← seen4601MaskRef.get).toNat ++ " cpSt=" ++ Console.hex64Str ccCpSt.toUInt64 ++ " gpa5=" ++ Nat.repr ccGpa5.toNat)
+  logStep ("[CELL] cc rtc=" ++ rtcTag ++ " cc_sha=" ++ Nat.repr ccHash.size ++ " r0=" ++ r0Tag ++ " r1=" ++ r1Tag ++ " m=" ++ Nat.repr ccHead ++ " 4601=" ++ (if seen4601 then "1" else "0") ++ "/" ++ Nat.repr (← seen4601MaskRef.get).toNat ++ " cpSt=" ++ Console.hex64Str ccCpSt.toUInt64 ++ " gpa5=" ++ Nat.repr ccGpa5.toNat)
   -- 8. Allowed Network Type (`0x00000080` LTE) + Auto Network Mode (`0x0704`), avoiding SIM churn if carrier info already arrived
   let (ntwRc, _) ← sitStep exynosFmtCh1 sitSetAllowedNtw 0x041B (payLe32 0x00000080) 6000
   let (nwAutoRc, _) ← sitStep exynosFmtCh1 0x0704 0x041C (ByteArray.emptyWithCapacity 0) 10000
@@ -2301,8 +2313,9 @@ private def bringUpKomodoLte (ufsArena : @& Hal.UfsDmaArena) (modemALba0 : UInt6
     " nvBlks=" ++ Nat.repr nbN ++ "/" ++ Nat.repr tbN ++ "," ++
     Nat.repr nbP ++ "/" ++ Nat.repr tbP ++ "," ++
     Nat.repr nbR ++ "/" ++ Nat.repr tbR)
-  carrierShaRef.set (ByteArray.emptyWithCapacity 0)
-  logStep "[CELL] cc_sha=20(fi)"
+  let (vSha, vRaw, mList) ← readVendorCarrierSha ufsArena
+  carrierShaRef.set vSha
+  logStep ("[CELL] cc_sha=" ++ Nat.repr vSha.size ++ " raw=" ++ vRaw ++ " manifests=[" ++ mList ++ "]")
   -- 4. Pre-load modem.bin inode & stream UDL stages [1..10, 15]
   if (← Ext4.prepareInodeFast false ufsArena 0 modemALba0 sb binIno modemExt4WorkPa).isNone then
     return (3, simEseReady, {}, "udl=no_bin_inode")

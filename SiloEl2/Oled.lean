@@ -1,5 +1,6 @@
 import SiloEl2.Hal
 import SiloEl2.Console
+import SiloEl2.DsiPanel
 
 /-! Pure Lean 4 Pixel 10a (`stallion`) / QEMU OLED Driver & Split-Trust Compositor.
 
@@ -384,9 +385,28 @@ def blankScreen (fb : @& Hal.FbSurface) : BaseIO Unit := do
   fillRect fb 0 0 fb.width fb.height colTrueBlack
   flushRows fb.fbBase fb.stride 0 fb.height
 
-/-- Blanks OLED pixels to true black (`0xFF000000`) for low-power AMOLED screen sleep. -/
-def sleepScreen (fb : @& Hal.FbSurface) : BaseIO Unit :=
+/-- Dims the OLED panel via MIPI-DSI DCS `0x51` (15%) when on hardware and DSI is ready;
+    safe no-op on QEMU or when DSI panel control is disabled/unavailable. -/
+def dimScreen (fb : @& Hal.FbSurface) : BaseIO Unit := do
+  if fb.fbBase < 0x80000000 then return ()
+  let _ ← DsiPanel.setBrightness false 15
+
+/-- Blanks OLED pixels to true black (`0xFF000000`) for low-power AMOLED screen sleep
+    and enters MIPI-DSI panel sleep (DCS `0x28` DISPOFF + `0x10` SLPIN) when enabled on
+    hardware. Always preserves pure-black fallback so sleep/wake never wedges. -/
+def sleepScreen (fb : @& Hal.FbSurface) : BaseIO Unit := do
   blankScreen fb
+  if fb.fbBase >= 0x80000000 then
+    let _ ← DsiPanel.enterSleep false
+
+/-- Exits MIPI-DSI panel sleep (DCS `0x11` SLPOUT + `0x29` DISPON), restores brightness
+    to 100%, and triggers a `DECON0` update so screen wake never wedges. -/
+def wakeScreen (fb : @& Hal.FbSurface) : BaseIO Unit := do
+  if fb.fbBase < 0x80000000 then return ()
+  let wokeFromSleep ← DsiPanel.exitSleep false
+  if !wokeFromSleep then
+    let _ ← DsiPanel.setBrightness false 100
+  deconTriggerUpdate fb.fbBase
 
 /-- Draws the immutable EL2-trusted Beeper incoming message banner strictly inside `y in [0, trustedTopY)`. -/
 def drawBeeperNotifBar (fb : @& Hal.FbSurface) (_boardTag title preview : String) (unread : UInt8) : BaseIO Unit := do

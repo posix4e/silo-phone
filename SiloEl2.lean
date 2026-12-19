@@ -2,8 +2,10 @@ import SiloEl2.Hal
 import SiloEl2.Fdt
 import SiloEl2.Console
 import SiloEl2.Power
+import SiloEl2.DsiPanel
 import SiloEl2.Oled
 import SiloEl2.Touch
+import SiloEl2.Dvfs
 import SiloEl2.Usb
 import SiloEl2.Ufs
 import SiloEl2.Ext4

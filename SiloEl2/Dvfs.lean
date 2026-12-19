@@ -40,10 +40,6 @@ def domKindCl0   : UInt8 := 0
 def domKindMif   : UInt8 := 1
 def domKindInt   : UInt8 := 2
 def domKindDsu   : UInt8 := 3
-def domKindCl1   : UInt8 := 4
-def domKindCl2   : UInt8 := 5
-def domKindBci   : UInt8 := 6
-def domKindTpu   : UInt8 := 7
 def domKindOther : UInt8 := 255
 
 -- Profile constants: 0=perf, 1=balanced, 2=idle, 3=sleep
@@ -160,10 +156,6 @@ def domainLabel (dom : DvfsDomain) : String :=
   else if dom.kind == domKindMif then "MIF"
   else if dom.kind == domKindInt then "INT"
   else if dom.kind == domKindDsu then "DSU"
-  else if dom.kind == domKindCl1 then "CL1"
-  else if dom.kind == domKindCl2 then "CL2"
-  else if dom.kind == domKindBci then "BCI"
-  else if dom.kind == domKindTpu then "TPU"
   else "D" ++ Nat.repr dom.domainId.toNat
 
 /-! ## 2. Pure ACPM `initdata`, IPC Channel & `fvmap` Parsers -/
@@ -296,12 +288,12 @@ private def findPrevMaxKhz : List DvfsDomain → UInt32 → UInt32
   | [], _ => 0
   | d :: rest, target => if d.domainId == target then d.maxKhz else findPrevMaxKhz rest target
 
-/-- Builds live-verified Tensor G4 (`zumapro`) DVFS domain descriptors when read-only
-    `ACPM_DVFS_FREQ_GET` positively matches the Tensor G4 signature (`d0=MIF`, `d1=INT`,
-    `d2=CL0`, `d5=DSU`). Preserves previously observed `maxKhz` across `EI` re-init calls
-    even if invoked while scaled down in `sleep` (`d2=400MHz`, `d5=450MHz`).
-    Scales only CPU/coherency/unused-TPU domains (`CL0`, `DSU`, `CL1`, `CL2`, `BCI`, `TPU`)
-    and leaves `MIF`/`INT`/`DISP`/`G3D` strictly untouched for zero DMA/OLED risk. -/
+/-- Builds strictly live-verified Tensor G4 (`zumapro`) `CL0` (`d2`) + `DSU` (`d5`) DVFS
+    descriptors when read-only `ACPM_DVFS_FREQ_GET` positively matches the Tensor G4 signature
+    (`d0=MIF`, `d1=INT`, `d2=CL0`, `d5=DSU`). Preserves previously observed `maxKhz` across
+    `EI` re-init calls even if invoked while scaled down in `sleep` (`d2=400MHz`, `d5=450MHz`).
+    NEVER writes powered-off `CL1`/`CL2` (scaling offline `CL2` `d4` stalls APM `ch0`) or
+    `MIF`/`INT`/`BCI`/`G3D`/`DISP`/`TPU`. -/
 def buildVerifiedLiveDomains (rates : List (UInt32 × UInt32)) (prevDoms : List DvfsDomain := []) : List DvfsDomain :=
   match findRateById rates 0, findRateById rates 1, findRateById rates 2, findRateById rates 5 with
   | some mifCur, some intCur, some cl0Cur, some dsuCur =>
@@ -311,7 +303,7 @@ def buildVerifiedLiveDomains (rates : List (UInt32 × UInt32)) (prevDoms : List 
       cl0Cur >= 300000 && cl0Cur <= 2500000 &&
       dsuCur >= 300000 && dsuCur <= 2200000
     if !sigOk then []
-    else Id.run do
+    else
       let maxOf (did cur : UInt32) : UInt32 :=
         let pm := findPrevMaxKhz prevDoms did
         if pm > cur then pm else cur
@@ -321,41 +313,10 @@ def buildVerifiedLiveDomains (rates : List (UInt32 × UInt32)) (prevDoms : List 
       let dsuMid := if dsuMax > 900000  then 900000  else dsuMax
       let cl0Idl := if cl0Max > 700000  then 700000  else cl0Max
       let dsuIdl := if dsuMax > 610000  then 610000  else dsuMax
-      let mut doms : List DvfsDomain := [
-        { domainId := 2, kind := domKindCl0, numLevels := 4, tablePa := 0
+      [ { domainId := 2, kind := domKindCl0, numLevels := 4, tablePa := 0
           minKhz := 400000, idleKhz := cl0Idl, midKhz := cl0Mid, maxKhz := cl0Max, lastKhz := cl0Cur },
         { domainId := 5, kind := domKindDsu, numLevels := 4, tablePa := 0
-          minKhz := 450000, idleKhz := dsuIdl, midKhz := dsuMid, maxKhz := dsuMax, lastKhz := dsuCur }
-      ]
-      if let some cl1Cur := findRateById rates 3 then
-        if cl1Cur >= 300000 && cl1Cur <= 3000000 then
-          let m := maxOf 3 cl1Cur
-          let mid := if m > 800000 then 800000 else m
-          let idl := if m > 500000 then 500000 else m
-          doms := doms ++ [{ domainId := 3, kind := domKindCl1, numLevels := 4, tablePa := 0
-                             minKhz := 350000, idleKhz := idl, midKhz := mid, maxKhz := m, lastKhz := cl1Cur }]
-      if let some cl2Cur := findRateById rates 4 then
-        if cl2Cur >= 300000 && cl2Cur <= 3500000 then
-          let m := maxOf 4 cl2Cur
-          let mid := if m > 800000 then 800000 else m
-          let idl := if m > 500000 then 500000 else m
-          doms := doms ++ [{ domainId := 4, kind := domKindCl2, numLevels := 4, tablePa := 0
-                             minKhz := 350000, idleKhz := idl, midKhz := mid, maxKhz := m, lastKhz := cl2Cur }]
-      if let some bciCur := findRateById rates 6 then
-        if bciCur >= 200000 && bciCur <= 2000000 then
-          let m := maxOf 6 bciCur
-          let mid := if m > 600000 then 600000 else m
-          let idl := if m > 450000 then 450000 else m
-          doms := doms ++ [{ domainId := 6, kind := domKindBci, numLevels := 4, tablePa := 0
-                             minKhz := 300000, idleKhz := idl, midKhz := mid, maxKhz := m, lastKhz := bciCur }]
-      if let some tpuCur := findRateById rates 9 then
-        if tpuCur >= 150000 && tpuCur <= 2000000 then
-          let m := maxOf 9 tpuCur
-          let mid := if m > 500000 then 500000 else m
-          let idl := if m > 250000 then 250000 else m
-          doms := doms ++ [{ domainId := 9, kind := domKindTpu, numLevels := 4, tablePa := 0
-                             minKhz := 200000, idleKhz := idl, midKhz := mid, maxKhz := m, lastKhz := tpuCur }]
-      return doms
+          minKhz := 450000, idleKhz := dsuIdl, midKhz := dsuMid, maxKhz := dsuMax, lastKhz := dsuCur } ]
   | _, _, _, _ => []
 
 /-- Packs an `exynos-acpm-dvfs` IPC `FREQ_REQ` / `FREQ_GET` command word pair. -/
@@ -876,17 +837,13 @@ def selfTestDvfs (scratchBase : UInt64) : BaseIO Bool := do
     [(0, 200000), (1, 150000), (2, 400000), (3, 350000), (4, 350000), (5, 450000), (6, 300000), (9, 200000)]
   let reinitDoms := buildVerifiedLiveDomains reinitRates liveDoms
   let liveDomOk :=
-    liveDoms.length == 6 && reinitDoms.length == 6 &&
+    liveDoms.length == 2 && reinitDoms.length == 2 &&
     (match liveDoms, reinitDoms with
-     | dCl0 :: dDsu :: dCl1 :: dCl2 :: dBci :: dTpu :: [], rCl0 :: rDsu :: _ =>
+     | [dCl0, dDsu], [rCl0, rDsu] =>
        dCl0.domainId == 2 && domainLabel dCl0 == "CL0" &&
-       selectOppFreq dCl0 profPerf == 1328000 && selectOppFreq dCl0 profSleep == 400000 &&
+       selectOppFreq dCl0 profPerf == 1328000 && selectOppFreq dCl0 profIdle == 700000 && selectOppFreq dCl0 profSleep == 400000 &&
        dDsu.domainId == 5 && domainLabel dDsu == "DSU" &&
-       selectOppFreq dDsu profPerf == 1197000 && selectOppFreq dDsu profSleep == 450000 &&
-       dCl1.domainId == 3 && selectOppFreq dCl1 profSleep == 350000 &&
-       dCl2.domainId == 4 && selectOppFreq dCl2 profSleep == 350000 &&
-       dBci.domainId == 6 && selectOppFreq dBci profSleep == 300000 &&
-       dTpu.domainId == 9 && selectOppFreq dTpu profSleep == 200000 &&
+       selectOppFreq dDsu profPerf == 1197000 && selectOppFreq dDsu profIdle == 610000 && selectOppFreq dDsu profSleep == 450000 &&
        -- Re-running EI while scaled down preserves boot maxKhz!
        rCl0.maxKhz == 1328000 && rCl0.lastKhz == 400000 &&
        rDsu.maxKhz == 1197000 && rDsu.lastKhz == 450000 &&

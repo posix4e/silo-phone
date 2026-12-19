@@ -259,6 +259,7 @@ LEAN_EXPORT lean_object * el2_hal_wfet_wait(uint64_t t) { el2_wfet_wait(t); retu
 #define PSCI_SUSPEND_ID  0xC4000001ULL
 
 static int32_t  g_wfi_verified = 0;       /* 0=untested, 1=verified, -1=unavailable */
+static uint32_t g_wfi_need_gicd_en = 0u;  /* 1 only if GICD EnableGrp1A needed for PPI 26 */
 static uint64_t g_wfi_count = 0ULL;
 static uint64_t g_wfi_last_diag = 0ULL;
 static uint64_t g_psci_count = 0ULL;
@@ -284,10 +285,11 @@ struct gic_timer_save {
 };
 
 static uint64_t el2_gic_find_self_gicr(uint64_t gicr_start) {
+    if (g_gicr_found_pa != 0ULL) return g_gicr_found_pa;
     uint64_t mpidr = el2_read_mpidr_el1();
     uint32_t my_aff = (uint32_t)((mpidr & 0x00FFFFFFULL) | ((mpidr >> 8) & 0xFF000000ULL));
+    uint64_t base = gicr_start;
     for (uint32_t i = 0u; i < 16u; i++) {
-        uint64_t base = gicr_start + ((uint64_t)i * GICR_STRIDE);
         uint32_t pidr2 = el2_probe_read32(base + 0xFFE8ULL);
         if (pidr2 == PROBE_FAULT) return 0ULL;
         uint32_t arch = (pidr2 >> 4) & 0xFu;
@@ -300,8 +302,34 @@ static uint64_t el2_gic_find_self_gicr(uint64_t gicr_start) {
             return base;
         }
         if ((typer_lo & (1u << 4)) != 0u) break; /* Last bit */
+        base += ((typer_lo & (1u << 1)) != 0u) ? 0x00040000ULL : GICR_STRIDE; /* VLPIS -> 256 KiB */
     }
     return 0ULL;
+}
+
+static uint32_t el2_gic_cnthp_selfcheck(const struct gic_timer_save * s, uint32_t * out_istat, uint32_t * out_ispend) {
+    uint64_t now = el2_hal_cntpct();
+    el2_write_cnthp_cval(now + 1ULL);
+    el2_write_cnthp_ctl(1ULL);
+    __asm__ __volatile__("dsb sy\n isb" ::: "memory");
+    uint32_t istat = 0u;
+    for (uint32_t i = 0u; i < 4096u; i++) {
+        if ((el2_read_cnthp_ctl() & 4ULL) != 0ULL) { istat = 1u; break; }
+    }
+    uint32_t hppir = 0x3FFu;
+    uint32_t ispend = 0u;
+    if (istat) {
+        for (uint32_t i = 0u; i < 512u; i++) {
+            hppir = (uint32_t)(el2_read_icc_hppir1_el1() & 0xFFFFFFULL);
+            ispend = el2_probe_read32(s->sgi_base + 0x0200ULL);
+            if (hppir == GIC_PPI_CNTHP) break;
+        }
+    }
+    el2_write_cnthp_ctl(0ULL);
+    (void)el2_probe_write32(s->sgi_base + 0x0280ULL, GIC_PPI_MASK);
+    *out_istat = istat;
+    *out_ispend = ispend;
+    return hppir;
 }
 
 static uint64_t el2_gic_timer_prepare(uint8_t is_qemu, struct gic_timer_save * s) {
@@ -354,18 +382,25 @@ static uint64_t el2_gic_timer_prepare(uint8_t is_qemu, struct gic_timer_save * s
     }
 
     el2_write_cnthp_ctl(0ULL);
-    /* Configure PPI 26 as Non-secure Group 1, priority 0x40, enabled */
+    /* Mask stale ABL PPIs/SGIs (e.g. PPI 30 CNTP_EL0 left pending at priority 0x00)
+     * during our sleep window so ONLY PPI 26 (CNTHP_EL2) can wake WFI/PSCI! */
+    uint32_t other_en = s->orig_isen0 & ~GIC_PPI_MASK;
+    if (other_en != 0u) {
+        (void)el2_probe_write32(s->sgi_base + 0x0180ULL, other_en); /* GICR_ICENABLER0 */
+    }
+    /* Configure PPI 26 as Non-secure Group 1, priority 0x20, enabled */
     (void)el2_probe_write32(s->sgi_base + 0x0080ULL, s->orig_igroup0 | GIC_PPI_MASK);
     if (s->igmod_valid && (s->orig_igmod0 & GIC_PPI_MASK) != 0u) {
         (void)el2_probe_write32(s->sgi_base + 0x0D00ULL, s->orig_igmod0 & ~GIC_PPI_MASK);
     }
-    uint32_t new_prio = (s->orig_iprio_w & 0xFF00FFFFu) | 0x00400000u;
+    uint32_t new_prio = (s->orig_iprio_w & 0xFF00FFFFu) | 0x00200000u;
     (void)el2_probe_write32(s->sgi_base + 0x0418ULL, new_prio);
     (void)el2_probe_write32(s->sgi_base + 0x0280ULL, GIC_PPI_MASK); /* clear stale pending */
     (void)el2_probe_write32(s->sgi_base + 0x0100ULL, GIC_PPI_MASK); /* enable PPI 26 */
 
-    /* Ensure GICD Group 1 NS enable bit is set (bit 1) when writable */
-    if ((gicd_ctlr & 0x2u) == 0u) {
+    /* Leave GICD_CTLR untouched by default so stale ABL SPIs cannot wake WFI/PSCI;
+     * only enable GICD Group 1 NS if previously proved necessary for PPI 26. */
+    if (g_wfi_need_gicd_en != 0u && (gicd_ctlr & 0x2u) == 0u) {
         if (el2_probe_write32(s->gicd_base + 0x0000ULL, gicd_ctlr | 0x2u) == 0u) {
             s->gicd_modified = 1u;
         }
@@ -377,25 +412,19 @@ static uint64_t el2_gic_timer_prepare(uint8_t is_qemu, struct gic_timer_save * s
     /* One-time hardware self-check: verify CNTHP_EL2 PPI 26 reaches ICC_HPPIR1_EL1
      * before ever entering WFI or PSCI CPU_SUSPEND (prevents hang if GIC route blocked). */
     if (g_wfi_verified == 0) {
-        uint64_t now = el2_hal_cntpct();
-        el2_write_cnthp_cval(now + 1ULL);
-        el2_write_cnthp_ctl(1ULL);
-        __asm__ __volatile__("dsb sy\n isb" ::: "memory");
-        uint32_t istat = 0u;
-        for (uint32_t i = 0u; i < 4096u; i++) {
-            if ((el2_read_cnthp_ctl() & 4ULL) != 0ULL) { istat = 1u; break; }
-        }
-        uint32_t hppir = 0x3FFu;
-        uint32_t ispend = 0u;
-        if (istat) {
-            for (uint32_t i = 0u; i < 512u; i++) {
-                hppir = (uint32_t)(el2_read_icc_hppir1_el1() & 0xFFFFFFULL);
-                ispend = el2_probe_read32(s->sgi_base + 0x0200ULL);
-                if (hppir == GIC_PPI_CNTHP) break;
+        uint32_t istat = 0u, ispend = 0u;
+        uint32_t hppir = el2_gic_cnthp_selfcheck(s, &istat, &ispend);
+        if (istat && hppir != GIC_PPI_CNTHP && (gicd_ctlr & 0x2u) == 0u) {
+            /* Retry once with GICD Group 1 NS enabled if PPI needed GICD enable */
+            if (el2_probe_write32(s->gicd_base + 0x0000ULL, gicd_ctlr | 0x2u) == 0u) {
+                s->gicd_modified = 1u;
+                __asm__ __volatile__("dsb sy\n isb" ::: "memory");
+                hppir = el2_gic_cnthp_selfcheck(s, &istat, &ispend);
+                if (istat && hppir == GIC_PPI_CNTHP) {
+                    g_wfi_need_gicd_en = 1u;
+                }
             }
         }
-        el2_write_cnthp_ctl(0ULL);
-        (void)el2_probe_write32(s->sgi_base + 0x0280ULL, GIC_PPI_MASK);
         uint32_t gd_now = el2_probe_read32(s->gicd_base + 0x0000ULL);
         g_wfi_last_diag = ((uint64_t)hppir & 0xFFFFULL) |
                           (((uint64_t)((ispend >> GIC_PPI_CNTHP) & 1u)) << 16) |
@@ -423,6 +452,10 @@ static void el2_gic_timer_restore(const struct gic_timer_save * s) {
         (void)el2_probe_write32(s->sgi_base + 0x0080ULL, s->orig_igroup0);
         if (s->igmod_valid && (s->orig_igmod0 & GIC_PPI_MASK) != 0u) {
             (void)el2_probe_write32(s->sgi_base + 0x0D00ULL, s->orig_igmod0);
+        }
+        uint32_t other_en = s->orig_isen0 & ~GIC_PPI_MASK;
+        if (other_en != 0u) {
+            (void)el2_probe_write32(s->sgi_base + 0x0100ULL, other_en); /* restore ABL PPIs/SGIs */
         }
     }
     el2_write_icc_igrpen1_el1(s->orig_igrp1);
@@ -479,17 +512,24 @@ LEAN_EXPORT uint64_t el2_hal_psci_suspend_wait(uint8_t is_qemu, uint64_t ticks) 
         return 0x31ULL; /* Refuse CPU_SUSPEND without verified wake timer */
     }
     uint64_t start = el2_hal_cntpct();
-    el2_write_cnthp_cval(start + ticks);
-    el2_write_cnthp_ctl(1ULL);
-    __asm__ __volatile__("dsb sy\n isb" ::: "memory");
+    uint64_t deadline = start + ticks;
+    uint64_t ret = 0ULL;
+    for (uint32_t tries = 0u; tries < 4u; tries++) {
+        uint64_t now = el2_hal_cntpct();
+        if (now - start >= ticks) break;
+        el2_write_cnthp_cval(deadline);
+        el2_write_cnthp_ctl(1ULL);
+        __asm__ __volatile__("dsb sy\n isb" ::: "memory");
 
-    /* StateType=0 (retention/standby) resumes cleanly at next instruction after SMC #0 */
-    uint64_t ret = el2_psci_call(PSCI_SUSPEND_ID, 0ULL, 0ULL, 0ULL, 0ULL);
-    el2_write_cnthp_ctl(0ULL);
-    (void)el2_probe_write32(sv.sgi_base + 0x0280ULL, GIC_PPI_MASK);
+        /* StateType=0 (retention/standby) resumes cleanly at next instruction after SMC #0 */
+        ret = el2_psci_call(PSCI_SUSPEND_ID, 0ULL, 0ULL, 0ULL, 0ULL);
+        el2_write_cnthp_ctl(0ULL);
+        (void)el2_probe_write32(sv.sgi_base + 0x0280ULL, GIC_PPI_MASK);
+        g_psci_last_ret = ret;
+        g_psci_count++;
+        if (ret != 0ULL) break;
+    }
     el2_gic_timer_restore(&sv);
-    g_psci_last_ret = ret;
-    g_psci_count++;
     if (ret != 0ULL) return 0x32ULL;
     uint64_t elapsed = el2_hal_cntpct() - start;
     if (elapsed < ticks) el2_wfet_wait(ticks - elapsed);
@@ -509,9 +549,9 @@ LEAN_EXPORT uint64_t el2_hal_gicv3_diag_word(uint8_t is_qemu, uint32_t idx) {
     case 5u:  return (uint64_t)el2_probe_read32(gicr + 0x10080ULL);       /* GICR_IGROUPR0 */
     case 6u:  return (uint64_t)el2_probe_read32(gicr + 0x10100ULL);       /* GICR_ISENABLER0 */
     case 7u:  return el2_read_icc_sre_el2();
-    case 8u:  return el2_read_icc_pmr_el1();
-    case 9u:  return el2_read_icc_igrpen1_el1();
-    case 10u: return el2_read_icc_hppir1_el1();
+    case 8u:  return ((el2_read_icc_sre_el2() & 1ULL) != 0ULL) ? el2_read_icc_pmr_el1() : (uint64_t)PROBE_FAULT;
+    case 9u:  return ((el2_read_icc_sre_el2() & 1ULL) != 0ULL) ? el2_read_icc_igrpen1_el1() : (uint64_t)PROBE_FAULT;
+    case 10u: return ((el2_read_icc_sre_el2() & 1ULL) != 0ULL) ? el2_read_icc_hppir1_el1() : (uint64_t)PROBE_FAULT;
     case 11u: return (uint64_t)(int64_t)g_wfi_verified;
     case 12u: return g_wfi_last_diag;
     case 13u: return g_wfi_count;

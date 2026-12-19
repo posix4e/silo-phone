@@ -35,10 +35,11 @@ def ipcChStride      : UInt64 := Touch.ipcChStride
 def dvfsReqSet : UInt64 := 0 -- ACPM_DVFS_FREQ_REQ
 def dvfsReqGet : UInt64 := 1 -- ACPM_DVFS_FREQ_GET
 
--- Standard Tensor G4 / Exynos DVFS domain names (indices verified dynamically from fvmap).
+-- Standard Tensor G4 / Exynos DVFS domain names (indices verified dynamically from fvmap or live FREQ_GET).
 def domKindCl0   : UInt8 := 0
 def domKindMif   : UInt8 := 1
 def domKindInt   : UInt8 := 2
+def domKindDsu   : UInt8 := 3
 def domKindOther : UInt8 := 255
 
 -- Profile constants: 0=perf, 1=balanced, 2=idle, 3=sleep
@@ -119,9 +120,10 @@ structure DvfsState where
   liveRates     : List (UInt32 × UInt32)  := []
   dvfsChId      : UInt64                  := 0
   chVerified    : Bool                    := false
-  profile       : UInt8                   := profBalanced
-  switchesOk    : UInt32                  := 0
-  switchesFail  : UInt32                  := 0
+  profile         : UInt8                   := profBalanced
+  switchesOk      : UInt32                  := 0
+  switchesFail    : UInt32                  := 0
+  consecutiveFail : UInt32                  := 0
   deriving Inhabited
 
 initialize dvfsStateRef : IO.Ref DvfsState ← IO.mkRef {}
@@ -153,6 +155,7 @@ def domainLabel (dom : DvfsDomain) : String :=
   if dom.kind == domKindCl0 then "CL0"
   else if dom.kind == domKindMif then "MIF"
   else if dom.kind == domKindInt then "INT"
+  else if dom.kind == domKindDsu then "DSU"
   else "D" ++ Nat.repr dom.domainId.toNat
 
 /-! ## 2. Pure ACPM `initdata`, IPC Channel & `fvmap` Parsers -/
@@ -276,6 +279,46 @@ def selectOppFreq (dom : DvfsDomain) (prof : UInt8) : UInt32 :=
   | 1 => dom.midKhz
   | 2 => dom.idleKhz
   | _ => dom.minKhz
+
+private def findRateById : List (UInt32 × UInt32) → UInt32 → Option UInt32
+  | [], _ => none
+  | (did, khz) :: rest, target => if did == target then some khz else findRateById rest target
+
+/-- Builds conservative, CPU-only (`CL0` d2 + `DSU` d5) DVFS domain descriptors when live
+    read-only `ACPM_DVFS_FREQ_GET` positively matches the Tensor G4 (`zumapro`) domain signature
+    (`d0=MIF`, `d1=INT`, `d2=CPUCL0`, `d5=DSU`). Never touches `MIF`/`INT`/`DISP`/`G3D`/`TPU`
+    and never requests above the live boot frequency (`maxKhz = bootKhz`). -/
+def buildVerifiedLiveDomains (rates : List (UInt32 × UInt32)) : List DvfsDomain :=
+  match findRateById rates 0, findRateById rates 1, findRateById rates 2, findRateById rates 5 with
+  | some mifKhz, some intKhz, some cl0Khz, some dsuKhz =>
+    let sigOk :=
+      mifKhz >= 200000 && mifKhz <= 4000000 &&
+      intKhz >= 100000 && intKhz <= 1500000 &&
+      cl0Khz >= 900000 && cl0Khz <= 2500000 &&
+      dsuKhz >= 700000 && dsuKhz <= 2200000
+    if !sigOk then []
+    else
+      let cl0Mid := if cl0Khz > 1000000 then 1000000 else cl0Khz
+      let dsuMid := if dsuKhz > 900000 then 900000 else dsuKhz
+      [ { domainId  := 2
+          kind      := domKindCl0
+          numLevels := 4
+          tablePa   := 0
+          minKhz    := 400000
+          idleKhz   := 700000
+          midKhz    := cl0Mid
+          maxKhz    := cl0Khz
+          lastKhz   := cl0Khz },
+        { domainId  := 5
+          kind      := domKindDsu
+          numLevels := 4
+          tablePa   := 0
+          minKhz    := 450000
+          idleKhz   := 610000
+          midKhz    := dsuMid
+          maxKhz    := dsuKhz
+          lastKhz   := dsuKhz } ]
+  | _, _, _, _ => []
 
 /-- Packs an `exynos-acpm-dvfs` IPC `FREQ_REQ` / `FREQ_GET` command word pair. -/
 def packDvfsCmd0 (domainId : UInt64) : UInt64 :=
@@ -606,10 +649,14 @@ def init : BaseIO String := do
       match selectDvfsChannel st0.channels with
       | some cid =>
         let (ackOk, rates) ← probeLiveFreqGet cid
+        let liveDoms := if st0.domains.isEmpty then buildVerifiedLiveDomains rates else st0.domains
+        let domsOk := !liveDoms.isEmpty
         let st1 : DvfsState := {
           st0 with
           dvfsChId := cid
           chVerified := ackOk || st0.chVerified
+          fvmapVerified := st0.fvmapVerified || (ackOk && domsOk)
+          domains := liveDoms
           liveRates := rates
         }
         dvfsStateRef.set st1
@@ -628,10 +675,17 @@ def init : BaseIO String := do
     (if liveDump.isEmpty then "" else " live=[" ++ liveDump ++ "]") ++ "\n"
 
 /-- Switches cached DVFS profile (`0=perf`, `1=balanced`, `2=idle`, `3=sleep`).
-    Strictly SError-safe; returns `false` (no-op) if channel or OPP table is unverified. -/
+    Auto-initializes once on first call; strictly SError-safe and returns `false` (no-op)
+    if channel or domain table is unverified. Reads back `FREQ_GET` after each `FREQ_REQ`. -/
 def setProfile (prof : UInt8) : BaseIO Bool := do
   let p := clampProfile prof
-  let st ← dvfsStateRef.get
+  let st0 ← dvfsStateRef.get
+  let st ←
+    if !st0.inited then
+      let _ ← init
+      dvfsStateRef.get
+    else
+      pure st0
   if !st.mboxOnline || !st.sramOnline || !st.chVerified || !st.fvmapVerified || st.domains.isEmpty then
     return false
   if (← Hal.probeRd32 (acpmMboxBase + mboxApIntsr)) == probeFaultVal then
@@ -651,21 +705,48 @@ def setProfile (prof : UInt8) : BaseIO Bool := do
         (packDvfsCmd2 dvfsReqSet)
         0
       if (resp >>> 32) == 1 then
-        updated := { dom with lastKhz := targetKhz } :: updated
+        -- Read back actual hardware-clamped frequency from APM firmware
+        let rGet ← Touch.acpmIpcTransact
+          st.dvfsChId
+          (packDvfsCmd0 dom.domainId.toUInt64)
+          0
+          (packDvfsCmd2 dvfsReqGet)
+          0
+        let appliedKhz :=
+          if (rGet >>> 32) == 1 then
+            let k := (rGet &&& 0xFFFFFFFF).toUInt32
+            if isPlausibleRateKhz k then k else targetKhz
+          else targetKhz
+        updated := { dom with lastKhz := appliedKhz } :: updated
       else
         allOk := false
         updated := dom :: updated
+  let nextConsecFail := if allOk then 0 else st.consecutiveFail + 1
+  -- Auto-disable DVFS writes after 3 consecutive IPC failures so a bad channel never stalls idle/wake
+  let stillVerified := st.chVerified && nextConsecFail < 3
   dvfsStateRef.set {
     st with
     domains := updated.reverse
     profile := if allOk then p else st.profile
     switchesOk := if allOk then st.switchesOk + 1 else st.switchesOk
     switchesFail := if allOk then st.switchesFail else st.switchesFail + 1
+    consecutiveFail := nextConsecFail
+    chVerified := stillVerified
   }
   return allOk
 
+private def fmtCurDomains (doms : List DvfsDomain) : String := Id.run do
+  let mut out := ""
+  let mut first := true
+  for d in doms do
+    if !first then out := out ++ " "
+    first := false
+    out := out ++ domainLabel d ++ "=" ++ Nat.repr d.lastKhz.toNat
+  return out
+
 def statusString : BaseIO String := do
   let st ← dvfsStateRef.get
+  let curDump := fmtCurDomains st.domains
   let liveDump := fmtLiveRates st.liveRates
   return "DVFS prof=" ++ profileName st.profile ++
     "(" ++ Nat.repr st.profile.toNat ++ ")" ++
@@ -679,6 +760,7 @@ def statusString : BaseIO String := do
     " dvfsCh=" ++ Nat.repr st.dvfsChId.toNat ++
     " ok=" ++ Nat.repr st.switchesOk.toNat ++
     " fail=" ++ Nat.repr st.switchesFail.toNat ++
+    (if curDump.isEmpty then "" else " cur=[" ++ curDump ++ "]") ++
     (if liveDump.isEmpty then "" else " live=[" ++ liveDump ++ "]") ++ "\n"
 
 /-! ## 5. QEMU Unit Self-Tests -/
@@ -746,7 +828,21 @@ def selfTestDvfs (scratchBase : UInt64) : BaseIO Bool := do
     packDvfsCmd2 dvfsReqSet == 0 &&
     packDvfsCmd2 dvfsReqGet == 1
 
-  -- 6. Guarded setProfile returns false when unverified
+  -- 5b. Live Tensor G4 (zumapro) FREQ_GET domain builder + signature rejection
+  let komodoRates : List (UInt32 × UInt32) :=
+    [(0, 421000), (1, 356000), (2, 1328000), (3, 1065000), (4, 1164000), (5, 1197000)]
+  let liveDoms := buildVerifiedLiveDomains komodoRates
+  let liveDomOk :=
+    match liveDoms with
+    | [dCl0, dDsu] =>
+      dCl0.domainId == 2 && domainLabel dCl0 == "CL0" &&
+      selectOppFreq dCl0 profPerf == 1328000 && selectOppFreq dCl0 profSleep == 400000 &&
+      dDsu.domainId == 5 && domainLabel dDsu == "DSU" &&
+      selectOppFreq dDsu profPerf == 1197000 && selectOppFreq dDsu profSleep == 450000 &&
+      (buildVerifiedLiveDomains [(0, 421000), (2, 500000)]).isEmpty
+    | _ => false
+
+  -- 6. Guarded setProfile returns false when unverified (and in QEMU where ACPM MMIO faults)
   dvfsStateRef.set {}
   let unverifiedNoop ← setProfile profIdle
   let noopOk := !unverifiedNoop
@@ -764,7 +860,7 @@ def selfTestDvfs (scratchBase : UInt64) : BaseIO Bool := do
     else
       wfiRc == 0x10 -- GICv3 absent on GICv2 QEMU virt
 
-  let ok := clampOk && hdrOk && chanOk && fvHdrOk && oppOk && badOppOk && packedOk && cmdOk && noopOk && wfiOk
+  let ok := clampOk && hdrOk && chanOk && fvHdrOk && oppOk && badOppOk && packedOk && cmdOk && liveDomOk && noopOk && wfiOk
   Console.puts scratchBase "QEMU Dvfs       : "
   if ok then
     Console.puts scratchBase "PASS (initdata/fvmap/clamp/guard wfiRc="
